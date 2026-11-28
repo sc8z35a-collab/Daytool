@@ -10,6 +10,7 @@ import '../../../core/platform/export_service_channel.dart';
 import '../../../core/providers.dart';
 import '../../device_info/device_info_screen.dart';
 import '../engine/batch_export_pipeline.dart';
+import '../engine/codec_selector.dart';
 import 'export_settings_controller.dart';
 import 'timeline_controller.dart';
 
@@ -88,9 +89,16 @@ class ExportJobController extends Notifier<ExportJobState> {
     final exportService = ref.read(exportServiceChannelProvider);
     final mediaPicker = ref.read(mediaPickerChannelProvider);
     final ffmpeg = ref.read(ffmpegExecutorProvider);
+    final diagnostics = ref.read(diagnosticsChannelProvider);
 
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
-    await exportService.requestNotificationPermission();
+    final initialDims = ref.read(resolvedOutputDimensionsProvider);
+
+    // Stage 0: Record start_clicked synchronously to local file before any native calls
+    await diagnostics.resetExportStageLog(
+      'items=${initialClips.length}, format=${settings.format.id}, '
+      'dims=${initialDims.width}x${initialDims.height}, fps=${settings.fps}',
+    );
 
     state = const ExportJobState(
       running: true,
@@ -101,45 +109,64 @@ class ExportJobController extends Notifier<ExportJobState> {
       encoderLabel: '',
     );
 
-    await exportService.startForegroundExport(
-      title: 'DAYTOOL 書き出し中',
-      subtitle: '準備中...',
-      progress: 0,
-      elapsedSec: 0,
-    );
-
-    _elapsedTimer?.cancel();
-    _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (!state.running) return;
-      final nextSec = state.elapsedSeconds + 1;
-      state = state.copyWith(elapsedSeconds: nextSec);
-      unawaited(
-        exportService.updateForegroundExport(
-          title: 'DAYTOOL 書き出し中',
-          subtitle: state.phaseLabel,
-          progress: (state.progress * 100).round(),
-          elapsedSec: nextSec,
-        ),
-      );
-    });
-
-    final pipeline = BatchExportPipeline(
-      ffmpegExecutor: ffmpeg,
-      mediaPickerChannel: mediaPicker,
-      exportServiceChannel: exportService,
-    );
-    _activePipeline = pipeline;
-
-    await _serviceEventSub?.cancel();
-    _serviceEventSub = exportService.events.listen((event) {
-      if (event.type == ExportServiceEventType.cancelRequested ||
-          event.type == ExportServiceEventType.fgsTimeout) {
-        unawaited(cancelExport());
-      }
-    });
+    var fgsActive = false;
 
     try {
-      // Ensure every unprobed clip (e.g. from bulk folder scan) has exact duration/rotation/HDR flags
+      await diagnostics.recordExportStage('notif_permission', 'requesting');
+      final notifGranted = await exportService.requestNotificationPermission();
+      await diagnostics.recordExportStage('notif_permission', 'granted=$notifGranted');
+
+      // Brief settle window after permission dialog closes so Activity returns to RESUMED on Android 14/15
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      await diagnostics.recordExportStage('fgs_start', 'requesting');
+      fgsActive = await exportService.startForegroundExport(
+        title: 'DAYTOOL 書き出し中',
+        subtitle: '準備中...',
+        progress: 0,
+        elapsedSec: 0,
+      );
+      await diagnostics.recordExportStage(
+        'fgs_start',
+        fgsActive ? 'started' : 'fallback_foreground_only',
+      );
+
+      _elapsedTimer?.cancel();
+      _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (!state.running) return;
+        final nextSec = state.elapsedSeconds + 1;
+        state = state.copyWith(elapsedSeconds: nextSec);
+        if (fgsActive) {
+          unawaited(
+            exportService.updateForegroundExport(
+              title: 'DAYTOOL 書き出し中',
+              subtitle: state.phaseLabel,
+              progress: (state.progress * 100).round(),
+              elapsedSec: nextSec,
+            ),
+          );
+        }
+      });
+
+      final pipeline = BatchExportPipeline(
+        ffmpegExecutor: ffmpeg,
+        mediaPickerChannel: mediaPicker,
+        exportServiceChannel: exportService,
+      );
+      _activePipeline = pipeline;
+
+      await _serviceEventSub?.cancel();
+      _serviceEventSub = exportService.events.listen(
+        (event) {
+          if (event.type == ExportServiceEventType.cancelRequested ||
+              event.type == ExportServiceEventType.fgsTimeout) {
+            unawaited(cancelExport());
+          }
+        },
+        onError: (_) {},
+      );
+
+      await diagnostics.recordExportStage('probe_clips', 'checking ${initialClips.length} clips');
       final clips = await timelineCtrl.probeAllUnprobedBeforeExport(
         onProgress: (done, total) {
           state = state.copyWith(
@@ -148,6 +175,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         },
       );
 
+      await diagnostics.recordExportStage('device_spec', 'reading');
       DeviceSpec? spec;
       try {
         spec = await ref.read(deviceSpecProvider.future);
@@ -161,6 +189,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         settings: settings,
         dimensions: dims,
         deviceSpec: spec,
+        onStage: (stage, detail) => diagnostics.recordExportStage(stage, detail),
         onProgress: (snap) {
           state = state.copyWith(
             progress: snap.progress,
@@ -170,25 +199,25 @@ class ExportJobController extends Notifier<ExportJobState> {
                 '${snap.encoder.backend.label} (${snap.encoder.ffmpegEncoderName})',
           );
 
-          final now = DateTime.now();
-          if (_lastNotifUpdate == null ||
-              now.difference(_lastNotifUpdate!) >= const Duration(milliseconds: 500)) {
-            _lastNotifUpdate = now;
-            unawaited(
-              exportService.updateForegroundExport(
-                title: 'DAYTOOL 書き出し中',
-                subtitle: snap.phaseLabel,
-                progress: (snap.progress * 100).round(),
-                elapsedSec: state.elapsedSeconds,
-              ),
-            );
+          if (fgsActive) {
+            final now = DateTime.now();
+            if (_lastNotifUpdate == null ||
+                now.difference(_lastNotifUpdate!) >= const Duration(milliseconds: 500)) {
+              _lastNotifUpdate = now;
+              unawaited(
+                exportService.updateForegroundExport(
+                  title: 'DAYTOOL 書き出し中',
+                  subtitle: snap.phaseLabel,
+                  progress: (snap.progress * 100).round(),
+                  elapsedSec: state.elapsedSeconds,
+                ),
+              );
+            }
           }
         },
       );
 
       final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
-
-      // Immediately persist export log locally (offline-first) and trigger background sync if online
       await _recordLog(
         result: result,
         startedAtMs: startedAtMs,
@@ -201,7 +230,41 @@ class ExportJobController extends Notifier<ExportJobState> {
         progress: result.status == 'success' ? 1.0 : state.progress,
         lastResult: result,
       );
+      ref.invalidate(diagnosticsReportProvider);
       return result;
+    } catch (e, st) {
+      await diagnostics.recordExportStage('unexpected_error', e.toString());
+      await diagnostics.recordDartFatal(
+        source: 'ExportJobController.startExport',
+        error: e.toString(),
+        stack: st.toString(),
+      );
+
+      final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
+      final fallbackResult = ExportExecutionResult(
+        status: 'failed',
+        encoder: CodecSelector.softwareFallbackFor(settings.format),
+        predictedSizeBytes: ref.read(predictedFileSizeProvider).totalBytes,
+        actualSizeBytes: null,
+        dimensions: initialDims,
+        totalDurationMs: ref.read(timelineControllerProvider).totalNominalMs,
+        itemCount: initialClips.length,
+        elapsedMs: finishedAtMs - startedAtMs,
+        errorMessage: e.toString(),
+      );
+      await _recordLog(
+        result: fallbackResult,
+        startedAtMs: startedAtMs,
+        finishedAtMs: finishedAtMs,
+      );
+
+      state = state.copyWith(
+        running: false,
+        cancelling: false,
+        lastResult: fallbackResult,
+      );
+      ref.invalidate(diagnosticsReportProvider);
+      return fallbackResult;
     } finally {
       _elapsedTimer?.cancel();
       _elapsedTimer = null;

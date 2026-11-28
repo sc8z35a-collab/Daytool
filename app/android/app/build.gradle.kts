@@ -113,6 +113,14 @@ android {
             )
         }
     }
+
+    packaging {
+        jniLibs {
+            // Keep 16KB-aligned FFmpeg/SQLite .so libraries uncompressed for Android 15+ compatibility
+            useLegacyPackaging = false
+            pickFirsts += setOf("**/libc++_shared.so")
+        }
+    }
 }
 
 kotlin {

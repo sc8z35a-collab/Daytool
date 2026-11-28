@@ -13,12 +13,24 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import io.github.sc8z35a.daytool.MainActivity
+import io.github.sc8z35a.daytool.R
+import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 
 /**
- * Foreground Service keeping long-running media concatenation alive in the background.
- * Displays real-time progress %, phase text, elapsed mm:ss, and a Cancel notification action.
- * Handles Android 15 `mediaProcessing` FGS type and `onTimeout()` gracefully.
+ * Crash-hardened Foreground Service keeping long-running media concatenation alive.
+ *
+ * Android 14 / 15 (`targetSdk = 35`) compliance & safety guarantees:
+ * - Uses dedicated monochrome vector drawables (`ic_stat_daytool_export`, `ic_stat_daytool_cancel`)
+ *   so OEM notification builders never crash on adaptive or system icon resources.
+ * - Strictly matches AndroidManifest `foregroundServiceType="mediaProcessing|dataSync"`
+ *   (`MEDIA_PROCESSING` on API 35+, `DATA_SYNC` on API 34, fallback to `DATA_SYNC` if needed).
+ * - Never crashes the host process if OS/OEM policies block FGS startup
+ *   (`ForegroundServiceStartNotAllowedException`, `SecurityException`, etc.):
+ *   records diagnostic details and gracefully falls back to foreground-only execution.
+ * - Updates notifications directly via `NotificationManager` and stops via `stopService()`,
+ *   never calling `startService()` from background states.
  */
 class ExportForegroundService : Service() {
 
@@ -27,8 +39,6 @@ class ExportForegroundService : Service() {
         const val NOTIFICATION_ID = 41001
 
         const val ACTION_START = "io.github.sc8z35a.daytool.action.EXPORT_START"
-        const val ACTION_UPDATE = "io.github.sc8z35a.daytool.action.EXPORT_UPDATE"
-        const val ACTION_STOP = "io.github.sc8z35a.daytool.action.EXPORT_STOP"
         const val ACTION_CANCEL_REQUESTED = "io.github.sc8z35a.daytool.action.EXPORT_CANCEL_REQUESTED"
 
         const val EXTRA_TITLE = "title"
@@ -37,14 +47,162 @@ class ExportForegroundService : Service() {
         const val EXTRA_ELAPSED_SEC = "elapsedSec"
 
         @Volatile
+        var isForegroundActive: Boolean = false
+
+        @Volatile
         var onEventCallback: ((Map<String, Any>) -> Unit)? = null
+
+        fun ensureChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        ?: return
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        "動画書き出し進捗",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        description = "バックグラウンドでのメディア連結処理の進捗を表示します"
+                        setShowBadge(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                } catch (t: Throwable) {
+                    CrashRecorder.recordNonFatal(context, "fgs_channel_error", t)
+                }
+            }
+        }
+
+        fun buildNotification(
+            context: Context,
+            title: String,
+            subtitle: String,
+            progress: Int,
+            elapsedSec: Int,
+            indeterminate: Boolean = false,
+        ): Notification {
+            val launchIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPi = PendingIntent.getActivity(
+                context,
+                0,
+                launchIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val cancelIntent = Intent(context, ExportForegroundService::class.java).apply {
+                action = ACTION_CANCEL_REQUESTED
+            }
+            val cancelPi = PendingIntent.getService(
+                context,
+                1,
+                cancelIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+
+            val mins = (elapsedSec.coerceAtLeast(0)) / 60
+            val secs = (elapsedSec.coerceAtLeast(0)) % 60
+            val elapsedStr = "%02d:%02d".format(mins, secs)
+            val clamped = progress.coerceIn(0, 100)
+            val detail = if (subtitle.isNotBlank()) {
+                "$subtitle  •  $clamped%  •  $elapsedStr"
+            } else {
+                "$clamped%  •  $elapsedStr"
+            }
+
+            return NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_daytool_export)
+                .setContentTitle(title)
+                .setContentText(detail)
+                .setContentIntent(contentPi)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setProgress(100, clamped, indeterminate)
+                .addAction(R.drawable.ic_stat_daytool_cancel, "キャンセル", cancelPi)
+                .build()
+        }
+
+        /**
+         * Safely requests Foreground Service start; returns false (never throws)
+         * when blocked by Android 14/15 or OEM background restrictions so export
+         * continues seamlessly in foreground-only mode.
+         */
+        fun startSafely(
+            context: Context,
+            title: String,
+            subtitle: String,
+            progress: Int,
+            elapsedSec: Int,
+        ): Boolean {
+            return try {
+                ensureChannel(context)
+                val intent = Intent(context, ExportForegroundService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_TITLE, title)
+                    putExtra(EXTRA_SUBTITLE, subtitle)
+                    putExtra(EXTRA_PROGRESS, progress)
+                    putExtra(EXTRA_ELAPSED_SEC, elapsedSec)
+                }
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (t: Throwable) {
+                isForegroundActive = false
+                CrashRecorder.recordNonFatal(context, "fgs_start_service_fallback", t)
+                CrashRecorder.recordExportStage(
+                    context,
+                    "fgs_fallback",
+                    "${t::class.java.simpleName}: ${t.message}",
+                )
+                false
+            }
+        }
+
+        /**
+         * Updates the active progress notification directly via NotificationManager.
+         * Never calls `startService()` so it cannot trigger Android 8+ background service crashes.
+         */
+        fun updateNotificationSafely(
+            context: Context,
+            title: String,
+            subtitle: String,
+            progress: Int,
+            elapsedSec: Int,
+        ) {
+            if (!isForegroundActive) return
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+                val notif = buildNotification(context, title, subtitle, progress, elapsedSec)
+                nm.notify(NOTIFICATION_ID, notif)
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(context, "fgs_update_notification_error", t)
+            }
+        }
+
+        /**
+         * Stops the Foreground Service safely via `stopService()` (safe from any lifecycle state).
+         */
+        fun stopSafely(context: Context) {
+            isForegroundActive = false
+            try {
+                context.stopService(Intent(context, ExportForegroundService::class.java))
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(context, "fgs_stop_service_error", t)
+            }
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIFICATION_ID)
+            } catch (_: Throwable) {}
+        }
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
-        ensureChannel()
+        ensureChannel(this)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -52,32 +210,42 @@ class ExportForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                acquireWakeLock()
                 val title = intent.getStringExtra(EXTRA_TITLE) ?: "DAYTOOL 書き出し中"
                 val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: "準備中..."
                 val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
                 val elapsed = intent.getIntExtra(EXTRA_ELAPSED_SEC, 0)
-                val notif = buildNotification(title, subtitle, progress, elapsed)
-                startForegroundCompat(notif)
-            }
-            ACTION_UPDATE -> {
-                val title = intent.getStringExtra(EXTRA_TITLE) ?: "DAYTOOL 書き出し中"
-                val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: ""
-                val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
-                val elapsed = intent.getIntExtra(EXTRA_ELAPSED_SEC, 0)
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIFICATION_ID, buildNotification(title, subtitle, progress, elapsed))
+
+                if (!promoteToForegroundSafely(title, subtitle, progress, elapsed)) {
+                    // Fallback gracefully to foreground-only execution without crashing the app
+                    isForegroundActive = false
+                    releaseWakeLock()
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                acquireWakeLock()
             }
             ACTION_CANCEL_REQUESTED -> {
                 onEventCallback?.invoke(mapOf("type" to "cancel_requested"))
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(
-                    NOTIFICATION_ID,
-                    buildNotification("DAYTOOL", "キャンセル中...", 0, 0, indeterminate = true),
-                )
+                try {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.notify(
+                        NOTIFICATION_ID,
+                        buildNotification(
+                            this,
+                            "DAYTOOL",
+                            "キャンセル中...",
+                            0,
+                            0,
+                            indeterminate = true,
+                        ),
+                    )
+                } catch (_: Throwable) {}
             }
-            ACTION_STOP -> {
-                stopForegroundAndCleanup()
+            else -> {
+                // System null intent or unexpected action: stop safely without throwing
+                if (!isForegroundActive) {
+                    stopSelf(startId)
+                }
             }
         }
         return START_NOT_STICKY
@@ -85,7 +253,6 @@ class ExportForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 (API 35+) enforces a runtime ceiling on mediaProcessing FGS.
-        // Notify Dart to cancel & clean up temp files safely before stopping the service.
         onEventCallback?.invoke(
             mapOf(
                 "type" to "fgs_timeout",
@@ -96,100 +263,127 @@ class ExportForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        isForegroundActive = false
         releaseWakeLock()
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {}
         super.onDestroy()
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        val serviceType = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            else -> 0
-        }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
-    }
-
-    private fun stopForegroundAndCleanup() {
-        releaseWakeLock()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "動画書き出し進捗",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply {
-                description = "バックグラウンドでのメディア連結処理の進捗を表示します"
-                setShowBadge(false)
-            }
-            nm.createNotificationChannel(channel)
-        }
-    }
-
-    private fun buildNotification(
+    private fun promoteToForegroundSafely(
         title: String,
         subtitle: String,
         progress: Int,
-        elapsedSec: Int,
-        indeterminate: Boolean = false,
-    ): Notification {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPi = PendingIntent.getActivity(
-            this,
-            0,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val cancelIntent = Intent(this, ExportForegroundService::class.java).apply {
-            action = ACTION_CANCEL_REQUESTED
-        }
-        val cancelPi = PendingIntent.getService(
-            this,
-            1,
-            cancelIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-
-        val mins = elapsedSec / 60
-        val secs = elapsedSec % 60
-        val elapsedStr = "%02d:%02d".format(mins, secs)
-        val clamped = progress.coerceIn(0, 100)
-        val detail = if (subtitle.isNotBlank()) {
-            "$subtitle  •  $clamped%  •  $elapsedStr"
-        } else {
-            "$clamped%  •  $elapsedStr"
+        elapsed: Int,
+    ): Boolean {
+        val notification = try {
+            ensureChannel(this)
+            buildNotification(this, title, subtitle, progress, elapsed)
+        } catch (t: Throwable) {
+            CrashRecorder.recordNonFatal(this, "fgs_build_notification_failed", t)
+            CrashRecorder.recordExportStage(
+                this,
+                "fgs_fallback",
+                "buildNotification: ${t::class.java.simpleName}: ${t.message}",
+            )
+            return false
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
-            .setContentTitle(title)
-            .setContentText(detail)
-            .setContentIntent(contentPi)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setProgress(100, clamped, indeterminate)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "キャンセル", cancelPi)
-            .build()
+        // Android 15 (API 35+): try declared mediaProcessing first, fallback to dataSync if rejected
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            try {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING,
+                )
+                isForegroundActive = true
+                return true
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(this, "fgs_media_processing_failed_trying_datasync", t)
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    )
+                    isForegroundActive = true
+                    return true
+                } catch (t2: Throwable) {
+                    CrashRecorder.recordNonFatal(this, "fgs_datasync_fallback_failed", t2)
+                    CrashRecorder.recordExportStage(
+                        this,
+                        "fgs_fallback",
+                        "startForeground(API35): ${t2::class.java.simpleName}: ${t2.message}",
+                    )
+                    return false
+                }
+            }
+        }
+
+        // Android 14 (API 34): declared dataSync
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return try {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+                isForegroundActive = true
+                true
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(this, "fgs_startForeground_api34_failed", t)
+                CrashRecorder.recordExportStage(
+                    this,
+                    "fgs_fallback",
+                    "startForeground(API34): ${t::class.java.simpleName}: ${t.message}",
+                )
+                false
+            }
+        }
+
+        // Android 7 - 13 (API 24 - 33)
+        return try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, 0)
+            isForegroundActive = true
+            true
+        } catch (t: Throwable) {
+            CrashRecorder.recordNonFatal(this, "fgs_startForeground_legacy_failed", t)
+            CrashRecorder.recordExportStage(
+                this,
+                "fgs_fallback",
+                "startForeground(legacy): ${t::class.java.simpleName}: ${t.message}",
+            )
+            false
+        }
+    }
+
+    private fun stopForegroundAndCleanup() {
+        isForegroundActive = false
+        releaseWakeLock()
+        try {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        } catch (_: Throwable) {}
+        try {
+            stopSelf()
+        } catch (_: Throwable) {}
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:ExportWakeLock").apply {
-            setReferenceCounted(false)
-            // Safety ceiling 6 hours (matches Android 15 mediaProcessing quota)
-            acquire(6L * 60L * 60L * 1000L)
+        try {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:ExportWakeLock").apply {
+                setReferenceCounted(false)
+                // Safety ceiling 6 hours (matches Android 15 mediaProcessing quota)
+                acquire(6L * 60L * 60L * 1000L)
+            }
+        } catch (t: Throwable) {
+            CrashRecorder.recordNonFatal(this, "fgs_wakelock_acquire_error", t)
         }
     }
 
@@ -198,7 +392,7 @@ class ExportForegroundService : Service() {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
         wakeLock = null
     }
 }

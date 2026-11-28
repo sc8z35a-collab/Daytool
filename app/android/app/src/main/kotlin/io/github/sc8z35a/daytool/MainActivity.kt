@@ -11,6 +11,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
+import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
@@ -30,6 +31,7 @@ class MainActivity : FlutterActivity() {
         private const val CH_MEDIA_PICKER = "io.github.sc8z35a.daytool/media_picker"
         private const val CH_EXPORT_SERVICE = "io.github.sc8z35a.daytool/export_service"
         private const val CH_EXPORT_EVENTS = "io.github.sc8z35a.daytool/export_events"
+        private const val CH_DIAGNOSTICS = "io.github.sc8z35a.daytool/diagnostics"
 
         private const val REQ_MEDIA_PERMISSIONS = 43001
         private const val REQ_NOTIFICATION_PERMISSION = 43002
@@ -52,6 +54,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        CrashRecorder.installUncaughtExceptionHandler(applicationContext)
 
         deviceSpecProber = DeviceSpecProber(applicationContext)
         mediaPickerHandler = MediaPickerHandler(applicationContext)
@@ -201,39 +204,34 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // 3. Export Foreground Service + MediaStore Exporter Channel
+        // 3. Export Foreground Service (crash-hardened fallback) + MediaStore Exporter Channel
         MethodChannel(messenger, CH_EXPORT_SERVICE).setMethodCallHandler { call, result ->
             when (call.method) {
                 "requestNotificationPermission" -> {
                     handleNotificationPermissionRequest(result)
                 }
                 "startForegroundExport" -> {
-                    val intent = Intent(this, ExportForegroundService::class.java).apply {
-                        action = ExportForegroundService.ACTION_START
-                        putExtra(ExportForegroundService.EXTRA_TITLE, call.argument<String>("title") ?: "DAYTOOL 書き出し中")
-                        putExtra(ExportForegroundService.EXTRA_SUBTITLE, call.argument<String>("subtitle") ?: "準備中...")
-                        putExtra(ExportForegroundService.EXTRA_PROGRESS, call.argument<Int>("progress") ?: 0)
-                        putExtra(ExportForegroundService.EXTRA_ELAPSED_SEC, call.argument<Int>("elapsedSec") ?: 0)
-                    }
-                    ContextCompat.startForegroundService(this, intent)
-                    result.success(true)
+                    val started = ExportForegroundService.startSafely(
+                        context = applicationContext,
+                        title = call.argument<String>("title") ?: "DAYTOOL 書き出し中",
+                        subtitle = call.argument<String>("subtitle") ?: "準備中...",
+                        progress = call.argument<Int>("progress") ?: 0,
+                        elapsedSec = call.argument<Int>("elapsedSec") ?: 0,
+                    )
+                    result.success(started)
                 }
                 "updateForegroundExport" -> {
-                    val intent = Intent(this, ExportForegroundService::class.java).apply {
-                        action = ExportForegroundService.ACTION_UPDATE
-                        putExtra(ExportForegroundService.EXTRA_TITLE, call.argument<String>("title") ?: "DAYTOOL 書き出し中")
-                        putExtra(ExportForegroundService.EXTRA_SUBTITLE, call.argument<String>("subtitle") ?: "")
-                        putExtra(ExportForegroundService.EXTRA_PROGRESS, call.argument<Int>("progress") ?: 0)
-                        putExtra(ExportForegroundService.EXTRA_ELAPSED_SEC, call.argument<Int>("elapsedSec") ?: 0)
-                    }
-                    startService(intent)
+                    ExportForegroundService.updateNotificationSafely(
+                        context = applicationContext,
+                        title = call.argument<String>("title") ?: "DAYTOOL 書き出し中",
+                        subtitle = call.argument<String>("subtitle") ?: "",
+                        progress = call.argument<Int>("progress") ?: 0,
+                        elapsedSec = call.argument<Int>("elapsedSec") ?: 0,
+                    )
                     result.success(true)
                 }
                 "stopForegroundExport" -> {
-                    val intent = Intent(this, ExportForegroundService::class.java).apply {
-                        action = ExportForegroundService.ACTION_STOP
-                    }
-                    startService(intent)
+                    ExportForegroundService.stopSafely(applicationContext)
                     result.success(true)
                 }
                 "saveVideoToMediaStore" -> {
@@ -262,7 +260,9 @@ class MainActivity : FlutterActivity() {
                     exportEventSink = events
                     ExportForegroundService.onEventCallback = { payload ->
                         runOnUiThread {
-                            exportEventSink?.success(payload)
+                            try {
+                                exportEventSink?.success(payload)
+                            } catch (_: Throwable) {}
                         }
                     }
                 }
@@ -273,6 +273,55 @@ class MainActivity : FlutterActivity() {
                 }
             },
         )
+
+        // 5. Crash Diagnostics & Export Stage Trace Channel
+        MethodChannel(messenger, CH_DIAGNOSTICS).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getDiagnostics" -> {
+                    scope.launch {
+                        val data = withContext(Dispatchers.IO) {
+                            CrashRecorder.getDiagnostics(applicationContext)
+                        }
+                        result.success(data)
+                    }
+                }
+                "markCrashRead" -> {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            CrashRecorder.markCrashRead(applicationContext)
+                        }
+                        result.success(true)
+                    }
+                }
+                "clearDiagnostics" -> {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            CrashRecorder.clearDiagnostics(applicationContext)
+                        }
+                        result.success(true)
+                    }
+                }
+                "resetExportStageLog" -> {
+                    val header = call.argument<String>("header") ?: ""
+                    CrashRecorder.resetExportStageLog(applicationContext, header)
+                    result.success(true)
+                }
+                "recordExportStage" -> {
+                    val stage = call.argument<String>("stage") ?: "unknown"
+                    val detail = call.argument<String>("detail") ?: ""
+                    CrashRecorder.recordExportStage(applicationContext, stage, detail)
+                    result.success(true)
+                }
+                "recordDartFatal" -> {
+                    val source = call.argument<String>("source") ?: "dart"
+                    val errorText = call.argument<String>("error") ?: ""
+                    val stackText = call.argument<String>("stack") ?: ""
+                    CrashRecorder.recordDartFatal(applicationContext, source, errorText, stackText)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     private fun handleMediaPermissionRequest(result: MethodChannel.Result) {
@@ -294,7 +343,13 @@ class MainActivity : FlutterActivity() {
         }
 
         pendingPermissionResult = result
-        ActivityCompat.requestPermissions(this, perms, REQ_MEDIA_PERMISSIONS)
+        try {
+            ActivityCompat.requestPermissions(this, perms, REQ_MEDIA_PERMISSIONS)
+        } catch (t: Throwable) {
+            pendingPermissionResult = null
+            CrashRecorder.recordNonFatal(applicationContext, "media_permission_request_error", t)
+            result.success(false)
+        }
     }
 
     private fun handleNotificationPermissionRequest(result: MethodChannel.Result) {
@@ -310,12 +365,22 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
+        if (pendingNotifPermissionResult != null) {
+            result.success(false)
+            return
+        }
         pendingNotifPermissionResult = result
-        ActivityCompat.requestPermissions(
-            this,
-            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-            REQ_NOTIFICATION_PERMISSION,
-        )
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATION_PERMISSION,
+            )
+        } catch (t: Throwable) {
+            pendingNotifPermissionResult = null
+            CrashRecorder.recordNonFatal(applicationContext, "notif_permission_request_error", t)
+            result.success(false)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -352,7 +417,6 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQ_MEDIA_PERMISSIONS) {
             val cb = pendingPermissionResult
             pendingPermissionResult = null
-            // Accept full or partial visual media access on Android 14+
             val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
             cb?.success(granted)
         } else if (requestCode == REQ_NOTIFICATION_PERMISSION) {

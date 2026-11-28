@@ -1,7 +1,9 @@
+import 'package:daytool/app.dart';
 import 'package:daytool/core/db/app_database.dart';
 import 'package:daytool/core/network/api_client.dart';
 import 'package:daytool/core/network/sync_service.dart';
 import 'package:daytool/core/platform/device_spec_channel.dart';
+import 'package:daytool/core/platform/diagnostics_channel.dart';
 import 'package:daytool/core/providers.dart';
 import 'package:daytool/core/theme/daytool_theme.dart';
 import 'package:daytool/features/auth/auth_models.dart';
@@ -13,6 +15,27 @@ import 'package:drift/native.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+class _FakeDiagnosticsChannel extends DiagnosticsChannel {
+  _FakeDiagnosticsChannel(this.report);
+
+  DiagnosticsReport report;
+  bool markedRead = false;
+
+  @override
+  Future<DiagnosticsReport> getDiagnostics() async => report;
+
+  @override
+  Future<void> markCrashRead() async {
+    markedRead = true;
+    report = DiagnosticsReport(
+      hasUnreadCrash: false,
+      lastCrashText: report.lastCrashText,
+      exportStageLog: report.exportStageLog,
+      nonFatalLog: report.nonFatalLog,
+    );
+  }
+}
 
 DeviceSpec _fakeSpec() => const DeviceSpec(
       manufacturer: 'Google',
@@ -138,5 +161,63 @@ void main() {
     await tester.tap(find.text('メディア連結'));
     await tester.pump();
     expect(openedMediaConcat, isTrue);
+  });
+
+  testWidgets('DaytoolApp shows unread crash dialog on launch and DeviceInfoScreen displays diagnostics', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+
+    final store = MemorySessionStore();
+    await store.writeSession(
+      const AuthSession(
+        user: AuthUser(id: 'u1', email: 'diag@example.com'),
+        deviceId: 'd1',
+        accessToken: 'token',
+        accessExpiresAtMs: 9999999999999,
+        refreshToken: 'ref',
+        refreshExpiresAtMs: 9999999999999,
+      ),
+    );
+    final api = ApiClient(baseUrl: '');
+    final sync = SyncService(database: db, sessionStore: store, apiClient: api);
+    addTearDown(sync.dispose);
+
+    final fakeDiag = _FakeDiagnosticsChannel(
+      const DiagnosticsReport(
+        hasUnreadCrash: true,
+        lastCrashText: 'RuntimeException: test native crash',
+        exportStageLog: '[12:00:00] fgs_start: requesting',
+        nonFatalLog: '',
+      ),
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          appDatabaseProvider.overrideWithValue(db),
+          sessionStoreProvider.overrideWithValue(store),
+          apiClientProvider.overrideWithValue(api),
+          syncServiceProvider.overrideWithValue(sync),
+          diagnosticsChannelProvider.overrideWithValue(fakeDiag),
+          deviceSpecProvider.overrideWith((_) async => _fakeSpec()),
+        ],
+        child: const DaytoolApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('前回の強制終了ログを検出しました'), findsOneWidget);
+    expect(find.textContaining('RuntimeException: test native crash'), findsOneWidget);
+    expect(find.text('コピー'), findsOneWidget);
+
+    await tester.tap(find.text('閉じる'));
+    await tester.pumpAndSettle();
+    expect(fakeDiag.markedRead, isTrue);
+
+    // Navigate to Device Info and verify diagnostics section is rendered
+    await tester.tap(find.text('端末スペック'));
+    await tester.pumpAndSettle();
+    expect(find.text('診断ログ（クラッシュ・書き出しステージ）'), findsOneWidget);
+    expect(find.textContaining('fgs_start: requesting'), findsOneWidget);
   });
 }

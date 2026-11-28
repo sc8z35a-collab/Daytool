@@ -52,21 +52,24 @@ class ExportServiceChannel {
     }
   }
 
-  Future<void> startForegroundExport({
+  /// Returns true when the Foreground Service started, or false when safely falling
+  /// back to foreground-only execution due to Android 14/15 / OEM restrictions.
+  Future<bool> startForegroundExport({
     required String title,
     required String subtitle,
     required int progress,
     required int elapsedSec,
   }) async {
     try {
-      await _methodChannel.invokeMethod<void>('startForegroundExport', {
+      final started = await _methodChannel.invokeMethod<bool>('startForegroundExport', {
         'title': title,
         'subtitle': subtitle,
         'progress': progress,
         'elapsedSec': elapsedSec,
       });
+      return started ?? false;
     } catch (_) {
-      // Non-Android / test environment fallback
+      return false;
     }
   }
 

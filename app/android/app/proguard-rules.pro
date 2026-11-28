@@ -2,7 +2,11 @@
 # DAYTOOL Android R8 / ProGuard Rules
 # ==============================================================================
 
-# 1. DAYTOOL Kotlin Platform Channels, Foreground Service & Native Bridges
+# Preserve file names & line numbers so on-device crash reports are actionable
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions,SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# 1. DAYTOOL Application, Kotlin Platform Channels, Diagnostics & Foreground Service
 -keep class io.github.sc8z35a.daytool.** { *; }
 -keep class com.daytool.app.** { *; }
 -dontwarn com.daytool.app.**
@@ -14,16 +18,25 @@
 -keep class io.flutter.view.** { *; }
 -dontwarn com.google.android.play.core.**
 
-# 3. FFmpegKit Full GPL (ffmpeg_kit_flutter_new) Native JNI Callbacks & Sessions
+# 3. FFmpegKit Full GPL (ffmpeg_kit_flutter_new) Native JNI Callbacks, Sessions & SmartException
 -keep class com.antonkarpenko.** { *; }
+-keep class com.antonkarpenko.ffmpegkit.** { *; }
 -keep class com.arthenica.** { *; }
+-keep class com.arthenica.smartexception.** { *; }
 -keepclassmembers class com.antonkarpenko.ffmpegkit.** {
+    native <methods>;
+    <fields>;
+    <methods>;
+    <init>(...);
+}
+-keepclassmembers class com.arthenica.** {
     native <methods>;
     <fields>;
     <methods>;
 }
 -dontwarn com.antonkarpenko.**
 -dontwarn com.arthenica.**
+-dontwarn com.arthenica.smartexception.**
 
 # 4. Google Sign-In v7 (Android Credential Manager, Google Identity & Play Services Auth)
 -keep class io.flutter.plugins.googlesignin.** { *; }
@@ -50,7 +63,6 @@
 -dontwarn com.github.dart_lang.jni.**
 
 # 7. Keep Kotlin Metadata, Coroutines & Native Methods invoked via JNI
--keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 -keep class kotlin.Metadata { *; }
 -keepclassmembers class * {
     native <methods>;

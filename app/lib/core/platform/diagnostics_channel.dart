@@ -1,0 +1,114 @@
+import 'package:flutter/services.dart';
+
+class DiagnosticsReport {
+  const DiagnosticsReport({
+    required this.hasUnreadCrash,
+    required this.lastCrashText,
+    required this.exportStageLog,
+    required this.nonFatalLog,
+  });
+
+  static const empty = DiagnosticsReport(
+    hasUnreadCrash: false,
+    lastCrashText: '',
+    exportStageLog: '',
+    nonFatalLog: '',
+  );
+
+  final bool hasUnreadCrash;
+  final String lastCrashText;
+  final String exportStageLog;
+  final String nonFatalLog;
+
+  bool get hasAnyLog =>
+      lastCrashText.isNotEmpty ||
+      exportStageLog.isNotEmpty ||
+      nonFatalLog.isNotEmpty;
+
+  String buildCopyText() {
+    final buf = StringBuffer();
+    if (lastCrashText.isNotEmpty) {
+      buf.writeln(lastCrashText.trim());
+      buf.writeln();
+    }
+    if (exportStageLog.isNotEmpty) {
+      buf.writeln('=== Export Stage Trace ===');
+      buf.writeln(exportStageLog.trim());
+      buf.writeln();
+    }
+    if (nonFatalLog.isNotEmpty) {
+      buf.writeln('=== Non-Fatal Native Warnings ===');
+      buf.writeln(nonFatalLog.trim());
+    }
+    return buf.toString().trim();
+  }
+
+  factory DiagnosticsReport.fromMap(Map<Object?, Object?>? raw) {
+    if (raw == null) return empty;
+    return DiagnosticsReport(
+      hasUnreadCrash: (raw['hasUnreadCrash'] as bool?) ?? false,
+      lastCrashText: (raw['lastCrashText'] as String?) ?? '',
+      exportStageLog: (raw['exportStageLog'] as String?) ?? '',
+      nonFatalLog: (raw['nonFatalLog'] as String?) ?? '',
+    );
+  }
+}
+
+class DiagnosticsChannel {
+  const DiagnosticsChannel();
+
+  static const _channel = MethodChannel('io.github.sc8z35a.daytool/diagnostics');
+
+  Future<DiagnosticsReport> getDiagnostics() async {
+    try {
+      final raw =
+          await _channel.invokeMethod<Map<Object?, Object?>>('getDiagnostics');
+      return DiagnosticsReport.fromMap(raw);
+    } catch (_) {
+      return DiagnosticsReport.empty;
+    }
+  }
+
+  Future<void> markCrashRead() async {
+    try {
+      await _channel.invokeMethod<void>('markCrashRead');
+    } catch (_) {}
+  }
+
+  Future<void> clearDiagnostics() async {
+    try {
+      await _channel.invokeMethod<void>('clearDiagnostics');
+    } catch (_) {}
+  }
+
+  Future<void> resetExportStageLog(String header) async {
+    try {
+      await _channel.invokeMethod<void>('resetExportStageLog', {
+        'header': header,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> recordExportStage(String stage, [String detail = '']) async {
+    try {
+      await _channel.invokeMethod<void>('recordExportStage', {
+        'stage': stage,
+        'detail': detail,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> recordDartFatal({
+    required String source,
+    required String error,
+    required String stack,
+  }) async {
+    try {
+      await _channel.invokeMethod<void>('recordDartFatal', {
+        'source': source,
+        'error': error,
+        'stack': stack,
+      });
+    } catch (_) {}
+  }
+}

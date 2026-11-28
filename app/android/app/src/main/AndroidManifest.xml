@@ -24,7 +24,7 @@
 
     <application
         android:label="DAYTOOL"
-        android:name="${applicationName}"
+        android:name=".DaytoolApplication"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:fullBackupContent="false"

@@ -201,15 +201,29 @@ void main() {
       _clip('c5', uri: 'content://img5'),
     ];
 
+    final stages = <String>[];
     final result = await pipeline.execute(
       clips: clips,
       settings: const ExportSettings(format: ExportFormat.h264Mp4),
       dimensions: const OutputDimensions(1920, 1080),
       deviceSpec: _hwCapableSpec(),
       onProgress: (_) {},
+      onStage: (stage, _) async => stages.add(stage),
     );
 
     expect(result.status, 'success');
+    expect(stages, containsAllInOrder([
+      'ffmpeg_probe',
+      'encoder_selected',
+      'uri_resolve',
+      'ffmpeg_exec',
+      'image_decoder_fallback',
+      'hw_fallback_sw',
+      'batch_compact',
+      'final_concat',
+      'mediastore_save',
+      'completed',
+    ]));
     expect(result.encoder.backend, EncoderBackend.swFfmpeg);
     expect(result.encoder.ffmpegEncoderName, 'libx264');
     expect(result.actualSizeBytes, 4096);

@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/platform/device_spec_channel.dart';
+import '../../core/platform/diagnostics_channel.dart';
 import '../../core/providers.dart';
 import '../../core/theme/daytool_theme.dart';
 import '../export_logs/export_logs_screen.dart';
@@ -18,6 +20,7 @@ class DeviceInfoScreen extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final specAsync = ref.watch(deviceSpecProvider);
+    final diagAsync = ref.watch(diagnosticsReportProvider);
 
     final body = specAsync.when(
       loading: () => const Center(
@@ -27,24 +30,31 @@ class DeviceInfoScreen extends ConsumerWidget {
           child: CircularProgressIndicator(strokeWidth: 1.6),
         ),
       ),
-      error: (err, _) => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Text(
-                '端末スペックを取得できませんでした',
-                style: TextStyle(fontSize: 13, color: DaytoolColors.danger),
+      error: (err, _) => ListView(
+        padding: const EdgeInsets.all(14),
+        children: [
+          Center(
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    '端末スペックを取得できませんでした',
+                    style: TextStyle(fontSize: 13, color: DaytoolColors.danger),
+                  ),
+                  const SizedBox(height: 8),
+                  OutlinedButton(
+                    onPressed: () => ref.invalidate(deviceSpecProvider),
+                    child: const Text('再計測'),
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              OutlinedButton(
-                onPressed: () => ref.invalidate(deviceSpecProvider),
-                child: const Text('再計測'),
-              ),
-            ],
+            ),
           ),
-        ),
+          const SizedBox(height: 12),
+          _DiagnosticsSection(diagAsync: diagAsync),
+        ],
       ),
       data: (spec) => ListView(
         padding: const EdgeInsets.all(14),
@@ -87,6 +97,8 @@ class DeviceInfoScreen extends ConsumerWidget {
               _CodecCard(cap: spec.codecs[key]!),
               const SizedBox(height: 8),
             ],
+          const SizedBox(height: 14),
+          _DiagnosticsSection(diagAsync: diagAsync),
         ],
       ),
     );
@@ -100,11 +112,156 @@ class DeviceInfoScreen extends ConsumerWidget {
           IconButton(
             tooltip: '再計測',
             icon: const Icon(Icons.refresh_rounded, size: 19),
-            onPressed: () => ref.invalidate(deviceSpecProvider),
+            onPressed: () {
+              ref.invalidate(deviceSpecProvider);
+              ref.invalidate(diagnosticsReportProvider);
+            },
           ),
         ],
       ),
       body: body,
+    );
+  }
+}
+
+class _DiagnosticsSection extends ConsumerWidget {
+  const _DiagnosticsSection({required this.diagAsync});
+
+  final AsyncValue<DiagnosticsReport> diagAsync;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final report = diagAsync.asData?.value ?? DiagnosticsReport.empty;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            const _SectionTitle('診断ログ（クラッシュ・書き出しステージ）'),
+            const Spacer(),
+            if (report.hasAnyLog) ...[
+              TextButton.icon(
+                onPressed: () async {
+                  final text = report.buildCopyText();
+                  await Clipboard.setData(ClipboardData(text: text));
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('診断ログをコピーしました')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.copy_rounded, size: 14),
+                label: const Text('コピー', style: TextStyle(fontSize: 12)),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+              ),
+              TextButton(
+                onPressed: () async {
+                  await ref.read(diagnosticsChannelProvider).clearDiagnostics();
+                  ref.invalidate(diagnosticsReportProvider);
+                },
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text(
+                  'クリア',
+                  style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: DaytoolColors.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: DaytoolColors.border, width: 0.75),
+          ),
+          child: !report.hasAnyLog
+              ? const Text(
+                  'クラッシュログおよび直前の書き出しステージ記録はありません',
+                  style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+                )
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (report.exportStageLog.isNotEmpty) ...[
+                      const Text(
+                        '直前の書き出し到達ステージ',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: DaytoolColors.inkSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        report.exportStageLog.trim(),
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 10,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                    if (report.lastCrashText.isNotEmpty) ...[
+                      if (report.exportStageLog.isNotEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 10),
+                          child: Divider(),
+                        ),
+                      const Text(
+                        '直前のクラッシュログ (last_crash.txt)',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: DaytoolColors.danger,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        report.lastCrashText.trim(),
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 10,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                    if (report.nonFatalLog.isNotEmpty) ...[
+                      if (report.exportStageLog.isNotEmpty ||
+                          report.lastCrashText.isNotEmpty)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 10),
+                          child: Divider(),
+                        ),
+                      const Text(
+                        '非致命的フォールバック記録',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: DaytoolColors.warning,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        report.nonFatalLog.trim(),
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 10,
+                          height: 1.4,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+        ),
+      ],
     );
   }
 }

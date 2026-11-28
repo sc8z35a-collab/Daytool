@@ -6,6 +6,7 @@ import 'db/app_database.dart';
 import 'network/api_client.dart';
 import 'network/sync_service.dart';
 import 'platform/device_spec_channel.dart';
+import 'platform/diagnostics_channel.dart';
 import 'platform/export_service_channel.dart';
 import 'platform/media_picker_channel.dart';
 
@@ -35,6 +36,14 @@ final mediaPickerChannelProvider = Provider<MediaPickerChannel>((ref) {
 
 final exportServiceChannelProvider = Provider<ExportServiceChannel>((ref) {
   return const ExportServiceChannel();
+});
+
+final diagnosticsChannelProvider = Provider<DiagnosticsChannel>((ref) {
+  return const DiagnosticsChannel();
+});
+
+final diagnosticsReportProvider = FutureProvider<DiagnosticsReport>((ref) async {
+  return ref.watch(diagnosticsChannelProvider).getDiagnostics();
 });
 
 final deviceProfileProviderCallback = Provider<DeviceProfileProvider?>((ref) {
