@@ -1,0 +1,235 @@
+name: Build Android Release (APK / AAB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_format:
+        description: '出力フォーマット (apk / aab / both)'
+        type: choice
+        required: true
+        default: 'apk'
+        options:
+          - apk
+          - aab
+          - both
+      generate_new_keystore:
+        description: '初回のみ true: 本番署名用 PKCS12 キーストアを自動生成し Base64 を Artifact 出力（既存鍵がある場合は false のまま）'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_release:
+    name: Build Signed Android Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Setup Flutter 3.50.0
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.0'
+          channel: 'stable'
+          cache: true
+
+      - name: Install Flutter dependencies & generate Drift code
+        working-directory: app
+        run: |
+          flutter pub get
+          dart run build_runner build --delete-conflicting-outputs
+
+      - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          GENERATE_NEW_KEYSTORE: ${{ inputs.generate_new_keystore }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/daytool-release.keystore"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-daytool}"
+          KEYSTORE_B64_OUT="${RUNNER_TEMP}/release_keystore_base64.txt"
+
+          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" ]]; then
+            echo "::error::GitHub Secret 'ANDROID_KEYSTORE_PASSWORD' が未設定です。リポジトリの Settings > Secrets and variables > Actions で設定してください。"
+            exit 1
+          fi
+
+          if (( ${#ANDROID_KEYSTORE_PASSWORD} < 6 )); then
+            echo "::error::'ANDROID_KEYSTORE_PASSWORD' は PKCS12 仕様上 6 文字以上で設定してください。"
+            exit 1
+          fi
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "Decoding existing release keystore from GitHub Secret..."
+            printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+            chmod 600 "${KEYSTORE_PATH}"
+
+            # Validate keystore integrity before building
+            keytool -list \
+              -keystore "${KEYSTORE_PATH}" \
+              -alias "${KEY_ALIAS}" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD >/dev/null
+
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "key_alias=${KEY_ALIAS}" >> "${GITHUB_OUTPUT}"
+            echo "keystore_generated=false" >> "${GITHUB_OUTPUT}"
+            echo "keystore_source=GitHub Secret (ANDROID_KEYSTORE_BASE64)" >> "${GITHUB_OUTPUT}"
+          elif [[ "${GENERATE_NEW_KEYSTORE}" == "true" ]]; then
+            echo "Generating a new PKCS12 release keystore (alias: ${KEY_ALIAS})..."
+            keytool -genkeypair \
+              -storetype PKCS12 \
+              -keystore "${KEYSTORE_PATH}" \
+              -alias "${KEY_ALIAS}" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD \
+              -keypass:env ANDROID_KEYSTORE_PASSWORD \
+              -dname "CN=DAYTOOL, OU=Release, O=DAYTOOL, L=Tokyo, ST=Tokyo, C=JP" >/dev/null 2>&1
+
+            chmod 600 "${KEYSTORE_PATH}"
+            base64 -w 0 "${KEYSTORE_PATH}" > "${KEYSTORE_B64_OUT}"
+            chmod 600 "${KEYSTORE_B64_OUT}"
+
+            echo "keystore_path=${KEYSTORE_PATH}" >> "${GITHUB_OUTPUT}"
+            echo "key_alias=${KEY_ALIAS}" >> "${GITHUB_OUTPUT}"
+            echo "keystore_generated=true" >> "${GITHUB_OUTPUT}"
+            echo "keystore_b64_path=${KEYSTORE_B64_OUT}" >> "${GITHUB_OUTPUT}"
+            echo "keystore_source=新規自動生成 (初回)" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::GitHub Secret 'ANDROID_KEYSTORE_BASE64' が未設定で、generate_new_keystore も false です。"
+            echo "::error::手順ミス防止のため停止しました。初回鍵生成を行う場合のみ generate_new_keystore=true で実行し、出力された release_keystore_base64.txt の内容を Secret 'ANDROID_KEYSTORE_BASE64' へ登録してください。"
+            exit 1
+          fi
+
+      - name: Extract Keystore Fingerprints (SHA-1 / SHA-256) to Job Summary
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          KEYSTORE_SOURCE: ${{ steps.keystore.outputs.keystore_source }}
+          KEYSTORE_GENERATED: ${{ steps.keystore.outputs.keystore_generated }}
+          DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
+          GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+
+          CERT_INFO="$(keytool -list -v \
+            -keystore "${KEYSTORE_PATH}" \
+            -alias "${KEY_ALIAS}" \
+            -storepass:env ANDROID_KEYSTORE_PASSWORD)"
+
+          SHA1="$(printf '%s\n' "${CERT_INFO}" | awk -F'SHA1: ' '/SHA1:/ {print $2; exit}' | tr -d '\r')"
+          SHA256="$(printf '%s\n' "${CERT_INFO}" | awk -F'SHA256: ' '/SHA256:/ {print $2; exit}' | tr -d '\r')"
+
+          API_STATUS="未設定"
+          [[ -n "${DAYTOOL_API_BASE_URL}" ]] && API_STATUS="設定済み"
+          GOOGLE_STATUS="未設定"
+          [[ -n "${GOOGLE_SERVER_CLIENT_ID}" ]] && GOOGLE_STATUS="設定済み"
+
+          {
+            echo "## DAYTOOL Android Release Build Summary"
+            echo ""
+            echo "| 項目 | 値 |"
+            echo "| :--- | :--- |"
+            echo "| **Application ID** | \`io.github.sc8z35a.daytool\` |"
+            echo "| **ビルド形式** | \`${{ inputs.build_format }}\` |"
+            echo "| **キーストア取得元** | ${KEYSTORE_SOURCE} |"
+            echo "| **Key Alias** | \`${KEY_ALIAS}\` |"
+            echo "| **SHA-1** | \`${SHA1}\` |"
+            echo "| **SHA-256** | \`${SHA256}\` |"
+            echo "| **DAYTOOL_API_BASE_URL** | ${API_STATUS} |"
+            echo "| **GOOGLE_SERVER_CLIENT_ID** | ${GOOGLE_STATUS} |"
+            echo ""
+            if [[ "${KEYSTORE_GENERATED}" == "true" ]]; then
+              echo "> [!IMPORTANT]"
+              echo "> **初回キーストアを新規生成しました。**"
+              echo "> Artifact \`daytool-release-keystore-base64\`（保持期限 1 日）内の \`release_keystore_base64.txt\` の中身をコピーし、GitHub Secrets の \`ANDROID_KEYSTORE_BASE64\` へ登録してください。次回以降は \`generate_new_keystore: false\` で同一の署名鍵が使われます。"
+              echo ""
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Generated Keystore Base64 Artifact (First-Time Only, 1-day retention)
+        if: steps.keystore.outputs.keystore_generated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daytool-release-keystore-base64
+          path: ${{ steps.keystore.outputs.keystore_b64_path }}
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Build Signed Release APK
+        if: inputs.build_format == 'apk' || inputs.build_format == 'both'
+        working-directory: app
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
+          GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          flutter build apk --release \
+            --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
+            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}"
+
+      - name: Build Signed Release App Bundle (AAB)
+        if: inputs.build_format == 'aab' || inputs.build_format == 'both'
+        working-directory: app
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
+          DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
+          GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          flutter build appbundle --release \
+            --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
+            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}"
+
+      - name: Upload Release APK Artifact
+        if: inputs.build_format == 'apk' || inputs.build_format == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daytool-android-release-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload Release AAB Artifact
+        if: inputs.build_format == 'aab' || inputs.build_format == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daytool-android-release-aab
+          path: app/build/app/outputs/bundle/release/app-release.aab
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Cleanup temporary keystore files
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/daytool-release.keystore" "${RUNNER_TEMP}/release_keystore_base64.txt"

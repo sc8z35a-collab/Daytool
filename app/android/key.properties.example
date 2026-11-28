@@ -1,0 +1,6 @@
+# Copy to app/android/key.properties for local release signing (never commit key.properties).
+# Alternatively, supply ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS via env vars.
+storeFile=/absolute/path/to/daytool-release.keystore
+storePassword=your-strong-pkcs12-password
+keyAlias=daytool
+keyPassword=your-strong-pkcs12-password

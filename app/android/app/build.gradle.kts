@@ -1,7 +1,75 @@
+import java.io.FileInputStream
+import java.util.Properties
+import org.gradle.api.GradleException
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// Load optional local signing properties (app/android/key.properties — gitignored).
+val keyPropertiesFile = rootProject.file("key.properties")
+val keyProperties = Properties().apply {
+    if (keyPropertiesFile.isFile) {
+        FileInputStream(keyPropertiesFile).use { load(it) }
+    }
+}
+
+fun resolveSigningValue(envName: String, propName: String): String {
+    val envVal = System.getenv(envName)?.trim()
+    if (!envVal.isNullOrEmpty()) return envVal
+    val propVal = keyProperties.getProperty(propName)?.trim()
+    return propVal ?: ""
+}
+
+val releaseKeystorePath = resolveSigningValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = resolveSigningValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = resolveSigningValue("ANDROID_KEY_ALIAS", "keyAlias").ifEmpty { "daytool" }
+// PKCS12 uses a single shared password by default unless keyPassword is explicitly overridden.
+val releaseKeyPassword = resolveSigningValue("ANDROID_KEY_PASSWORD", "keyPassword")
+    .ifEmpty { releaseStorePassword }
+
+val releaseKeystoreFile = if (releaseKeystorePath.isNotEmpty()) {
+    val candidate = file(releaseKeystorePath)
+    if (candidate.isAbsolute) candidate else rootProject.file(releaseKeystorePath)
+} else {
+    null
+}
+
+val hasReleaseSigning =
+    releaseKeystoreFile != null &&
+        releaseKeystoreFile.isFile &&
+        releaseStorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+val isReleaseBuildRequested = gradle.startParameter.taskNames.any { task ->
+    val lower = task.lowercase()
+    lower.contains("release") && !lower.contains("debug")
+}
+
+val isCiEnvironment =
+    System.getenv("CI").equals("true", ignoreCase = true) ||
+        System.getenv("GITHUB_ACTIONS").equals("true", ignoreCase = true)
+
+if (isReleaseBuildRequested && !hasReleaseSigning) {
+    val missingItems = buildList {
+        if (releaseKeystorePath.isEmpty()) {
+            add("ANDROID_KEYSTORE_PATH (または key.properties の storeFile)")
+        } else if (releaseKeystoreFile == null || !releaseKeystoreFile.isFile) {
+            add("指定されたキーストアファイルが存在しません: $releaseKeystorePath")
+        }
+        if (releaseStorePassword.isEmpty()) {
+            add("ANDROID_KEYSTORE_PASSWORD (または key.properties の storePassword)")
+        }
+    }.joinToString(", ")
+
+    val envLabel = if (isCiEnvironment) "CI 環境" else "ローカル環境"
+    throw GradleException(
+        "[$envLabel] リリース署名情報が不足しているためリリースビルドを中止しました" +
+            "（デバッグ署名へのフォールバックは安全のため禁止されています）。不足項目: $missingItems",
+    )
 }
 
 android {
@@ -22,10 +90,21 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Release signing can be overridden via key.properties or CI secrets.
-            signingConfig = signingConfigs.getByName("debug")
+            // Strictly use release signingConfig — never fall back to debug signing.
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

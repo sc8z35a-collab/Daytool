@@ -102,6 +102,21 @@ flutter build apk --release --dart-define-from-file=env.json
 > **Note (CI / 共有 IP 環境での Maven Central 429 回避)**:
 > `app/android/settings.gradle.kts` および `app/android/build.gradle.kts` では Google 公式の Maven Central ミラー (`https://maven-central.storage-download.googleapis.com/maven2`) を優先配置しています。
 
+### 3. GitHub Actions からの本番署名付き APK / AAB ビルド
+
+リポジトリの **Settings > Secrets and variables > Actions** に以下を設定すると、ブラウザ上の **Actions > Build Android Release (APK / AAB)** からコマンド操作なしで本番署名済み APK / AAB を生成・ダウンロードできます。
+
+| GitHub Secret | 必須 | 用途 |
+| :--- | :---: | :--- |
+| `ANDROID_KEYSTORE_PASSWORD` | 必須 | PKCS12 キーストアのパスワード（6 文字以上、ストア・鍵共通） |
+| `ANDROID_KEYSTORE_BASE64` | 2 回目以降必須 | PKCS12 キーストアファイルの Base64 文字列 |
+| `ANDROID_KEY_ALIAS` | 任意 | キーストアエイリアス（未設定時は `daytool`） |
+| `DAYTOOL_API_BASE_URL` | 任意 | Cloudflare Workers の URL（`--dart-define` で注入） |
+| `GOOGLE_SERVER_CLIENT_ID` | 任意 | Google OAuth 2.0 Web クライアント ID（`--dart-define` で注入） |
+
+- **初回のみ**: `ANDROID_KEYSTORE_PASSWORD` を登録後、`generate_new_keystore = true` でワークフローを実行します。Job Summary に `SHA-1` / `SHA-256` が表示され、Artifact `daytool-release-keystore-base64`（保持期限 1 日）に `release_keystore_base64.txt` が出力されるため、その中身を `ANDROID_KEYSTORE_BASE64` へ登録してください。
+- **2 回目以降**: `generate_new_keystore = false`（デフォルト）のまま `build_format`（`apk` / `aab` / `both`）を選んで実行します。
+
 ---
 
 ## ライセンス
