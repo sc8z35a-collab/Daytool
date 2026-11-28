@@ -1,0 +1,435 @@
+import 'dart:async';
+
+import 'package:connectivity_plus/connectivity_plus.dart';
+
+import '../../features/auth/auth_models.dart';
+import '../../features/auth/session_store.dart';
+import '../db/app_database.dart';
+import 'api_client.dart';
+
+enum SyncPhase {
+  idle,
+  syncing,
+  offline,
+  synced,
+  reauthRequired,
+  error,
+}
+
+class SyncStatusState {
+  const SyncStatusState({
+    required this.phase,
+    this.isOnline = false,
+    this.pendingCount = 0,
+    this.lastSyncedAtMs,
+    this.message,
+  });
+
+  final SyncPhase phase;
+  final bool isOnline;
+  final int pendingCount;
+  final int? lastSyncedAtMs;
+  final String? message;
+
+  bool get needsReauth => phase == SyncPhase.reauthRequired;
+
+  SyncStatusState copyWith({
+    SyncPhase? phase,
+    bool? isOnline,
+    int? pendingCount,
+    int? lastSyncedAtMs,
+    String? message,
+    bool clearMessage = false,
+  }) {
+    return SyncStatusState(
+      phase: phase ?? this.phase,
+      isOnline: isOnline ?? this.isOnline,
+      pendingCount: pendingCount ?? this.pendingCount,
+      lastSyncedAtMs: lastSyncedAtMs ?? this.lastSyncedAtMs,
+      message: clearMessage ? null : (message ?? this.message),
+    );
+  }
+}
+
+typedef DeviceProfileProvider = Future<Map<String, dynamic>?> Function();
+
+/// Offline-first delta sync coordinator.
+///
+/// Guarantees:
+/// - Never blocks local app functionality, exports, or log browsing when offline
+///   or when the Refresh Token has expired/been revoked after prolonged offline use.
+/// - Uploads only dirty local rows and changed `specHash` device profiles in 1 request.
+/// - On Refresh Token expiration/revocation, preserves local session and emits
+///   `SyncPhase.reauthRequired` for non-intrusive UI status display.
+class SyncService {
+  SyncService({
+    required AppDatabase database,
+    required SessionStore sessionStore,
+    required ApiClient apiClient,
+    Connectivity? connectivity,
+    DeviceProfileProvider? deviceProfileProvider,
+    Duration minSyncCooldown = const Duration(seconds: 15),
+  })  : _db = database,
+        _sessionStore = sessionStore,
+        _apiClient = apiClient,
+        _connectivity = connectivity,
+        _deviceProfileProvider = deviceProfileProvider,
+        _minSyncCooldown = minSyncCooldown;
+
+  final AppDatabase _db;
+  final SessionStore _sessionStore;
+  final ApiClient _apiClient;
+  final Connectivity? _connectivity;
+  final DeviceProfileProvider? _deviceProfileProvider;
+  final Duration _minSyncCooldown;
+
+  final _controller = StreamController<SyncStatusState>.broadcast();
+  StreamSubscription<List<ConnectivityResult>>? _connSub;
+
+  SyncStatusState _state = const SyncStatusState(phase: SyncPhase.idle);
+  bool _syncInFlight = false;
+  DateTime? _lastAttemptAt;
+
+  SyncStatusState get state => _state;
+  Stream<SyncStatusState> get stream => _controller.stream;
+
+  void _emit(SyncStatusState next) {
+    _state = next;
+    if (!_controller.isClosed) {
+      _controller.add(next);
+    }
+  }
+
+  Future<void> startMonitoring() async {
+    final pending = await _db.countPendingSyncItems();
+    final lastSynced = await _db.getLastSyncedAt();
+    final session = await _sessionStore.readSession();
+
+    final conn = _connectivity;
+    var online = false;
+    if (conn != null) {
+      try {
+        final results = await conn.checkConnectivity();
+        online = _hasNetwork(results);
+      } catch (_) {
+        online = false;
+      }
+
+      _connSub?.cancel();
+      _connSub = conn.onConnectivityChanged.listen((results) {
+        final nowOnline = _hasNetwork(results);
+        final wasOffline = !_state.isOnline;
+        _emit(
+          _state.copyWith(
+            isOnline: nowOnline,
+            phase: nowOnline
+                ? (_state.needsReauth ? SyncPhase.reauthRequired : _state.phase)
+                : (_state.needsReauth ? SyncPhase.reauthRequired : SyncPhase.offline),
+          ),
+        );
+        if (nowOnline && wasOffline) {
+          unawaited(syncIfPossible(force: false));
+        }
+      });
+    }
+
+    _emit(
+      SyncStatusState(
+        phase: (session?.reauthRequired ?? false)
+            ? SyncPhase.reauthRequired
+            : (online ? SyncPhase.idle : SyncPhase.offline),
+        isOnline: online,
+        pendingCount: pending,
+        lastSyncedAtMs: lastSynced > 0 ? lastSynced : null,
+        message: (session?.reauthRequired ?? false)
+            ? '同期の再認証が必要です（ローカル機能は利用可能）'
+            : null,
+      ),
+    );
+
+    if (online && session != null && !session.reauthRequired) {
+      unawaited(syncIfPossible(force: false));
+    }
+  }
+
+  Future<void> refreshPendingCount() async {
+    final pending = await _db.countPendingSyncItems();
+    _emit(_state.copyWith(pendingCount: pending));
+  }
+
+  Future<void> onReauthenticated(AuthSession freshSession) async {
+    await _sessionStore.writeSession(freshSession.copyWith(reauthRequired: false));
+    _emit(
+      _state.copyWith(
+        phase: _state.isOnline ? SyncPhase.idle : SyncPhase.offline,
+        clearMessage: true,
+      ),
+    );
+    await syncIfPossible(force: true);
+  }
+
+  Future<bool> syncIfPossible({bool force = false}) async {
+    if (_syncInFlight) return false;
+    if (!_apiClient.isConfigured) return false;
+
+    final now = DateTime.now();
+    if (!force &&
+        _lastAttemptAt != null &&
+        now.difference(_lastAttemptAt!) < _minSyncCooldown) {
+      return false;
+    }
+
+    var session = await _sessionStore.readSession();
+    if (session == null) return false;
+
+    if (session.reauthRequired && !force) {
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.reauthRequired,
+          message: '同期の再認証が必要です（ローカル機能は利用可能）',
+        ),
+      );
+      return false;
+    }
+
+    if (_connectivity != null) {
+      try {
+        final results = await _connectivity.checkConnectivity();
+        final online = _hasNetwork(results);
+        if (!online) {
+          final pending = await _db.countPendingSyncItems();
+          _emit(
+            _state.copyWith(
+              isOnline: false,
+              pendingCount: pending,
+              phase: session.reauthRequired
+                  ? SyncPhase.reauthRequired
+                  : SyncPhase.offline,
+            ),
+          );
+          return false;
+        }
+      } catch (_) {
+        // Proceed and rely on network error handling below.
+      }
+    }
+
+    _syncInFlight = true;
+    _lastAttemptAt = now;
+    final initialPending = await _db.countPendingSyncItems();
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.syncing,
+        isOnline: true,
+        pendingCount: initialPending,
+        clearMessage: true,
+      ),
+    );
+
+    try {
+      // Refresh proactively when access token is close to expiry
+      if (session.isAccessTokenLikelyExpired) {
+        session = await _refreshAndPersist(session);
+        if (session == null) {
+          // Refresh token expired/revoked — non-blocking reauthRequired state already emitted
+          return false;
+        }
+      }
+
+      final payload = await _buildSyncPayload();
+      SyncResponseData response;
+      try {
+        response = await _apiClient.sync(
+          accessToken: session.accessToken,
+          payload: payload,
+        );
+      } on ApiException catch (e) {
+        if (e.isAccessTokenExpired) {
+          session = await _refreshAndPersist(session);
+          if (session == null) {
+            return false;
+          }
+          response = await _apiClient.sync(
+            accessToken: session.accessToken,
+            payload: payload,
+          );
+        } else {
+          rethrow;
+        }
+      }
+
+      // Mark uploaded rows as synced and apply server deltas
+      final sentSettingKeys =
+          payload.settings.map((s) => s['settingKey'] as String).toList();
+      final sentLogIds =
+          payload.exportLogs.map((l) => l['id'] as String).toList();
+
+      await _db.markSettingsSynced(sentSettingKeys);
+      await _db.markExportLogsSynced(sentLogIds);
+
+      if (response.settings.isNotEmpty) {
+        await _db.applyRemoteSettings(response.settings);
+      }
+      if (response.exportLogs.isNotEmpty) {
+        await _db.applyRemoteExportLogs(response.exportLogs);
+      }
+      if (payload.deviceProfile != null &&
+          payload.deviceProfile!['specHash'] is String) {
+        await _db.setMeta(
+          'last_device_spec_hash',
+          payload.deviceProfile!['specHash'] as String,
+        );
+      }
+
+      await _db.setLastSyncedAt(response.serverTimeMs);
+      final remainingPending = await _db.countPendingSyncItems();
+
+      _emit(
+        SyncStatusState(
+          phase: SyncPhase.synced,
+          isOnline: true,
+          pendingCount: remainingPending,
+          lastSyncedAtMs: response.serverTimeMs,
+        ),
+      );
+      return true;
+    } on ApiException catch (e) {
+      final pending = await _db.countPendingSyncItems();
+      if (e.code == 'NETWORK_OFFLINE' || e.code == 'NETWORK_ERROR') {
+        _emit(
+          _state.copyWith(
+            phase: SyncPhase.offline,
+            isOnline: false,
+            pendingCount: pending,
+            clearMessage: true,
+          ),
+        );
+      } else {
+        _emit(
+          _state.copyWith(
+            phase: SyncPhase.error,
+            pendingCount: pending,
+            message: '同期を一時保留しました（ローカル保存済み）',
+          ),
+        );
+      }
+      return false;
+    } catch (_) {
+      final pending = await _db.countPendingSyncItems();
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.error,
+          pendingCount: pending,
+          message: '同期を一時保留しました（ローカル保存済み）',
+        ),
+      );
+      return false;
+    } finally {
+      _syncInFlight = false;
+    }
+  }
+
+  /// Attempts to rotate the Refresh Token.
+  /// If expired/revoked after long offline use, preserves local session with
+  /// `reauthRequired = true` instead of clearing local auth or blocking local tools.
+  Future<AuthSession?> _refreshAndPersist(AuthSession current) async {
+    try {
+      final refreshed = await _apiClient.refreshSession(
+        refreshToken: current.refreshToken,
+        deviceId: current.deviceId,
+      );
+      await _sessionStore.writeSession(refreshed);
+      return refreshed;
+    } on ApiException catch (e) {
+      if (e.isRefreshTokenDead) {
+        // CRITICAL: Never sign out or block offline tools; mark non-intrusive reauth status.
+        final marked = current.copyWith(reauthRequired: true);
+        await _sessionStore.writeSession(marked);
+        final pending = await _db.countPendingSyncItems();
+        _emit(
+          _state.copyWith(
+            phase: SyncPhase.reauthRequired,
+            pendingCount: pending,
+            message: 'セッション期限切れ: 再認証でクラウド同期を再開できます',
+          ),
+        );
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  Future<SyncPayload> _buildSyncPayload() async {
+    final lastSyncedAt = await _db.getLastSyncedAt();
+    final dirtySettings = await _db.getPendingSettings();
+    final dirtyLogs = await _db.getPendingExportLogs();
+
+    Map<String, dynamic>? deviceProfileToSend;
+    if (_deviceProfileProvider != null) {
+      final currentProfile = await _deviceProfileProvider();
+      final lastHash = await _db.getMeta('last_device_spec_hash');
+      if (currentProfile != null &&
+          currentProfile['specHash'] is String &&
+          currentProfile['specHash'] != lastHash) {
+        deviceProfileToSend = currentProfile;
+      }
+    }
+
+    return SyncPayload(
+      lastSyncedAt: lastSyncedAt,
+      deviceProfile: deviceProfileToSend,
+      settings: dirtySettings
+          .map(
+            (s) => {
+              'settingKey': s.settingKey,
+              'settingValue': s.settingValue,
+              'updatedAt': s.updatedAt,
+              'deletedAt': s.deletedAt,
+            },
+          )
+          .toList(),
+      exportLogs: dirtyLogs
+          .map(
+            (l) => {
+              'id': l.id,
+              'deviceId': l.deviceId,
+              'toolId': l.toolId,
+              'startedAt': l.startedAt,
+              'finishedAt': l.finishedAt,
+              'elapsedMs': l.elapsedMs,
+              'itemCount': l.itemCount,
+              'totalDurationMs': l.totalDurationMs,
+              'aspectRatioLabel': l.aspectRatioLabel,
+              'width': l.width,
+              'height': l.height,
+              'fps': l.fps,
+              'fitMode': l.fitMode,
+              'container': l.container,
+              'videoCodec': l.videoCodec,
+              'encoderBackend': l.encoderBackend,
+              'encoderName': l.encoderName,
+              'videoBitrateBps': l.videoBitrateBps,
+              'audioBitrateBps': l.audioBitrateBps,
+              'predictedSizeBytes': l.predictedSizeBytes,
+              'actualSizeBytes': l.actualSizeBytes,
+              'status': l.status,
+              'errorMessage': l.errorMessage,
+              'outputDisplayName': l.outputDisplayName,
+              'createdAt': l.createdAt,
+              'updatedAt': l.updatedAt,
+              'deletedAt': l.deletedAt,
+            },
+          )
+          .toList(),
+    );
+  }
+
+  static bool _hasNetwork(List<ConnectivityResult> results) {
+    return results.any((r) => r != ConnectivityResult.none);
+  }
+
+  Future<void> dispose() async {
+    await _connSub?.cancel();
+    await _controller.close();
+  }
+}

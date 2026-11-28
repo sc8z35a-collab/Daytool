@@ -1,0 +1,121 @@
+import 'package:flutter/services.dart';
+
+class SavedVideoResult {
+  const SavedVideoResult({
+    required this.uri,
+    required this.displayName,
+    required this.relativePath,
+    required this.sizeBytes,
+  });
+
+  final String uri;
+  final String displayName;
+  final String relativePath;
+  final int sizeBytes;
+}
+
+enum ExportServiceEventType {
+  cancelRequested,
+  fgsTimeout,
+}
+
+class ExportServiceEvent {
+  const ExportServiceEvent({required this.type});
+
+  final ExportServiceEventType type;
+}
+
+class ExportServiceChannel {
+  const ExportServiceChannel();
+
+  static const _methodChannel =
+      MethodChannel('io.github.sc8z35a.daytool/export_service');
+  static const _eventChannel =
+      EventChannel('io.github.sc8z35a.daytool/export_events');
+
+  Stream<ExportServiceEvent> get events =>
+      _eventChannel.receiveBroadcastStream().map((dynamic raw) {
+        final map = raw is Map<Object?, Object?> ? raw : const <Object?, Object?>{};
+        final type = map['type']?.toString();
+        if (type == 'fgs_timeout') {
+          return const ExportServiceEvent(type: ExportServiceEventType.fgsTimeout);
+        }
+        return const ExportServiceEvent(type: ExportServiceEventType.cancelRequested);
+      });
+
+  Future<bool> requestNotificationPermission() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('requestNotificationPermission') ??
+          true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> startForegroundExport({
+    required String title,
+    required String subtitle,
+    required int progress,
+    required int elapsedSec,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod<void>('startForegroundExport', {
+        'title': title,
+        'subtitle': subtitle,
+        'progress': progress,
+        'elapsedSec': elapsedSec,
+      });
+    } catch (_) {
+      // Non-Android / test environment fallback
+    }
+  }
+
+  Future<void> updateForegroundExport({
+    required String title,
+    required String subtitle,
+    required int progress,
+    required int elapsedSec,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod<void>('updateForegroundExport', {
+        'title': title,
+        'subtitle': subtitle,
+        'progress': progress,
+        'elapsedSec': elapsedSec,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> stopForegroundExport() async {
+    try {
+      await _methodChannel.invokeMethod<void>('stopForegroundExport');
+    } catch (_) {}
+  }
+
+  Future<SavedVideoResult> saveVideoToMediaStore({
+    required String sourcePath,
+    required String displayName,
+    required String mimeType,
+  }) async {
+    final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+      'saveVideoToMediaStore',
+      {
+        'sourcePath': sourcePath,
+        'displayName': displayName,
+        'mimeType': mimeType,
+      },
+    );
+    if (raw == null) {
+      throw PlatformException(
+        code: 'MEDIASTORE_SAVE_EMPTY',
+        message: 'MediaStore への保存結果が取得できませんでした。',
+      );
+    }
+    return SavedVideoResult(
+      uri: (raw['uri'] as String?) ?? '',
+      displayName: (raw['displayName'] as String?) ?? displayName,
+      relativePath: (raw['relativePath'] as String?) ?? 'Movies/DAYTOOL/$displayName',
+      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}

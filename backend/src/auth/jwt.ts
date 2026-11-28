@@ -1,0 +1,158 @@
+import { HttpError } from '../env.js';
+
+export interface AccessTokenPayload {
+  sub: string;
+  deviceId: string;
+  email: string;
+  iss: string;
+  iat: number;
+  exp: number;
+}
+
+const TOKEN_ISSUER = 'daytool-api';
+
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToUint8Array(input: string): Uint8Array {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4;
+  const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeJsonBase64Url(value: unknown): string {
+  return uint8ArrayToBase64Url(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+async function importHmacKey(
+  secret: string,
+  usages: ('sign' | 'verify')[],
+): Promise<CryptoKey> {
+  if (!secret || secret.length < 16) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'JWT_SECRET is missing or too short.');
+  }
+  return crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    usages,
+  );
+}
+
+export async function signAccessToken(
+  params: {
+    userId: string;
+    deviceId: string;
+    email: string;
+    ttlSeconds: number;
+    nowSeconds?: number;
+  },
+  secret: string,
+): Promise<{ token: string; expiresAtMs: number }> {
+  const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const expSec = nowSec + params.ttlSeconds;
+
+  const header = encodeJsonBase64Url({ alg: 'HS256', typ: 'JWT' });
+  const payload: AccessTokenPayload = {
+    sub: params.userId,
+    deviceId: params.deviceId,
+    email: params.email,
+    iss: TOKEN_ISSUER,
+    iat: nowSec,
+    exp: expSec,
+  };
+  const payloadB64 = encodeJsonBase64Url(payload);
+  const signingInput = `${header}.${payloadB64}`;
+
+  const key = await importHmacKey(secret, ['sign']);
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(signingInput),
+  );
+  const sigB64 = uint8ArrayToBase64Url(new Uint8Array(sigBuf));
+
+  return {
+    token: `${signingInput}.${sigB64}`,
+    expiresAtMs: expSec * 1000,
+  };
+}
+
+export async function verifyAccessToken(
+  token: string,
+  secret: string,
+  nowSeconds?: number,
+): Promise<AccessTokenPayload> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token.');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
+
+  let header: { alg?: string; typ?: string };
+  let payload: AccessTokenPayload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64))) as {
+      alg?: string;
+      typ?: string;
+    };
+    payload = JSON.parse(
+      new TextDecoder().decode(base64UrlToUint8Array(payloadB64)),
+    ) as AccessTokenPayload;
+  } catch {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unable to decode access token.');
+  }
+
+  if (header.alg !== 'HS256') {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unsupported JWT algorithm.');
+  }
+
+  const key = await importHmacKey(secret, ['verify']);
+  const signature = base64UrlToUint8Array(signatureB64);
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+
+  // crypto.subtle.verify performs constant-time MAC verification
+  const valid = await crypto.subtle.verify('HMAC', key, signature, signingInput);
+  if (!valid) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Access token signature mismatch.');
+  }
+
+  if (payload.iss !== TOKEN_ISSUER || !payload.sub || !payload.deviceId) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token claims.');
+  }
+
+  const nowSec = nowSeconds ?? Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new HttpError(401, 'ACCESS_TOKEN_EXPIRED', 'Access token has expired.');
+  }
+
+  return payload;
+}
+
+export function generateOpaqueRefreshToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return uint8ArrayToBase64Url(bytes);
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(input),
+  );
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}

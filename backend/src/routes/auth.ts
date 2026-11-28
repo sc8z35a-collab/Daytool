@@ -1,0 +1,238 @@
+import { Env, HttpError, jsonResponse } from '../env.js';
+import { verifyGoogleIdToken } from '../auth/google_jwks.js';
+import {
+  generateOpaqueRefreshToken,
+  sha256Hex,
+  signAccessToken,
+} from '../auth/jwt.js';
+import { authenticateRequest } from '../auth/middleware.js';
+import {
+  parseJsonBody,
+  validateGoogleAuthRequest,
+  validateLogoutAuthRequest,
+  validateRefreshAuthRequest,
+} from '../validation/schemas.js';
+
+const DEFAULT_ACCESS_TTL_SECONDS = 3600; // 1 hour
+const DEFAULT_REFRESH_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+
+function parseAllowedClientIds(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function parseTtl(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+interface UserRow {
+  id: string;
+  google_sub: string;
+  email: string;
+  display_name: string | null;
+  avatar_url: string | null;
+}
+
+interface RefreshTokenRow {
+  token_hash: string;
+  user_id: string;
+  device_id: string;
+  expires_at: number;
+  revoked_at: number | null;
+}
+
+export async function handleGoogleAuth(
+  request: Request,
+  env: Env,
+  fetcher: typeof fetch = fetch,
+): Promise<Response> {
+  const body = validateGoogleAuthRequest(await parseJsonBody(request));
+  const allowedClientIds = parseAllowedClientIds(env.GOOGLE_CLIENT_IDS);
+  const claims = await verifyGoogleIdToken(body.idToken, {
+    allowedClientIds,
+    jwksUrl: env.GOOGLE_JWKS_URL,
+    fetcher,
+  });
+
+  const nowMs = Date.now();
+  const existing = await env.DB.prepare(
+    'SELECT id, google_sub, email, display_name, avatar_url FROM users WHERE google_sub = ?1',
+  )
+    .bind(claims.sub)
+    .first<UserRow>();
+
+  let userId: string;
+  if (existing) {
+    userId = existing.id;
+    await env.DB.prepare(
+      `UPDATE users
+       SET email = ?1, display_name = ?2, avatar_url = ?3, updated_at = ?4, last_login_at = ?4
+       WHERE id = ?5`,
+    )
+      .bind(claims.email, claims.name, claims.picture, nowMs, userId)
+      .run();
+  } else {
+    userId = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO users (id, google_sub, email, display_name, avatar_url, created_at, updated_at, last_login_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)`,
+    )
+      .bind(userId, claims.sub, claims.email, claims.name, claims.picture, nowMs)
+      .run();
+  }
+
+  const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
+  const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
+
+  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
+    {
+      userId,
+      deviceId: body.deviceId,
+      email: claims.email,
+      ttlSeconds: accessTtl,
+    },
+    env.JWT_SECRET,
+  );
+
+  const refreshToken = generateOpaqueRefreshToken();
+  const refreshHash = await sha256Hex(refreshToken);
+  const refreshExpiresAt = nowMs + refreshTtl * 1000;
+
+  // Revoke previous active tokens for the same user+device and insert the fresh token atomically
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE refresh_tokens
+       SET revoked_at = ?1
+       WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+    ).bind(nowMs, userId, body.deviceId),
+    env.DB.prepare(
+      `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
+    ).bind(refreshHash, userId, body.deviceId, refreshExpiresAt, nowMs),
+  ]);
+
+  return jsonResponse({
+    accessToken,
+    accessExpiresAt,
+    refreshToken,
+    refreshExpiresAt,
+    user: {
+      id: userId,
+      email: claims.email,
+      displayName: claims.name,
+      avatarUrl: claims.picture,
+    },
+  });
+}
+
+export async function handleRefreshAuth(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const body = validateRefreshAuthRequest(await parseJsonBody(request));
+  const tokenHash = await sha256Hex(body.refreshToken);
+  const nowMs = Date.now();
+
+  const row = await env.DB.prepare(
+    `SELECT token_hash, user_id, device_id, expires_at, revoked_at
+     FROM refresh_tokens
+     WHERE token_hash = ?1`,
+  )
+    .bind(tokenHash)
+    .first<RefreshTokenRow>();
+
+  if (!row || row.device_id !== body.deviceId) {
+    throw new HttpError(401, 'REFRESH_TOKEN_INVALID', 'Refresh token is invalid.');
+  }
+  if (row.revoked_at !== null) {
+    throw new HttpError(401, 'REFRESH_TOKEN_REVOKED', 'Refresh token has been revoked.');
+  }
+  if (row.expires_at <= nowMs) {
+    throw new HttpError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh token has expired.');
+  }
+
+  const user = await env.DB.prepare(
+    'SELECT id, email, display_name, avatar_url FROM users WHERE id = ?1',
+  )
+    .bind(row.user_id)
+    .first<Omit<UserRow, 'google_sub'>>();
+
+  if (!user) {
+    throw new HttpError(401, 'USER_NOT_FOUND', 'User associated with token no longer exists.');
+  }
+
+  const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
+  const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
+
+  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
+    {
+      userId: user.id,
+      deviceId: body.deviceId,
+      email: user.email,
+      ttlSeconds: accessTtl,
+    },
+    env.JWT_SECRET,
+  );
+
+  // Rotate refresh token atomically
+  const nextRefreshToken = generateOpaqueRefreshToken();
+  const nextRefreshHash = await sha256Hex(nextRefreshToken);
+  const nextRefreshExpiresAt = nowMs + refreshTtl * 1000;
+
+  await env.DB.batch([
+    env.DB.prepare(
+      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2',
+    ).bind(nowMs, tokenHash),
+    env.DB.prepare(
+      `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
+       VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
+    ).bind(nextRefreshHash, user.id, body.deviceId, nextRefreshExpiresAt, nowMs),
+  ]);
+
+  return jsonResponse({
+    accessToken,
+    accessExpiresAt,
+    refreshToken: nextRefreshToken,
+    refreshExpiresAt: nextRefreshExpiresAt,
+    user: {
+      id: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      avatarUrl: user.avatar_url,
+    },
+  });
+}
+
+export async function handleLogout(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const auth = await authenticateRequest(request, env);
+  const body = validateLogoutAuthRequest(await parseJsonBody(request));
+  const nowMs = Date.now();
+
+  if (body.refreshToken) {
+    const tokenHash = await sha256Hex(body.refreshToken);
+    await env.DB.prepare(
+      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND user_id = ?3',
+    )
+      .bind(nowMs, tokenHash, auth.userId)
+      .run();
+  } else {
+    const targetDeviceId = body.deviceId ?? auth.deviceId;
+    await env.DB.prepare(
+      `UPDATE refresh_tokens
+       SET revoked_at = ?1
+       WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+    )
+      .bind(nowMs, auth.userId, targetDeviceId)
+      .run();
+  }
+
+  return jsonResponse({ ok: true });
+}

@@ -1,0 +1,457 @@
+import '../domain/export_preset.dart';
+import '../domain/timeline_math.dart';
+import 'codec_selector.dart';
+
+class FfmpegCommandBuilder {
+  const FfmpegCommandBuilder._();
+
+  /// Builds Stage 1a micro-chunk normalization command for a single clip segment.
+  ///
+  /// Design invariants:
+  /// - Processes 1 clip per invocation to guarantee O(1) RAM and eliminate Android OOM.
+  /// - Encodes audio to uncompressed `pcm_s16le` (48kHz stereo) trimmed to exact
+  ///   sample count (`exactAudioSamples`) so 0.05s stitching has zero AAC priming clicks/drift.
+  /// - Handles EXIF / video rotation auto-correction, 10-bit HDR-to-SDR color-safe
+  ///   conversion, and Fit / Fill / Blur scaling.
+  /// - Uses MediaCodec-specific `-bitrate_mode` when encoding on HW `*_mediacodec`.
+  static List<String> buildMicroChunkCommand({
+    required PlannedClipSegment segment,
+    required String resolvedInputPath,
+    required String outputPath,
+    required ExportSettings settings,
+    required OutputDimensions dimensions,
+    required SelectedEncoder encoder,
+    bool useZscaleTonemap = false,
+  }) {
+    final clip = segment.clip;
+    final w = dimensions.width;
+    final h = dimensions.height;
+    final fps = settings.fps;
+    final exactDurStr = segment.exactDurationSec.toStringAsFixed(6);
+    final videoBps = settings.effectiveVideoBitrateBps(dimensions);
+    final targetPixFmt = settings.format.isProRes ? 'yuv422p10le' : 'yuv420p';
+
+    final args = <String>['-y', '-hide_banner', '-loglevel', 'error'];
+
+    // Input 0: image or video
+    if (!clip.isVideo) {
+      args.addAll([
+        '-loop',
+        '1',
+        '-framerate',
+        '$fps',
+        '-i',
+        resolvedInputPath,
+      ]);
+    } else {
+      // Explicit -autorotate ensures smartphone displaymatrix rotation is applied before scale/pad/crop
+      args.addAll(['-autorotate']);
+      if (clip.trimStartTicks > 0) {
+        args.addAll(['-ss', clip.trimStartSec.toStringAsFixed(3)]);
+      }
+      args.addAll(['-i', resolvedInputPath]);
+    }
+
+    // Input 1: 48kHz stereo silence generator when image or silent video
+    final needsSyntheticSilence = !clip.isVideo || !clip.hasAudio;
+    if (needsSyntheticSilence) {
+      args.addAll([
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=channel_layout=stereo:sample_rate=$kAudioSampleRate',
+      ]);
+    }
+
+    // Video filtergraph: optional HDR->SDR normalization -> Fit/Fill/Blur -> fps/trim -> pix_fmt
+    final videoGraph = _buildVideoFilterGraph(
+      isVideo: clip.isVideo,
+      isHdr: clip.isHdr,
+      fitMode: settings.fitMode,
+      width: w,
+      height: h,
+      fps: fps,
+      exactDurStr: exactDurStr,
+      targetPixFmt: targetPixFmt,
+      useZscaleTonemap: useZscaleTonemap,
+    );
+
+    // Audio filtergraph: sample-exact 48kHz stereo PCM synchronized to allocated video frames
+    final audioGraph = needsSyntheticSilence
+        ? '[1:a]atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]'
+        : '[0:a]aresample=$kAudioSampleRate:async=1,'
+            'aformat=sample_rates=$kAudioSampleRate:channel_layouts=stereo,'
+            'apad,atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]';
+
+    args.addAll([
+      '-filter_complex',
+      '$videoGraph;$audioGraph',
+      '-map',
+      '[vout]',
+      '-map',
+      '[aout]',
+      '-frames:v',
+      '${segment.allocatedFrames}',
+      '-r',
+      '$fps',
+      '-metadata:s:v:0',
+      'rotate=0',
+    ]);
+
+    // Standardize BT.709 color tags for consistent playback across SDR + converted HDR clips
+    if (!settings.format.isProRes) {
+      args.addAll([
+        '-colorspace',
+        'bt709',
+        '-color_primaries',
+        'bt709',
+        '-color_trc',
+        'bt709',
+        '-color_range',
+        'tv',
+      ]);
+    }
+
+    // Video encoder arguments (HW MediaCodec vs Full GPL SW)
+    args.addAll(
+      _buildVideoEncoderArgs(
+        settings: settings,
+        encoder: encoder,
+        videoBitrateBps: videoBps,
+        fps: fps,
+        targetPixFmt: targetPixFmt,
+      ),
+    );
+
+    // Uncompressed 48kHz stereo PCM intermediate audio (eliminates AAC priming glitches!)
+    args.addAll([
+      '-c:a',
+      'pcm_s16le',
+      '-ar',
+      '$kAudioSampleRate',
+      '-ac',
+      '2',
+    ]);
+
+    args.add(outputPath);
+    return args;
+  }
+
+  /// Stage 1b: Losslessly compacts 50-100 micro-chunk intermediate files into one batch file.
+  static List<String> buildBatchCompactionCommand({
+    required String concatListPath,
+    required String batchOutputPath,
+  }) {
+    return [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatListPath,
+      '-c',
+      'copy',
+      batchOutputPath,
+    ];
+  }
+
+  /// Stage 2: Lossless video stitch (`-c:v copy`) + single-pass target container audio encoding.
+  ///
+  /// Strict container-to-audio-codec mapping:
+  /// - MP4 / MOV (H.264/HEVC/AV1/MPEG-4) -> AAC
+  /// - WebM (VP9) -> libopus
+  /// - MKV (AV1) -> libopus
+  /// - MOV (ProRes) -> pcm_s16le
+  static List<String> buildFinalConcatCommand({
+    required String concatListPath,
+    required String finalOutputPath,
+    required ExportSettings settings,
+    required OutputDimensions dimensions,
+  }) {
+    final format = settings.format;
+    final audioBps = settings.effectiveAudioBitrateBps(dimensions);
+
+    final args = <String>[
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatListPath,
+      '-c:v',
+      'copy',
+    ];
+
+    // Tag HEVC stream as hvc1 inside MP4/MOV for maximum Apple/Android player compatibility
+    if (format.videoCodec == 'hevc' &&
+        (format.container == 'mp4' || format.container == 'mov')) {
+      args.addAll(['-tag:v', 'hvc1']);
+    }
+
+    // Strict container audio codec encoding in a single continuous pass
+    switch (format.audioCodec) {
+      case TargetAudioCodec.aac:
+        args.addAll([
+          '-c:a',
+          'aac',
+          '-b:a',
+          '$audioBps',
+          '-ar',
+          '$kAudioSampleRate',
+          '-ac',
+          '2',
+        ]);
+      case TargetAudioCodec.opus:
+        args.addAll([
+          '-c:a',
+          'libopus',
+          '-b:a',
+          '$audioBps',
+          '-ar',
+          '$kAudioSampleRate',
+          '-ac',
+          '2',
+        ]);
+      case TargetAudioCodec.pcmS16le:
+        args.addAll([
+          '-c:a',
+          'pcm_s16le',
+          '-ar',
+          '$kAudioSampleRate',
+          '-ac',
+          '2',
+        ]);
+    }
+
+    if (format.container == 'mp4' || format.container == 'mov') {
+      args.addAll(['-movflags', '+faststart']);
+    }
+
+    args.add(finalOutputPath);
+    return args;
+  }
+
+  static String _buildVideoFilterGraph({
+    required bool isVideo,
+    required bool isHdr,
+    required FitMode fitMode,
+    required int width,
+    required int height,
+    required int fps,
+    required String exactDurStr,
+    required String targetPixFmt,
+    required bool useZscaleTonemap,
+  }) {
+    final preSteps = <String>[];
+    if (isVideo) {
+      preSteps.add('fps=$fps');
+      preSteps.add('trim=duration=$exactDurStr');
+      preSteps.add('setpts=PTS-STARTPTS');
+    } else {
+      preSteps.add('trim=duration=$exactDurStr');
+      preSteps.add('setpts=PTS-STARTPTS');
+    }
+
+    // 10-bit HDR (PQ / HLG / BT.2020) safe color conversion to SDR BT.709
+    if (isHdr) {
+      if (useZscaleTonemap) {
+        preSteps.add(
+          'zscale=t=linear:npl=100,format=gbrpf32le,'
+          'zscale=p=bt709,tonemap=tonemap=hable:desat=0,'
+          'zscale=t=bt709:m=bt709:r=tv',
+        );
+      } else {
+        preSteps.add(
+          'scale=in_color_matrix=bt2020nc:out_color_matrix=bt709,'
+          'colorspace=all=bt709:iall=bt2020:fast=1',
+        );
+      }
+    }
+
+    final preChain = '[0:v]${preSteps.join(',')}[vpre]';
+
+    switch (fitMode) {
+      case FitMode.fit:
+        return '$preChain;'
+            '[vpre]scale=$width:$height:force_original_aspect_ratio=decrease:flags=lanczos,'
+            'pad=$width:$height:(ow-iw)/2:(oh-ih)/2:color=black,'
+            'setsar=1,format=$targetPixFmt[vout]';
+      case FitMode.fill:
+        return '$preChain;'
+            '[vpre]scale=$width:$height:force_original_aspect_ratio=increase:flags=lanczos,'
+            'crop=$width:$height,'
+            'setsar=1,format=$targetPixFmt[vout]';
+      case FitMode.blur:
+        return '$preChain;'
+            '[vpre]split=2[bg][fg];'
+            '[bg]scale=$width:$height:force_original_aspect_ratio=increase:flags=bilinear,'
+            'crop=$width:$height,'
+            'boxblur=luma_radius=20:luma_power=2:chroma_radius=10:chroma_power=2[bgb];'
+            '[fg]scale=$width:$height:force_original_aspect_ratio=decrease:flags=lanczos[fgs];'
+            '[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,format=$targetPixFmt[vout]';
+    }
+  }
+
+  static List<String> _buildVideoEncoderArgs({
+    required ExportSettings settings,
+    required SelectedEncoder encoder,
+    required int videoBitrateBps,
+    required int fps,
+    required String targetPixFmt,
+  }) {
+    if (encoder.isHardware) {
+      // Android MediaCodec FFmpeg encoders interpret `-bitrate_mode` (cbr/vbr) & `-b:v`
+      return [
+        '-c:v',
+        encoder.ffmpegEncoderName,
+        '-bitrate_mode',
+        encoder.supportsCbr ? 'cbr' : 'vbr',
+        '-b:v',
+        '$videoBitrateBps',
+        '-g',
+        '$fps',
+        '-pix_fmt',
+        targetPixFmt,
+      ];
+    }
+
+    final kbps = (videoBitrateBps / 1000).round().clamp(100, 500000);
+    final bufSize = videoBitrateBps * 2;
+
+    switch (encoder.ffmpegEncoderName) {
+      case 'libx264':
+        return [
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-b:v',
+          '$videoBitrateBps',
+          '-minrate',
+          '$videoBitrateBps',
+          '-maxrate',
+          '$videoBitrateBps',
+          '-bufsize',
+          '$bufSize',
+          '-x264-params',
+          'nal-hrd=cbr:force-cfr=1:keyint=$fps:min-keyint=$fps:scenecut=0',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+      case 'libx265':
+        return [
+          '-c:v',
+          'libx265',
+          '-preset',
+          'veryfast',
+          '-b:v',
+          '$videoBitrateBps',
+          '-minrate',
+          '$videoBitrateBps',
+          '-maxrate',
+          '$videoBitrateBps',
+          '-bufsize',
+          '$bufSize',
+          '-x265-params',
+          'vbv-maxrate=$kbps:vbv-bufsize=${kbps * 2}:strict-cbr=1:keyint=$fps:min-keyint=$fps:scenecut=0',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+      case 'libvpx-vp9':
+        return [
+          '-c:v',
+          'libvpx-vp9',
+          '-deadline',
+          'realtime',
+          '-cpu-used',
+          '5',
+          '-b:v',
+          '$videoBitrateBps',
+          '-minrate',
+          '$videoBitrateBps',
+          '-maxrate',
+          '$videoBitrateBps',
+          '-bufsize',
+          '$bufSize',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+      case 'libaom-av1':
+        return [
+          '-c:v',
+          'libaom-av1',
+          '-cpu-used',
+          '6',
+          '-usage',
+          'realtime',
+          '-b:v',
+          '$videoBitrateBps',
+          '-minrate',
+          '$videoBitrateBps',
+          '-maxrate',
+          '$videoBitrateBps',
+          '-bufsize',
+          '$bufSize',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+      case 'mpeg4':
+        return [
+          '-c:v',
+          'mpeg4',
+          '-b:v',
+          '$videoBitrateBps',
+          '-minrate',
+          '$videoBitrateBps',
+          '-maxrate',
+          '$videoBitrateBps',
+          '-bufsize',
+          '$bufSize',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+      case 'prores_ks':
+        return [
+          '-c:v',
+          'prores_ks',
+          '-profile:v',
+          '${settings.proResProfile.profileId}',
+          '-vendor',
+          'apl0',
+          '-pix_fmt',
+          'yuv422p10le',
+          '-g',
+          '1',
+        ];
+      default:
+        return [
+          '-c:v',
+          encoder.ffmpegEncoderName,
+          '-b:v',
+          '$videoBitrateBps',
+          '-g',
+          '$fps',
+          '-pix_fmt',
+          targetPixFmt,
+        ];
+    }
+  }
+}

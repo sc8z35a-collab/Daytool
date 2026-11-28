@@ -1,0 +1,70 @@
+import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../features/auth/session_store.dart';
+import 'db/app_database.dart';
+import 'network/api_client.dart';
+import 'network/sync_service.dart';
+import 'platform/device_spec_channel.dart';
+import 'platform/export_service_channel.dart';
+import 'platform/media_picker_channel.dart';
+
+final appDatabaseProvider = Provider<AppDatabase>((ref) {
+  final db = AppDatabase();
+  ref.onDispose(db.close);
+  return db;
+});
+
+final sessionStoreProvider = Provider<SessionStore>((ref) {
+  return SecureSessionStore();
+});
+
+final apiClientProvider = Provider<ApiClient>((ref) {
+  final client = ApiClient();
+  ref.onDispose(client.dispose);
+  return client;
+});
+
+final deviceSpecChannelProvider = Provider<DeviceSpecChannel>((ref) {
+  return const DeviceSpecChannel();
+});
+
+final mediaPickerChannelProvider = Provider<MediaPickerChannel>((ref) {
+  return const MediaPickerChannel();
+});
+
+final exportServiceChannelProvider = Provider<ExportServiceChannel>((ref) {
+  return const ExportServiceChannel();
+});
+
+final deviceProfileProviderCallback = Provider<DeviceProfileProvider?>((ref) {
+  final specChannel = ref.watch(deviceSpecChannelProvider);
+  final sessionStore = ref.watch(sessionStoreProvider);
+  return () async {
+    try {
+      final deviceId = await sessionStore.getOrCreateDeviceId();
+      final spec = await specChannel.probeDeviceSpec();
+      return spec.toSyncDeviceProfile(deviceId);
+    } catch (_) {
+      return null;
+    }
+  };
+});
+
+final syncServiceProvider = Provider<SyncService>((ref) {
+  final service = SyncService(
+    database: ref.watch(appDatabaseProvider),
+    sessionStore: ref.watch(sessionStoreProvider),
+    apiClient: ref.watch(apiClientProvider),
+    connectivity: Connectivity(),
+    deviceProfileProvider: ref.watch(deviceProfileProviderCallback),
+  );
+  ref.onDispose(service.dispose);
+  return service;
+});
+
+final syncStatusProvider = StreamProvider<SyncStatusState>((ref) async* {
+  final service = ref.watch(syncServiceProvider);
+  yield service.state;
+  yield* service.stream;
+});

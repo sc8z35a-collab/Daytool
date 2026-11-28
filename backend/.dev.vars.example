@@ -1,0 +1,8 @@
+# Copy this file to .dev.vars for local development with `wrangler dev`.
+# In production, set these via `wrangler secret put GOOGLE_CLIENT_IDS` and `wrangler secret put JWT_SECRET`.
+
+# Comma-separated list of authorized Google OAuth 2.0 Web / Android Client IDs
+GOOGLE_CLIENT_IDS=your-web-client-id.apps.googleusercontent.com
+
+# Cryptographically strong secret (>= 32 bytes) for HMAC-SHA256 JWT signing
+JWT_SECRET=replace-with-at-least-32-bytes-random-secret-key

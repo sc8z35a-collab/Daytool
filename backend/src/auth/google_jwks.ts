@@ -1,0 +1,289 @@
+import { HttpError } from '../env.js';
+
+export interface GoogleJwksKey extends JsonWebKey {
+  kid: string;
+  alg?: string;
+  use?: string;
+  kty: string;
+  n?: string;
+  e?: string;
+}
+
+interface JwksResponse {
+  keys: GoogleJwksKey[];
+}
+
+export interface VerifiedGoogleClaims {
+  sub: string;
+  email: string;
+  emailVerified: boolean;
+  name: string | null;
+  picture: string | null;
+  aud: string;
+  iss: string;
+  exp: number;
+  iat: number;
+}
+
+interface CachedJwks {
+  keys: Map<string, GoogleJwksKey>;
+  expiresAtMs: number;
+}
+
+const VALID_ISSUERS = new Set([
+  'accounts.google.com',
+  'https://accounts.google.com',
+]);
+
+const DEFAULT_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
+const CLOCK_SKEW_SECONDS = 60;
+
+// Per-isolate memory cache keyed by JWKS URL
+const memoryJwksCache = new Map<string, CachedJwks>();
+
+export async function clearJwksCacheForTesting(
+  jwksUrl: string = DEFAULT_JWKS_URL,
+): Promise<void> {
+  const urls = new Set<string>([jwksUrl, ...memoryJwksCache.keys()]);
+  memoryJwksCache.clear();
+  const cfCache =
+    typeof caches !== 'undefined' && 'default' in caches
+      ? (caches as CacheStorage & { default?: Cache }).default
+      : undefined;
+  if (cfCache) {
+    for (const url of urls) {
+      await cfCache.delete(new Request(url, { method: 'GET' }));
+    }
+  }
+}
+
+function base64UrlToUint8Array(input: string): Uint8Array {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4;
+  const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeJwtPart<T>(segment: string, label: string): T {
+  try {
+    const bytes = base64UrlToUint8Array(segment);
+    const json = new TextDecoder().decode(bytes);
+    return JSON.parse(json) as T;
+  } catch {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', `Malformed Google ID token ${label}.`);
+  }
+}
+
+function parseMaxAgeMs(cacheControlHeader: string | null): number {
+  if (!cacheControlHeader) return DEFAULT_CACHE_TTL_MS;
+  const match = /max-age=(\d+)/i.exec(cacheControlHeader);
+  if (!match?.[1]) return DEFAULT_CACHE_TTL_MS;
+  const seconds = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_CACHE_TTL_MS;
+  // Cap at 6 hours to keep rotation responsive
+  return Math.min(seconds * 1000, 6 * 60 * 60 * 1000);
+}
+
+async function fetchJwks(
+  jwksUrl: string,
+  forceRefresh: boolean,
+  fetcher: typeof fetch = fetch,
+): Promise<Map<string, GoogleJwksKey>> {
+  const now = Date.now();
+  if (!forceRefresh) {
+    const memHit = memoryJwksCache.get(jwksUrl);
+    if (memHit && memHit.expiresAtMs > now) {
+      return memHit.keys;
+    }
+  }
+
+  // Try Cloudflare Cache API if available in runtime
+  let response: Response | undefined;
+  const cfCache =
+    typeof caches !== 'undefined' && 'default' in caches
+      ? (caches as CacheStorage & { default?: Cache }).default
+      : undefined;
+  const cacheKey = new Request(jwksUrl, { method: 'GET' });
+
+  if (!forceRefresh && cfCache) {
+    response = await cfCache.match(cacheKey);
+  }
+
+  if (!response) {
+    const fetched = await fetcher(jwksUrl, {
+      headers: { accept: 'application/json' },
+    });
+    if (!fetched.ok) {
+      throw new HttpError(
+        502,
+        'GOOGLE_JWKS_UNAVAILABLE',
+        `Failed to fetch Google JWKS (HTTP ${fetched.status}).`,
+      );
+    }
+    response = fetched;
+
+    if (cfCache) {
+      try {
+        await cfCache.put(cacheKey, response.clone());
+      } catch {
+        // Ignore cache storage errors in isolated test environments
+      }
+    }
+  }
+
+  const maxAgeMs = parseMaxAgeMs(response.headers.get('cache-control'));
+  let parsed: JwksResponse;
+  try {
+    parsed = (await response.json()) as JwksResponse;
+  } catch {
+    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Invalid JSON from Google JWKS endpoint.');
+  }
+
+  if (!parsed || !Array.isArray(parsed.keys)) {
+    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Missing keys array in Google JWKS.');
+  }
+
+  const keyMap = new Map<string, GoogleJwksKey>();
+  for (const key of parsed.keys) {
+    if (key && typeof key.kid === 'string' && key.kty === 'RSA') {
+      keyMap.set(key.kid, key);
+    }
+  }
+
+  memoryJwksCache.set(jwksUrl, {
+    keys: keyMap,
+    expiresAtMs: now + maxAgeMs,
+  });
+
+  return keyMap;
+}
+
+export interface VerifyGoogleTokenOptions {
+  allowedClientIds: string[];
+  jwksUrl?: string;
+  nowSeconds?: number;
+  fetcher?: typeof fetch;
+}
+
+export async function verifyGoogleIdToken(
+  idToken: string,
+  options: VerifyGoogleTokenOptions,
+): Promise<VerifiedGoogleClaims> {
+  if (options.allowedClientIds.length === 0) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      'GOOGLE_CLIENT_IDS is not configured on the server.',
+    );
+  }
+
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Google ID token must have 3 segments.');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
+  const header = decodeJwtPart<{ alg?: string; kid?: string; typ?: string }>(
+    headerB64,
+    'header',
+  );
+  const payload = decodeJwtPart<Record<string, unknown>>(payloadB64, 'payload');
+
+  if (header.alg !== 'RS256') {
+    throw new HttpError(401, 'UNSUPPORTED_ALG', `Unsupported Google ID token alg: ${header.alg ?? 'none'}`);
+  }
+  if (!header.kid || typeof header.kid !== 'string') {
+    throw new HttpError(401, 'MISSING_KID', 'Google ID token header missing kid.');
+  }
+
+  const jwksUrl = options.jwksUrl || DEFAULT_JWKS_URL;
+  const fetcher = options.fetcher ?? fetch;
+
+  let keys = await fetchJwks(jwksUrl, false, fetcher);
+  let jwk = keys.get(header.kid);
+  if (!jwk) {
+    // Handle key rotation by forcing a single refresh
+    keys = await fetchJwks(jwksUrl, true, fetcher);
+    jwk = keys.get(header.kid);
+  }
+  if (!jwk) {
+    throw new HttpError(401, 'UNKNOWN_KID', `Google signing key ${header.kid} not found.`);
+  }
+
+  let cryptoKey: CryptoKey;
+  try {
+    cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify'],
+    );
+  } catch {
+    throw new HttpError(502, 'GOOGLE_JWK_IMPORT_FAILED', 'Unable to import Google JWK.');
+  }
+
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signature = base64UrlToUint8Array(signatureB64);
+
+  const valid = await crypto.subtle.verify(
+    'RSASSA-PKCS1-v1_5',
+    cryptoKey,
+    signature,
+    signingInput,
+  );
+  if (!valid) {
+    throw new HttpError(401, 'INVALID_SIGNATURE', 'Google ID token signature verification failed.');
+  }
+
+  const nowSeconds = options.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const iss = typeof payload.iss === 'string' ? payload.iss : '';
+  const aud = typeof payload.aud === 'string' ? payload.aud : '';
+  const sub = typeof payload.sub === 'string' ? payload.sub : '';
+  const email = typeof payload.email === 'string' ? payload.email : '';
+  const emailVerified =
+    payload.email_verified === true || payload.email_verified === 'true';
+  const exp = typeof payload.exp === 'number' ? payload.exp : 0;
+  const iat = typeof payload.iat === 'number' ? payload.iat : 0;
+  const nbf = typeof payload.nbf === 'number' ? payload.nbf : undefined;
+
+  if (!VALID_ISSUERS.has(iss)) {
+    throw new HttpError(401, 'INVALID_ISSUER', 'Invalid Google ID token issuer.');
+  }
+  if (!options.allowedClientIds.includes(aud)) {
+    throw new HttpError(401, 'INVALID_AUDIENCE', 'Google ID token audience does not match allowed client IDs.');
+  }
+  if (!sub) {
+    throw new HttpError(401, 'MISSING_SUB', 'Google ID token missing sub claim.');
+  }
+  if (!email) {
+    throw new HttpError(401, 'MISSING_EMAIL', 'Google ID token missing email claim.');
+  }
+  if (exp <= nowSeconds - CLOCK_SKEW_SECONDS) {
+    throw new HttpError(401, 'TOKEN_EXPIRED', 'Google ID token has expired.');
+  }
+  if (nbf !== undefined && nbf > nowSeconds + CLOCK_SKEW_SECONDS) {
+    throw new HttpError(401, 'TOKEN_NOT_YET_VALID', 'Google ID token is not yet valid.');
+  }
+  if (iat > nowSeconds + CLOCK_SKEW_SECONDS) {
+    throw new HttpError(401, 'INVALID_IAT', 'Google ID token iat is in the future.');
+  }
+
+  return {
+    sub,
+    email,
+    emailVerified,
+    name: typeof payload.name === 'string' ? payload.name : null,
+    picture: typeof payload.picture === 'string' ? payload.picture : null,
+    aud,
+    iss,
+    exp,
+    iat,
+  };
+}

@@ -1,0 +1,255 @@
+import { Env, jsonResponse } from '../env.js';
+import { authenticateRequest } from '../auth/middleware.js';
+import { parseJsonBody, validateSyncRequest } from '../validation/schemas.js';
+
+interface SettingRow {
+  setting_key: string;
+  setting_value: string;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+interface ExportLogRow {
+  id: string;
+  device_id: string;
+  tool_id: string;
+  started_at: number;
+  finished_at: number;
+  elapsed_ms: number;
+  item_count: number;
+  total_duration_ms: number;
+  aspect_ratio_label: string;
+  width: number;
+  height: number;
+  fps: number;
+  fit_mode: string;
+  container: string;
+  video_codec: string;
+  encoder_backend: string;
+  encoder_name: string;
+  video_bitrate_bps: number;
+  audio_bitrate_bps: number;
+  predicted_size_bytes: number;
+  actual_size_bytes: number | null;
+  status: string;
+  error_message: string | null;
+  output_display_name: string | null;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export async function handleSync(request: Request, env: Env): Promise<Response> {
+  const auth = await authenticateRequest(request, env);
+  const body = validateSyncRequest(await parseJsonBody(request));
+  const serverTimeMs = Date.now();
+
+  const statements: D1PreparedStatement[] = [];
+  let deviceProfileUpdated = false;
+
+  // 1. Upsert device profile only when spec_hash differs (saves D1 write quota)
+  if (body.deviceProfile) {
+    const dp = body.deviceProfile;
+    const existingDevice = await env.DB.prepare(
+      'SELECT spec_hash FROM user_devices WHERE user_id = ?1 AND device_id = ?2',
+    )
+      .bind(auth.userId, dp.deviceId)
+      .first<{ spec_hash: string }>();
+
+    if (!existingDevice || existingDevice.spec_hash !== dp.specHash) {
+      deviceProfileUpdated = true;
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO user_devices (
+             user_id, device_id, manufacturer, model, soc_model,
+             android_version, sdk_int, total_ram_bytes,
+             codec_capabilities_json, spec_hash, updated_at
+           )
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+           ON CONFLICT(user_id, device_id) DO UPDATE SET
+             manufacturer = excluded.manufacturer,
+             model = excluded.model,
+             soc_model = excluded.soc_model,
+             android_version = excluded.android_version,
+             sdk_int = excluded.sdk_int,
+             total_ram_bytes = excluded.total_ram_bytes,
+             codec_capabilities_json = excluded.codec_capabilities_json,
+             spec_hash = excluded.spec_hash,
+             updated_at = excluded.updated_at`,
+        ).bind(
+          auth.userId,
+          dp.deviceId,
+          dp.manufacturer,
+          dp.model,
+          dp.socModel,
+          dp.androidVersion,
+          dp.sdkInt,
+          dp.totalRamBytes,
+          dp.codecCapabilitiesJson,
+          dp.specHash,
+          Math.max(dp.updatedAt, serverTimeMs),
+        ),
+      );
+    }
+  }
+
+  // 2. LWW upsert for user settings (only overwrites when incoming updated_at >= stored updated_at)
+  for (const s of body.settings) {
+    const effectiveUpdatedAt = Math.max(s.updatedAt, serverTimeMs);
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id, setting_key) DO UPDATE SET
+           setting_value = excluded.setting_value,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         WHERE excluded.updated_at >= user_settings.updated_at`,
+      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, s.deletedAt),
+    );
+  }
+
+  // 3. Idempotent upsert for export logs (owned strictly by authenticated user)
+  for (const log of body.exportLogs) {
+    const effectiveUpdatedAt = Math.max(log.updatedAt, serverTimeMs);
+    statements.push(
+      env.DB.prepare(
+        `INSERT INTO export_logs (
+           id, user_id, device_id, tool_id, started_at, finished_at, elapsed_ms,
+           item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
+           fit_mode, container, video_codec, encoder_backend, encoder_name,
+           video_bitrate_bps, audio_bitrate_bps, predicted_size_bytes, actual_size_bytes,
+           status, error_message, output_display_name, created_at, updated_at, deleted_at
+         )
+         VALUES (
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+           ?8, ?9, ?10, ?11, ?12, ?13,
+           ?14, ?15, ?16, ?17, ?18,
+           ?19, ?20, ?21, ?22,
+           ?23, ?24, ?25, ?26, ?27, ?28
+         )
+         ON CONFLICT(id) DO UPDATE SET
+           finished_at = excluded.finished_at,
+           elapsed_ms = excluded.elapsed_ms,
+           actual_size_bytes = excluded.actual_size_bytes,
+           status = excluded.status,
+           error_message = excluded.error_message,
+           output_display_name = excluded.output_display_name,
+           updated_at = excluded.updated_at,
+           deleted_at = excluded.deleted_at
+         WHERE export_logs.user_id = excluded.user_id
+           AND excluded.updated_at >= export_logs.updated_at`,
+      ).bind(
+        log.id,
+        auth.userId,
+        log.deviceId,
+        log.toolId,
+        log.startedAt,
+        log.finishedAt,
+        log.elapsedMs,
+        log.itemCount,
+        log.totalDurationMs,
+        log.aspectRatioLabel,
+        log.width,
+        log.height,
+        log.fps,
+        log.fitMode,
+        log.container,
+        log.videoCodec,
+        log.encoderBackend,
+        log.encoderName,
+        log.videoBitrateBps,
+        log.audioBitrateBps,
+        log.predictedSizeBytes,
+        log.actualSizeBytes,
+        log.status,
+        log.errorMessage,
+        log.outputDisplayName,
+        log.createdAt,
+        effectiveUpdatedAt,
+        log.deletedAt,
+      ),
+    );
+  }
+
+  // Execute all writes in a single D1 batch round-trip when needed
+  if (statements.length > 0) {
+    await env.DB.batch(statements);
+  }
+
+  // 4. Delta read using composite indexes (user_id, updated_at) in one batch
+  const [settingsResult, logsResult] = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT setting_key, setting_value, updated_at, deleted_at
+       FROM user_settings
+       WHERE user_id = ?1 AND updated_at > ?2
+       ORDER BY updated_at ASC
+       LIMIT 500`,
+    ).bind(auth.userId, body.lastSyncedAt),
+    env.DB.prepare(
+      `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
+              item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
+              fit_mode, container, video_codec, encoder_backend, encoder_name,
+              video_bitrate_bps, audio_bitrate_bps, predicted_size_bytes, actual_size_bytes,
+              status, error_message, output_display_name, created_at, updated_at, deleted_at
+       FROM export_logs
+       WHERE user_id = ?1 AND updated_at > ?2
+       ORDER BY updated_at ASC
+       LIMIT 500`,
+    ).bind(auth.userId, body.lastSyncedAt),
+  ]);
+
+  const remoteSettings = ((settingsResult?.results ?? []) as unknown as SettingRow[]).map((r) => ({
+    settingKey: r.setting_key,
+    settingValue: r.setting_value,
+    updatedAt: r.updated_at,
+    deletedAt: r.deleted_at,
+  }));
+
+  const remoteLogs = ((logsResult?.results ?? []) as unknown as ExportLogRow[]).map((r) => ({
+    id: r.id,
+    deviceId: r.device_id,
+    toolId: r.tool_id,
+    startedAt: r.started_at,
+    finishedAt: r.finished_at,
+    elapsedMs: r.elapsed_ms,
+    itemCount: r.item_count,
+    totalDurationMs: r.total_duration_ms,
+    aspectRatioLabel: r.aspect_ratio_label,
+    width: r.width,
+    height: r.height,
+    fps: r.fps,
+    fitMode: r.fit_mode,
+    container: r.container,
+    videoCodec: r.video_codec,
+    encoderBackend: r.encoder_backend,
+    encoderName: r.encoder_name,
+    videoBitrateBps: r.video_bitrate_bps,
+    audioBitrateBps: r.audio_bitrate_bps,
+    predictedSizeBytes: r.predicted_size_bytes,
+    actualSizeBytes: r.actual_size_bytes,
+    status: r.status,
+    errorMessage: r.error_message,
+    outputDisplayName: r.output_display_name,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    deletedAt: r.deleted_at,
+  }));
+
+  let nextSyncedAt = serverTimeMs;
+  for (const s of remoteSettings) {
+    if (s.updatedAt > nextSyncedAt) nextSyncedAt = s.updatedAt;
+  }
+  for (const l of remoteLogs) {
+    if (l.updatedAt > nextSyncedAt) nextSyncedAt = l.updatedAt;
+  }
+
+  return jsonResponse({
+    serverTimeMs: nextSyncedAt,
+    deviceProfileUpdated,
+    appliedSettingsCount: body.settings.length,
+    appliedLogsCount: body.exportLogs.length,
+    settings: remoteSettings,
+    exportLogs: remoteLogs,
+  });
+}

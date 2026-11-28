@@ -1,0 +1,46 @@
+# OS & Editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+.dev.vars
+!.dev.vars.example
+app/env.json
+!app/env.example.json
+*.jks
+*.keystore
+key.properties
+
+# Node / Backend / Cloudflare Workers
+backend/node_modules/
+backend/.wrangler/
+backend/dist/
+backend/coverage/
+backend/*.log
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/coverage/
+app/*.iml
+
+# Android / Gradle
+app/android/.gradle/
+app/android/captures/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+*.apk
+*.aab
