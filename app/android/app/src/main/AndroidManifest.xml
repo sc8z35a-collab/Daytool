@@ -60,6 +60,17 @@
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />
 
+        <!-- android-play-forge plugin sharing: read-only, temporary cache copies only (cache/plugin_exports/). -->
+        <provider
+            android:name=".plugin.PluginFileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/daytool_file_paths" />
+        </provider>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />

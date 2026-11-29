@@ -1,0 +1,29 @@
+{
+  "description": "android-play-forge safety guards: block hard-coded secrets, cleartext traffic, user-CA trust, debuggable releases and debug-key release signing; warn about hard-coded certificate pins.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/android-play-forge/scripts/guard_security_edit.py\" --hook pre",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/android-play-forge/scripts/guard_security_edit.py\" --hook post",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

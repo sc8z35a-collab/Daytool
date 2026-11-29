@@ -1,0 +1,161 @@
+import java.io.FileInputStream
+import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.android.application)
+    // AGP 9 built-in Kotlin compiles Kotlin sources; only the Compose compiler plugin is applied here.
+    alias(libs.plugins.kotlin.compose)
+    // CycloneDX SBOM (task: cyclonedxDirectBom → app/build/reports/cyclonedx-direct/bom.json)
+    alias(libs.plugins.cyclonedx)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Strict release signing: values come from CI environment variables (GitHub Secrets) or a local,
+// git-ignored key.properties on the developer's own machine. A release build NEVER falls back to
+// the debug key — it fails instead.
+// ---------------------------------------------------------------------------------------------
+val keyProperties = Properties().apply {
+    val f = rootProject.file("key.properties")
+    if (f.isFile) FileInputStream(f).use { load(it) }
+}
+
+fun signingValue(env: String, prop: String): String =
+    System.getenv(env)?.trim().takeUnless { it.isNullOrEmpty() } ?: keyProperties.getProperty(prop)?.trim().orEmpty()
+
+val releaseStorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias = signingValue("ANDROID_KEY_ALIAS", "keyAlias").ifEmpty { "upload" }
+val releaseKeyPassword = signingValue("ANDROID_KEY_PASSWORD", "keyPassword").ifEmpty { releaseStorePassword }
+val releaseStoreFile = releaseStorePath.takeIf { it.isNotEmpty() }?.let { p ->
+    file(p).takeIf { it.isAbsolute } ?: rootProject.file(p)
+}
+val hasReleaseSigning = releaseStoreFile?.isFile == true && releaseStorePassword.isNotEmpty()
+val releaseRequested = gradle.startParameter.taskNames.any { t ->
+    t.lowercase().let { it.contains("release") && !it.contains("debug") }
+}
+if (releaseRequested && !hasReleaseSigning) {
+    throw GradleException(
+        "Release signing is not configured (ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD or key.properties). " +
+            "Falling back to the debug key is forbidden.",
+    )
+}
+
+fun forgeProperty(name: String): String = (findProperty(name) as String?)?.trim().orEmpty()
+
+// Named with a "forge" prefix on purpose: inside android { } an unqualified `compileSdkMinor` would
+// resolve to the extension's own (null) property and silently compile against 37.0.
+val (forgeCompileSdkMajor, forgeCompileSdkMinor) = libs.versions.compileSdk.get().split(".").let {
+    it[0].toInt() to (it.getOrNull(1)?.toInt() ?: 0)
+}
+
+android {
+    namespace = "com.example.forge" // {{APPLICATION_ID}}
+    compileSdk {
+        version = release(forgeCompileSdkMajor) { minorApiLevel = forgeCompileSdkMinor }
+    }
+
+    defaultConfig {
+        applicationId = "com.example.forge" // {{APPLICATION_ID}}
+        minSdk = libs.versions.minSdk.get().toInt()
+        targetSdk = libs.versions.targetSdk.get().toInt()
+        versionCode = forgeProperty("forge.versionCode").toIntOrNull() ?: 1
+        versionName = forgeProperty("forge.versionName").ifEmpty { "1.0.0" }
+
+        buildConfigField("String", "API_BASE_URL", "\"${forgeProperty("forge.apiBaseUrl")}\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${forgeProperty("forge.googleWebClientId")}\"")
+        buildConfigField("long", "CLOUD_PROJECT_NUMBER", "${forgeProperty("forge.cloudProjectNumber").toLongOrNull() ?: 0L}L")
+    }
+
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = true // R8 full mode is the default since AGP 8
+            isShrinkResources = true
+            isDebuggable = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Keep .so files uncompressed and 16 KB aligned (Android 15+ page size requirement).
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/*.kotlin_module")
+        }
+    }
+
+    lint {
+        abortOnError = true
+        checkReleaseBuilds = true
+        warningsAsErrors = false
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.material3)
+    implementation(libs.compose.ui.tooling.preview)
+    debugImplementation(libs.compose.ui.tooling)
+
+    // android-security-kotlin templates
+    implementation(libs.androidx.webkit)
+    implementation(libs.okhttp)
+    implementation(libs.play.integrity)
+    implementation(libs.play.billing.ktx)
+    implementation(libs.play.app.update.ktx)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.coroutines.play.services)
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services)
+    implementation(libs.googleid)
+
+    // Baseline Profiles: src/main/baseline-prof.txt is packaged automatically; profileinstaller
+    // applies it on sideloaded/debug installs too. Add a :baselineprofile producer module with
+    // the androidx.baselineprofile plugin to regenerate it from Macrobenchmark journeys.
+    implementation(libs.androidx.profileinstaller)
+
+    testImplementation(libs.junit)
+    androidTestImplementation(libs.androidx.test.ext.junit)
+    androidTestImplementation(libs.androidx.test.espresso.core)
+}
+
+// SBOM of what actually ships in the release APK/AAB. Scanning the whole build classpath reports
+// AGP/lint tooling libraries (bouncycastle, httpclient, guava ...) that never reach the device.
+tasks.named<org.cyclonedx.gradle.CyclonedxDirectTask>("cyclonedxDirectBom") {
+    includeConfigs.set(listOf("releaseRuntimeClasspath"))
+    includeBuildEnvironment.set(false)
+}

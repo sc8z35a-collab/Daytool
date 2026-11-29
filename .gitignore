@@ -47,3 +47,7 @@ app/android/app/profile/
 app/android/app/release/
 *.apk
 *.aab
+
+# Python
+__pycache__/
+*.pyc

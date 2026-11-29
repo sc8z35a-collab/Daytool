@@ -1,0 +1,8 @@
+# Reproducible android-play-forge packaging: plugin sources are always LF on every OS,
+# and the generated ZIP assets are never touched by line-ending conversion.
+plugins/** text=auto eol=lf
+scripts/package_plugin.py text eol=lf
+app/assets/plugins/*.zip binary
+app/assets/plugins/*.json text eol=lf
+app/assets/plugins/*.md text eol=lf
+*.png binary

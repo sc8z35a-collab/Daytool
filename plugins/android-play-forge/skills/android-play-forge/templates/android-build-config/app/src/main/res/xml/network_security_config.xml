@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  android-play-forge network baseline:
+  - Cleartext HTTP is denied everywhere.
+  - Only system CAs are trusted (user-installed CAs are rejected → no casual MITM proxies).
+  - No hard-coded certificate pins: providers such as Cloudflare rotate certificates automatically,
+    and Android 17 (targetSdk 37) enforces Certificate Transparency by default. CT is NOT verified
+    on connections that use custom trust anchors, so do not add custom <trust-anchors> here.
+  - ECH (Encrypted Client Hello) is on by default for targetSdk 37 when the library/server support it.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- Debug-only overrides (e.g. local emulator backend) belong in src/debug/res/xml, never here. -->
+</network-security-config>

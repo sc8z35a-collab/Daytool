@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "plugin": "android-play-forge",
+  "pluginVersion": "2.1.0",
+  "target": "{{TARGET_PATH_OR_URL}}",
+  "domain": { "primary": "{{DOMAIN_1_TO_7}}", "secondary": [] },
+  "track": "{{N|F|U|G|R|RN|KMP}}",
+  "environment": {
+    "ai": "{{claude-code|codex|antigravity}}",
+    "runsOnUserMachine": false,
+    "network": true,
+    "androidSdk": false,
+    "jdk": "",
+    "flutter": ""
+  },
+  "phase": 0,
+  "gates": {
+    "rightsAndLicense": "pending",
+    "zeroFeatureLoss": "pending",
+    "securityAudit": "pending",
+    "tests": "pending",
+    "debugBuild": "pending",
+    "sixteenKb": "pending",
+    "secretsScan": "pending",
+    "sbom": "pending"
+  },
+  "versionsVerifiedAt": "",
+  "userSetupCompleted": false,
+  "artifacts": [],
+  "notes": []
+}

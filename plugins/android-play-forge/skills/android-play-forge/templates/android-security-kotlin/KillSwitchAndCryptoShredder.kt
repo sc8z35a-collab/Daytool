@@ -1,0 +1,84 @@
+package com.example.forge.security
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+
+/** Decision returned by the Worker's GET /v1/app-config (see templates/cloudflare-auth-worker). */
+data class AppConfigDecision(
+    val update: String,
+    val killed: Boolean,
+    val message: String?,
+    val features: Map<String, Boolean>,
+    val maintenance: Boolean,
+    val minVersionCode: Int,
+    val latestVersionCode: Int,
+) {
+    val forcedUpdate: Boolean get() = update == "forced"
+
+    companion object {
+        fun parse(json: JSONObject): AppConfigDecision {
+            val flags = json.optJSONObject("features")
+            val features = buildMap {
+                flags?.keys()?.forEach { key -> put(key, flags.optBoolean(key, false)) }
+            }
+            return AppConfigDecision(
+                update = json.optString("update", "none"),
+                killed = json.optBoolean("killed", false),
+                message = json.optString("message").takeIf { it.isNotEmpty() },
+                features = features,
+                maintenance = json.optBoolean("maintenance", false),
+                minVersionCode = json.optInt("minVersionCode", 0),
+                latestVersionCode = json.optInt("latestVersionCode", 0),
+            )
+        }
+    }
+}
+
+/**
+ * Remote Kill Switch + Crypto-Shredding.
+ *
+ * Shredding is limited to CREDENTIALS and SENSITIVE CACHES: the token wrap key, the device signing
+ * key, the encrypted session and files under cache/forge_sensitive/. User-created data (saves,
+ * notes, projects) and its key (forge.data.wrap) are never touched — the user signs in again and
+ * keeps their work.
+ */
+class KillSwitchAndCryptoShredder(
+    private val context: Context,
+    private val crypto: StrongBoxCryptoStore,
+    private val tokenStore: EncryptedTokenStore,
+    private val audit: TamperEvidentAuditQueue,
+) {
+    private val prefs = context.getSharedPreferences("forge_remote_control", Context.MODE_PRIVATE)
+    private val sensitiveCacheDir = File(context.cacheDir, "forge_sensitive")
+
+    /** Persist the last server decision so kill/forced-update rules also apply offline. */
+    fun rememberDecision(raw: JSONObject) {
+        prefs.edit().putString("last_decision", raw.toString()).apply()
+    }
+
+    fun lastDecision(): AppConfigDecision? =
+        prefs.getString("last_decision", null)?.let { runCatching { AppConfigDecision.parse(JSONObject(it)) }.getOrNull() }
+
+    fun onRiskAssessed(assessment: RiskAssessment) {
+        audit.enqueue("rasp_assessment", mapOf("level" to assessment.level.name, "signals" to assessment.signals.joinToString(",")))
+        if (assessment.level == RiskLevel.HIGH) shredCredentials("rasp_high:" + assessment.signals.firstOrNull().orEmpty())
+    }
+
+    /** Call when the server answers DEVICE_BLOCKED / REFRESH_TOKEN_REUSED / REFRESH_TOKEN_REVOKED. */
+    fun onServerRevocation(code: String) {
+        if (code in setOf("DEVICE_BLOCKED", "REFRESH_TOKEN_REUSED", "REFRESH_TOKEN_REVOKED")) shredCredentials("server:$code")
+    }
+
+    @Synchronized
+    fun shredCredentials(reason: String) {
+        tokenStore.clear()
+        crypto.deleteKey(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS)
+        crypto.deleteKey(StrongBoxCryptoStore.DEVICE_SIGN_ALIAS)
+        sensitiveCacheDir.deleteRecursively()
+        prefs.edit().putLong("shredded_at", System.currentTimeMillis()).putString("shred_reason", reason).apply()
+        audit.enqueue("credentials_shredded", mapOf("reason" to reason))
+    }
+
+    fun sensitiveCache(): File = sensitiveCacheDir.apply { mkdirs() }
+}

@@ -1,0 +1,7 @@
+# Baseline Profile seed (human-readable rules). Regenerate from real user journeys with a
+# :baselineprofile module (androidx.baselineprofile 1.5.0 + Macrobenchmark) before release.
+# Startup path of the security shell:
+HSPLcom/example/forge/security/NativeAssetShellActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/example/forge/security/RaspSecurityGuard;->assess()Lcom/example/forge/security/RiskAssessment;
+HSPLcom/example/forge/security/SecureHttpClientFactory;->create(Lcom/example/forge/security/DeviceProofSigner;Lkotlin/jvm/functions/Function0;)Lokhttp3/OkHttpClient;
+Lcom/example/forge/security/**;

@@ -66,6 +66,15 @@ jobs:
           channel: 'stable'
           cache: true
 
+      # Guarantees that the APK/AAB always bundles the current, integrity-checked
+      # android-play-forge packages (app/assets/plugins) generated from plugins/android-play-forge.
+      - name: Validate android-play-forge plugin & bundled ZIP assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
+          python3 scripts/package_plugin.py --verify
+
       - name: Install Flutter dependencies & generate Drift code
         working-directory: app
         run: |

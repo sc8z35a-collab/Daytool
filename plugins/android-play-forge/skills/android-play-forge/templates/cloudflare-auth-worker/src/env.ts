@@ -1,0 +1,92 @@
+/** Minimal shape of the Workers Rate Limiting binding (kept local so the template typechecks everywhere). */
+export interface RateLimitBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
+export interface Env {
+  DB: D1Database;
+  RATE_LIMITER?: RateLimitBinding;
+
+  // vars
+  APP_PACKAGE_NAME: string;
+  API_ISSUER?: string;
+  GOOGLE_JWKS_URL?: string;
+  JWT_KID_CURRENT?: string;
+  JWT_KID_PREVIOUS?: string;
+  ACCESS_TOKEN_TTL_SECONDS?: string;
+  REFRESH_TOKEN_TTL_SECONDS?: string;
+  /** "play" (production: only Play-recognized binaries) or "sideload-test" (CI-signed test APKs allowed). */
+  INTEGRITY_MODE?: string;
+  TURNSTILE_SITE_KEY?: string;
+  ACCOUNT_DELETION_CONTACT?: string;
+
+  // secrets
+  GOOGLE_CLIENT_IDS: string;
+  JWT_SECRET_CURRENT: string;
+  JWT_SECRET_PREVIOUS?: string;
+  PLAY_SERVICE_ACCOUNT_JSON?: string;
+  TURNSTILE_SECRET_KEY?: string;
+  ADMIN_TOKEN?: string;
+  /** Comma separated SHA-256 certificate digests (hex from keytool, or base64url). Upload key + Play app signing key. */
+  ALLOWED_CERT_SHA256?: string;
+}
+
+export class HttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+};
+
+export function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...SECURITY_HEADERS, ...extraHeaders },
+  });
+}
+
+export function htmlResponse(html: string, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(html, {
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8', ...SECURITY_HEADERS, ...extraHeaders },
+  });
+}
+
+export function intVar(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseInt(value ?? '', 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function listVar(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+export async function readJson<T>(request: Request, maxBytes = 64 * 1024): Promise<T> {
+  const length = Number.parseInt(request.headers.get('content-length') ?? '0', 10);
+  if (Number.isFinite(length) && length > maxBytes) {
+    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+  }
+  const text = await request.text();
+  if (text.length > maxBytes) {
+    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON.');
+  }
+}

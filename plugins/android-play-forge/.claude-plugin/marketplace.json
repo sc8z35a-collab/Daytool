@@ -1,0 +1,25 @@
+{
+  "name": "android-play-forge",
+  "owner": {
+    "name": "DAYTOOL Project (sc8z35a-collab)",
+    "url": "https://github.com/sc8z35a-collab"
+  },
+  "metadata": {
+    "description": "Single-plugin marketplace that ships android-play-forge (Android / Google Play commercial app conversion).",
+    "version": "2.1.0"
+  },
+  "plugins": [
+    {
+      "name": "android-play-forge",
+      "source": "./",
+      "description": "Converts any project into a commercial Google Play Android app with zero feature loss, enterprise security and long-term operations.",
+      "version": "2.1.0",
+      "license": "MIT",
+      "keywords": [
+        "android",
+        "google-play",
+        "app-conversion"
+      ]
+    }
+  ]
+}

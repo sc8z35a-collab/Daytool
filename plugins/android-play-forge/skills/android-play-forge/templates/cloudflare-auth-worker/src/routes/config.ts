@@ -1,0 +1,64 @@
+import { HttpError, jsonResponse, readJson } from '../env.js';
+import { appendAudit } from '../security/audit_log.js';
+import { type AppConfig, DEFAULT_APP_CONFIG, evaluateForClient, parseAppConfig } from '../security/kill_switch.js';
+import { timingSafeEqual } from '../util/encoding.js';
+import type { Deps } from './auth.js';
+
+export async function loadAppConfig(deps: Deps): Promise<AppConfig> {
+  const raw = await deps.storage.getAppConfig();
+  return raw ? parseAppConfig(raw) : DEFAULT_APP_CONFIG;
+}
+
+/** Public: the app calls this on start-up (and caches the last value for offline use). */
+export async function handleAppConfig(request: Request, deps: Deps, userId: string | null): Promise<Response> {
+  const versionCode = Number.parseInt(request.headers.get('x-app-version-code') ?? '0', 10);
+  if (!Number.isFinite(versionCode) || versionCode < 0) throw new HttpError(400, 'INVALID_VERSION', 'x-app-version-code header required.');
+  const config = await loadAppConfig(deps);
+  const decision = await evaluateForClient(config, versionCode, userId);
+  return jsonResponse(
+    {
+      schema: 1,
+      minVersionCode: config.minVersionCode,
+      latestVersionCode: config.latestVersionCode,
+      ...decision,
+      issuedAt: deps.nowSeconds(),
+    },
+    200,
+    { 'cache-control': 'private, max-age=60' },
+  );
+}
+
+function requireAdmin(request: Request, deps: Deps): void {
+  const expected = deps.env.ADMIN_TOKEN;
+  const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
+  if (!expected || expected.length < 32 || !timingSafeEqual(presented, expected)) {
+    throw new HttpError(401, 'ADMIN_UNAUTHORIZED', 'Admin token required.');
+  }
+}
+
+/** Operator endpoint: update minimum version, kill list, feature flags, disabled routes. */
+export async function handleAdminPutConfig(request: Request, deps: Deps): Promise<Response> {
+  requireAdmin(request, deps);
+  const config = parseAppConfig(await readJson<unknown>(request));
+  await deps.storage.putAppConfig(config, deps.nowSeconds());
+  await appendAudit(deps.storage, { actor: 'admin', action: 'app_config_updated', detail: { minVersionCode: config.minVersionCode, killed: config.killedVersionCodes, disabledRoutes: config.disabledRoutes } });
+  return jsonResponse({ ok: true, config });
+}
+
+/** Operator endpoint: block a device or revoke every session of a user (incident containment). */
+export async function handleAdminContain(request: Request, deps: Deps): Promise<Response> {
+  requireAdmin(request, deps);
+  const body = await readJson<{ userId?: string; deviceId?: string; action?: 'kill_device' | 'revoke_user' }>(request);
+  const now = deps.nowSeconds();
+  if (body.action === 'kill_device' && body.userId && body.deviceId) {
+    await deps.storage.setDeviceKilled(body.userId, body.deviceId, true);
+    await deps.storage.revokeAllForUser(body.userId, 'device_killed', now);
+  } else if (body.action === 'revoke_user' && body.userId) {
+    await deps.storage.revokeAllForUser(body.userId, 'admin_revoke', now);
+  } else {
+    throw new HttpError(400, 'INVALID_REQUEST', 'action + userId (+ deviceId) required.');
+  }
+  await appendAudit(deps.storage, { actor: 'admin', action: `contain_${body.action}`, detail: { userId: body.userId, deviceId: body.deviceId } });
+  deps.telemetry.log('security', 'containment', { action: body.action });
+  return jsonResponse({ ok: true });
+}
