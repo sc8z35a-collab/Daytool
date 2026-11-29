@@ -11,6 +11,7 @@ import 'core/motion/daytool_motion.dart';
 import 'core/providers.dart';
 import 'core/security/security_controller.dart';
 import 'core/theme/daytool_theme.dart';
+import 'features/ai_plugin/ai_plugin_screen.dart';
 import 'features/app_info/app_info_screen.dart';
 import 'features/auth/auth_controller.dart';
 import 'features/auth/login_screen.dart';
@@ -95,6 +96,13 @@ class DaytoolApp extends ConsumerWidget {
                           Navigator.of(navContext).push(
                             DaytoolPageRoute<void>(
                               builder: (_) => const AppInfoScreen(),
+                            ),
+                          );
+                        },
+                        onOpenAiPlugin: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              builder: (_) => const AiPluginScreen(),
                             ),
                           );
                         },

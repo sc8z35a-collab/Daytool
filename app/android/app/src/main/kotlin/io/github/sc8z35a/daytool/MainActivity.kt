@@ -1,6 +1,7 @@
 package io.github.sc8z35a.daytool
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -16,6 +17,7 @@ import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
+import io.github.sc8z35a.daytool.plugin.PluginPackageExporter
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
 import kotlinx.coroutines.CompletableDeferred
@@ -39,9 +41,11 @@ class MainActivity : FlutterActivity() {
         private const val CH_SECURITY = "io.github.sc8z35a.daytool/security"
         private const val CH_SECURITY_EVENTS = "io.github.sc8z35a.daytool/security_events"
         private const val CH_VIDEO_PLAYER = "io.github.sc8z35a.daytool/video_player"
+        private const val CH_PLUGIN_EXPORTER = "io.github.sc8z35a.daytool/plugin_exporter"
 
         private const val REQ_MEDIA_PERMISSIONS = 43001
         private const val REQ_NOTIFICATION_PERMISSION = 43002
+        private const val REQ_LEGACY_WRITE_PERMISSION = 43003
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -55,6 +59,11 @@ class MainActivity : FlutterActivity() {
     private lateinit var mediaStoreExporter: MediaStoreExporter
     private lateinit var securityEngine: SecurityEngine
     private var videoPlayerManager: NativeVideoPlayerManager? = null
+    private lateinit var pluginExporter: PluginPackageExporter
+
+    /** A plugin ZIP save waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
+    private class PendingLegacySave(val run: () -> Unit, val result: MethodChannel.Result)
+    private var pendingLegacySave: PendingLegacySave? = null
 
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
@@ -496,6 +505,78 @@ class MainActivity : FlutterActivity() {
             },
         )
 
+        // android-play-forge plugin package exporter (Download/DAYTOOL save + share sheet)
+        pluginExporter = PluginPackageExporter(applicationContext)
+        MethodChannel(messenger, CH_PLUGIN_EXPORTER).setMethodCallHandler { call, result ->
+            val bytes = call.argument<ByteArray>("bytes")
+            val fileName = call.argument<String>("fileName") ?: "android-play-forge.zip"
+            if (call.method != "savePluginZipToDownloads" && call.method != "sharePluginZip") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            if (bytes == null || bytes.isEmpty()) {
+                result.error("PLUGIN_BYTES_MISSING", "ZIP データがありません", null)
+                return@setMethodCallHandler
+            }
+            when (call.method) {
+                "savePluginZipToDownloads" -> {
+                    val save = {
+                        scope.launch {
+                            try {
+                                val saved = withContext(Dispatchers.IO) {
+                                    pluginExporter.saveZipToDownloads(bytes, fileName)
+                                }
+                                result.success(saved)
+                            } catch (e: Exception) {
+                                CrashRecorder.recordNonFatal(applicationContext, "plugin_zip_save_failed", e)
+                                result.error("PLUGIN_SAVE_FAILED", e.message, null)
+                            }
+                        }
+                        Unit
+                    }
+                    val needsPermission = pluginExporter.requiresLegacyWritePermission() &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+                        PackageManager.PERMISSION_GRANTED
+                    if (!needsPermission) {
+                        save()
+                    } else if (pendingLegacySave != null) {
+                        result.error("PERMISSION_BUSY", "保存の許可を確認中です", null)
+                    } else {
+                        pendingLegacySave = PendingLegacySave(save, result)
+                        try {
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                                REQ_LEGACY_WRITE_PERMISSION,
+                            )
+                        } catch (t: Throwable) {
+                            pendingLegacySave = null
+                            result.error("PERMISSION_REQUEST_FAILED", t.message, null)
+                        }
+                    }
+                }
+                "sharePluginZip" -> {
+                    val subject = call.argument<String>("subject") ?: "android-play-forge"
+                    val text = call.argument<String>("text")
+                    scope.launch {
+                        try {
+                            // Write the temporary cache copy off the main thread, then open the chooser.
+                            val chooser = withContext(Dispatchers.IO) {
+                                pluginExporter.prepareShareIntent(bytes, fileName, subject, text)
+                            }
+                            startActivity(chooser)
+                            result.success(true)
+                        } catch (e: ActivityNotFoundException) {
+                            result.error("NO_SHARE_TARGET", "共有できるアプリが見つかりません", null)
+                        } catch (e: Exception) {
+                            CrashRecorder.recordNonFatal(applicationContext, "plugin_zip_share_failed", e)
+                            result.error("PLUGIN_SHARE_FAILED", e.message, null)
+                        }
+                    }
+                }
+            }
+        }
+
         // 7. Native GPU Texture Video Player Channel
         MethodChannel(messenger, CH_VIDEO_PLAYER).setMethodCallHandler { call, result ->
             val manager = videoPlayerManager
@@ -657,6 +738,21 @@ class MainActivity : FlutterActivity() {
             pendingNotifPermissionResult = null
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             cb?.success(granted)
+        } else if (requestCode == REQ_LEGACY_WRITE_PERMISSION) {
+            val pending = pendingLegacySave
+            pendingLegacySave = null
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (pending != null) {
+                if (granted) {
+                    pending.run()
+                } else {
+                    pending.result.error(
+                        "PERMISSION_DENIED",
+                        "保存の許可が得られませんでした。「共有」から送るか、設定でストレージの許可をオンにしてください",
+                        null,
+                    )
+                }
+            }
         }
     }
 

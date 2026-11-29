@@ -7,6 +7,7 @@ import '../../core/platform/security_channel.dart';
 import '../../core/providers.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
+import '../ai_plugin/ai_plugin_screen.dart';
 import '../app_info/app_info_screen.dart';
 import '../auth/auth_controller.dart';
 import '../export_logs/export_logs_screen.dart';
@@ -20,12 +21,14 @@ class HubScreen extends ConsumerWidget {
     required this.onOpenDeviceInfo,
     this.onOpenExportLogs,
     this.onOpenAppInfo,
+    this.onOpenAiPlugin,
   });
 
   final VoidCallback onOpenMediaConcat;
   final VoidCallback onOpenDeviceInfo;
   final VoidCallback? onOpenExportLogs;
   final VoidCallback? onOpenAppInfo;
+  final VoidCallback? onOpenAiPlugin;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -42,6 +45,16 @@ class HubScreen extends ConsumerWidget {
       } else {
         Navigator.of(context).push(
           DaytoolPageRoute<void>(builder: (_) => const ExportLogsScreen()),
+        );
+      }
+    }
+
+    void openAiPlugin() {
+      if (onOpenAiPlugin != null) {
+        onOpenAiPlugin!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(builder: (_) => const AiPluginScreen()),
         );
       }
     }
@@ -264,13 +277,23 @@ class HubScreen extends ConsumerWidget {
                               onTap: onOpenMediaConcat,
                             ),
                           ),
+                          StaggeredEntrance(
+                            index: 1,
+                            child: _HubToolCard(
+                              key: const ValueKey('hub_ai_plugin_card'),
+                              icon: Icons.smart_toy_outlined,
+                              title: 'AI アプリ化プラグイン',
+                              subtitle: 'android-play-forge の保存・共有・起動プロンプト・説明書',
+                              onTap: openAiPlugin,
+                            ),
+                          ),
                         ],
                       ),
                     ),
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 1,
+                      index: 2,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),
@@ -460,6 +483,7 @@ class _SyncStatusPill extends StatelessWidget {
 
 class _HubToolCard extends StatelessWidget {
   const _HubToolCard({
+    super.key,
     required this.icon,
     required this.title,
     required this.subtitle,

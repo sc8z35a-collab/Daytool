@@ -33,3 +33,8 @@ This repository and its Android distribution incorporate or link against the fol
 - **Cloudflare Workers Runtime / Wrangler** — Apache License 2.0 / MIT License
 - **TypeScript** — Apache License 2.0
 - **Vitest** — MIT License
+
+## android-play-forge (bundled AI plugin) — MIT License
+- **Source**: `plugins/android-play-forge/` (packaged into `app/assets/plugins/*.zip` by `scripts/package_plugin.py`)
+- **License**: MIT — see `plugins/android-play-forge/LICENSE`. The plugin is a separate work that is only distributed alongside DAYTOOL (aggregation); DAYTOOL's GPL-3.0 does not apply to the plugin or to apps generated with it.
+- The plugin's templates reference third-party projects (AndroidX, OkHttp, Google Play libraries, Cloudflare Wrangler, TypeScript, Vitest, …) only as dependencies to be downloaded by the user's own build; none of them are bundled in the ZIPs.

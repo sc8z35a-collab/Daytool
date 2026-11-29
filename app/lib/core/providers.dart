@@ -9,6 +9,7 @@ import 'platform/device_spec_channel.dart';
 import 'platform/diagnostics_channel.dart';
 import 'platform/export_service_channel.dart';
 import 'platform/media_picker_channel.dart';
+import 'platform/plugin_exporter_channel.dart';
 import 'platform/security_channel.dart';
 import 'platform/video_player_channel.dart';
 import 'security/security_controller.dart';
@@ -25,6 +26,11 @@ final securityChannelProvider = Provider<SecurityChannel>((ref) {
 
 final videoPlayerChannelProvider = Provider<VideoPlayerChannel>((ref) {
   return const VideoPlayerChannel();
+});
+
+/// android-play-forge ZIP save (Download/DAYTOOL) & share-sheet bridge.
+final pluginExporterChannelProvider = Provider<PluginExporterChannel>((ref) {
+  return const PluginExporterChannel();
 });
 
 final sessionStoreProvider = Provider<SessionStore>((ref) {
