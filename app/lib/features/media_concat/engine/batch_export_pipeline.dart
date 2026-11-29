@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
-import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
@@ -149,12 +148,19 @@ class ExportProgressSnapshot {
     required this.phaseLabel,
     required this.detailLabel,
     required this.encoder,
+    this.processedBytes = 0,
+    this.totalEstimatedBytes = 1,
+    this.estimatedRemainingSec,
   });
 
+  /// Byte-ratio progress (`processedBytes / totalEstimatedBytes`) clamped cleanly to 0.0..1.0.
   final double progress;
   final String phaseLabel;
   final String detailLabel;
   final SelectedEncoder encoder;
+  final int processedBytes;
+  final int totalEstimatedBytes;
+  final int? estimatedRemainingSec;
 }
 
 class ExportExecutionResult {
@@ -245,6 +251,8 @@ class BatchExportPipeline {
     required DeviceSpec? deviceSpec,
     required void Function(ExportProgressSnapshot snapshot) onProgress,
     Future<void> Function(String stage, String detail)? onStage,
+    String? overrideFilenamePattern,
+    SizeCalibrationProfile calibration = SizeCalibrationProfile.uncalibrated,
   }) async {
     Future<void> logStage(String stage, [String detail = '']) async {
       if (onStage != null) {
@@ -256,12 +264,6 @@ class BatchExportPipeline {
     final stopwatch = Stopwatch()..start();
 
     final plan = TimelineMath.buildPlan(clips: clips, fps: settings.fps);
-    final predicted = FileSizePredictor.predict(
-      settings: settings,
-      dimensions: dimensions,
-      totalDurationSec: plan.totalExactDurationSec,
-      totalFrames: plan.totalFrames,
-    );
 
     await logStage(
       'ffmpeg_probe',
@@ -273,7 +275,7 @@ class BatchExportPipeline {
       format: settings.format,
       dimensions: dimensions,
       fps: settings.fps,
-      videoBitrateBps: predicted.effectiveVideoBitrateBps,
+      videoBitrateBps: settings.effectiveVideoBitrateBps(dimensions),
       deviceSpec: deviceSpec,
       availableFfmpegEncoders: caps.encoders.isEmpty ? null : caps.encoders,
       forceSoftware: !settings.preferHardwareEncoder,
@@ -283,6 +285,43 @@ class BatchExportPipeline {
       '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} '
       '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
     );
+
+    final predicted = FileSizePredictor.predictDetailed(
+      settings: settings,
+      dimensions: dimensions,
+      clips: clips,
+      totalDurationSec: plan.totalExactDurationSec,
+      totalFrames: plan.totalFrames,
+      encoder: activeEncoder,
+      calibration: calibration,
+    );
+    final baselineTotalBytes = predicted.totalBytes > 0 ? predicted.totalBytes : 1;
+    final totalSecSafe = plan.totalExactDurationSec > 0 ? plan.totalExactDurationSec : 1.0;
+
+    // Hybrid Auto Aspect Ratio resolution:
+    // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
+    // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
+    final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
+    final useDynamicAspect = settings.aspectRatioPreset == AspectRatioPreset.auto &&
+        settings.autoDynamicAspectSwitch &&
+        settings.format.supportsDynamicAspectSwitch &&
+        mixedAspect;
+    final codecAlign = () {
+      final cap = deviceSpec?.capabilityFor(settings.format.videoCodec);
+      if (cap != null && cap.widthAlignment >= 2 && cap.widthAlignment <= 16) {
+        return cap.widthAlignment;
+      }
+      return 2;
+    }();
+
+    // Per-clip predicted byte budgets so byte progress stays smooth & proportional
+    final clipPredictedBytes = List<int>.generate(plan.segments.length, (idx) {
+      final seg = plan.segments[idx];
+      return ((baselineTotalBytes * (seg.exactDurationSec / totalSecSafe)).round())
+          .clamp(1, baselineTotalBytes);
+    });
+    // Reserve ~4% of total byte budget for Stage 2 final mux + audio encode & Stage 3 save
+    final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(1, baselineTotalBytes);
 
     final tempRoot = await (_tempRootProvider ?? getTemporaryDirectory)();
     final workDir = Directory(
@@ -295,10 +334,65 @@ class BatchExportPipeline {
     final totalClips = plan.segments.length;
     final totalDurationMs = (plan.totalExactDurationSec * 1000).round().clamp(1, 1 << 30);
 
+    // Real-time byte progress & EWMA throughput estimator for accurate ETA ("あと約○分")
+    var completedEquivalentBytes = 0;
+    var smoothedBytesPerSec = 0.0;
+    var lastSpeedSampleMs = 0;
+    var lastSpeedSampleBytes = 0;
+
+    int? computeEtaSeconds(int processedBytes, int totalBytes) {
+      final elapsedMs = stopwatch.elapsedMilliseconds;
+      if (processedBytes <= 0 || totalBytes <= processedBytes) return 0;
+      if (elapsedMs < 1200) return null;
+
+      final ratio = processedBytes / totalBytes;
+      if (ratio < 0.015) return null;
+
+      final overallBps = processedBytes / (elapsedMs / 1000.0);
+      final deltaMs = elapsedMs - lastSpeedSampleMs;
+      final deltaBytes = processedBytes - lastSpeedSampleBytes;
+      if (deltaMs >= 500 && deltaBytes > 0) {
+        final instantBps = deltaBytes / (deltaMs / 1000.0);
+        smoothedBytesPerSec = smoothedBytesPerSec <= 0
+            ? instantBps
+            : (0.3 * instantBps + 0.7 * smoothedBytesPerSec);
+        lastSpeedSampleMs = elapsedMs;
+        lastSpeedSampleBytes = processedBytes;
+      }
+
+      final effectiveBps = smoothedBytesPerSec > 0
+          ? (0.65 * smoothedBytesPerSec + 0.35 * overallBps)
+          : overallBps;
+      if (effectiveBps <= 1.0) return null;
+      return ((totalBytes - processedBytes) / effectiveBps).ceil().clamp(1, 36000);
+    }
+
+    void emitByteProgress({
+      required int processedBytes,
+      required int totalBytes,
+      required String phaseLabel,
+      required String detailLabel,
+      double maxClamp = 0.995,
+    }) {
+      final safeTotal = totalBytes > 0 ? totalBytes : 1;
+      final safeProcessed = processedBytes.clamp(0, safeTotal);
+      final rawRatio = (safeProcessed / safeTotal).clamp(0.0, maxClamp);
+      onProgress(
+        ExportProgressSnapshot(
+          progress: rawRatio,
+          phaseLabel: phaseLabel,
+          detailLabel: detailLabel,
+          encoder: activeEncoder,
+          processedBytes: safeProcessed,
+          totalEstimatedBytes: safeTotal,
+          estimatedRemainingSec: computeEtaSeconds(safeProcessed, safeTotal),
+        ),
+      );
+    }
+
     try {
       final completedBatchFiles = <String>[];
       final currentBatchChunks = <String>[];
-      var completedDurationMs = 0.0;
       var batchIndex = 0;
 
       // Stage 1a: Normalize clips in 1-clip micro-chunks (O(1) RAM, uncompressed pcm_s16le audio)
@@ -323,6 +417,22 @@ class BatchExportPipeline {
         );
 
         final segDurationMs = (segment.exactDurationSec * 1000.0).clamp(1.0, 1e9);
+        final clipDims = useDynamicAspect
+            ? settings.resolveClipDimensions(clip, alignment: codecAlign)
+            : dimensions;
+        // Under Auto + compatible mixed-aspect mode, protect submitted clip aspect ratio from cropping
+        final FitMode? autoFitOverride = (settings.aspectRatioPreset == AspectRatioPreset.auto &&
+                !useDynamicAspect &&
+                mixedAspect &&
+                settings.fitMode == FitMode.fill)
+            ? FitMode.fit
+            : null;
+
+        // Remaining expected bytes for clips after i
+        var remainingAfterThis = muxReserveBytes;
+        for (var j = i + 1; j < totalClips; j++) {
+          remainingAfterThis += clipPredictedBytes[j];
+        }
 
         String? predecodedTempPath;
         String? stagedInputTempPath;
@@ -346,7 +456,7 @@ class BatchExportPipeline {
             await _mediaPicker.predecodeImage(
               uri: clip.uri,
               targetPath: predecodedTempPath,
-              maxDimension: _maxPredecodeDimension(dimensions),
+              maxDimension: _maxPredecodeDimension(clipDims),
             );
             inputPath = predecodedTempPath;
             usedImagePredecode = true;
@@ -369,16 +479,17 @@ class BatchExportPipeline {
 
           void emitChunkProgress(int innerTimeMs) {
             final clampedInner = innerTimeMs.toDouble().clamp(0.0, segDurationMs);
-            // Stage 1 occupies 0%..90%; Stage 2 final stitch occupies 90%..98%; save occupies 98%..100%
-            final rawRatio = (completedDurationMs + clampedInner) / totalDurationMs;
-            final overall = (rawRatio.clamp(0.0, 1.0)) * 0.90;
-            onProgress(
-              ExportProgressSnapshot(
-                progress: overall,
-                phaseLabel: 'エンコード中 (${i + 1}/$totalClips)',
-                detailLabel: clip.displayName,
-                encoder: activeEncoder,
-              ),
+            final clipFrac = (clampedInner / segDurationMs).clamp(0.0, 1.0);
+            final inFlightBytes = (clipPredictedBytes[i] * clipFrac).round();
+            final currentProcessed = completedEquivalentBytes + inFlightBytes;
+            final dynamicTotal =
+                completedEquivalentBytes + clipPredictedBytes[i] + remainingAfterThis;
+            emitByteProgress(
+              processedBytes: currentProcessed,
+              totalBytes: dynamicTotal,
+              phaseLabel: '処理中',
+              detailLabel: clip.displayName,
+              maxClamp: 0.94,
             );
           }
 
@@ -393,16 +504,17 @@ class BatchExportPipeline {
               resolvedInputPath: pathToUse,
               outputPath: chunkPath,
               settings: settings,
-              dimensions: dimensions,
+              dimensions: clipDims,
               encoder: encoderToUse,
               useZscaleTonemap: caps.hasZscaleTonemap,
+              overrideFitMode: autoFitOverride,
             );
             return _ffmpeg.run(arguments: args, onTimeMs: emitChunkProgress);
           }
 
           await logStage(
             'ffmpeg_exec',
-            'clip ${i + 1}/$totalClips mode=$resolveMode encoder=${activeEncoder.ffmpegEncoderName}',
+            'clip ${i + 1}/$totalClips mode=$resolveMode dims=${clipDims.width}x${clipDims.height} encoder=${activeEncoder.ffmpegEncoderName}',
           );
           result = await runChunk(
             pathToUse: inputPath,
@@ -427,7 +539,7 @@ class BatchExportPipeline {
               await _mediaPicker.predecodeImage(
                 uri: clip.uri,
                 targetPath: predecodedTempPath,
-                maxDimension: _maxPredecodeDimension(dimensions),
+                maxDimension: _maxPredecodeDimension(clipDims),
               );
               inputPath = predecodedTempPath;
               usedImagePredecode = true;
@@ -496,8 +608,32 @@ class BatchExportPipeline {
           );
         }
 
-        completedDurationMs += segDurationMs;
+        // Measure actual final-equivalent bytes produced for clip i (subtract uncompressed PCM, add target audio)
+        var actualClipEquivBytes = clipPredictedBytes[i];
+        try {
+          final chunkFile = File(chunkPath);
+          if (await chunkFile.exists()) {
+            final rawChunkLen = await chunkFile.length();
+            final intermediatePcmBytes = segment.exactAudioSamples * 4;
+            final targetAudioBytes =
+                ((segment.exactDurationSec * predicted.effectiveAudioBitrateBps) / 8.0).round();
+            final videoPayloadEst = rawChunkLen - intermediatePcmBytes;
+            if (videoPayloadEst > 0) {
+              actualClipEquivBytes = (videoPayloadEst + targetAudioBytes).clamp(1, 1 << 40);
+            }
+          }
+        } catch (_) {}
+
+        completedEquivalentBytes += actualClipEquivBytes;
         currentBatchChunks.add(chunkPath);
+
+        emitByteProgress(
+          processedBytes: completedEquivalentBytes,
+          totalBytes: completedEquivalentBytes + remainingAfterThis,
+          phaseLabel: '処理中',
+          detailLabel: clip.displayName,
+          maxClamp: 0.94,
+        );
 
         // Stage 1b: Compact 50-100 micro-chunks into a lossless batch file & delete consumed chunks
         final shouldCompact = currentBatchChunks.length >= batchSize ||
@@ -507,13 +643,12 @@ class BatchExportPipeline {
             'batch_compact',
             'batch ${batchIndex + 1} (${currentBatchChunks.length} chunks)',
           );
-          onProgress(
-            ExportProgressSnapshot(
-              progress: (completedDurationMs / totalDurationMs).clamp(0.0, 1.0) * 0.90,
-              phaseLabel: '中間バッチ結合 (${batchIndex + 1})',
-              detailLabel: '${currentBatchChunks.length}件を無劣化集約中...',
-              encoder: activeEncoder,
-            ),
+          emitByteProgress(
+            processedBytes: completedEquivalentBytes,
+            totalBytes: completedEquivalentBytes + remainingAfterThis,
+            phaseLabel: '処理中',
+            detailLabel: '${currentBatchChunks.length}件を集約中',
+            maxClamp: 0.94,
           );
 
           final listPath = p.join(
@@ -577,21 +712,25 @@ class BatchExportPipeline {
       final finalListPath = p.join(workDir.path, 'final_concat_list.txt');
       await _writeConcatList(finalListPath, finalInputs);
 
-      final timestamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
-      final displayName = 'DAYTOOL_$timestamp.${settings.format.container}';
+      final displayName = settings.resolveOutputFilename(
+        clipCount: totalClips,
+        firstClipName: clips.isNotEmpty ? clips.first.displayName : null,
+        resolvedDims: dimensions,
+        overridePattern: overrideFilenamePattern,
+      );
       final finalTempPath = p.join(workDir.path, displayName);
 
       await logStage(
         'final_concat',
-        'inputs=${finalInputs.length}, out=$displayName, audio=${settings.format.audioCodec.ffmpegEncoder}',
+        'inputs=${finalInputs.length}, out=$displayName, dynamic=$useDynamicAspect, audio=${settings.format.audioCodec.ffmpegEncoder}',
       );
-      onProgress(
-        ExportProgressSnapshot(
-          progress: 0.91,
-          phaseLabel: '最終結合・音声エンコード中',
-          detailLabel: '映像無劣化コピー + ${settings.format.audioCodec.label}',
-          encoder: activeEncoder,
-        ),
+      final stage2Total = completedEquivalentBytes + muxReserveBytes;
+      emitByteProgress(
+        processedBytes: completedEquivalentBytes,
+        totalBytes: stage2Total,
+        phaseLabel: '処理中',
+        detailLabel: displayName,
+        maxClamp: 0.985,
       );
 
       final finalRes = await _ffmpeg.run(
@@ -600,16 +739,17 @@ class BatchExportPipeline {
           finalOutputPath: finalTempPath,
           settings: settings,
           dimensions: dimensions,
+          dynamicAspectSwitch: useDynamicAspect,
         ),
         onTimeMs: (ms) {
           final ratio = (ms / totalDurationMs).clamp(0.0, 1.0);
-          onProgress(
-            ExportProgressSnapshot(
-              progress: 0.91 + ratio * 0.07,
-              phaseLabel: '最終結合・音声エンコード中',
-              detailLabel: '映像無劣化コピー + ${settings.format.audioCodec.label}',
-              encoder: activeEncoder,
-            ),
+          final muxDone = (muxReserveBytes * 0.85 * ratio).round();
+          emitByteProgress(
+            processedBytes: completedEquivalentBytes + muxDone,
+            totalBytes: stage2Total,
+            phaseLabel: '処理中',
+            detailLabel: displayName,
+            maxClamp: 0.985,
           );
         },
       );
@@ -644,13 +784,15 @@ class BatchExportPipeline {
 
       // Stage 3: Publish to Android Movies/DAYTOOL/ via MediaStore
       await logStage('mediastore_save', 'Movies/DAYTOOL/$displayName');
-      onProgress(
-        ExportProgressSnapshot(
-          progress: 0.99,
-          phaseLabel: 'ギャラリーへ保存中',
-          detailLabel: 'Movies/DAYTOOL/$displayName',
-          encoder: activeEncoder,
-        ),
+      final finalSize = await File(finalTempPath).exists()
+          ? await File(finalTempPath).length()
+          : stage2Total;
+      emitByteProgress(
+        processedBytes: (finalSize * 0.99).round(),
+        totalBytes: finalSize > 0 ? finalSize : 1,
+        phaseLabel: '処理中',
+        detailLabel: 'Movies/DAYTOOL/$displayName',
+        maxClamp: 0.995,
       );
 
       final saved = await _exportService.saveVideoToMediaStore(
@@ -666,6 +808,9 @@ class BatchExportPipeline {
           phaseLabel: '完了',
           detailLabel: saved.relativePath,
           encoder: activeEncoder,
+          processedBytes: saved.sizeBytes,
+          totalEstimatedBytes: saved.sizeBytes > 0 ? saved.sizeBytes : 1,
+          estimatedRemainingSec: 0,
         ),
       );
 

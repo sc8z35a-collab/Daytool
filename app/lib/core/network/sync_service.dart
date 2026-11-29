@@ -68,12 +68,14 @@ class SyncService {
     required ApiClient apiClient,
     Connectivity? connectivity,
     DeviceProfileProvider? deviceProfileProvider,
+    bool Function()? isSyncBlockedBySecurity,
     Duration minSyncCooldown = const Duration(seconds: 15),
   })  : _db = database,
         _sessionStore = sessionStore,
         _apiClient = apiClient,
         _connectivity = connectivity,
         _deviceProfileProvider = deviceProfileProvider,
+        _isSyncBlockedBySecurity = isSyncBlockedBySecurity,
         _minSyncCooldown = minSyncCooldown;
 
   final AppDatabase _db;
@@ -81,6 +83,7 @@ class SyncService {
   final ApiClient _apiClient;
   final Connectivity? _connectivity;
   final DeviceProfileProvider? _deviceProfileProvider;
+  final bool Function()? _isSyncBlockedBySecurity;
   final Duration _minSyncCooldown;
 
   final _controller = StreamController<SyncStatusState>.broadcast();
@@ -171,6 +174,17 @@ class SyncService {
   Future<bool> syncIfPossible({bool force = false}) async {
     if (_syncInFlight) return false;
     if (!_apiClient.isConfigured) return false;
+    if (_isSyncBlockedBySecurity?.call() == true) {
+      final pending = await _db.countPendingSyncItems();
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.idle,
+          pendingCount: pending,
+          message: 'セキュリティ保護により同期を一時保留中（オフライン利用可能）',
+        ),
+      );
+      return false;
+    }
 
     final now = DateTime.now();
     if (!force &&

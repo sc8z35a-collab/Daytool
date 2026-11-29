@@ -1,6 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/motion/daytool_motion.dart';
 import '../../../core/platform/media_picker_channel.dart';
 import '../../../core/theme/daytool_theme.dart';
 import '../../device_info/device_info_screen.dart';
@@ -13,18 +18,58 @@ import '../state/timeline_controller.dart';
 import 'widgets/clip_trim_sheet.dart';
 import 'widgets/export_progress_overlay.dart';
 import 'widgets/export_settings_panel.dart';
+import 'widgets/media_preview_modal.dart';
 import 'widgets/mediastore_picker_sheet.dart';
 import 'widgets/virtual_timeline_list.dart';
 
 class MediaConcatScreen extends ConsumerStatefulWidget {
-  const MediaConcatScreen({super.key});
+  const MediaConcatScreen({
+    super.key,
+    this.startFreshOnOpen = true,
+  });
+
+  /// Starts with a clean empty timeline + forced defaults on open while preserving
+  /// previous work in auto-save storage for one-tap resume.
+  final bool startFreshOnOpen;
 
   @override
   ConsumerState<MediaConcatScreen> createState() => _MediaConcatScreenState();
 }
 
-class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
+class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
+    with WidgetsBindingObserver {
   int _landscapeRightTab = 0; // 0: Settings, 1: Logs, 2: Device
+  TimelineController? _timelineCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _timelineCtrl = ref.read(timelineControllerProvider.notifier);
+    if (widget.startFreshOnOpen) {
+      Future.microtask(() async {
+        if (!mounted) return;
+        final jobRunning = ref.read(exportJobControllerProvider).running;
+        if (!jobRunning) {
+          await ref.read(timelineControllerProvider.notifier).startFreshSession();
+        }
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+      unawaited(_timelineCtrl?.flushAutoSaveNow());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_timelineCtrl?.flushAutoSaveNow());
+    super.dispose();
+  }
 
   Future<void> _openMediaStorePicker() async {
     final picked = await showModalBottomSheet<List<NativeMediaItem>>(
@@ -50,7 +95,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
                 leading: const Icon(Icons.photo_library_outlined, size: 20),
                 title: const Text('端末メディア一覧から選択', style: TextStyle(fontSize: 14)),
                 subtitle: const Text(
-                  'アルバム別・範囲選択・数千件ページング対応',
+                  '長押し＆なぞり一括選択・アルバム別・数千件対応',
                   style: TextStyle(fontSize: 11),
                 ),
                 onTap: () {
@@ -89,6 +134,15 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
     );
   }
 
+  void _openClipPreview(MediaClip clip) {
+    showMediaPreviewModal(
+      context,
+      clip: clip,
+      onOpenDurationEdit: () => _openClipTrim(clip),
+      onOpenFileInfo: () => _openFileInfoSheet(clip),
+    );
+  }
+
   void _openClipTrim(MediaClip clip) {
     showModalBottomSheet<void>(
       context: context,
@@ -97,12 +151,260 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
     );
   }
 
+  Future<void> _openFileInfoSheet(MediaClip clip) async {
+    final probed = await ref
+            .read(timelineControllerProvider.notifier)
+            .ensureMetadataProbed(clip.id) ??
+        clip;
+    if (!mounted) return;
+
+    final ratioText = (probed.width > 0 && probed.height > 0)
+        ? '${probed.width}×${probed.height} (${(probed.width / probed.height).toStringAsFixed(2)}:1)'
+        : '取得不可';
+
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded, size: 18),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'ファイル情報',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 19),
+                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ],
+              ),
+              const Divider(),
+              const SizedBox(height: 6),
+              _FileInfoRow('ファイル名', probed.displayName),
+              _FileInfoRow('種別', probed.isVideo ? '動画' : '静止画像'),
+              _FileInfoRow('MIME', probed.mimeType),
+              _FileInfoRow('解像度・比率', ratioText),
+              _FileInfoRow(
+                'ファイル容量',
+                probed.sizeBytes > 0 ? formatBytesCompact(probed.sizeBytes) : '—',
+              ),
+              _FileInfoRow(
+                '出力長さ',
+                TimelineMath.formatTicks(probed.effectiveTicks),
+              ),
+              if (probed.isVideo)
+                _FileInfoRow(
+                  '元の長さ',
+                  probed.sourceDurationMs > 0
+                      ? formatDurationMs(probed.sourceDurationMs)
+                      : '—',
+                ),
+              _FileInfoRow(
+                '音声 / HDR',
+                '${probed.hasAudio ? '音声あり' : '無音'} / ${probed.isHdr ? 'HDR (10-bit)' : 'SDR'}',
+              ),
+              _FileInfoRow(
+                '回転・向き',
+                '${probed.rotationDegrees}° (EXIF ${probed.exifOrientation})',
+                isLast: true,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _handleClipOverflowAction(MediaClip clip, ClipOverflowAction action) {
+    final timeline = ref.read(timelineControllerProvider);
+    final ctrl = ref.read(timelineControllerProvider.notifier);
+
+    switch (action) {
+      case ClipOverflowAction.fileInfo:
+        _openFileInfoSheet(clip);
+      case ClipOverflowAction.duration:
+        _openClipTrim(clip);
+      case ClipOverflowAction.exportOnly:
+        final isPartOfMultiSelect =
+            timeline.selectedIds.contains(clip.id) && timeline.selectedIds.length > 1;
+        final subset = isPartOfMultiSelect ? timeline.selectedClips : [clip];
+        _confirmAndExportSubset(subset);
+      case ClipOverflowAction.delete:
+        ctrl.removeClip(clip.id);
+    }
+  }
+
+  Future<void> _confirmAndExportSubset(List<MediaClip> subsetClips) async {
+    if (subsetClips.isEmpty) return;
+    final settings = ref.read(exportSettingsControllerProvider);
+    final defaultPattern = subsetClips.length == 1
+        ? '{first}_{date}_{time}'
+        : settings.outputFilenamePattern;
+    final nameCtrl = TextEditingController(text: defaultPattern);
+
+    final confirmedPattern = await showDialog<String>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        title: Text(
+          subsetClips.length == 1
+              ? 'この動画のみ書き出し'
+              : '選択した ${subsetClips.length} 件のみ書き出し',
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              '書き出しファイル名を指定できます（空欄で自動命名）',
+              style: TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: nameCtrl,
+              style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
+              decoration: InputDecoration(
+                labelText: 'ファイル名',
+                suffixText: '.${settings.format.container}',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(nameCtrl.text.trim()),
+            child: const Text('書き出し開始'),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+
+    if (confirmedPattern == null || !mounted) return;
+    await _triggerExport(
+      subsetClips: subsetClips,
+      overrideFilenamePattern: confirmedPattern.isEmpty ? null : confirmedPattern,
+    );
+  }
+
+  void _openAutoSaveHistorySheet() {
+    final saves = ref.read(timelineControllerProvider).availableAutoSaves;
+    if (saves.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('読み込める自動保存データはありません')),
+      );
+      return;
+    }
+
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.restore_rounded, size: 18),
+                  SizedBox(width: 8),
+                  Text(
+                    '自動保存から途中再開',
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              const Divider(),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: saves.length,
+                  separatorBuilder: (_, _) => const Divider(height: 1),
+                  itemBuilder: (_, idx) {
+                    final s = saves[idx];
+                    final ts = DateFormat('yyyy/MM/dd HH:mm').format(
+                      DateTime.fromMillisecondsSinceEpoch(s.updatedAtMs),
+                    );
+                    return ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                      title: Text(
+                        '${s.clipCount}件 • ${formatDurationMs(s.totalDurationMs)}',
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: Text(
+                        '$ts • ${s.firstClipName}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 11,
+                          color: DaytoolColors.inkMuted,
+                        ),
+                      ),
+                      trailing: IconButton(
+                        tooltip: '自動保存を削除',
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          size: 18,
+                          color: DaytoolColors.inkMuted,
+                        ),
+                        onPressed: () async {
+                          await ref
+                              .read(timelineControllerProvider.notifier)
+                              .deleteAutoSave(s.draftId);
+                          if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                        },
+                      ),
+                      onTap: () async {
+                        Navigator.of(sheetCtx).pop();
+                        await _restoreAutoSave(s.draftId);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _restoreAutoSave(String draftId) async {
+    final ok = await ref
+        .read(timelineControllerProvider.notifier)
+        .restoreAutoSave(draftId);
+    if (!mounted) return;
+    if (ok) {
+      HapticFeedback.lightImpact();
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('自動保存から作業を復元しました')),
+      );
+    }
+  }
+
   void _openPortraitSettingsSheet() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (_) => SizedBox(
-        height: MediaQuery.of(context).size.height * 0.82,
+        height: MediaQuery.of(context).size.height * 0.84,
         child: Column(
           children: [
             Padding(
@@ -209,8 +511,14 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
     );
   }
 
-  Future<void> _triggerExport() async {
-    final result = await ref.read(exportJobControllerProvider.notifier).startExport();
+  Future<void> _triggerExport({
+    List<MediaClip>? subsetClips,
+    String? overrideFilenamePattern,
+  }) async {
+    final result = await ref.read(exportJobControllerProvider.notifier).startExport(
+          subsetClips: subsetClips,
+          overrideFilenamePattern: overrideFilenamePattern,
+        );
     if (!mounted || result == null) return;
 
     if (result.status == 'success') {
@@ -245,110 +553,252 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
     final job = ref.watch(exportJobControllerProvider);
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
     final hasSelection = timeline.selectedIds.isNotEmpty;
+    final showBlockingOverlay = job.running && !job.minimizedToBackground;
 
-    return Stack(
-      children: [
-        Scaffold(
-          backgroundColor: DaytoolColors.background,
-          appBar: AppBar(
-            title: Text(
-              hasSelection
-                  ? '${timeline.selectedIds.length}件を選択中'
-                  : 'メディア連結',
-            ),
-            actions: [
-              if (hasSelection) ...[
-                IconButton(
-                  tooltip: '選択中の尺を一括変更',
-                  icon: const Icon(Icons.timer_outlined, size: 20),
-                  onPressed: _openBatchDurationDialog,
-                ),
-                IconButton(
-                  tooltip: '選択中を削除',
-                  icon: const Icon(Icons.delete_outline, size: 20, color: DaytoolColors.danger),
-                  onPressed: () =>
-                      ref.read(timelineControllerProvider.notifier).removeSelected(),
-                ),
-                IconButton(
-                  tooltip: '選択解除',
-                  icon: const Icon(Icons.close_rounded, size: 20),
-                  onPressed: () =>
-                      ref.read(timelineControllerProvider.notifier).clearSelection(),
-                ),
-              ] else ...[
-                if (timeline.clips.isNotEmpty)
-                  IconButton(
-                    tooltip: '全画像の尺を一括調整',
-                    icon: const Icon(Icons.timer_outlined, size: 20),
-                    onPressed: _openBatchDurationDialog,
-                  ),
-                IconButton(
-                  tooltip: '素材を追加',
-                  icon: const Icon(Icons.add_rounded, size: 22),
-                  onPressed: timeline.importing ? null : _openImportMenu,
-                ),
-                if (timeline.clips.isNotEmpty)
-                  PopupMenuButton<String>(
-                    icon: const Icon(Icons.more_horiz_rounded, size: 20),
-                    onSelected: (v) {
-                      final ctrl = ref.read(timelineControllerProvider.notifier);
-                      if (v == 'select_all') ctrl.selectAll();
-                      if (v == 'clear_all') ctrl.clearAll();
-                    },
-                    itemBuilder: (_) => const [
-                      PopupMenuItem(value: 'select_all', child: Text('すべて選択')),
-                      PopupMenuItem(value: 'clear_all', child: Text('リストを空にする')),
-                    ],
-                  ),
-              ],
-            ],
-          ),
-          body: SafeArea(
-            child: Column(
-              children: [
-                if (timeline.importing && timeline.importMessage != null)
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    color: DaytoolColors.surface,
-                    child: Row(
-                      children: [
-                        const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(strokeWidth: 1.5),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          timeline.importMessage!,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ],
+    return PopScope(
+      canPop: !hasSelection && !showBlockingOverlay,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (showBlockingOverlay) {
+          // Minimize export overlay to background instead of blocking user
+          ref.read(exportJobControllerProvider.notifier).minimizeToBackground();
+          return;
+        }
+        if (hasSelection) {
+          // Android back button clears active clip selection first
+          HapticFeedback.selectionClick();
+          ref.read(timelineControllerProvider.notifier).clearSelection();
+        }
+      },
+      child: Stack(
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onTap: hasSelection
+                ? () => ref.read(timelineControllerProvider.notifier).clearSelection()
+                : null,
+            child: Scaffold(
+              backgroundColor: DaytoolColors.background,
+              appBar: AppBar(
+                title: AnimatedSwitcher(
+                  duration: DaytoolMotion.fast,
+                  child: Text(
+                    hasSelection
+                        ? '${timeline.selectedIds.length}件を選択中'
+                        : 'メディア連結',
+                    key: ValueKey<String>(
+                      hasSelection ? 'sel_${timeline.selectedIds.length}' : 'title',
                     ),
                   ),
-                Expanded(
-                  child: isLandscape
-                      ? _buildLandscapeBody()
-                      : _buildPortraitBody(),
                 ),
-              ],
+                actions: [
+                  // Undo / Redo arrow buttons always directly accessible
+                  IconButton(
+                    key: const ValueKey('undo_btn'),
+                    tooltip: '一個前に戻す',
+                    icon: const Icon(Icons.undo_rounded, size: 19),
+                    onPressed: timeline.canUndo
+                        ? () {
+                            HapticFeedback.selectionClick();
+                            ref.read(timelineControllerProvider.notifier).undo();
+                          }
+                        : null,
+                  ),
+                  IconButton(
+                    key: const ValueKey('redo_btn'),
+                    tooltip: '一個後に戻す',
+                    icon: const Icon(Icons.redo_rounded, size: 19),
+                    onPressed: timeline.canRedo
+                        ? () {
+                            HapticFeedback.selectionClick();
+                            ref.read(timelineControllerProvider.notifier).redo();
+                          }
+                        : null,
+                  ),
+                  if (hasSelection) ...[
+                    IconButton(
+                      tooltip: '選択中の長さを一括変更',
+                      icon: const Icon(Icons.timer_outlined, size: 19),
+                      onPressed: _openBatchDurationDialog,
+                    ),
+                    IconButton(
+                      tooltip: '選択した動画のみ書き出し',
+                      icon: const Icon(Icons.movie_filter_outlined, size: 19),
+                      onPressed: job.running
+                          ? null
+                          : () => _confirmAndExportSubset(timeline.selectedClips),
+                    ),
+                    IconButton(
+                      tooltip: '選択中を削除',
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        size: 19,
+                        color: DaytoolColors.danger,
+                      ),
+                      onPressed: () =>
+                          ref.read(timelineControllerProvider.notifier).removeSelected(),
+                    ),
+                    IconButton(
+                      tooltip: '選択解除',
+                      icon: const Icon(Icons.close_rounded, size: 19),
+                      onPressed: () =>
+                          ref.read(timelineControllerProvider.notifier).clearSelection(),
+                    ),
+                  ] else ...[
+                    IconButton(
+                      tooltip: '素材を追加',
+                      icon: const Icon(Icons.add_rounded, size: 22),
+                      onPressed: timeline.importing ? null : _openImportMenu,
+                    ),
+                    PopupMenuButton<String>(
+                      icon: const Icon(Icons.more_horiz_rounded, size: 20),
+                      onSelected: (v) {
+                        final ctrl = ref.read(timelineControllerProvider.notifier);
+                        if (v == 'restore_autosave') _openAutoSaveHistorySheet();
+                        if (v == 'batch_image_duration') _openBatchDurationDialog();
+                        if (v == 'select_all') ctrl.selectAll();
+                        if (v == 'clear_all') ctrl.clearAll();
+                      },
+                      itemBuilder: (_) => [
+                        if (timeline.availableAutoSaves.isNotEmpty)
+                          PopupMenuItem<String>(
+                            value: 'restore_autosave',
+                            child: Text(
+                              '自動保存を読み込む (${timeline.availableAutoSaves.length})',
+                            ),
+                          ),
+                        if (timeline.clips.isNotEmpty) ...[
+                          const PopupMenuItem<String>(
+                            value: 'batch_image_duration',
+                            child: Text('全画像の尺を一括調整'),
+                          ),
+                          const PopupMenuItem<String>(
+                            value: 'select_all',
+                            child: Text('すべて選択'),
+                          ),
+                          const PopupMenuItem<String>(
+                            value: 'clear_all',
+                            child: Text('リストを空にする'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ],
+              ),
+              body: SafeArea(
+                child: Column(
+                  children: [
+                    // Minimized background export live banner
+                    AnimatedSize(
+                      duration: DaytoolMotion.standard,
+                      curve: DaytoolMotion.snappy,
+                      child: (job.running && job.minimizedToBackground)
+                          ? InkWell(
+                              onTap: () => ref
+                                  .read(exportJobControllerProvider.notifier)
+                                  .restoreOverlay(),
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 14,
+                                  vertical: 8,
+                                ),
+                                decoration: const BoxDecoration(
+                                  color: DaytoolColors.surface,
+                                  border: Border(
+                                    bottom: BorderSide(
+                                      color: DaytoolColors.border,
+                                      width: 0.75,
+                                    ),
+                                  ),
+                                ),
+                                child: Row(
+                                  children: [
+                                    const SizedBox(
+                                      width: 13,
+                                      height: 13,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.6,
+                                        color: DaytoolColors.ink,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    const Text(
+                                      '処理中',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: ExportKineticBar(
+                                        progress: job.progress,
+                                        height: 4,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Text(
+                                      '${job.bytePercent}%',
+                                      style: DaytoolTheme.monoNumeric.copyWith(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                    if (timeline.importing && timeline.importMessage != null)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                        color: DaytoolColors.surface,
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 1.5),
+                            ),
+                            const SizedBox(width: 8),
+                            Text(
+                              timeline.importMessage!,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      child: isLandscape
+                          ? _buildLandscapeBody()
+                          : _buildPortraitBody(),
+                    ),
+                  ],
+                ),
+              ),
             ),
           ),
-        ),
-        if (job.running)
-          Positioned.fill(
-            child: ExportProgressOverlay(
-              progress: job.progress,
-              phaseLabel: job.phaseLabel,
-              detailLabel: job.detailLabel,
-              elapsedSeconds: job.elapsedSeconds,
-              encoderLabel: job.encoderLabel,
-              cancelling: job.cancelling,
-              onCancel: () =>
-                  ref.read(exportJobControllerProvider.notifier).cancelExport(),
+          if (showBlockingOverlay)
+            Positioned.fill(
+              child: ExportProgressOverlay(
+                progress: job.progress,
+                processedBytes: job.processedBytes,
+                totalEstimatedBytes: job.totalEstimatedBytes,
+                estimatedRemainingSec: job.estimatedRemainingSec,
+                cancelling: job.cancelling,
+                onMinimizeToBackground: () => ref
+                    .read(exportJobControllerProvider.notifier)
+                    .minimizeToBackground(),
+                onCancel: () =>
+                    ref.read(exportJobControllerProvider.notifier).cancelExport(),
+              ),
             ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 
@@ -356,13 +806,18 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
     return Column(
       children: [
         Expanded(
-          child: VirtualTimelineList(onTapClipEdit: _openClipTrim),
+          child: VirtualTimelineList(
+            onTapClipPreview: _openClipPreview,
+            onClipAction: _handleClipOverflowAction,
+            onRestoreAutoSave: _restoreAutoSave,
+            onOpenAutoSaveHistory: _openAutoSaveHistorySheet,
+          ),
         ),
         _CompactSummaryBar(
           isLandscape: false,
           onOpenSettings: _openPortraitSettingsSheet,
           onOpenImport: _openImportMenu,
-          onExport: _triggerExport,
+          onExport: () => _triggerExport(),
         ),
       ],
     );
@@ -376,13 +831,18 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
           child: Column(
             children: [
               Expanded(
-                child: VirtualTimelineList(onTapClipEdit: _openClipTrim),
+                child: VirtualTimelineList(
+                  onTapClipPreview: _openClipPreview,
+                  onClipAction: _handleClipOverflowAction,
+                  onRestoreAutoSave: _restoreAutoSave,
+                  onOpenAutoSaveHistory: _openAutoSaveHistorySheet,
+                ),
               ),
               _CompactSummaryBar(
                 isLandscape: true,
                 onOpenSettings: () => setState(() => _landscapeRightTab = 0),
                 onOpenImport: _openImportMenu,
-                onExport: _triggerExport,
+                onExport: () => _triggerExport(),
               ),
             ],
           ),
@@ -438,6 +898,48 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen> {
   }
 }
 
+class _FileInfoRow extends StatelessWidget {
+  const _FileInfoRow(this.label, this.value, {this.isLast = false});
+
+  final String label;
+  final String value;
+  final bool isLast;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      decoration: isLast
+          ? null
+          : const BoxDecoration(
+              border: Border(
+                bottom: BorderSide(color: DaytoolColors.border, width: 0.6),
+              ),
+            ),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(
+              label,
+              style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              textAlign: TextAlign.right,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CompactSummaryBar extends ConsumerWidget {
   const _CompactSummaryBar({
     required this.isLandscape,
@@ -477,11 +979,9 @@ class _CompactSummaryBar extends ConsumerWidget {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(
+                child: AnimatedMetricText(
                   '${dims.width}×${dims.height} ${settings.fps}fps • 約${formatBytesCompact(predicted.totalBytes)}',
                   textAlign: TextAlign.right,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                   style: DaytoolTheme.monoNumeric.copyWith(
                     fontSize: 11,
                     color: DaytoolColors.inkSecondary,

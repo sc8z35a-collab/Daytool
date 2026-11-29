@@ -149,12 +149,14 @@ class DeviceSpecProber(private val context: Context) {
                     "maxHeight" to 0,
                     "widthAlignment" to 2,
                     "heightAlignment" to 2,
+                    "minFrameRate" to 0,
                     "maxFrameRate" to 0,
                     "minBitrateBps" to 0,
                     "maxBitrateBps" to 0,
                     "supportsCbr" to false,
                     "supportsVbr" to false,
                     "supportedMatrix" to emptyMap<String, List<Int>>(),
+                    "fpsRangeByResolution" to emptyMap<String, List<Int>>(),
                 )
                 continue
             }
@@ -195,12 +197,14 @@ class DeviceSpecProber(private val context: Context) {
                     "maxHeight" to 0,
                     "widthAlignment" to 2,
                     "heightAlignment" to 2,
+                    "minFrameRate" to 0,
                     "maxFrameRate" to 0,
                     "minBitrateBps" to 0,
                     "maxBitrateBps" to 0,
                     "supportsCbr" to false,
                     "supportsVbr" to false,
                     "supportedMatrix" to emptyMap<String, List<Int>>(),
+                    "fpsRangeByResolution" to emptyMap<String, List<Int>>(),
                 )
                 continue
             }
@@ -208,8 +212,11 @@ class DeviceSpecProber(private val context: Context) {
             val vCaps = bestCaps.videoCapabilities!!
             val eCaps = bestCaps.encoderCapabilities
             val isHw = isHardwareEncoder(bestInfo)
+            val codecMinFps = vCaps.supportedFrameRates.lower.coerceAtLeast(1)
+            val codecMaxFps = vCaps.supportedFrameRates.upper.coerceAtLeast(codecMinFps)
 
             val matrix = LinkedHashMap<String, List<Int>>()
+            val fpsRanges = LinkedHashMap<String, List<Int>>()
             for ((label, dims) in STANDARD_RESOLUTIONS) {
                 val (w, h) = dims
                 val supportedFpsList = STANDARD_FPS.filter { fps ->
@@ -220,6 +227,14 @@ class DeviceSpecProber(private val context: Context) {
                     }
                 }
                 matrix[label] = supportedFpsList
+                try {
+                    if (vCaps.isSizeSupported(w, h)) {
+                        val range = vCaps.getSupportedFrameRatesFor(w, h)
+                        val minR = range.lower.toInt().coerceAtLeast(1)
+                        val maxR = range.upper.toInt().coerceAtLeast(minR)
+                        fpsRanges[label] = listOf(minR, maxR)
+                    }
+                } catch (_: Exception) {}
             }
 
             result[codecKey] = mapOf(
@@ -232,7 +247,8 @@ class DeviceSpecProber(private val context: Context) {
                 "maxHeight" to vCaps.supportedHeights.upper,
                 "widthAlignment" to vCaps.widthAlignment,
                 "heightAlignment" to vCaps.heightAlignment,
-                "maxFrameRate" to vCaps.supportedFrameRates.upper,
+                "minFrameRate" to codecMinFps,
+                "maxFrameRate" to codecMaxFps,
                 "minBitrateBps" to vCaps.bitrateRange.lower,
                 "maxBitrateBps" to vCaps.bitrateRange.upper,
                 "supportsCbr" to (eCaps?.isBitrateModeSupported(
@@ -242,6 +258,7 @@ class DeviceSpecProber(private val context: Context) {
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
                 ) ?: false),
                 "supportedMatrix" to matrix,
+                "fpsRangeByResolution" to fpsRanges,
             )
         }
 

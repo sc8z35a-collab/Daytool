@@ -19,6 +19,7 @@ class MediaClip {
     required this.isVideo,
     required this.width,
     required this.height,
+    this.sizeBytes = 0,
     required this.sourceDurationMs,
     required this.durationTicks,
     required this.trimStartTicks,
@@ -41,6 +42,9 @@ class MediaClip {
   final int width;
   final int height;
 
+  /// Original source file size in bytes (0 if unavailable).
+  final int sizeBytes;
+
   /// Source media length in ms (0 for still images).
   final int sourceDurationMs;
 
@@ -57,6 +61,9 @@ class MediaClip {
   final bool isHdr;
   final bool requiresImagePredecode;
   final bool metadataProbed;
+
+  double? get aspectRatio =>
+      (width > 0 && height > 0) ? (width / height) : null;
 
   int get sourceTotalTicks {
     if (!isVideo) return kMaxImageTicks;
@@ -86,6 +93,7 @@ class MediaClip {
     bool? isVideo,
     int? width,
     int? height,
+    int? sizeBytes,
     int? sourceDurationMs,
     int? durationTicks,
     int? trimStartTicks,
@@ -105,6 +113,7 @@ class MediaClip {
       isVideo: isVideo ?? this.isVideo,
       width: width ?? this.width,
       height: height ?? this.height,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
       sourceDurationMs: sourceDurationMs ?? this.sourceDurationMs,
       durationTicks: durationTicks ?? this.durationTicks,
       trimStartTicks: trimStartTicks ?? this.trimStartTicks,
@@ -142,6 +151,7 @@ class MediaClip {
       mimeType: probed.mimeType.isNotEmpty ? probed.mimeType : mimeType,
       width: probed.width > 0 ? probed.width : width,
       height: probed.height > 0 ? probed.height : height,
+      sizeBytes: probed.sizeBytes > 0 ? probed.sizeBytes : sizeBytes,
       sourceDurationMs: nextSourceMs > 0 ? nextSourceMs : sourceDurationMs,
       trimStartTicks: nextTrimStart,
       trimEndTicks: nextTrimEnd,
@@ -172,6 +182,7 @@ class MediaClip {
       isVideo: item.isVideo,
       width: item.width,
       height: item.height,
+      sizeBytes: item.sizeBytes,
       sourceDurationMs: item.durationMs,
       durationTicks: item.isVideo ? totalVideoTicks : defaultImageTicks,
       trimStartTicks: 0,
@@ -193,6 +204,7 @@ class MediaClip {
         'isVideo': isVideo,
         'width': width,
         'height': height,
+        'sizeBytes': sizeBytes,
         'sourceDurationMs': sourceDurationMs,
         'durationTicks': durationTicks,
         'trimStartTicks': trimStartTicks,
@@ -214,6 +226,7 @@ class MediaClip {
       isVideo: (json['isVideo'] as bool?) ?? false,
       width: (json['width'] as num?)?.toInt() ?? 0,
       height: (json['height'] as num?)?.toInt() ?? 0,
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
       sourceDurationMs: (json['sourceDurationMs'] as num?)?.toInt() ?? 0,
       durationTicks: (json['durationTicks'] as num?)?.toInt() ?? kDefaultImageTicks,
       trimStartTicks: (json['trimStartTicks'] as num?)?.toInt() ?? 0,

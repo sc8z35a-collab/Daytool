@@ -95,6 +95,34 @@ class ExportServiceChannel {
     } catch (_) {}
   }
 
+  Future<void> notifyExportFinished({
+    required String title,
+    required String body,
+  }) async {
+    try {
+      await _methodChannel.invokeMethod<void>('notifyExportFinished', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
+
+  /// Sends the Android Activity to background without destroying the FlutterEngine or running export.
+  Future<void> moveTaskToBack() async {
+    try {
+      await _methodChannel.invokeMethod<void>('moveTaskToBack');
+    } catch (_) {}
+  }
+
+  /// Cleanly finishes the Activity when no background export is active.
+  Future<void> finishActivity() async {
+    try {
+      await _methodChannel.invokeMethod<void>('finishActivity');
+    } catch (_) {
+      await SystemNavigator.pop();
+    }
+  }
+
   Future<SavedVideoResult> saveVideoToMediaStore({
     required String sourcePath,
     required String displayName,

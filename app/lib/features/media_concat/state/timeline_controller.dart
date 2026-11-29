@@ -5,7 +5,25 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/platform/media_picker_channel.dart';
 import '../../../core/providers.dart';
+import '../domain/export_preset.dart';
 import '../domain/media_clip.dart';
+import 'export_settings_controller.dart';
+
+class AutoSaveSummary {
+  const AutoSaveSummary({
+    required this.draftId,
+    required this.updatedAtMs,
+    required this.clipCount,
+    required this.totalDurationMs,
+    required this.firstClipName,
+  });
+
+  final String draftId;
+  final int updatedAtMs;
+  final int clipCount;
+  final int totalDurationMs;
+  final String firstClipName;
+}
 
 class TimelineState {
   const TimelineState({
@@ -15,6 +33,9 @@ class TimelineState {
     this.importing = false,
     this.importMessage,
     this.draftLoaded = false,
+    this.canUndo = false,
+    this.canRedo = false,
+    this.availableAutoSaves = const [],
   });
 
   final List<MediaClip> clips;
@@ -23,11 +44,20 @@ class TimelineState {
   final bool importing;
   final String? importMessage;
   final bool draftLoaded;
+  final bool canUndo;
+  final bool canRedo;
+  final List<AutoSaveSummary> availableAutoSaves;
+
+  AutoSaveSummary? get latestAutoSave =>
+      availableAutoSaves.isEmpty ? null : availableAutoSaves.first;
 
   int get totalNominalMs =>
       clips.fold<int>(0, (acc, clip) => acc + clip.effectiveDurationMs);
 
   MediaClip? get firstClip => clips.isEmpty ? null : clips.first;
+
+  List<MediaClip> get selectedClips =>
+      clips.where((c) => selectedIds.contains(c.id)).toList(growable: false);
 
   TimelineState copyWith({
     List<MediaClip>? clips,
@@ -37,6 +67,9 @@ class TimelineState {
     String? importMessage,
     bool clearImportMessage = false,
     bool? draftLoaded,
+    bool? canUndo,
+    bool? canRedo,
+    List<AutoSaveSummary>? availableAutoSaves,
   }) {
     return TimelineState(
       clips: clips ?? this.clips,
@@ -46,30 +79,45 @@ class TimelineState {
       importMessage:
           clearImportMessage ? null : (importMessage ?? this.importMessage),
       draftLoaded: draftLoaded ?? this.draftLoaded,
+      canUndo: canUndo ?? this.canUndo,
+      canRedo: canRedo ?? this.canRedo,
+      availableAutoSaves: availableAutoSaves ?? this.availableAutoSaves,
     );
   }
 }
 
 class TimelineController extends Notifier<TimelineState> {
-  static const _draftId = 'media_concat_default';
+  static const _autosavePrefix = 'autosave_';
   static const _defaultImageTicksSettingKey = 'concat.default_image_ticks';
+  static const _maxHistorySteps = 80;
+  static const _maxAutoSaveSlots = 5;
 
   Timer? _draftSaveTimer;
+  bool _disposed = false;
   final Set<String> _probingIds = <String>{};
+  final List<List<MediaClip>> _undoStack = [];
+  final List<List<MediaClip>> _redoStack = [];
+  String _activeSessionDraftId = '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
 
   @override
   TimelineState build() {
+    _disposed = false;
     ref.onDispose(() {
+      _disposed = true;
       _draftSaveTimer?.cancel();
     });
-    Future.microtask(_loadInitialState);
+    Future.microtask(_loadInitialMetadata);
     return const TimelineState();
   }
 
-  Future<void> _loadInitialState() async {
+  /// Loads default image duration preference & available auto-save snapshots,
+  /// ALWAYS keeping the active timeline fresh (empty) when opening Media Concat.
+  Future<void> _loadInitialMetadata() async {
+    if (_disposed) return;
     try {
       final db = ref.read(appDatabaseProvider);
       final ticksSetting = await db.getSetting(_defaultImageTicksSettingKey);
+      if (_disposed) return;
       var loadedTicks = kDefaultImageTicks;
       if (ticksSetting != null) {
         loadedTicks =
@@ -77,28 +125,178 @@ class TimelineController extends Notifier<TimelineState> {
                 .clamp(kMinClipTicks, kMaxImageTicks);
       }
 
-      final draftResult = await db.loadTimelineDraft(_draftId);
+      final summaries = await _queryAutoSaveSummaries();
+      if (_disposed) return;
+      state = state.copyWith(
+        defaultImageTicks: loadedTicks,
+        availableAutoSaves: summaries,
+        draftLoaded: true,
+      );
+    } catch (_) {
+      if (!_disposed) {
+        state = state.copyWith(draftLoaded: true);
+      }
+    }
+  }
+
+  /// Starts a completely fresh empty editing session whenever Media Concat is opened,
+  /// after flushing any active previous work into auto-save storage first.
+  Future<void> startFreshSession({bool resetSettings = true}) async {
+    if (_disposed) return;
+    _draftSaveTimer?.cancel();
+    if (state.clips.isNotEmpty) {
+      await _persistAutoSaveSnapshot(state.clips);
+      if (_disposed) return;
+    }
+
+    _undoStack.clear();
+    _redoStack.clear();
+    _activeSessionDraftId =
+        '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
+
+    if (resetSettings) {
+      ref.read(exportSettingsControllerProvider.notifier).resetToForcedDefaults();
+    }
+
+    final summaries = await _queryAutoSaveSummaries();
+    if (_disposed) return;
+    state = state.copyWith(
+      clips: const [],
+      selectedIds: const {},
+      canUndo: false,
+      canRedo: false,
+      availableAutoSaves: summaries,
+      draftLoaded: true,
+    );
+  }
+
+  /// Immediately writes current work to auto-save (called on route exit / app pause).
+  Future<void> flushAutoSaveNow() async {
+    _draftSaveTimer?.cancel();
+    if (_disposed) return;
+    try {
+      if (state.clips.isEmpty) return;
+      await _persistAutoSaveSnapshot(state.clips);
+      if (_disposed) return;
+      final summaries = await _queryAutoSaveSummaries();
+      if (_disposed) return;
+      state = state.copyWith(availableAutoSaves: summaries);
+    } catch (_) {}
+  }
+
+  /// Restores a previously auto-saved session (clips + export settings) so work resumes seamlessly.
+  Future<bool> restoreAutoSave(String draftId) async {
+    try {
+      final db = ref.read(appDatabaseProvider);
+      final loaded = await db.loadTimelineDraft(draftId);
+      if (loaded.draft == null || loaded.items.isEmpty) return false;
+
       final restoredClips = <MediaClip>[];
-      for (final row in draftResult.items) {
+      for (final row in loaded.items) {
         try {
           restoredClips.add(
             MediaClip.fromJson(jsonDecode(row.clipJson) as Map<String, dynamic>),
           );
         } catch (_) {}
       }
+      if (restoredClips.isEmpty) return false;
 
+      // Restore associated ExportSettings when present in settingsJson
+      try {
+        final meta = jsonDecode(loaded.draft!.settingsJson) as Map<String, dynamic>;
+        final rawSettings = meta['exportSettings'];
+        if (rawSettings is Map<String, dynamic>) {
+          ref
+              .read(exportSettingsControllerProvider.notifier)
+              .applyRestoredSettings(ExportSettings.fromJson(rawSettings));
+        }
+      } catch (_) {}
+
+      _pushUndoSnapshot();
+      _activeSessionDraftId = draftId;
       state = state.copyWith(
-        clips: restoredClips,
-        defaultImageTicks: loadedTicks,
-        draftLoaded: true,
+        clips: List<MediaClip>.unmodifiable(restoredClips),
+        selectedIds: const {},
+        canUndo: _undoStack.isNotEmpty,
+        canRedo: _redoStack.isNotEmpty,
       );
 
-      if (restoredClips.isNotEmpty && !restoredClips.first.metadataProbed) {
+      if (!restoredClips.first.metadataProbed) {
         unawaited(ensureMetadataProbed(restoredClips.first.id));
       }
+      return true;
     } catch (_) {
-      state = state.copyWith(draftLoaded: true);
+      return false;
     }
+  }
+
+  Future<void> deleteAutoSave(String draftId) async {
+    try {
+      await ref.read(appDatabaseProvider).deleteTimelineDraft(draftId);
+      final summaries = await _queryAutoSaveSummaries();
+      state = state.copyWith(availableAutoSaves: summaries);
+    } catch (_) {}
+  }
+
+  // --- Undo / Redo ---
+
+  void _pushUndoSnapshot() {
+    _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    if (_undoStack.length > _maxHistorySteps) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  bool undo() {
+    if (_undoStack.isEmpty) return false;
+    _redoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    final previous = _undoStack.removeLast();
+    final validIds = previous.map((c) => c.id).toSet();
+    final nextSel = state.selectedIds.where(validIds.contains).toSet();
+    state = state.copyWith(
+      clips: previous,
+      selectedIds: nextSel,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    _scheduleDraftSave();
+    return true;
+  }
+
+  bool redo() {
+    if (_redoStack.isEmpty) return false;
+    _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    final next = _redoStack.removeLast();
+    final validIds = next.map((c) => c.id).toSet();
+    final nextSel = state.selectedIds.where(validIds.contains).toSet();
+    state = state.copyWith(
+      clips: next,
+      selectedIds: nextSel,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    _scheduleDraftSave();
+    return true;
+  }
+
+  void _commitClips(
+    List<MediaClip> nextClips, {
+    Set<String>? nextSelectedIds,
+    bool recordHistory = true,
+    int? nextDefaultImageTicks,
+  }) {
+    if (recordHistory) {
+      _pushUndoSnapshot();
+    }
+    state = state.copyWith(
+      clips: List<MediaClip>.unmodifiable(nextClips),
+      selectedIds: nextSelectedIds ?? state.selectedIds,
+      defaultImageTicks: nextDefaultImageTicks ?? state.defaultImageTicks,
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    _scheduleDraftSave();
   }
 
   /// Pathway 1: SAF Multi-Select (`ACTION_OPEN_DOCUMENT` + `EXTRA_ALLOW_MULTIPLE`)
@@ -154,11 +352,9 @@ class TimelineController extends Notifier<TimelineState> {
         .toList();
     final wasEmpty = state.clips.isEmpty;
     final nextClips = [...state.clips, ...added];
-    state = state.copyWith(clips: nextClips);
-    _scheduleDraftSave();
+    _commitClips(nextClips);
 
-    // Immediately probe the first clip so Auto aspect ratio resolves accurately,
-    // plus probe initial visible batch asynchronously.
+    // Immediately probe initial batch so Auto aspect ratio resolves accurately
     final probeLimit = added.length < 16 ? added.length : 16;
     if (wasEmpty && nextClips.isNotEmpty) {
       unawaited(ensureMetadataProbed(nextClips.first.id));
@@ -170,10 +366,13 @@ class TimelineController extends Notifier<TimelineState> {
     }
   }
 
-  /// Appends pre-built clips (useful for tests or restore).
-  void setClips(List<MediaClip> clips) {
-    state = state.copyWith(clips: List<MediaClip>.unmodifiable(clips), selectedIds: {});
-    _scheduleDraftSave();
+  /// Appends/replaces pre-built clips (useful for tests or programmatic updates).
+  void setClips(List<MediaClip> clips, {bool recordHistory = true}) {
+    _commitClips(
+      clips,
+      nextSelectedIds: const {},
+      recordHistory: recordHistory,
+    );
   }
 
   /// Lazily probes exact video duration / rotation / HDR / EXIF orientation on demand.
@@ -195,8 +394,8 @@ class TimelineController extends Notifier<TimelineState> {
       final updatedClip = state.clips[currentIdx].applyProbedMetadata(probed);
       final copy = [...state.clips];
       copy[currentIdx] = updatedClip;
-      state = state.copyWith(clips: copy);
-      _scheduleDraftSave();
+      // Metadata probe enriches existing clip without cluttering user Undo history
+      _commitClips(copy, recordHistory: false);
       return updatedClip;
     } catch (_) {
       return clip;
@@ -205,12 +404,14 @@ class TimelineController extends Notifier<TimelineState> {
     }
   }
 
-  /// Ensures all unprobed clips are probed right before export (batched cleanly).
+  /// Ensures all unprobed clips (or a selected subset) are probed right before export.
   Future<List<MediaClip>> probeAllUnprobedBeforeExport({
+    List<MediaClip>? targetClips,
     void Function(int done, int total)? onProgress,
   }) async {
-    final unprobed = state.clips.where((c) => !c.metadataProbed).toList();
-    if (unprobed.isEmpty) return state.clips;
+    final source = targetClips ?? state.clips;
+    final unprobed = source.where((c) => !c.metadataProbed).toList();
+    if (unprobed.isEmpty) return source;
 
     final picker = ref.read(mediaPickerChannelProvider);
     final updatedById = <String, MediaClip>{};
@@ -230,10 +431,9 @@ class TimelineController extends Notifier<TimelineState> {
       onProgress?.call(done, unprobed.length);
     }
 
-    final merged = state.clips.map((c) => updatedById[c.id] ?? c).toList();
-    state = state.copyWith(clips: merged);
-    _scheduleDraftSave();
-    return merged;
+    final mergedAll = state.clips.map((c) => updatedById[c.id] ?? c).toList();
+    _commitClips(mergedAll, recordHistory: false);
+    return source.map((c) => updatedById[c.id] ?? c).toList();
   }
 
   /// Reorders using Flutter 3.41+ `onReorderItem` semantics (newIndex is already adjusted).
@@ -241,10 +441,10 @@ class TimelineController extends Notifier<TimelineState> {
     final list = [...state.clips];
     if (oldIndex < 0 || oldIndex >= list.length) return;
     final target = newIndex.clamp(0, list.length - 1);
+    if (oldIndex == target) return;
     final moved = list.removeAt(oldIndex);
     list.insert(target, moved);
-    state = state.copyWith(clips: list);
-    _scheduleDraftSave();
+    _commitClips(list);
   }
 
   void reorder(int oldIndex, int newIndex) {
@@ -261,8 +461,7 @@ class TimelineController extends Notifier<TimelineState> {
       if (c.id != clipId || c.isVideo) return c;
       return c.copyWith(durationTicks: clamped);
     }).toList();
-    state = state.copyWith(clips: next);
-    _scheduleDraftSave();
+    _commitClips(next);
   }
 
   void updateVideoTrimTicks(String clipId, int startTicks, int endTicks) {
@@ -273,8 +472,7 @@ class TimelineController extends Notifier<TimelineState> {
       final e = endTicks.clamp(s + kMinClipTicks, maxT);
       return c.copyWith(trimStartTicks: s, trimEndTicks: e);
     }).toList();
-    state = state.copyWith(clips: next);
-    _scheduleDraftSave();
+    _commitClips(next);
   }
 
   /// Applies 0.05s-precision duration ticks to ALL image clips & saves as default preference.
@@ -284,8 +482,7 @@ class TimelineController extends Notifier<TimelineState> {
       if (c.isVideo) return c;
       return c.copyWith(durationTicks: clamped);
     }).toList();
-    state = state.copyWith(clips: next, defaultImageTicks: clamped);
-    _scheduleDraftSave();
+    _commitClips(next, nextDefaultImageTicks: clamped);
 
     try {
       final db = ref.read(appDatabaseProvider);
@@ -298,8 +495,7 @@ class TimelineController extends Notifier<TimelineState> {
     } catch (_) {}
   }
 
-  /// Applies 0.05s-precision duration ticks to all currently selected clips
-  /// (sets image duration or trims selected videos from trimStart to start + ticks).
+  /// Applies 0.05s-precision duration ticks to all currently selected clips.
   void applyDurationTicksToSelected(int ticks) {
     if (state.selectedIds.isEmpty) return;
     final clamped = ticks.clamp(kMinClipTicks, kMaxImageTicks);
@@ -315,8 +511,7 @@ class TimelineController extends Notifier<TimelineState> {
       );
       return c.copyWith(trimEndTicks: targetEnd);
     }).toList();
-    state = state.copyWith(clips: next);
-    _scheduleDraftSave();
+    _commitClips(next);
   }
 
   void toggleSelect(String clipId) {
@@ -332,44 +527,114 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   void clearSelection() {
+    if (state.selectedIds.isEmpty) return;
     state = state.copyWith(selectedIds: const {});
   }
 
   void removeClip(String clipId) {
     final nextClips = state.clips.where((c) => c.id != clipId).toList();
     final nextSel = {...state.selectedIds}..remove(clipId);
-    state = state.copyWith(clips: nextClips, selectedIds: nextSel);
-    _scheduleDraftSave();
+    _commitClips(nextClips, nextSelectedIds: nextSel);
   }
 
   void removeSelected() {
     if (state.selectedIds.isEmpty) return;
     final nextClips =
         state.clips.where((c) => !state.selectedIds.contains(c.id)).toList();
-    state = state.copyWith(clips: nextClips, selectedIds: const {});
-    _scheduleDraftSave();
+    _commitClips(nextClips, nextSelectedIds: const {});
   }
 
   void clearAll() {
-    state = state.copyWith(clips: const [], selectedIds: const {});
-    _scheduleDraftSave();
+    if (state.clips.isEmpty) return;
+    _commitClips(const [], nextSelectedIds: const {});
   }
 
   void _scheduleDraftSave() {
     _draftSaveTimer?.cancel();
-    _draftSaveTimer = Timer(const Duration(milliseconds: 600), () async {
-      try {
-        final db = ref.read(appDatabaseProvider);
-        final entries =
-            state.clips.map((c) => MapEntry(c.id, c.encode())).toList();
-        await db.saveTimelineDraft(
-          draftId: _draftId,
-          title: 'default',
-          settingsJson: '{}',
-          orderedClipJsonEntries: entries,
-        );
-      } catch (_) {}
+    if (_disposed || state.clips.isEmpty) return;
+    _draftSaveTimer = Timer(const Duration(milliseconds: 500), () async {
+      if (_disposed) return;
+      await _persistAutoSaveSnapshot(state.clips);
+      if (_disposed) return;
+      final summaries = await _queryAutoSaveSummaries();
+      if (_disposed) return;
+      state = state.copyWith(availableAutoSaves: summaries);
     });
+  }
+
+  Future<void> _persistAutoSaveSnapshot(List<MediaClip> clips) async {
+    if (clips.isEmpty) return;
+    try {
+      final db = ref.read(appDatabaseProvider);
+      final settings = ref.read(exportSettingsControllerProvider);
+      final totalMs = clips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs);
+      final metaJson = jsonEncode({
+        'clipCount': clips.length,
+        'totalDurationMs': totalMs,
+        'firstClipName': clips.first.displayName,
+        'exportSettings': settings.toJson(),
+      });
+      final entries = clips.map((c) => MapEntry(c.id, c.encode())).toList();
+      await db.saveTimelineDraft(
+        draftId: _activeSessionDraftId,
+        title: clips.first.displayName,
+        settingsJson: metaJson,
+        orderedClipJsonEntries: entries,
+      );
+
+      // Prune older auto-save slots beyond _maxAutoSaveSlots
+      final all = await db.listTimelineDrafts(limit: 20);
+      if (all.length > _maxAutoSaveSlots) {
+        for (final stale in all.skip(_maxAutoSaveSlots)) {
+          await db.deleteTimelineDraft(stale.id);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<List<AutoSaveSummary>> _queryAutoSaveSummaries() async {
+    try {
+      final db = ref.read(appDatabaseProvider);
+      final drafts = await db.listTimelineDrafts(limit: _maxAutoSaveSlots);
+      final out = <AutoSaveSummary>[];
+      for (final d in drafts) {
+        int clipCount = 0;
+        int totalMs = 0;
+        String firstName = d.title;
+        try {
+          final map = jsonDecode(d.settingsJson) as Map<String, dynamic>;
+          clipCount = (map['clipCount'] as num?)?.toInt() ?? 0;
+          totalMs = (map['totalDurationMs'] as num?)?.toInt() ?? 0;
+          firstName = (map['firstClipName'] as String?) ?? firstName;
+        } catch (_) {}
+
+        if (clipCount <= 0) {
+          // Legacy draft compatibility: count items directly
+          final loaded = await db.loadTimelineDraft(d.id);
+          clipCount = loaded.items.length;
+          if (clipCount <= 0) continue;
+          try {
+            final firstClip = MediaClip.fromJson(
+              jsonDecode(loaded.items.first.clipJson) as Map<String, dynamic>,
+            );
+            firstName = firstClip.displayName;
+          } catch (_) {}
+        }
+
+        out.add(
+          AutoSaveSummary(
+            draftId: d.id,
+            updatedAtMs: d.updatedAt,
+            clipCount: clipCount,
+            totalDurationMs: totalMs,
+            firstClipName: firstName,
+          ),
+        );
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
   }
 }
 

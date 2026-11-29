@@ -1,13 +1,17 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../core/motion/daytool_motion.dart';
 import '../../../../core/platform/media_picker_channel.dart';
 import '../../../../core/providers.dart';
 import '../../../../core/theme/daytool_theme.dart';
 import 'virtual_timeline_list.dart';
 
 /// Pathway 3: In-app paginated MediaStore browser supporting thousands of device photos/videos,
-/// album filtering, range selection, and bulk selection without Binder limits.
+/// album filtering, and Google-Photos-style long-press + drag sweep batch selection with edge auto-scroll.
 class MediaStorePickerSheet extends ConsumerStatefulWidget {
   const MediaStorePickerSheet({super.key});
 
@@ -17,6 +21,9 @@ class MediaStorePickerSheet extends ConsumerStatefulWidget {
 
 class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   static const int _pageSize = 120;
+  static const double _gridPadding = 8.0;
+  static const double _gridSpacing = 6.0;
+  static const double _maxCrossAxisExtent = 112.0;
 
   final ScrollController _scrollController = ScrollController();
   List<MediaBucket> _buckets = const [];
@@ -26,6 +33,18 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   final List<NativeMediaItem> _items = [];
   final Map<String, NativeMediaItem> _selectedByUri = {};
   int? _lastTappedIndex;
+
+  // Long-press drag-sweep batch selection state
+  bool _dragSelecting = false;
+  bool _dragSelectModeAdd = true;
+  int? _dragAnchorIndex;
+  int? _dragCurrentIndex;
+  Map<String, NativeMediaItem> _dragBaselineSelection = const {};
+  Timer? _autoScrollTimer;
+  double _autoScrollVelocity = 0.0;
+  Offset? _lastDragLocalPos;
+  double _lastGridWidth = 0;
+  double _lastGridHeight = 0;
 
   bool _loading = true;
   bool _loadingMore = false;
@@ -42,6 +61,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
 
   @override
   void dispose() {
+    _autoScrollTimer?.cancel();
     _scrollController.dispose();
     super.dispose();
   }
@@ -118,6 +138,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
 
   void _toggleItem(int index) {
     final item = _items[index];
+    HapticFeedback.selectionClick();
     setState(() {
       if (_selectedByUri.containsKey(item.uri)) {
         _selectedByUri.remove(item.uri);
@@ -128,20 +149,141 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
     });
   }
 
-  /// Long-press selects contiguous range from the previously tapped index.
-  void _selectRangeTo(int index) {
-    final anchor = _lastTappedIndex ?? index;
-    final start = anchor < index ? anchor : index;
-    final end = anchor > index ? anchor : index;
+  int? _hitTestGridIndex(Offset localPosition) {
+    if (_items.isEmpty || _lastGridWidth <= 0) return null;
+    final usableWidth = _lastGridWidth - _gridPadding * 2;
+    if (usableWidth <= 0) return null;
+
+    final crossAxisCount =
+        ((usableWidth + _gridSpacing) / (_maxCrossAxisExtent + _gridSpacing))
+            .ceil()
+            .clamp(1, 12);
+    final tileExtent =
+        (usableWidth - _gridSpacing * (crossAxisCount - 1)) / crossAxisCount;
+    if (tileExtent <= 0) return null;
+
+    final dx = (localPosition.dx - _gridPadding).clamp(0.0, usableWidth - 1);
+    final scrollOffset = _scrollController.hasClients ? _scrollController.offset : 0.0;
+    final dy = (localPosition.dy + scrollOffset - _gridPadding).clamp(0.0, double.infinity);
+
+    final col = (dx / (tileExtent + _gridSpacing)).floor().clamp(0, crossAxisCount - 1);
+    final row = (dy / (tileExtent + _gridSpacing)).floor();
+    final idx = row * crossAxisCount + col;
+    if (idx < 0 || idx >= _items.length) return null;
+    return idx;
+  }
+
+  void _startLongPressBatchSelect(Offset localPosition) {
+    final hitIdx = _hitTestGridIndex(localPosition);
+    if (hitIdx == null) return;
+    HapticFeedback.mediumImpact();
+
+    final item = _items[hitIdx];
+    final alreadySelected = _selectedByUri.containsKey(item.uri);
+    final addMode = !alreadySelected;
+
+    // If user previously tapped another item and now long-presses a new item,
+    // immediately sweep-select the contiguous range [lastTapped .. hitIdx] as well!
+    final rangeStart = (_lastTappedIndex != null && addMode && _lastTappedIndex != hitIdx)
+        ? _lastTappedIndex!
+        : hitIdx;
+
+    _dragBaselineSelection = Map<String, NativeMediaItem>.from(_selectedByUri);
+    _dragSelecting = true;
+    _dragSelectModeAdd = addMode;
+    _dragAnchorIndex = rangeStart;
+    _dragCurrentIndex = hitIdx;
+    _lastDragLocalPos = localPosition;
+    _applyDragRange(rangeStart, hitIdx);
+  }
+
+  void _updateLongPressBatchSelect(Offset localPosition) {
+    if (!_dragSelecting || _dragAnchorIndex == null) return;
+    _lastDragLocalPos = localPosition;
+
+    // Edge auto-scrolling when finger enters top/bottom 64px zone
+    const edgeZone = 64.0;
+    if (localPosition.dy < edgeZone) {
+      _autoScrollVelocity = -((edgeZone - localPosition.dy) / edgeZone) * 14.0;
+      _ensureAutoScrollRunning();
+    } else if (_lastGridHeight > 0 && localPosition.dy > _lastGridHeight - edgeZone) {
+      _autoScrollVelocity =
+          ((localPosition.dy - (_lastGridHeight - edgeZone)) / edgeZone) * 14.0;
+      _ensureAutoScrollRunning();
+    } else {
+      _stopAutoScroll();
+    }
+
+    final hitIdx = _hitTestGridIndex(localPosition);
+    if (hitIdx != null && hitIdx != _dragCurrentIndex) {
+      HapticFeedback.selectionClick();
+      _dragCurrentIndex = hitIdx;
+      _applyDragRange(_dragAnchorIndex!, hitIdx);
+    }
+  }
+
+  void _endLongPressBatchSelect() {
+    _stopAutoScroll();
+    if (!_dragSelecting) return;
     setState(() {
-      for (var i = start; i <= end && i < _items.length; i++) {
-        _selectedByUri[_items[i].uri] = _items[i];
-      }
-      _lastTappedIndex = index;
+      _lastTappedIndex = _dragCurrentIndex;
+      _dragSelecting = false;
+      _dragAnchorIndex = null;
+      _dragCurrentIndex = null;
+      _dragBaselineSelection = const {};
     });
   }
 
+  void _applyDragRange(int anchor, int current) {
+    final start = anchor < current ? anchor : current;
+    final end = anchor > current ? anchor : current;
+    final next = Map<String, NativeMediaItem>.from(_dragBaselineSelection);
+    for (var i = start; i <= end && i < _items.length; i++) {
+      final item = _items[i];
+      if (_dragSelectModeAdd) {
+        next[item.uri] = item;
+      } else {
+        next.remove(item.uri);
+      }
+    }
+    setState(() {
+      _selectedByUri
+        ..clear()
+        ..addAll(next);
+    });
+  }
+
+  void _ensureAutoScrollRunning() {
+    if (_autoScrollTimer != null) return;
+    _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (!_dragSelecting || !_scrollController.hasClients) {
+        _stopAutoScroll();
+        return;
+      }
+      final maxExt = _scrollController.position.maxScrollExtent;
+      final nextOffset =
+          (_scrollController.offset + _autoScrollVelocity).clamp(0.0, maxExt);
+      if (nextOffset != _scrollController.offset) {
+        _scrollController.jumpTo(nextOffset);
+        if (_lastDragLocalPos != null) {
+          final hitIdx = _hitTestGridIndex(_lastDragLocalPos!);
+          if (hitIdx != null && hitIdx != _dragCurrentIndex && _dragAnchorIndex != null) {
+            _dragCurrentIndex = hitIdx;
+            _applyDragRange(_dragAnchorIndex!, hitIdx);
+          }
+        }
+      }
+    });
+  }
+
+  void _stopAutoScroll() {
+    _autoScrollTimer?.cancel();
+    _autoScrollTimer = null;
+    _autoScrollVelocity = 0.0;
+  }
+
   void _selectAllLoaded() {
+    HapticFeedback.lightImpact();
     setState(() {
       for (final item in _items) {
         _selectedByUri[item.uri] = item;
@@ -269,94 +411,127 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                               style: TextStyle(fontSize: 13, color: DaytoolColors.inkMuted),
                             ),
                           )
-                        : GridView.builder(
-                            controller: _scrollController,
-                            padding: const EdgeInsets.all(8),
-                            gridDelegate:
-                                const SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: 112,
-                              mainAxisSpacing: 6,
-                              crossAxisSpacing: 6,
-                            ),
-                            itemCount: _items.length + (_loadingMore ? 1 : 0),
-                            itemBuilder: (context, index) {
-                              if (index >= _items.length) {
-                                return const Center(
-                                  child: SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(strokeWidth: 1.5),
-                                  ),
-                                );
-                              }
-                              final item = _items[index];
-                              final selected = _selectedByUri.containsKey(item.uri);
+                        : LayoutBuilder(
+                            builder: (context, constraints) {
+                              _lastGridWidth = constraints.maxWidth;
+                              _lastGridHeight = constraints.maxHeight;
+
                               return GestureDetector(
-                                onTap: () => _toggleItem(index),
-                                onLongPress: () => _selectRangeTo(index),
-                                child: Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    ClipRRect(
-                                      borderRadius: BorderRadius.circular(6),
-                                      child: AsyncClipThumbnail(
-                                        uri: item.uri,
-                                        isVideo: item.isVideo,
-                                        sizePx: 180,
-                                      ),
-                                    ),
-                                    if (item.isVideo)
-                                      Positioned(
-                                        left: 4,
-                                        bottom: 4,
-                                        child: Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 4,
-                                            vertical: 1,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: DaytoolColors.ink.withValues(alpha: 0.72),
-                                            borderRadius: BorderRadius.circular(3),
-                                          ),
-                                          child: Text(
-                                            '${(item.durationMs / 1000).toStringAsFixed(1)}s',
-                                            style: const TextStyle(
-                                              fontSize: 9,
-                                              color: DaytoolColors.background,
-                                              fontFamily: 'monospace',
+                                onLongPressStart: (details) =>
+                                    _startLongPressBatchSelect(details.localPosition),
+                                onLongPressMoveUpdate: (details) =>
+                                    _updateLongPressBatchSelect(details.localPosition),
+                                onLongPressEnd: (_) => _endLongPressBatchSelect(),
+                                onLongPressCancel: _endLongPressBatchSelect,
+                                child: GridView.builder(
+                                  controller: _scrollController,
+                                  physics: _dragSelecting
+                                      ? const NeverScrollableScrollPhysics()
+                                      : const AlwaysScrollableScrollPhysics(),
+                                  padding: const EdgeInsets.all(_gridPadding),
+                                  gridDelegate:
+                                      const SliverGridDelegateWithMaxCrossAxisExtent(
+                                    maxCrossAxisExtent: _maxCrossAxisExtent,
+                                    mainAxisSpacing: _gridSpacing,
+                                    crossAxisSpacing: _gridSpacing,
+                                  ),
+                                  itemCount: _items.length + (_loadingMore ? 1 : 0),
+                                  itemBuilder: (context, index) {
+                                    if (index >= _items.length) {
+                                      return const Center(
+                                        child: SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(strokeWidth: 1.5),
+                                        ),
+                                      );
+                                    }
+                                    final item = _items[index];
+                                    final selected = _selectedByUri.containsKey(item.uri);
+                                    return GestureDetector(
+                                      onTap: () => _toggleItem(index),
+                                      child: AnimatedScale(
+                                        scale: selected ? 0.94 : 1.0,
+                                        duration: DaytoolMotion.fast,
+                                        curve: DaytoolMotion.snappy,
+                                        child: Stack(
+                                          fit: StackFit.expand,
+                                          children: [
+                                            ClipRRect(
+                                              borderRadius: BorderRadius.circular(6),
+                                              child: AsyncClipThumbnail(
+                                                uri: item.uri,
+                                                isVideo: item.isVideo,
+                                                sizePx: 180,
+                                              ),
                                             ),
-                                          ),
+                                            if (item.isVideo)
+                                              Positioned(
+                                                left: 4,
+                                                bottom: 4,
+                                                child: Container(
+                                                  padding: const EdgeInsets.symmetric(
+                                                    horizontal: 4,
+                                                    vertical: 1,
+                                                  ),
+                                                  decoration: BoxDecoration(
+                                                    color: DaytoolColors.ink
+                                                        .withValues(alpha: 0.72),
+                                                    borderRadius: BorderRadius.circular(3),
+                                                  ),
+                                                  child: Text(
+                                                    '${(item.durationMs / 1000).toStringAsFixed(1)}s',
+                                                    style: const TextStyle(
+                                                      fontSize: 9,
+                                                      color: DaytoolColors.background,
+                                                      fontFamily: 'monospace',
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            AnimatedOpacity(
+                                              opacity: selected ? 1.0 : 0.0,
+                                              duration: DaytoolMotion.fast,
+                                              child: Container(
+                                                decoration: BoxDecoration(
+                                                  borderRadius: BorderRadius.circular(6),
+                                                  border: Border.all(
+                                                    color: DaytoolColors.ink,
+                                                    width: 2.2,
+                                                  ),
+                                                  color: DaytoolColors.ink
+                                                      .withValues(alpha: 0.18),
+                                                ),
+                                                alignment: Alignment.topRight,
+                                                padding: const EdgeInsets.all(4),
+                                                child: const Icon(
+                                                  Icons.check_circle_rounded,
+                                                  size: 18,
+                                                  color: DaytoolColors.background,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
                                         ),
                                       ),
-                                    if (selected)
-                                      Container(
-                                        decoration: BoxDecoration(
-                                          borderRadius: BorderRadius.circular(6),
-                                          border: Border.all(
-                                            color: DaytoolColors.ink,
-                                            width: 2.2,
-                                          ),
-                                          color: DaytoolColors.ink.withValues(alpha: 0.16),
-                                        ),
-                                        alignment: Alignment.topRight,
-                                        padding: const EdgeInsets.all(4),
-                                        child: const Icon(
-                                          Icons.check_circle_rounded,
-                                          size: 18,
-                                          color: DaytoolColors.background,
-                                        ),
-                                      ),
-                                  ],
+                                    );
+                                  },
                                 ),
                               );
                             },
                           ),
           ),
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 6),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
             child: Text(
-              '長押しで範囲選択できます',
-              style: TextStyle(fontSize: 10, color: DaytoolColors.inkMuted),
+              _dragSelecting
+                  ? 'なぞって一括選択中 (${_selectedByUri.length}件)'
+                  : '長押し＆なぞりで一括選択できます',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: _dragSelecting ? FontWeight.w600 : FontWeight.w400,
+                color: _dragSelecting ? DaytoolColors.ink : DaytoolColors.inkMuted,
+              ),
             ),
           ),
         ],

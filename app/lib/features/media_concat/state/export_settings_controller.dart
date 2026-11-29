@@ -5,9 +5,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/providers.dart';
 import '../../device_info/device_info_screen.dart';
+import '../../export_logs/export_logs_screen.dart';
 import '../domain/export_preset.dart';
 import '../domain/file_size_predictor.dart';
 import '../domain/timeline_math.dart';
+import '../engine/codec_selector.dart';
 import 'timeline_controller.dart';
 
 class ExportSettingsController extends Notifier<ExportSettings> {
@@ -15,19 +17,20 @@ class ExportSettingsController extends Notifier<ExportSettings> {
 
   @override
   ExportSettings build() {
-    Future.microtask(_restoreSettings);
-    return const ExportSettings();
+    // Forced defaults on fresh session: H.264 (MP4), Auto aspect ratio, FHD (1080p)
+    return ExportSettings.forcedDefaults();
   }
 
-  Future<void> _restoreSettings() async {
-    try {
-      final db = ref.read(appDatabaseProvider);
-      final saved = await db.getSetting(_settingKey);
-      if (saved != null && saved.settingValue.isNotEmpty) {
-        final map = jsonDecode(saved.settingValue) as Map<String, dynamic>;
-        state = ExportSettings.fromJson(map);
-      }
-    } catch (_) {}
+  /// Resets to forced defaults (H.264 MP4 + Aspect Ratio Auto + FHD) on fresh open.
+  void resetToForcedDefaults() {
+    state = ExportSettings.forcedDefaults();
+  }
+
+  /// Restores settings embedded inside an auto-saved draft.
+  void applyRestoredSettings(ExportSettings restored) {
+    final spec = ref.read(deviceSpecProvider).asData?.value;
+    final range = restored.resolveFpsRange(deviceSpec: spec);
+    state = restored.copyWith(fps: range.clampFps(restored.fps));
   }
 
   void setAspectRatio(AspectRatioPreset preset) {
@@ -45,13 +48,17 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   }
 
   void setResolution(ResolutionPreset preset) {
-    state = state.copyWith(resolutionPreset: preset);
+    final next = state.copyWith(resolutionPreset: preset);
+    final spec = ref.read(deviceSpecProvider).asData?.value;
+    final range = next.resolveFpsRange(deviceSpec: spec);
+    state = next.copyWith(fps: range.clampFps(next.fps));
     _persist();
   }
 
   void setFps(int fps) {
-    if (!kSupportedFpsOptions.contains(fps)) return;
-    state = state.copyWith(fps: fps);
+    final spec = ref.read(deviceSpecProvider).asData?.value;
+    final range = state.resolveFpsRange(deviceSpec: spec);
+    state = state.copyWith(fps: range.clampFps(fps));
     _persist();
   }
 
@@ -64,10 +71,13 @@ class ExportSettingsController extends Notifier<ExportSettings> {
     final nextBitrate = format.isProRes
         ? state.videoBitrateBps
         : format.defaultBitrateBps;
-    state = state.copyWith(
+    final next = state.copyWith(
       format: format,
       videoBitrateBps: nextBitrate,
     );
+    final spec = ref.read(deviceSpecProvider).asData?.value;
+    final range = next.resolveFpsRange(deviceSpec: spec);
+    state = next.copyWith(fps: range.clampFps(next.fps));
     _persist();
   }
 
@@ -86,7 +96,20 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   }
 
   void setPreferHardwareEncoder(bool preferHardwareEncoder) {
-    state = state.copyWith(preferHardwareEncoder: preferHardwareEncoder);
+    final next = state.copyWith(preferHardwareEncoder: preferHardwareEncoder);
+    final spec = ref.read(deviceSpecProvider).asData?.value;
+    final range = next.resolveFpsRange(deviceSpec: spec);
+    state = next.copyWith(fps: range.clampFps(next.fps));
+    _persist();
+  }
+
+  void setOutputFilenamePattern(String pattern) {
+    state = state.copyWith(outputFilenamePattern: pattern);
+    _persist();
+  }
+
+  void setAutoDynamicAspectSwitch(bool enabled) {
+    state = state.copyWith(autoDynamicAspectSwitch: enabled);
     _persist();
   }
 
@@ -107,23 +130,24 @@ final exportSettingsControllerProvider =
   ExportSettingsController.new,
 );
 
-/// Resolved even-aligned output W×H taking first clip dimensions & codec alignment into account.
+/// Dynamic min..max FPS range supported by the currently selected codec, resolution, and HW/SW mode.
+final codecFpsRangeProvider = Provider<CodecFpsRange>((ref) {
+  final settings = ref.watch(exportSettingsControllerProvider);
+  final spec = ref.watch(deviceSpecProvider).asData?.value;
+  return settings.resolveFpsRange(deviceSpec: spec);
+});
+
+/// Resolved even-aligned output W×H taking all clips (hybrid Auto envelope) & codec alignment into account.
 final resolvedOutputDimensionsProvider = Provider<OutputDimensions>((ref) {
   final settings = ref.watch(exportSettingsControllerProvider);
-  final firstClip = ref.watch(
-    timelineControllerProvider.select((s) => s.firstClip),
-  );
+  final clips = ref.watch(timelineControllerProvider.select((s) => s.clips));
   final spec = ref.watch(deviceSpecProvider).asData?.value;
   final codecCap = spec?.capabilityFor(settings.format.videoCodec);
   final align = (codecCap != null && codecCap.widthAlignment >= 2)
       ? (codecCap.widthAlignment <= 16 ? codecCap.widthAlignment : 2)
       : 2;
 
-  return settings.resolveDimensions(
-    firstClipWidth: firstClip?.width,
-    firstClipHeight: firstClip?.height,
-    alignment: align,
-  );
+  return settings.resolveDimensionsForClips(clips, alignment: align);
 });
 
 /// Exact cumulative-boundary timeline plan (frames & 48kHz audio samples).
@@ -133,15 +157,50 @@ final timelinePlanProvider = Provider<TimelinePlan>((ref) {
   return TimelineMath.buildPlan(clips: clips, fps: fps);
 });
 
-/// Real-time predicted output file size updated immediately on any setting or timeline change.
+/// Active encoder prediction (HW MediaCodec vs SW Full GPL) for live UI & accurate size modeling.
+final activePredictedEncoderProvider = Provider<SelectedEncoder>((ref) {
+  final settings = ref.watch(exportSettingsControllerProvider);
+  final dims = ref.watch(resolvedOutputDimensionsProvider);
+  final spec = ref.watch(deviceSpecProvider).asData?.value;
+  return CodecSelector.select(
+    format: settings.format,
+    dimensions: dims,
+    fps: settings.fps,
+    videoBitrateBps: settings.effectiveVideoBitrateBps(dims),
+    deviceSpec: spec,
+    forceSoftware: !settings.preferHardwareEncoder,
+  );
+});
+
+/// On-device empirical EWMA size calibration profile learned from local ExportLogsTable.
+final sizeCalibrationProfileProvider = Provider<SizeCalibrationProfile>((ref) {
+  final settings = ref.watch(exportSettingsControllerProvider);
+  final encoder = ref.watch(activePredictedEncoderProvider);
+  final logs = ref.watch(exportLogsStreamProvider).asData?.value ?? const [];
+  return SizeCalibrationProfile.fromLogs(
+    logs: logs,
+    encoderBackend: encoder.backend.id,
+    videoCodec: settings.format.videoCodec,
+    container: settings.format.container,
+  );
+});
+
+/// 2-tier real-time predicted output file size (physics/codec model + on-device EWMA calibration).
 final predictedFileSizeProvider = Provider<PredictedFileSize>((ref) {
   final settings = ref.watch(exportSettingsControllerProvider);
   final dims = ref.watch(resolvedOutputDimensionsProvider);
+  final clips = ref.watch(timelineControllerProvider.select((s) => s.clips));
   final plan = ref.watch(timelinePlanProvider);
-  return FileSizePredictor.predict(
+  final encoder = ref.watch(activePredictedEncoderProvider);
+  final calibration = ref.watch(sizeCalibrationProfileProvider);
+
+  return FileSizePredictor.predictDetailed(
     settings: settings,
     dimensions: dims,
+    clips: clips,
     totalDurationSec: plan.totalExactDurationSec,
     totalFrames: plan.totalFrames,
+    encoder: encoder,
+    calibration: calibration,
   );
 });

@@ -141,6 +141,7 @@ jobs:
           fi
 
       - name: Extract Keystore Fingerprints (SHA-1 / SHA-256) to Job Summary
+        id: cert_meta
         shell: bash
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -150,6 +151,7 @@ jobs:
           KEYSTORE_GENERATED: ${{ steps.keystore.outputs.keystore_generated }}
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+          GOOGLE_PLAY_APP_SIGNING_SHA256: ${{ secrets.GOOGLE_PLAY_APP_SIGNING_SHA256 }}
           SHORT_SHA: ${{ steps.git_meta.outputs.short_sha }}
           COMMIT_SUBJECT: ${{ steps.git_meta.outputs.commit_subject }}
         run: |
@@ -162,6 +164,12 @@ jobs:
 
           SHA1="$(printf '%s\n' "${CERT_INFO}" | awk -F'SHA1: ' '/SHA1:/ {print $2; exit}' | tr -d '\r')"
           SHA256="$(printf '%s\n' "${CERT_INFO}" | awk -F'SHA256: ' '/SHA256:/ {print $2; exit}' | tr -d '\r')"
+
+          SIGNING_PINS="${SHA256}"
+          if [[ -n "${GOOGLE_PLAY_APP_SIGNING_SHA256}" ]]; then
+            SIGNING_PINS="${SIGNING_PINS},${GOOGLE_PLAY_APP_SIGNING_SHA256}"
+          fi
+          echo "signing_pins=${SIGNING_PINS}" >> "${GITHUB_OUTPUT}"
 
           API_STATUS="未設定"
           [[ -n "${DAYTOOL_API_BASE_URL}" ]] && API_STATUS="設定済み"
@@ -215,12 +223,16 @@ jobs:
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
           DAYTOOL_BUILD_SHA: ${{ steps.git_meta.outputs.short_sha }}
+          DAYTOOL_EXPECTED_SIGNING_SHA256: ${{ steps.cert_meta.outputs.signing_pins }}
+          PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
+          DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
           flutter build apk --release \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
-            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}"
+            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
+            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}"
 
       - name: Build Signed Release App Bundle (AAB)
         if: inputs.build_format == 'aab' || inputs.build_format == 'both'
@@ -232,12 +244,16 @@ jobs:
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
           DAYTOOL_BUILD_SHA: ${{ steps.git_meta.outputs.short_sha }}
+          DAYTOOL_EXPECTED_SIGNING_SHA256: ${{ steps.cert_meta.outputs.signing_pins }}
+          PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
+          DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
           flutter build appbundle --release \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
-            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}"
+            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
+            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}"
 
       - name: Upload Release APK Artifact
         if: inputs.build_format == 'apk' || inputs.build_format == 'both'

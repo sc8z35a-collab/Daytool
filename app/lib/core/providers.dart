@@ -9,6 +9,9 @@ import 'platform/device_spec_channel.dart';
 import 'platform/diagnostics_channel.dart';
 import 'platform/export_service_channel.dart';
 import 'platform/media_picker_channel.dart';
+import 'platform/security_channel.dart';
+import 'platform/video_player_channel.dart';
+import 'security/security_controller.dart';
 
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
   final db = AppDatabase();
@@ -16,12 +19,27 @@ final appDatabaseProvider = Provider<AppDatabase>((ref) {
   return db;
 });
 
+final securityChannelProvider = Provider<SecurityChannel>((ref) {
+  return const SecurityChannel();
+});
+
+final videoPlayerChannelProvider = Provider<VideoPlayerChannel>((ref) {
+  return const VideoPlayerChannel();
+});
+
 final sessionStoreProvider = Provider<SessionStore>((ref) {
-  return SecureSessionStore();
+  return SecureSessionStore(
+    securityChannel: ref.watch(securityChannelProvider),
+  );
 });
 
 final apiClientProvider = Provider<ApiClient>((ref) {
-  final client = ApiClient();
+  final client = ApiClient(
+    isCloudBlockedBySecurity: () =>
+        ref.read(securityControllerProvider).cloudSyncBlocked,
+    clientIntegrityHeader: () =>
+        ref.read(securityControllerProvider).level.id,
+  );
   ref.onDispose(client.dispose);
   return client;
 });
@@ -67,6 +85,8 @@ final syncServiceProvider = Provider<SyncService>((ref) {
     apiClient: ref.watch(apiClientProvider),
     connectivity: Connectivity(),
     deviceProfileProvider: ref.watch(deviceProfileProviderCallback),
+    isSyncBlockedBySecurity: () =>
+        ref.read(securityControllerProvider).cloudSyncBlocked,
   );
   ref.onDispose(service.dispose);
   return service;

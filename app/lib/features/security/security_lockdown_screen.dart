@@ -1,0 +1,154 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/motion/daytool_motion.dart';
+import '../../core/security/security_controller.dart';
+import '../../core/theme/daytool_theme.dart';
+
+/// Active Intrusion Lockdown screen engaged automatically when a Critical security threat
+/// (debugger attach, Frida/Xposed injection, re-signed release APK, broken Keystore HMAC) is detected.
+class SecurityLockdownScreen extends ConsumerWidget {
+  const SecurityLockdownScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final sec = ref.watch(securityControllerProvider);
+    final failed = sec.lastReport?.failedSteps ?? const [];
+
+    return Scaffold(
+      backgroundColor: DaytoolColors.background,
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Center(
+                    child: SecurityRadarGraphic(
+                      scanning: false,
+                      progress: 1.0,
+                      status: 'critical',
+                      size: 116,
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  const Text(
+                    'セキュリティ保護ロックダウン',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                      color: DaytoolColors.danger,
+                      letterSpacing: 0.6,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'アプリの改ざんまたはランタイム内部侵入の兆候を検知したため、'
+                    '認証情報とプライバシーを保護する目的で操作を自動停止しました。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.6,
+                      color: DaytoolColors.inkSecondary,
+                    ),
+                  ),
+                  if (failed.isNotEmpty) ...[
+                    const SizedBox(height: 18),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: DaytoolColors.surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: DaytoolColors.danger.withValues(alpha: 0.45),
+                          width: 0.8,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '検知した侵入・異常シグナル',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: DaytoolColors.danger,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          for (final step in failed)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 5),
+                              child: Text(
+                                '• [${step.layer}] ${step.detail}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  height: 1.4,
+                                  color: DaytoolColors.ink,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  if (sec.mitigationSummary.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: DaytoolColors.surface,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: DaytoolColors.border, width: 0.75),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '自動実行された防御対処',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: DaytoolColors.inkSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          for (final m in sec.mitigationSummary)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 3),
+                              child: Text(
+                                '✓ $m',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: DaytoolColors.inkSecondary,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 20),
+                  FilledButton.icon(
+                    onPressed: sec.auditing
+                        ? null
+                        : () => ref
+                            .read(securityControllerProvider.notifier)
+                            .runSilentCheck(),
+                    icon: const Icon(Icons.shield_outlined, size: 17),
+                    label: Text(sec.auditing ? '再検証中...' : '環境を再検証'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

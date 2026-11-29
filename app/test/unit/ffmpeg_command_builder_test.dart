@@ -193,4 +193,56 @@ void main() {
       }
     }
   });
+
+  test('Experimental dynamicAspectSwitch emits dump_extra + avc3/hev1 and overrideFitMode protects Auto ratio from cropping', () {
+    final clip = _sampleClip(isVideo: true, hasAudio: true);
+    final plan = TimelineMath.buildPlan(clips: [clip], fps: 30);
+    const swH264 = SelectedEncoder(
+      backend: EncoderBackend.swFfmpeg,
+      ffmpegEncoderName: 'libx264',
+      supportsCbr: true,
+    );
+
+    // Even when user configured FitMode.fill, overrideFitMode: FitMode.fit enforces zero-crop padding
+    final microArgs = FfmpegCommandBuilder.buildMicroChunkCommand(
+      segment: plan.segments.first,
+      resolvedInputPath: '/tmp/clip.mp4',
+      outputPath: '/tmp/chunk.mkv',
+      settings: const ExportSettings(format: ExportFormat.h264Mp4, fitMode: FitMode.fill),
+      dimensions: const OutputDimensions(1080, 1920),
+      encoder: swH264,
+      overrideFitMode: FitMode.fit,
+    ).join(' ');
+    expect(microArgs, contains('force_original_aspect_ratio=decrease'));
+    expect(microArgs, contains('pad=1080:1920'));
+    expect(microArgs, isNot(contains('crop=')));
+
+    // H.264 dynamic aspect switch emits -bsf:v dump_extra + -tag:v avc3
+    final h264Dyn = FfmpegCommandBuilder.buildFinalConcatCommand(
+      concatListPath: '/tmp/list.txt',
+      finalOutputPath: '/tmp/out.mp4',
+      settings: const ExportSettings(
+        format: ExportFormat.h264Mp4,
+        autoDynamicAspectSwitch: true,
+      ),
+      dimensions: const OutputDimensions(1920, 1080),
+      dynamicAspectSwitch: true,
+    ).join(' ');
+    expect(h264Dyn, contains('-bsf:v dump_extra'));
+    expect(h264Dyn, contains('-tag:v avc3'));
+
+    // HEVC dynamic aspect switch emits -bsf:v dump_extra + -tag:v hev1
+    final hevcDyn = FfmpegCommandBuilder.buildFinalConcatCommand(
+      concatListPath: '/tmp/list.txt',
+      finalOutputPath: '/tmp/out.mp4',
+      settings: const ExportSettings(
+        format: ExportFormat.hevcMp4,
+        autoDynamicAspectSwitch: true,
+      ),
+      dimensions: const OutputDimensions(1920, 1080),
+      dynamicAspectSwitch: true,
+    ).join(' ');
+    expect(hevcDyn, contains('-bsf:v dump_extra'));
+    expect(hevcDyn, contains('-tag:v hev1'));
+  });
 }

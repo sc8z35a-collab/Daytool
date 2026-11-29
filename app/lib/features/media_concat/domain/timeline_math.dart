@@ -1,8 +1,10 @@
+import 'dart:math' as math;
+
 import 'media_clip.dart';
 
 /// Standard 48 kHz stereo PCM audio sample rate.
-/// Every supported FPS (24, 30, 60, 120, 240) divides 48,000 cleanly:
-/// 2000, 1600, 800, 400, 200 samples/frame -> mathematically zero A/V drift.
+/// Uses cumulative exact sample boundary allocation so ANY integer FPS (1..480+)
+/// maintains mathematically zero cumulative A/V drift across thousands of clips.
 const int kAudioSampleRate = 48000;
 
 class PlannedClipSegment {
@@ -44,14 +46,14 @@ class TimelinePlan {
   final double totalExactDurationSec;
   final int totalAudioSamples;
 
-  int get samplesPerFrame => kAudioSampleRate ~/ fps;
+  int get samplesPerFrame => (kAudioSampleRate / fps).round();
 }
 
 class TimelineMath {
   const TimelineMath._();
 
-  /// Computes exact cumulative-timestamp frame boundaries so fractional frame durations
-  /// (e.g., 0.05s = 1.2 frames at 24fps) never accumulate drift across thousands of clips.
+  /// Computes exact cumulative-timestamp frame AND 48kHz audio-sample boundaries so
+  /// any integer FPS (1..480+) and 0.05s clips never accumulate A/V drift across thousands of clips.
   static TimelinePlan buildPlan({
     required List<MediaClip> clips,
     required int fps,
@@ -59,18 +61,11 @@ class TimelineMath {
     if (fps <= 0) {
       throw ArgumentError.value(fps, 'fps', 'FPS must be positive.');
     }
-    if (kAudioSampleRate % fps != 0) {
-      throw ArgumentError.value(
-        fps,
-        'fps',
-        'FPS must evenly divide $kAudioSampleRate Hz for sample-exact stitching.',
-      );
-    }
 
-    final samplesPerFrame = kAudioSampleRate ~/ fps;
     final segments = <PlannedClipSegment>[];
     var cumulativeMs = 0;
     var previousBoundaryFrame = 0;
+    var previousBoundarySamples = 0;
 
     for (var i = 0; i < clips.length; i++) {
       final clip = clips[i];
@@ -86,7 +81,16 @@ class TimelineMath {
 
       final allocatedFrames = targetBoundaryFrame - previousBoundaryFrame;
       final exactDurationSec = allocatedFrames / fps;
-      final exactAudioSamples = allocatedFrames * samplesPerFrame;
+
+      // Nearest cumulative 48kHz audio sample boundary synchronized to cumulative frames:
+      // S_k = floor((N_k * 48000 + floor(F / 2)) / F)
+      // Identical to N_k * (48000 ~/ F) whenever F divides 48000, and zero-drift for all other F!
+      var targetBoundarySamples =
+          (targetBoundaryFrame * kAudioSampleRate + (fps ~/ 2)) ~/ fps;
+      if (targetBoundarySamples <= previousBoundarySamples) {
+        targetBoundarySamples = previousBoundarySamples + 1;
+      }
+      final exactAudioSamples = math.max(1, targetBoundarySamples - previousBoundarySamples);
 
       segments.add(
         PlannedClipSegment(
@@ -102,6 +106,7 @@ class TimelineMath {
       );
 
       previousBoundaryFrame = targetBoundaryFrame;
+      previousBoundarySamples = targetBoundarySamples;
     }
 
     return TimelinePlan(
@@ -110,7 +115,7 @@ class TimelineMath {
       totalNominalDurationMs: cumulativeMs,
       totalFrames: previousBoundaryFrame,
       totalExactDurationSec: previousBoundaryFrame / fps,
-      totalAudioSamples: previousBoundaryFrame * samplesPerFrame,
+      totalAudioSamples: previousBoundarySamples,
     );
   }
 

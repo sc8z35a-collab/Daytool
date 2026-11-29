@@ -6,13 +6,27 @@ import { handleSync } from './routes/sync.js';
 const CORS_HEADERS: Record<string, string> = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type',
+  'access-control-allow-headers':
+    'authorization, content-type, x-daytool-timestamp, x-daytool-nonce, x-daytool-client-integrity',
   'access-control-max-age': '86400',
 };
 
-function withCors(response: Response): Response {
+const SECURITY_HEADERS: Record<string, string> = {
+  'strict-transport-security': 'max-age=63072000; includeSubDomains; preload',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+  'referrer-policy': 'no-referrer',
+  'cache-control': 'no-store',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+function withSecurityAndCors(response: Response): Response {
   const headers = new Headers(response.headers);
   for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
     headers.set(k, v);
   }
   return new Response(response.body, {
@@ -28,7 +42,7 @@ export async function routeRequest(
   fetcher: typeof fetch = fetch,
 ): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: CORS_HEADERS });
+    return withSecurityAndCors(new Response(null, { status: 204 }));
   }
 
   const url = new URL(request.url);
@@ -36,25 +50,25 @@ export async function routeRequest(
 
   try {
     if (request.method === 'GET' && path === '/v1/health') {
-      return withCors(handleHealth());
+      return withSecurityAndCors(handleHealth());
     }
     if (request.method === 'POST' && path === '/v1/auth/google') {
-      return withCors(await handleGoogleAuth(request, env, fetcher));
+      return withSecurityAndCors(await handleGoogleAuth(request, env, fetcher));
     }
     if (request.method === 'POST' && path === '/v1/auth/refresh') {
-      return withCors(await handleRefreshAuth(request, env));
+      return withSecurityAndCors(await handleRefreshAuth(request, env));
     }
     if (request.method === 'POST' && path === '/v1/auth/logout') {
-      return withCors(await handleLogout(request, env));
+      return withSecurityAndCors(await handleLogout(request, env));
     }
     if (request.method === 'POST' && path === '/v1/sync') {
-      return withCors(await handleSync(request, env));
+      return withSecurityAndCors(await handleSync(request, env));
     }
 
     throw new HttpError(404, 'NOT_FOUND', `Route ${request.method} ${path} not found.`);
   } catch (err) {
     if (err instanceof HttpError) {
-      return withCors(
+      return withSecurityAndCors(
         jsonResponse(
           {
             error: {
@@ -68,7 +82,7 @@ export async function routeRequest(
     }
 
     console.error('Unhandled error in DAYTOOL Workers:', err);
-    return withCors(
+    return withSecurityAndCors(
       jsonResponse(
         {
           error: {

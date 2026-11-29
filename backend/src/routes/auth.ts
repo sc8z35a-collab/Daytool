@@ -150,7 +150,20 @@ export async function handleRefreshAuth(
     throw new HttpError(401, 'REFRESH_TOKEN_INVALID', 'Refresh token is invalid.');
   }
   if (row.revoked_at !== null) {
-    throw new HttpError(401, 'REFRESH_TOKEN_REVOKED', 'Refresh token has been revoked.');
+    // RFC 9700 Refresh Token Reuse Detection (Token Theft Mitigation):
+    // Replay of an already-rotated token indicates potential theft -> revoke all active tokens for this user+device.
+    await env.DB.prepare(
+      `UPDATE refresh_tokens
+       SET revoked_at = ?1
+       WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+    )
+      .bind(nowMs, row.user_id, row.device_id)
+      .run();
+    throw new HttpError(
+      401,
+      'REFRESH_TOKEN_REVOKED',
+      'Refresh token has been revoked (all active device sessions invalidated for security).',
+    );
   }
   if (row.expires_at <= nowMs) {
     throw new HttpError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh token has expired.');

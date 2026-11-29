@@ -82,12 +82,34 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "io.github.sc8z35a.daytool"
         minSdk = 24
         targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+
+        val expectedSigningPins = (System.getenv("DAYTOOL_EXPECTED_SIGNING_SHA256") ?: "")
+            .trim()
+            .replace("\"", "")
+        val playIntegrityProject = (System.getenv("PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER") ?: "")
+            .trim()
+            .replace("\"", "")
+
+        buildConfigField(
+            "String",
+            "EXPECTED_SIGNING_SHA256_LIST",
+            "\"$expectedSigningPins\"",
+        )
+        buildConfigField(
+            "String",
+            "PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER",
+            "\"$playIntegrityProject\"",
+        )
     }
 
     signingConfigs {
@@ -107,6 +129,10 @@ android {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
+            ndk {
+                // Google Play Console native crash symbolication requirement
+                debugSymbolLevel = "SYMBOL_TABLE"
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

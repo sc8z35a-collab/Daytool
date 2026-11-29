@@ -148,10 +148,31 @@ function requireEnum<T extends string>(
   return val as T;
 }
 
+const MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KB DoS guard
+
 export async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    const declaredBytes = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_JSON_BODY_BYTES) {
+      throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+  }
+
+  if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
+    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+  }
+
   let raw: unknown;
   try {
-    raw = await request.json();
+    raw = JSON.parse(rawText);
   } catch {
     throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON.');
   }

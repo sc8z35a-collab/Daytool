@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart'
@@ -5,13 +7,19 @@ import 'package:flutter_localizations/flutter_localizations.dart'
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'core/motion/daytool_motion.dart';
 import 'core/providers.dart';
+import 'core/security/security_controller.dart';
 import 'core/theme/daytool_theme.dart';
+import 'features/app_info/app_info_screen.dart';
 import 'features/auth/auth_controller.dart';
 import 'features/auth/login_screen.dart';
 import 'features/device_info/device_info_screen.dart';
+import 'features/export_logs/export_logs_screen.dart';
 import 'features/hub/hub_screen.dart';
 import 'features/media_concat/presentation/media_concat_screen.dart';
+import 'features/media_concat/state/export_job_controller.dart';
+import 'features/security/security_lockdown_screen.dart';
 
 class DaytoolApp extends ConsumerWidget {
   const DaytoolApp({
@@ -26,6 +34,7 @@ class DaytoolApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final auth = ref.watch(authControllerProvider);
+    final security = ref.watch(securityControllerProvider);
 
     return MaterialApp(
       title: 'DAYTOOL',
@@ -38,67 +47,164 @@ class DaytoolApp extends ConsumerWidget {
         GlobalWidgetsLocalizations.delegate,
         GlobalCupertinoLocalizations.delegate,
       ],
-      home: _UnreadCrashAlertHost(
-        child: switch (auth.status) {
-          AuthStatus.loading => const Scaffold(
-              backgroundColor: DaytoolColors.background,
-              body: Center(
-                child: SizedBox(
-                  width: 24,
-                  height: 24,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: DaytoolColors.ink,
-                  ),
-                ),
+      home: security.lockedDown
+          ? const SecurityLockdownScreen()
+          : _DaytoolLifecycleAndCrashHost(
+              child: _DoubleBackExitGuard(
+                child: switch (auth.status) {
+                  AuthStatus.loading => const Scaffold(
+                      backgroundColor: DaytoolColors.background,
+                      body: Center(
+                        child: SizedBox(
+                          width: 24,
+                          height: 24,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            color: DaytoolColors.ink,
+                          ),
+                        ),
+                      ),
+                    ),
+                  AuthStatus.unauthenticated => const LoginScreen(),
+                  AuthStatus.authenticated => Builder(
+                      builder: (navContext) => HubScreen(
+                        onOpenMediaConcat: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              builder: mediaConcatBuilder ??
+                                  (_) => const MediaConcatScreen(),
+                            ),
+                          );
+                        },
+                        onOpenDeviceInfo: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              builder: deviceInfoBuilder ??
+                                  (_) => const DeviceInfoScreen(),
+                            ),
+                          );
+                        },
+                        onOpenExportLogs: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              builder: (_) => const ExportLogsScreen(),
+                            ),
+                          );
+                        },
+                        onOpenAppInfo: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              builder: (_) => const AppInfoScreen(),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                },
               ),
             ),
-          AuthStatus.unauthenticated => const LoginScreen(),
-          AuthStatus.authenticated => Builder(
-              builder: (navContext) => HubScreen(
-                onOpenMediaConcat: () {
-                  Navigator.of(navContext).push(
-                    MaterialPageRoute<void>(
-                      builder:
-                          mediaConcatBuilder ?? (_) => const MediaConcatScreen(),
-                    ),
-                  );
-                },
-                onOpenDeviceInfo: () {
-                  Navigator.of(navContext).push(
-                    MaterialPageRoute<void>(
-                      builder:
-                          deviceInfoBuilder ?? (_) => const DeviceInfoScreen(),
-                    ),
-                  );
-                },
-              ),
-            ),
-        },
-      ),
     );
   }
 }
 
-/// Checks for unread native/Dart crash logs once on app startup and presents
-/// a copyable diagnostic dialog so on-device crashes can be inspected without adb.
-class _UnreadCrashAlertHost extends ConsumerStatefulWidget {
-  const _UnreadCrashAlertHost({required this.child});
+/// Requires pressing the Android Back button TWICE within 2 seconds on root screens to exit.
+/// CRITICAL: If a media export is running, exiting moves the task to background (`moveTaskToBack`)
+/// so the Foreground Service and FFmpeg export pipeline ALWAYS continue to 100% completion.
+class _DoubleBackExitGuard extends ConsumerStatefulWidget {
+  const _DoubleBackExitGuard({required this.child});
 
   final Widget child;
 
   @override
-  ConsumerState<_UnreadCrashAlertHost> createState() =>
-      _UnreadCrashAlertHostState();
+  ConsumerState<_DoubleBackExitGuard> createState() =>
+      _DoubleBackExitGuardState();
 }
 
-class _UnreadCrashAlertHostState extends ConsumerState<_UnreadCrashAlertHost> {
+class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
+  DateTime? _lastBackPressAt;
+
+  Future<void> _handleRootBack() async {
+    final now = DateTime.now();
+    final isExporting = ref.read(exportJobControllerProvider).running;
+
+    if (_lastBackPressAt == null ||
+        now.difference(_lastBackPressAt!) > const Duration(seconds: 2)) {
+      _lastBackPressAt = now;
+      HapticFeedback.selectionClick();
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger?.hideCurrentSnackBar();
+      messenger?.showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(
+            isExporting
+                ? 'もう一度戻るを押すとバックグラウンドへ移行します（書き出しは続行されます）'
+                : 'もう一度戻るを押すとアプリを終了します',
+          ),
+        ),
+      );
+      return;
+    }
+
+    _lastBackPressAt = null;
+    final exportService = ref.read(exportServiceChannelProvider);
+    if (isExporting) {
+      // Keep Activity + FlutterEngine + ExportForegroundService alive in background
+      await exportService.moveTaskToBack();
+    } else {
+      await exportService.finishActivity();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        unawaited(_handleRootBack());
+      },
+      child: widget.child,
+    );
+  }
+}
+
+/// Monitors app lifecycle resume for continuous silent security verification,
+/// and checks unread native/Dart crash logs once on app startup.
+class _DaytoolLifecycleAndCrashHost extends ConsumerStatefulWidget {
+  const _DaytoolLifecycleAndCrashHost({required this.child});
+
+  final Widget child;
+
+  @override
+  ConsumerState<_DaytoolLifecycleAndCrashHost> createState() =>
+      _DaytoolLifecycleAndCrashHostState();
+}
+
+class _DaytoolLifecycleAndCrashHostState
+    extends ConsumerState<_DaytoolLifecycleAndCrashHost>
+    with WidgetsBindingObserver {
   bool _checked = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkUnreadCrash());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(ref.read(securityControllerProvider.notifier).runSilentCheck());
+    }
   }
 
   Future<void> _checkUnreadCrash() async {
@@ -145,7 +251,7 @@ class _UnreadCrashAlertHostState extends ConsumerState<_UnreadCrashAlertHost> {
                   ),
                   child: const Text(
                     'ハードウェアエンコード（MediaCodec）中に異常終了した可能性があります。'
-                    '書き出し設定の「ハードウェアエンコード優先」を OFF（SW固定）にすると回避できる場合があります。',
+                    '書き出し設定の「その他」→「ハードウェアエンコード優先」を OFF（SW固定）にすると回避できる場合があります。',
                     style: TextStyle(
                       fontSize: 11,
                       height: 1.4,

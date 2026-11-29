@@ -346,4 +346,20 @@ class AppDatabase extends _$AppDatabase {
         .get();
     return (draft: draft, items: items);
   }
+
+  Future<List<TimelineDraftsTableData>> listTimelineDrafts({int limit = 10}) {
+    return (select(timelineDraftsTable)
+          ..orderBy([(t) => OrderingTerm.desc(t.updatedAt)])
+          ..limit(limit))
+        .get();
+  }
+
+  Future<void> deleteTimelineDraft(String draftId) async {
+    await transaction(() async {
+      await (delete(timelineDraftItemsTable)
+            ..where((t) => t.draftId.equals(draftId)))
+          .go();
+      await (delete(timelineDraftsTable)..where((t) => t.id.equals(draftId))).go();
+    });
+  }
 }

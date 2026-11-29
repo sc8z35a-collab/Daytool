@@ -22,6 +22,7 @@ class FfmpegCommandBuilder {
     required OutputDimensions dimensions,
     required SelectedEncoder encoder,
     bool useZscaleTonemap = false,
+    FitMode? overrideFitMode,
   }) {
     final clip = segment.clip;
     final w = dimensions.width;
@@ -69,7 +70,7 @@ class FfmpegCommandBuilder {
     final videoGraph = _buildVideoFilterGraph(
       isVideo: clip.isVideo,
       isHdr: clip.isHdr,
-      fitMode: settings.fitMode,
+      fitMode: overrideFitMode ?? settings.fitMode,
       width: w,
       height: h,
       fps: fps,
@@ -173,6 +174,7 @@ class FfmpegCommandBuilder {
     required String finalOutputPath,
     required ExportSettings settings,
     required OutputDimensions dimensions,
+    bool dynamicAspectSwitch = false,
   }) {
     final format = settings.format;
     final audioBps = settings.effectiveAudioBitrateBps(dimensions);
@@ -192,9 +194,19 @@ class FfmpegCommandBuilder {
       'copy',
     ];
 
-    // Tag HEVC stream as hvc1 inside MP4/MOV for maximum Apple/Android player compatibility
-    if (format.videoCodec == 'hevc' &&
+    // Dynamic mid-stream aspect ratio switch (experimental): emit in-band SPS/PPS tags
+    if (dynamicAspectSwitch && format.supportsDynamicAspectSwitch) {
+      args.addAll(['-bsf:v', 'dump_extra']);
+      if (format.videoCodec == 'h264' &&
+          (format.container == 'mp4' || format.container == 'mov')) {
+        args.addAll(['-tag:v', 'avc3']);
+      } else if (format.videoCodec == 'hevc' &&
+          (format.container == 'mp4' || format.container == 'mov')) {
+        args.addAll(['-tag:v', 'hev1']);
+      }
+    } else if (format.videoCodec == 'hevc' &&
         (format.container == 'mp4' || format.container == 'mov')) {
+      // Standard compatible HEVC stream tagged as hvc1 inside MP4/MOV
       args.addAll(['-tag:v', 'hvc1']);
     }
 

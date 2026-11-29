@@ -13,12 +13,14 @@ class CodecCapability {
     required this.maxHeight,
     required this.widthAlignment,
     required this.heightAlignment,
+    this.minFrameRate = 1,
     required this.maxFrameRate,
     required this.minBitrateBps,
     required this.maxBitrateBps,
     required this.supportsCbr,
     required this.supportsVbr,
     required this.supportedMatrix,
+    this.fpsRangeByResolution = const {},
   });
 
   final String codecKey;
@@ -30,12 +32,29 @@ class CodecCapability {
   final int maxHeight;
   final int widthAlignment;
   final int heightAlignment;
+  final int minFrameRate;
   final int maxFrameRate;
   final int minBitrateBps;
   final int maxBitrateBps;
   final bool supportsCbr;
   final bool supportsVbr;
   final Map<String, List<int>> supportedMatrix;
+  final Map<String, List<int>> fpsRangeByResolution;
+
+  /// Returns real probed `[minFps, maxFps]` for the given resolution preset id (e.g. '1080p')
+  /// falling back to the codec's overall supported frame-rate range.
+  ({int minFps, int maxFps})? fpsRangeForResolutionId(String resolutionId) {
+    if (!available) return null;
+    final perRes = fpsRangeByResolution[resolutionId];
+    if (perRes != null && perRes.length >= 2 && perRes[1] >= perRes[0] && perRes[1] > 0) {
+      return (minFps: perRes[0].clamp(1, 480), maxFps: perRes[1].clamp(1, 480));
+    }
+    if (maxFrameRate > 0) {
+      final safeMin = minFrameRate > 0 ? minFrameRate.clamp(1, maxFrameRate) : 1;
+      return (minFps: safeMin, maxFps: maxFrameRate.clamp(safeMin, 480));
+    }
+    return null;
+  }
 
   bool supportsConfig({
     required int width,
@@ -50,6 +69,7 @@ class CodecCapability {
     final capShort = maxWidth >= maxHeight ? maxHeight : maxWidth;
     if (longSide > capLong || shortSide > capShort) return false;
     if (fps > maxFrameRate && maxFrameRate > 0) return false;
+    if (minFrameRate > 0 && fps < minFrameRate) return false;
     if (maxBitrateBps > 0 && bitrateBps > maxBitrateBps) return false;
     if (minBitrateBps > 0 && bitrateBps < minBitrateBps) return false;
     return true;
@@ -66,6 +86,19 @@ class CodecCapability {
       matrix[key] = list;
     }
 
+    final rawRanges =
+        (raw['fpsRangeByResolution'] as Map<Object?, Object?>?) ?? const {};
+    final fpsRanges = <String, List<int>>{};
+    for (final entry in rawRanges.entries) {
+      final key = entry.key?.toString() ?? '';
+      final list = (entry.value as List<Object?>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList();
+      if (list.length >= 2) {
+        fpsRanges[key] = list;
+      }
+    }
+
     return CodecCapability(
       codecKey: (raw['codecKey'] as String?) ?? '',
       mimeType: (raw['mimeType'] as String?) ?? '',
@@ -76,12 +109,14 @@ class CodecCapability {
       maxHeight: (raw['maxHeight'] as num?)?.toInt() ?? 0,
       widthAlignment: (raw['widthAlignment'] as num?)?.toInt() ?? 2,
       heightAlignment: (raw['heightAlignment'] as num?)?.toInt() ?? 2,
+      minFrameRate: (raw['minFrameRate'] as num?)?.toInt() ?? 1,
       maxFrameRate: (raw['maxFrameRate'] as num?)?.toInt() ?? 0,
       minBitrateBps: (raw['minBitrateBps'] as num?)?.toInt() ?? 0,
       maxBitrateBps: (raw['maxBitrateBps'] as num?)?.toInt() ?? 0,
       supportsCbr: (raw['supportsCbr'] as bool?) ?? false,
       supportsVbr: (raw['supportsVbr'] as bool?) ?? false,
       supportedMatrix: matrix,
+      fpsRangeByResolution: fpsRanges,
     );
   }
 
@@ -95,12 +130,14 @@ class CodecCapability {
         'maxHeight': maxHeight,
         'widthAlignment': widthAlignment,
         'heightAlignment': heightAlignment,
+        'minFrameRate': minFrameRate,
         'maxFrameRate': maxFrameRate,
         'minBitrateBps': minBitrateBps,
         'maxBitrateBps': maxBitrateBps,
         'supportsCbr': supportsCbr,
         'supportsVbr': supportsVbr,
         'supportedMatrix': supportedMatrix,
+        'fpsRangeByResolution': fpsRangeByResolution,
       };
 }
 

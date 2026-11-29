@@ -14,7 +14,9 @@ import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
+import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
+import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,9 @@ class MainActivity : FlutterActivity() {
         private const val CH_EXPORT_SERVICE = "io.github.sc8z35a.daytool/export_service"
         private const val CH_EXPORT_EVENTS = "io.github.sc8z35a.daytool/export_events"
         private const val CH_DIAGNOSTICS = "io.github.sc8z35a.daytool/diagnostics"
+        private const val CH_SECURITY = "io.github.sc8z35a.daytool/security"
+        private const val CH_SECURITY_EVENTS = "io.github.sc8z35a.daytool/security_events"
+        private const val CH_VIDEO_PLAYER = "io.github.sc8z35a.daytool/video_player"
 
         private const val REQ_MEDIA_PERMISSIONS = 43001
         private const val REQ_NOTIFICATION_PERMISSION = 43002
@@ -48,11 +53,14 @@ class MainActivity : FlutterActivity() {
     private lateinit var mediaPickerHandler: MediaPickerHandler
     private lateinit var thumbnailLoader: ThumbnailLoader
     private lateinit var mediaStoreExporter: MediaStoreExporter
+    private lateinit var securityEngine: SecurityEngine
+    private var videoPlayerManager: NativeVideoPlayerManager? = null
 
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingNotifPermissionResult: MethodChannel.Result? = null
     private var exportEventSink: EventChannel.EventSink? = null
+    private var securityEventSink: EventChannel.EventSink? = null
 
     @Volatile
     private var isActivityResumed: Boolean = false
@@ -61,11 +69,14 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         CrashRecorder.installUncaughtExceptionHandler(applicationContext)
+        SecurityEngine.applyTapjackingDefense(this)
 
         deviceSpecProber = DeviceSpecProber(applicationContext)
         mediaPickerHandler = MediaPickerHandler(applicationContext)
         thumbnailLoader = ThumbnailLoader(applicationContext)
         mediaStoreExporter = MediaStoreExporter(applicationContext)
+        securityEngine = SecurityEngine(applicationContext)
+        videoPlayerManager = NativeVideoPlayerManager(applicationContext, flutterEngine.renderer)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
 
@@ -288,6 +299,20 @@ class MainActivity : FlutterActivity() {
                     ExportForegroundService.stopSafely(applicationContext)
                     result.success(true)
                 }
+                "notifyExportFinished" -> {
+                    val title = call.argument<String>("title") ?: "DAYTOOL 書き出し完了"
+                    val body = call.argument<String>("body") ?: ""
+                    ExportForegroundService.notifyExportFinishedSafely(applicationContext, title, body)
+                    result.success(true)
+                }
+                "moveTaskToBack" -> {
+                    moveTaskToBack(true)
+                    result.success(true)
+                }
+                "finishActivity" -> {
+                    finish()
+                    result.success(true)
+                }
                 "saveVideoToMediaStore" -> {
                     val sourcePath = call.argument<String>("sourcePath") ?: ""
                     val displayName = call.argument<String>("displayName") ?: "DAYTOOL_export.mp4"
@@ -371,6 +396,160 @@ class MainActivity : FlutterActivity() {
                     val errorText = call.argument<String>("error") ?: ""
                     val stackText = call.argument<String>("stack") ?: ""
                     CrashRecorder.recordDartFatal(applicationContext, source, errorText, stackText)
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // 6. Enterprise Multi-Layer Security Engine Channel
+        MethodChannel(messenger, CH_SECURITY).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "runFullAudit" -> {
+                    val stepDelayMs = (call.argument<Number>("stepDelayMs")?.toLong() ?: 45L).coerceIn(0L, 120L)
+                    scope.launch {
+                        try {
+                            val report = withContext(Dispatchers.IO) {
+                                securityEngine.runAudit(stepDelayMs = stepDelayMs) { event ->
+                                    runOnUiThread {
+                                        try {
+                                            securityEventSink?.success(event)
+                                        } catch (_: Throwable) {}
+                                    }
+                                }
+                            }
+                            result.success(report)
+                        } catch (e: Exception) {
+                            result.error("SECURITY_AUDIT_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "runQuickSilentAudit" -> {
+                    scope.launch {
+                        try {
+                            val report = withContext(Dispatchers.IO) {
+                                securityEngine.runAudit(stepDelayMs = 0L, onStepProgress = null)
+                            }
+                            result.success(report)
+                        } catch (e: Exception) {
+                            result.error("SECURITY_AUDIT_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "getSecurityPosture" -> {
+                    scope.launch {
+                        try {
+                            val posture = withContext(Dispatchers.IO) {
+                                securityEngine.getSecurityPostureSummary()
+                            }
+                            result.success(posture)
+                        } catch (e: Exception) {
+                            result.error("SECURITY_POSTURE_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "setScreenProtection" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    SecurityEngine.setScreenProtection(this, enabled)
+                    result.success(true)
+                }
+                "computeIntegrityHmac" -> {
+                    val payload = call.argument<String>("payload") ?: ""
+                    scope.launch {
+                        try {
+                            val mac = withContext(Dispatchers.IO) {
+                                securityEngine.computeIntegrityHmac(payload)
+                            }
+                            result.success(mac)
+                        } catch (e: Exception) {
+                            result.error("HMAC_SIGN_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "verifyIntegrityHmac" -> {
+                    val payload = call.argument<String>("payload") ?: ""
+                    val expectedHex = call.argument<String>("expectedHex") ?: ""
+                    scope.launch {
+                        try {
+                            val ok = withContext(Dispatchers.IO) {
+                                securityEngine.verifyIntegrityHmac(payload, expectedHex)
+                            }
+                            result.success(ok)
+                        } catch (e: Exception) {
+                            result.error("HMAC_VERIFY_FAILED", e.message, null)
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        EventChannel(messenger, CH_SECURITY_EVENTS).setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    securityEventSink = events
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    securityEventSink = null
+                }
+            },
+        )
+
+        // 7. Native GPU Texture Video Player Channel
+        MethodChannel(messenger, CH_VIDEO_PLAYER).setMethodCallHandler { call, result ->
+            val manager = videoPlayerManager
+            if (manager == null) {
+                result.error("PLAYER_UNAVAILABLE", "Video player manager is not initialized", null)
+                return@setMethodCallHandler
+            }
+            when (call.method) {
+                "open" -> {
+                    val uri = call.argument<String>("uri") ?: ""
+                    scope.launch {
+                        try {
+                            val info = withContext(Dispatchers.IO) { manager.open(uri) }
+                            result.success(info)
+                        } catch (e: Exception) {
+                            result.error("VIDEO_OPEN_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "play" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    manager.play(id)
+                    result.success(true)
+                }
+                "pause" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    manager.pause(id)
+                    result.success(true)
+                }
+                "seekTo" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    val positionMs = call.argument<Number>("positionMs")?.toInt() ?: 0
+                    manager.seekTo(id, positionMs)
+                    result.success(true)
+                }
+                "setVolume" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1f
+                    manager.setVolume(id, volume)
+                    result.success(true)
+                }
+                "setLooping" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    val looping = call.argument<Boolean>("looping") ?: false
+                    manager.setLooping(id, looping)
+                    result.success(true)
+                }
+                "getStatus" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    result.success(manager.getStatus(id))
+                }
+                "dispose" -> {
+                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                    manager.dispose(id)
                     result.success(true)
                 }
                 else -> result.notImplemented()
@@ -484,12 +663,14 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        SecurityEngine.applyTapjackingDefense(this)
         resumeWaiter?.complete(Unit)
         resumeWaiter = null
     }
 
     override fun onPause() {
         isActivityResumed = false
+        videoPlayerManager?.pauseAll()
         super.onPause()
     }
 
@@ -498,6 +679,9 @@ class MainActivity : FlutterActivity() {
         resumeWaiter?.cancel()
         resumeWaiter = null
         ExportForegroundService.onEventCallback = null
+        securityEventSink = null
+        videoPlayerManager?.disposeAll()
+        videoPlayerManager = null
         scope.cancel()
         super.onDestroy()
     }

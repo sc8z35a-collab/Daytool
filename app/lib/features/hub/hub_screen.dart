@@ -1,28 +1,60 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
+import '../../core/motion/daytool_motion.dart';
 import '../../core/network/sync_service.dart';
+import '../../core/platform/security_channel.dart';
 import '../../core/providers.dart';
+import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
+import '../app_info/app_info_screen.dart';
 import '../auth/auth_controller.dart';
 import '../export_logs/export_logs_screen.dart';
+import '../media_concat/state/export_job_controller.dart';
+import '../security/security_audit_sheet.dart';
 
 class HubScreen extends ConsumerWidget {
   const HubScreen({
     super.key,
     required this.onOpenMediaConcat,
     required this.onOpenDeviceInfo,
+    this.onOpenExportLogs,
+    this.onOpenAppInfo,
   });
 
   final VoidCallback onOpenMediaConcat;
   final VoidCallback onOpenDeviceInfo;
+  final VoidCallback? onOpenExportLogs;
+  final VoidCallback? onOpenAppInfo;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final auth = ref.watch(authControllerProvider);
     final syncAsync = ref.watch(syncStatusProvider);
     final sync = syncAsync.asData?.value ?? const SyncStatusState(phase: SyncPhase.idle);
+    final job = ref.watch(exportJobControllerProvider);
+    final sec = ref.watch(securityControllerProvider);
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
+
+    void openLogs() {
+      if (onOpenExportLogs != null) {
+        onOpenExportLogs!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(builder: (_) => const ExportLogsScreen()),
+        );
+      }
+    }
+
+    void openInfo() {
+      if (onOpenAppInfo != null) {
+        onOpenAppInfo!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(builder: (_) => const AppInfoScreen()),
+        );
+      }
+    }
 
     return Scaffold(
       backgroundColor: DaytoolColors.background,
@@ -51,25 +83,78 @@ class HubScreen extends ConsumerWidget {
           ),
           const SizedBox(width: 4),
           PopupMenuButton<String>(
-            tooltip: 'アカウント',
+            key: const ValueKey('hub_overflow_menu'),
+            tooltip: 'メニュー',
             icon: const Icon(Icons.more_horiz_rounded, size: 20),
             onSelected: (value) async {
-              if (value == 'sync') {
-                await ref.read(syncServiceProvider).syncIfPossible(force: true);
-              } else if (value == 'reauth') {
-                await ref.read(authControllerProvider.notifier).signInWithGoogle();
-              } else if (value == 'logout') {
-                await ref.read(authControllerProvider.notifier).signOut();
+              switch (value) {
+                case 'export_logs':
+                  openLogs();
+                case 'device_info':
+                  onOpenDeviceInfo();
+                case 'app_info':
+                  openInfo();
+                case 'security_check':
+                  if (context.mounted) {
+                    await showForcedSecurityAuditModal(context);
+                  }
+                case 'sync':
+                  await ref.read(syncServiceProvider).syncIfPossible(force: true);
+                case 'reauth':
+                  await ref.read(authControllerProvider.notifier).signInWithGoogle();
+                case 'logout':
+                  await ref.read(authControllerProvider.notifier).signOut();
               }
             },
             itemBuilder: (context) => [
+              const PopupMenuItem<String>(
+                value: 'export_logs',
+                child: Row(
+                  children: [
+                    Icon(Icons.history_rounded, size: 17),
+                    SizedBox(width: 10),
+                    Text('書き出しログ'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'device_info',
+                child: Row(
+                  children: [
+                    Icon(Icons.memory_rounded, size: 17),
+                    SizedBox(width: 10),
+                    Text('端末スペック'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'app_info',
+                child: Row(
+                  children: [
+                    Icon(Icons.info_outline_rounded, size: 17),
+                    SizedBox(width: 10),
+                    Text('DAYTOOL バージョンと情報'),
+                  ],
+                ),
+              ),
+              const PopupMenuItem<String>(
+                value: 'security_check',
+                child: Row(
+                  children: [
+                    Icon(Icons.shield_outlined, size: 17),
+                    SizedBox(width: 10),
+                    Text('強制 Security チェック'),
+                  ],
+                ),
+              ),
+              const PopupMenuDivider(),
               if (auth.session != null)
                 PopupMenuItem<String>(
                   enabled: false,
                   child: Text(
                     auth.session!.user.email,
                     style: const TextStyle(
-                      fontSize: 12,
+                      fontSize: 11.5,
                       color: DaytoolColors.inkMuted,
                     ),
                   ),
@@ -96,43 +181,143 @@ class HubScreen extends ConsumerWidget {
         child: Column(
           children: [
             // Non-intrusive re-authentication notice when Refresh Token expired offline.
-            // Never blocks local tool usage or export log browsing.
             if (sync.needsReauth || auth.reauthRequired)
               _ReauthNoticeBar(
                 busy: auth.busy,
                 onReauth: () =>
                     ref.read(authControllerProvider.notifier).signInWithGoogle(),
               ),
+
+            // Live background export status strip when exporting in background
+            AnimatedSize(
+              duration: DaytoolMotion.standard,
+              curve: DaytoolMotion.snappy,
+              child: job.running
+                  ? InkWell(
+                      onTap: () {
+                        ref.read(exportJobControllerProvider.notifier).restoreOverlay();
+                        onOpenMediaConcat();
+                      },
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        decoration: const BoxDecoration(
+                          color: DaytoolColors.surface,
+                          border: Border(
+                            bottom: BorderSide(color: DaytoolColors.border, width: 0.75),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.6,
+                                color: DaytoolColors.ink,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            const Text(
+                              '処理中',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: ExportKineticBar(progress: job.progress, height: 4),
+                            ),
+                            const SizedBox(width: 10),
+                            AnimatedMetricText(
+                              '${job.bytePercent}%',
+                              style: DaytoolTheme.monoNumeric.copyWith(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+
+            // Ultra-clean minimalist Hub body (Tools only; logs/specs/info/security live cleanly in `...`)
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.all(16),
-                child: GridView.count(
-                  crossAxisCount: isLandscape ? 3 : 1,
-                  mainAxisSpacing: 12,
-                  crossAxisSpacing: 12,
-                  childAspectRatio: isLandscape ? 1.55 : 3.2,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _HubToolCard(
-                      icon: Icons.movie_creation_outlined,
-                      title: 'メディア連結',
-                      subtitle: '画像・動画の無制限連結と精密尺調整',
-                      onTap: onOpenMediaConcat,
-                    ),
-                    _HubToolCard(
-                      icon: Icons.history_rounded,
-                      title: '書き出しログ',
-                      subtitle: '予測容量と実測容量の履歴比較',
-                      onTap: () => Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => const ExportLogsScreen(),
-                        ),
+                    Expanded(
+                      child: GridView.count(
+                        crossAxisCount: isLandscape ? 2 : 1,
+                        mainAxisSpacing: 12,
+                        crossAxisSpacing: 12,
+                        childAspectRatio: isLandscape ? 2.2 : 3.0,
+                        children: [
+                          StaggeredEntrance(
+                            index: 0,
+                            child: _HubToolCard(
+                              icon: Icons.movie_creation_outlined,
+                              title: 'メディア連結',
+                              subtitle: '画像・動画の無制限連結と精密尺調整',
+                              onTap: onOpenMediaConcat,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    _HubToolCard(
-                      icon: Icons.memory_rounded,
-                      title: '端末スペック',
-                      subtitle: '実測ハードウェア・MediaCodec 上限確認',
-                      onTap: onOpenDeviceInfo,
+
+                    // Subtle enterprise security posture footer pill (tappable for instant audit)
+                    StaggeredEntrance(
+                      index: 1,
+                      child: Center(
+                        child: DaytoolPressable(
+                          onTap: () => showForcedSecurityAuditModal(context),
+                          borderRadius: BorderRadius.circular(18),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            decoration: BoxDecoration(
+                              color: DaytoolColors.surface,
+                              borderRadius: BorderRadius.circular(18),
+                              border: Border.all(
+                                color: sec.level == SecurityThreatLevel.safe
+                                    ? DaytoolColors.border
+                                    : DaytoolColors.warning,
+                                width: 0.75,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.verified_user_outlined,
+                                  size: 13,
+                                  color: sec.level == SecurityThreatLevel.safe
+                                      ? DaytoolColors.inkSecondary
+                                      : DaytoolColors.warning,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  sec.level == SecurityThreatLevel.safe
+                                      ? 'OWASP MASVS-L2 多層保護稼働中'
+                                      : 'セキュリティ警告あり（タップして検査）',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: sec.level == SecurityThreatLevel.safe
+                                        ? DaytoolColors.inkMuted
+                                        : DaytoolColors.warning,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -288,27 +473,27 @@ class _HubToolCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    return DaytoolPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(12),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
         decoration: BoxDecoration(
           color: DaytoolColors.surface,
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BorderRadius.circular(12),
           border: Border.all(color: DaytoolColors.border, width: 0.75),
         ),
         child: Row(
           children: [
             Container(
-              width: 40,
-              height: 40,
+              width: 44,
+              height: 44,
               decoration: BoxDecoration(
                 color: DaytoolColors.background,
-                borderRadius: BorderRadius.circular(8),
+                borderRadius: BorderRadius.circular(10),
                 border: Border.all(color: DaytoolColors.border, width: 0.75),
               ),
-              child: Icon(icon, size: 20, color: DaytoolColors.ink),
+              child: Icon(icon, size: 21, color: DaytoolColors.ink),
             ),
             const SizedBox(width: 14),
             Expanded(

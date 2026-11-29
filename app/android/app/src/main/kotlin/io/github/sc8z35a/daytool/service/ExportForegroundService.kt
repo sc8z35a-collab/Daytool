@@ -211,6 +211,53 @@ class ExportForegroundService : Service() {
             }
         }
 
+        const val RESULT_CHANNEL_ID = "daytool_export_result"
+        const val RESULT_NOTIFICATION_ID = 41002
+
+        /**
+         * Posts a clean completion or failure notification after background export finishes.
+         */
+        fun notifyExportFinishedSafely(
+            context: Context,
+            title: String,
+            body: String,
+        ) {
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    ?: return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val ch = NotificationChannel(
+                        RESULT_CHANNEL_ID,
+                        "動画書き出し完了通知",
+                        NotificationManager.IMPORTANCE_DEFAULT,
+                    ).apply {
+                        description = "バックグラウンド書き出し完了時に通知します"
+                    }
+                    nm.createNotificationChannel(ch)
+                }
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val pi = PendingIntent.getActivity(
+                    context,
+                    2,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val notif = NotificationCompat.Builder(context, RESULT_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_daytool_export)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    .build()
+                nm.notify(RESULT_NOTIFICATION_ID, notif)
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(context, "fgs_result_notify_error", t)
+            }
+        }
+
         /**
          * Stops the Foreground Service safely via `stopService()` (safe from any lifecycle state).
          */
