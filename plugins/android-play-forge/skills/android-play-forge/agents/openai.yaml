@@ -1,0 +1,7 @@
+interface:
+  display_name: "Android Play Forge"
+  short_description: "Turn any project into a commercial Google Play Android app with zero feature loss"
+  brand_color: "#111111"
+  default_prompt: "このプロジェクトを、元の機能を一切落とさずに Google Play 商用 Android アプリにして（android-play-forge を使用）"
+policy:
+  allow_implicit_invocation: true

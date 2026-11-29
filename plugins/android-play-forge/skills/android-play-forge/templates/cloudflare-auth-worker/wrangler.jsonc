@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "{{WORKER_NAME}}",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "{{D1_DATABASE_NAME}}",
+      "database_id": "{{D1_DATABASE_ID}}",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Workers Rate Limiting binding (per-location counters). Remove if unavailable on your plan;
+  // the code then falls back to the D1-backed fixed-window limiter.
+  "ratelimits": [
+    { "name": "RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }
+  ],
+  "vars": {
+    "APP_PACKAGE_NAME": "{{APPLICATION_ID}}",
+    "API_ISSUER": "{{WORKER_NAME}}",
+    "GOOGLE_JWKS_URL": "https://www.googleapis.com/oauth2/v3/certs",
+    "JWT_KID_CURRENT": "k1",
+    "JWT_KID_PREVIOUS": "k0",
+    "ACCESS_TOKEN_TTL_SECONDS": "900",
+    "REFRESH_TOKEN_TTL_SECONDS": "2592000",
+    "INTEGRITY_MODE": "play",
+    "TURNSTILE_SITE_KEY": "{{TURNSTILE_SITE_KEY}}",
+    "ACCOUNT_DELETION_CONTACT": "{{SUPPORT_EMAIL}}"
+  }
+  // Secrets (set in the dashboard: Settings → Variables and Secrets → type "Secret"):
+  //   GOOGLE_CLIENT_IDS, JWT_SECRET_CURRENT, JWT_SECRET_PREVIOUS, PLAY_SERVICE_ACCOUNT_JSON,
+  //   TURNSTILE_SECRET_KEY, ADMIN_TOKEN, ALLOWED_CERT_SHA256
+}
