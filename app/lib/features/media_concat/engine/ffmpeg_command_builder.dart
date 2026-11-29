@@ -40,12 +40,14 @@ class FfmpegCommandBuilder {
         '1',
         '-framerate',
         '$fps',
+        '-pattern_type',
+        'none',
         '-i',
         resolvedInputPath,
       ]);
     } else {
-      // Explicit -autorotate ensures smartphone displaymatrix rotation is applied before scale/pad/crop
-      args.addAll(['-autorotate']);
+      // FFmpeg enables autorotate=1 by default; passing bare `-autorotate` breaks
+      // FFmpegKit's HAS_ARG option splitter by consuming the next flag (-ss / -i).
       if (clip.trimStartTicks > 0) {
         args.addAll(['-ss', clip.trimStartSec.toStringAsFixed(3)]);
       }

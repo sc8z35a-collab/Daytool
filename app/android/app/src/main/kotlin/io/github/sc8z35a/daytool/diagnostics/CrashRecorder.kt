@@ -1,9 +1,13 @@
 package io.github.sc8z35a.daytool.diagnostics
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
@@ -13,9 +17,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Persists native uncaught exception stack traces (`last_crash.txt`),
- * sequential export pipeline stage breadcrumbs (`export_stage.txt`),
- * and non-fatal native fallbacks (`non_fatal_log.txt`) with fsync so even
- * abrupt process deaths on physical Android devices can be diagnosed in-app.
+ * Android 11+ OS process exit diagnostics (`ApplicationExitInfo` for native
+ * `SIGSEGV`/`SIGABRT`, LMK/OOM, and ANR terminations), sequential export
+ * pipeline stage breadcrumbs (`export_stage.txt`), and non-fatal native
+ * fallbacks (`non_fatal_log.txt`) with fsync so abrupt process deaths on
+ * physical Android devices can be diagnosed in-app.
  */
 object CrashRecorder {
 
@@ -23,6 +29,8 @@ object CrashRecorder {
     private const val CRASH_UNREAD_FLAG = "last_crash_unread.flag"
     private const val EXPORT_STAGE_FILE = "export_stage.txt"
     private const val NON_FATAL_FILE = "non_fatal_log.txt"
+    private const val LAST_EXIT_TS_FILE = "last_exit_info_ts.txt"
+    private const val MAX_EXIT_TRACE_BYTES = 8192
 
     private val installed = AtomicBoolean(false)
     private val fileLock = Any()
@@ -39,6 +47,94 @@ object CrashRecorder {
                 // Never interfere with default crash propagation
             } finally {
                 previous?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    /**
+     * Checks Android 11+ `ActivityManager.getHistoricalProcessExitReasons` for recent
+     * abnormal process terminations (native SIGSEGV/SIGABRT, LMK/OOM, ANR, signaled)
+     * that bypass JVM/Dart exception handlers, and persists any unseen exit to
+     * `last_crash.txt` + `last_crash_unread.flag`.
+     */
+    fun captureHistoricalExitIfNeeded(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        synchronized(fileLock) {
+            try {
+                val appContext = context.applicationContext
+                val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    ?: return
+                val reasons = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
+                if (reasons.isEmpty()) return
+
+                val dir = appContext.filesDir
+                val tsFile = File(dir, LAST_EXIT_TS_FILE)
+                val lastRecordedTs = readSafe(tsFile).trim().toLongOrNull() ?: 0L
+                val maxTs = reasons.maxOf { it.timestamp }
+
+                val newestAbnormal = reasons
+                    .filter { it.timestamp > lastRecordedTs && isAbnormalExitReason(it.reason) }
+                    .maxByOrNull { it.timestamp }
+
+                if (maxTs > lastRecordedTs) {
+                    writeSync(tsFile, maxTs.toString(), append = false)
+                }
+
+                if (newestAbnormal == null) return
+
+                val crashFile = File(dir, CRASH_FILE)
+                val unreadFile = File(dir, CRASH_UNREAD_FLAG)
+
+                // Preserve richer JVM/Dart stack trace if UncaughtExceptionHandler already recorded this JVM crash
+                if (newestAbnormal.reason == ApplicationExitInfo.REASON_CRASH &&
+                    unreadFile.exists() &&
+                    crashFile.exists() &&
+                    crashFile.length() > 0L
+                ) {
+                    return
+                }
+
+                val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
+                val nonFatalText = readSafe(File(dir, NON_FATAL_FILE))
+                val traceSnippet = try {
+                    newestAbnormal.traceInputStream?.use { readTraceSnippetSafe(it) } ?: ""
+                } catch (_: Throwable) {
+                    ""
+                }
+
+                val report = buildString {
+                    appendLine("=== DAYTOOL PROCESS EXIT REPORT (ApplicationExitInfo) ===")
+                    appendLine("ExitTime: ${formatTimestamp(newestAbnormal.timestamp)}")
+                    appendLine("DetectedAt: ${timestamp()}")
+                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+                    appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                    appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+                    appendLine("Reason: ${exitReasonName(newestAbnormal.reason)} (${newestAbnormal.reason})")
+                    appendLine("Status/Signal: ${formatExitStatus(newestAbnormal.reason, newestAbnormal.status)}")
+                    appendLine("Importance: ${newestAbnormal.importance}")
+                    appendLine("Memory: PSS=${newestAbnormal.pss} KB, RSS=${newestAbnormal.rss} KB")
+                    appendLine("Description: ${newestAbnormal.description ?: "(none)"}")
+                    if (traceSnippet.isNotBlank()) {
+                        appendLine()
+                        appendLine("--- Trace Snippet ---")
+                        appendLine(traceSnippet)
+                    }
+                    if (stageText.isNotBlank()) {
+                        appendLine()
+                        appendLine("--- Last Export Stages ---")
+                        appendLine(stageText)
+                    }
+                    if (nonFatalText.isNotBlank()) {
+                        appendLine()
+                        appendLine("--- Non-Fatal Warnings ---")
+                        appendLine(nonFatalText)
+                    }
+                }
+
+                writeSync(crashFile, report, append = false)
+                writeSync(unreadFile, "1", append = false)
+            } catch (_: Throwable) {
+                // Never break app startup if OEM ActivityManager throws
             }
         }
     }
@@ -118,6 +214,7 @@ object CrashRecorder {
 
     fun getDiagnostics(context: Context): Map<String, Any> {
         synchronized(fileLock) {
+            captureHistoricalExitIfNeeded(context)
             val dir = context.applicationContext.filesDir
             val crashFile = File(dir, CRASH_FILE)
             val unreadFile = File(dir, CRASH_UNREAD_FLAG)
@@ -147,11 +244,116 @@ object CrashRecorder {
     fun clearDiagnostics(context: Context) {
         synchronized(fileLock) {
             val dir = context.applicationContext.filesDir
+            // Intentionally preserve LAST_EXIT_TS_FILE so already-seen OS exit history is not re-imported.
             listOf(CRASH_FILE, CRASH_UNREAD_FLAG, EXPORT_STAGE_FILE, NON_FATAL_FILE).forEach {
                 try {
                     File(dir, it).delete()
                 } catch (_: Throwable) {}
             }
+        }
+    }
+
+    private fun isAbnormalExitReason(reason: Int): Boolean {
+        return when (reason) {
+            ApplicationExitInfo.REASON_CRASH_NATIVE,
+            ApplicationExitInfo.REASON_CRASH,
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_ANR,
+            ApplicationExitInfo.REASON_SIGNALED,
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
+            -> true
+            else -> false
+        }
+    }
+
+    private fun exitReasonName(reason: Int): String {
+        return when (reason) {
+            ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"
+            ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
+            ApplicationExitInfo.REASON_LOW_MEMORY -> "REASON_LOW_MEMORY"
+            ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
+            ApplicationExitInfo.REASON_SIGNALED -> "REASON_SIGNALED"
+            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "REASON_EXCESSIVE_RESOURCE_USAGE"
+            else -> "REASON_$reason"
+        }
+    }
+
+    private fun formatExitStatus(reason: Int, status: Int): String {
+        val isSignalBased = reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+            reason == ApplicationExitInfo.REASON_SIGNALED
+        if (!isSignalBased) return status.toString()
+        val sigName = when (status) {
+            4 -> "SIGILL"
+            5 -> "SIGTRAP"
+            6 -> "SIGABRT"
+            7 -> "SIGBUS"
+            8 -> "SIGFPE"
+            9 -> "SIGKILL"
+            11 -> "SIGSEGV"
+            13 -> "SIGPIPE"
+            15 -> "SIGTERM"
+            31 -> "SIGSYS"
+            else -> null
+        }
+        return if (sigName != null) "$sigName ($status)" else "signal $status"
+    }
+
+    private fun readTraceSnippetSafe(stream: InputStream): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        var remaining = MAX_EXIT_TRACE_BYTES
+        while (remaining > 0) {
+            val n = stream.read(buf, 0, minOf(buf.size, remaining))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            remaining -= n
+        }
+        val bytes = out.toByteArray()
+        if (bytes.isEmpty()) return ""
+
+        // Detect binary tombstone protobuf vs plain UTF-8 trace (e.g. ANR)
+        val probeLen = minOf(bytes.size, 512)
+        var controlBytes = 0
+        for (i in 0 until probeLen) {
+            val b = bytes[i].toInt() and 0xFF
+            if (b == 0 || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D)) {
+                controlBytes++
+            }
+        }
+        val isLikelyBinary = controlBytes > probeLen / 10
+        if (!isLikelyBinary) {
+            return String(bytes, Charsets.UTF_8).trim()
+        }
+
+        // Extract printable ASCII strings (e.g. library/symbol names) from binary tombstone proto
+        val extracted = ArrayList<String>()
+        val cur = StringBuilder()
+        var totalChars = 0
+        for (raw in bytes) {
+            val c = raw.toInt() and 0xFF
+            if (c in 0x20..0x7E) {
+                cur.append(c.toChar())
+            } else {
+                if (cur.length >= 6) {
+                    val token = cur.toString().trim()
+                    if (token.length >= 6) {
+                        extracted.add(token)
+                        totalChars += token.length
+                        if (totalChars >= 3500) break
+                    }
+                }
+                cur.setLength(0)
+            }
+        }
+        if (cur.length >= 6 && totalChars < 3500) {
+            extracted.add(cur.toString().trim())
+        }
+        if (extracted.isEmpty()) {
+            return "(Binary native tombstone: ${bytes.size} bytes read)"
+        }
+        return buildString {
+            appendLine("(Binary native tombstone preview, ${bytes.size} bytes read)")
+            append(extracted.distinct().joinToString("\n"))
         }
     }
 
@@ -217,7 +419,9 @@ object CrashRecorder {
         return sw.toString()
     }
 
-    private fun timestamp(): String {
-        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+    private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())
+
+    private fun formatTimestamp(epochMs: Long): String {
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(epochMs))
     }
 }

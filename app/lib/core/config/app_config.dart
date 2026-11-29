@@ -12,6 +12,11 @@ class AppConfig {
     defaultValue: '',
   );
 
+  static const String buildCommitSha = String.fromEnvironment(
+    'DAYTOOL_BUILD_SHA',
+    defaultValue: 'dev',
+  );
+
   /// Normalized base URL without trailing slash.
   static String get normalizedApiBaseUrl {
     final trimmed = apiBaseUrl.trim();

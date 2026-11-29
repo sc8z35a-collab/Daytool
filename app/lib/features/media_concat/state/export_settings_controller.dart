@@ -85,6 +85,11 @@ class ExportSettingsController extends Notifier<ExportSettings> {
     _persist();
   }
 
+  void setPreferHardwareEncoder(bool preferHardwareEncoder) {
+    state = state.copyWith(preferHardwareEncoder: preferHardwareEncoder);
+    _persist();
+  }
+
   void _persist() {
     unawaited(() async {
       try {

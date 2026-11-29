@@ -185,8 +185,10 @@ void main() {
     final fakeDiag = _FakeDiagnosticsChannel(
       const DiagnosticsReport(
         hasUnreadCrash: true,
-        lastCrashText: 'RuntimeException: test native crash',
-        exportStageLog: '[12:00:00] fgs_start: requesting',
+        lastCrashText:
+            'Reason: REASON_CRASH_NATIVE (5)\nStatus/Signal: SIGSEGV (11)',
+        exportStageLog:
+            '[12:00:00] fgs_start: requesting\n[12:00:01] ffmpeg_exec: clip 1/1 mode=staged encoder=h264_mediacodec',
         nonFatalLog: '',
       ),
     );
@@ -207,17 +209,108 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('前回の強制終了ログを検出しました'), findsOneWidget);
-    expect(find.textContaining('RuntimeException: test native crash'), findsOneWidget);
+    expect(find.textContaining('ハードウェアエンコード（MediaCodec）中に異常終了した可能性があります'), findsOneWidget);
+    expect(find.textContaining('SIGSEGV (11)'), findsOneWidget);
     expect(find.text('コピー'), findsOneWidget);
 
     await tester.tap(find.text('閉じる'));
     await tester.pumpAndSettle();
     expect(fakeDiag.markedRead, isTrue);
 
-    // Navigate to Device Info and verify diagnostics section is rendered
+    // Navigate to Device Info and verify Build SHA & diagnostics section are rendered
     await tester.tap(find.text('端末スペック'));
     await tester.pumpAndSettle();
+    expect(find.text('ビルド SHA'), findsOneWidget);
     expect(find.text('診断ログ（クラッシュ・書き出しステージ）'), findsOneWidget);
     expect(find.textContaining('fgs_start: requesting'), findsOneWidget);
+  });
+
+  testWidgets('ExportSettingsPanel toggles HW encoder preference and updates encoder badge', (tester) async {
+    final db = AppDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+
+    final store = MemorySessionStore();
+    final api = ApiClient(baseUrl: '');
+    final sync = SyncService(database: db, sessionStore: store, apiClient: api);
+    addTearDown(sync.dispose);
+
+    const hwSpec = DeviceSpec(
+      manufacturer: 'Google',
+      model: 'Pixel 9',
+      device: 'tokay',
+      socModel: 'Tensor G4',
+      androidVersion: '15',
+      sdkInt: 35,
+      totalRamBytes: 12000000000,
+      availableRamBytes: 6000000000,
+      cpuCores: 8,
+      supportedAbis: ['arm64-v8a'],
+      specHash: 'hw-hash',
+      probedAtMs: 0,
+      codecs: {
+        'h264': CodecCapability(
+          codecKey: 'h264',
+          mimeType: 'video/avc',
+          available: true,
+          hardwareAccelerated: true,
+          encoderName: 'c2.hw.h264',
+          maxWidth: 3840,
+          maxHeight: 2160,
+          widthAlignment: 2,
+          heightAlignment: 2,
+          maxFrameRate: 60,
+          minBitrateBps: 100000,
+          maxBitrateBps: 50000000,
+          supportsCbr: true,
+          supportsVbr: true,
+          supportedMatrix: {},
+        ),
+      },
+    );
+
+    tester.view.physicalSize = const Size(844, 600);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          appDatabaseProvider.overrideWithValue(db),
+          sessionStoreProvider.overrideWithValue(store),
+          apiClientProvider.overrideWithValue(api),
+          syncServiceProvider.overrideWithValue(sync),
+          deviceSpecProvider.overrideWith((_) async => hwSpec),
+        ],
+        child: MaterialApp(
+          theme: DaytoolTheme.build(),
+          home: const MediaConcatScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Default ON -> HW MediaCodec badge shown
+    expect(find.text('HW MediaCodec'), findsOneWidget);
+
+    // Scroll to the hardware encoder switch and toggle it OFF
+    final switchFinder = find.byType(Switch);
+    await tester.scrollUntilVisible(
+      switchFinder,
+      300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('ハードウェアエンコード優先'), findsOneWidget);
+
+    await tester.tap(switchFinder);
+    await tester.pumpAndSettle();
+
+    // Scroll back to top of settings list to verify badge switched to SW Full GPL
+    await tester.scrollUntilVisible(
+      find.text('予測ファイル容量'),
+      -300,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(find.text('SW Full GPL'), findsOneWidget);
   });
 }

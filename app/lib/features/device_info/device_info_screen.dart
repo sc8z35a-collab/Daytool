@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/config/app_config.dart';
 import '../../core/platform/device_spec_channel.dart';
 import '../../core/platform/diagnostics_channel.dart';
 import '../../core/providers.dart';
@@ -52,6 +53,15 @@ class DeviceInfoScreen extends ConsumerWidget {
               ),
             ),
           ),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: DaytoolColors.surface,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: DaytoolColors.border, width: 0.75),
+            ),
+            child: const _SpecRow('ビルド SHA', AppConfig.buildCommitSha, isLast: true),
+          ),
           const SizedBox(height: 12),
           _DiagnosticsSection(diagAsync: diagAsync),
         ],
@@ -84,8 +94,8 @@ class DeviceInfoScreen extends ConsumerWidget {
                 _SpecRow(
                   'ABI',
                   spec.supportedAbis.isNotEmpty ? spec.supportedAbis.join(', ') : '取得不可',
-                  isLast: true,
                 ),
+                const _SpecRow('ビルド SHA', AppConfig.buildCommitSha, isLast: true),
               ],
             ),
           ),

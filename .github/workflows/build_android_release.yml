@@ -35,6 +35,23 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Resolve Build Commit Metadata
+        id: git_meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          FULL_SHA="$(git rev-parse HEAD)"
+          COMMIT_SUBJECT="$(git log -1 --pretty=%s)"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "full_sha=${FULL_SHA}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "commit_subject<<EOF"
+            echo "${COMMIT_SUBJECT}"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Building commit ${SHORT_SHA} (${FULL_SHA}): ${COMMIT_SUBJECT}"
+
       - name: Setup Java 21 (Temurin)
         uses: actions/setup-java@v4
         with:
@@ -133,6 +150,8 @@ jobs:
           KEYSTORE_GENERATED: ${{ steps.keystore.outputs.keystore_generated }}
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+          SHORT_SHA: ${{ steps.git_meta.outputs.short_sha }}
+          COMMIT_SUBJECT: ${{ steps.git_meta.outputs.commit_subject }}
         run: |
           set -euo pipefail
 
@@ -149,11 +168,14 @@ jobs:
           GOOGLE_STATUS="未設定"
           [[ -n "${GOOGLE_SERVER_CLIENT_ID}" ]] && GOOGLE_STATUS="設定済み"
 
+          SAFE_SUBJECT="${COMMIT_SUBJECT//|/\\|}"
+
           {
             echo "## DAYTOOL Android Release Build Summary"
             echo ""
             echo "| 項目 | 値 |"
             echo "| :--- | :--- |"
+            echo "| **ビルド対象コミット** | \`${SHORT_SHA}\` — ${SAFE_SUBJECT} |"
             echo "| **Application ID** | \`io.github.sc8z35a.daytool\` |"
             echo "| **ビルド形式** | \`${{ inputs.build_format }}\` |"
             echo "| **キーストア取得元** | ${KEYSTORE_SOURCE} |"
@@ -162,6 +184,9 @@ jobs:
             echo "| **SHA-256** | \`${SHA256}\` |"
             echo "| **DAYTOOL_API_BASE_URL** | ${API_STATUS} |"
             echo "| **GOOGLE_SERVER_CLIENT_ID** | ${GOOGLE_STATUS} |"
+            echo ""
+            echo "> [!NOTE]"
+            echo "> 最新コードをビルドする場合は過去実行の「Re-run」ではなく、**Actions → Build Android Release (APK / AAB) → Run workflow（Branch: \`main\`）** を実行してください（「Re-run」は元の実行時点の旧コミットがビルドされます）。"
             echo ""
             if [[ "${KEYSTORE_GENERATED}" == "true" ]]; then
               echo "> [!IMPORTANT]"
@@ -189,11 +214,13 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+          DAYTOOL_BUILD_SHA: ${{ steps.git_meta.outputs.short_sha }}
         run: |
           set -euo pipefail
           flutter build apk --release \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
-            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}"
+            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
+            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}"
 
       - name: Build Signed Release App Bundle (AAB)
         if: inputs.build_format == 'aab' || inputs.build_format == 'both'
@@ -204,17 +231,19 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.key_alias }}
           DAYTOOL_API_BASE_URL: ${{ secrets.DAYTOOL_API_BASE_URL }}
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
+          DAYTOOL_BUILD_SHA: ${{ steps.git_meta.outputs.short_sha }}
         run: |
           set -euo pipefail
           flutter build appbundle --release \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
-            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}"
+            --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
+            --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}"
 
       - name: Upload Release APK Artifact
         if: inputs.build_format == 'apk' || inputs.build_format == 'both'
         uses: actions/upload-artifact@v4
         with:
-          name: daytool-android-release-apk
+          name: daytool-android-release-apk-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/app/outputs/flutter-apk/app-release.apk
           retention-days: 14
           if-no-files-found: error
@@ -223,7 +252,7 @@ jobs:
         if: inputs.build_format == 'aab' || inputs.build_format == 'both'
         uses: actions/upload-artifact@v4
         with:
-          name: daytool-android-release-aab
+          name: daytool-android-release-aab-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/app/outputs/bundle/release/app-release.aab
           retention-days: 14
           if-no-files-found: error

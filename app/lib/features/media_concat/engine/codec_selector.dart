@@ -65,8 +65,8 @@ class CodecSelector {
       return SelectedEncoder(
         backend: EncoderBackend.swFfmpeg,
         ffmpegEncoderName: swName,
-        supportsCbr: true,
-        fallbackReason: 'HW失敗によりSWフォールバック',
+        supportsCbr: !format.isProRes,
+        fallbackReason: 'ソフトウェアエンコード設定を使用',
       );
     }
 

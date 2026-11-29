@@ -64,7 +64,8 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     final spec = ref.watch(deviceSpecProvider).asData?.value;
     final CodecCapability? cap = spec?.capabilityFor(settings.format.videoCodec);
 
-    final hwSupported = !settings.format.isProRes &&
+    final hwSupported = settings.preferHardwareEncoder &&
+        !settings.format.isProRes &&
         cap != null &&
         cap.supportsConfig(
           width: dims.width,
@@ -398,11 +399,18 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
                 ),
               ),
               if (cap != null && cap.hardwareAccelerated && cap.maxBitrateBps > 0)
-                Text(
-                  '端末HW上限 ${_formatBitrate(cap.maxBitrateBps)}',
-                  style: DaytoolTheme.monoNumeric.copyWith(
-                    fontSize: 10,
-                    color: DaytoolColors.inkSecondary,
+                Flexible(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Text(
+                      '端末HW上限 ${_formatBitrate(cap.maxBitrateBps)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: DaytoolTheme.monoNumeric.copyWith(
+                        fontSize: 10,
+                        color: DaytoolColors.inkSecondary,
+                      ),
+                    ),
                   ),
                 ),
               Text(
@@ -415,6 +423,52 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
             ],
           ),
         ],
+
+        const SizedBox(height: 16),
+
+        // 7. Hardware Encoder Preference (default ON; turn OFF to force SW on problematic MediaCodec drivers)
+        const _SettingHeader('エンコードエンジン'),
+        const SizedBox(height: 6),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          decoration: BoxDecoration(
+            color: DaytoolColors.surface,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: DaytoolColors.border, width: 0.75),
+          ),
+          child: Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'ハードウェアエンコード優先',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: DaytoolColors.ink,
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      '端末相性で書き出しが不安定な場合は OFF（SW固定）',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: DaytoolColors.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Switch(
+                value: settings.preferHardwareEncoder,
+                onChanged: ctrl.setPreferHardwareEncoder,
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }

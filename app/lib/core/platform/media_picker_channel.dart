@@ -108,6 +108,18 @@ class PredecodedImageInfo {
   final int height;
 }
 
+class PreparedExportInput {
+  const PreparedExportInput({
+    required this.path,
+    required this.isTempCopy,
+    required this.sizeBytes,
+  });
+
+  final String path;
+  final bool isTempCopy;
+  final int sizeBytes;
+}
+
 class MediaPickerChannel {
   const MediaPickerChannel();
 
@@ -244,6 +256,50 @@ class MediaPickerChannel {
       path: (raw['path'] as String?) ?? targetPath,
       width: (raw['width'] as num?)?.toInt() ?? 0,
       height: (raw['height'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  /// Resolves a media URI into a real local POSIX file path readable by FFmpeg
+  /// without FFmpegKit's unsafe `saf:` protocol.
+  ///
+  /// Returns `isTempCopy: false` for direct zero-copy local/MediaStore paths and
+  /// `isTempCopy: true` when streamed into `targetDirPath/<baseName>.<ext>`.
+  Future<PreparedExportInput> prepareInputForExport({
+    required String uri,
+    required String targetDirPath,
+    required String baseName,
+    required bool isVideo,
+    String? displayName,
+    String? mimeType,
+  }) async {
+    final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+      'prepareInputForExport',
+      {
+        'uri': uri,
+        'targetDirPath': targetDirPath,
+        'baseName': baseName,
+        'isVideo': isVideo,
+        'displayName': displayName,
+        'mimeType': mimeType,
+      },
+    );
+    if (raw == null) {
+      throw PlatformException(
+        code: 'PREPARE_INPUT_EMPTY',
+        message: '入力ファイルの準備に失敗しました。',
+      );
+    }
+    final resolvedPath = (raw['path'] as String?) ?? '';
+    if (resolvedPath.isEmpty) {
+      throw PlatformException(
+        code: 'PREPARE_INPUT_PATH_EMPTY',
+        message: '解決後の入力パスが空です。',
+      );
+    }
+    return PreparedExportInput(
+      path: resolvedPath,
+      isTempCopy: (raw['isTempCopy'] as bool?) ?? false,
+      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
     );
   }
 

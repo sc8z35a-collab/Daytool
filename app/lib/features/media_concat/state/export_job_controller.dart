@@ -4,6 +4,7 @@ import 'package:drift/drift.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../../core/config/app_config.dart';
 import '../../../core/db/app_database.dart';
 import '../../../core/platform/device_spec_channel.dart';
 import '../../../core/platform/export_service_channel.dart';
@@ -96,8 +97,9 @@ class ExportJobController extends Notifier<ExportJobState> {
 
     // Stage 0: Record start_clicked synchronously to local file before any native calls
     await diagnostics.resetExportStageLog(
-      'items=${initialClips.length}, format=${settings.format.id}, '
-      'dims=${initialDims.width}x${initialDims.height}, fps=${settings.fps}',
+      'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
+      'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
+      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
     );
 
     state = const ExportJobState(

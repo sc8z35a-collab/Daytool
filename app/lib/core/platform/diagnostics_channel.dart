@@ -1,5 +1,7 @@
 import 'package:flutter/services.dart';
 
+import '../config/app_config.dart';
+
 class DiagnosticsReport {
   const DiagnosticsReport({
     required this.hasUnreadCrash,
@@ -25,8 +27,26 @@ class DiagnosticsReport {
       exportStageLog.isNotEmpty ||
       nonFatalLog.isNotEmpty;
 
+  /// True when the last crash looks like a native signal crash that occurred while
+  /// encoding with Android HW MediaCodec, so the UI can guide the user to try SW mode.
+  bool get looksLikeHardwareEncoderCrash {
+    final combined = '$lastCrashText\n$exportStageLog';
+    final isNativeCrash = combined.contains('REASON_CRASH_NATIVE') ||
+        combined.contains('SIGSEGV') ||
+        combined.contains('SIGABRT') ||
+        combined.contains('SIGBUS') ||
+        combined.contains('SIGILL');
+    final usedMediaCodec = exportStageLog.contains('_mediacodec') ||
+        exportStageLog.contains('hw_mediacodec') ||
+        lastCrashText.contains('_mediacodec') ||
+        lastCrashText.contains('hw_mediacodec');
+    return isNativeCrash && usedMediaCodec;
+  }
+
   String buildCopyText() {
     final buf = StringBuffer();
+    buf.writeln('Build SHA: ${AppConfig.buildCommitSha}');
+    buf.writeln();
     if (lastCrashText.isNotEmpty) {
       buf.writeln(lastCrashText.trim());
       buf.writeln();

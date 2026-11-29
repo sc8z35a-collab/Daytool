@@ -13,7 +13,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import io.github.sc8z35a.daytool.MainActivity
 import io.github.sc8z35a.daytool.R
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
@@ -24,11 +23,17 @@ import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
  * Android 14 / 15 (`targetSdk = 35`) compliance & safety guarantees:
  * - Uses dedicated monochrome vector drawables (`ic_stat_daytool_export`, `ic_stat_daytool_cancel`)
  *   so OEM notification builders never crash on adaptive or system icon resources.
+ * - Starts via standard `context.startService()` while the host Activity is RESUMED and then
+ *   promotes via `ServiceCompat.startForeground()` inside `onStartCommand()`. This structurally
+ *   eliminates Android 8-15 `ForegroundServiceDidNotStartInTimeException` if FGS promotion fails
+ *   or if the export finishes/cancels before `onStartCommand()` runs.
  * - Strictly matches AndroidManifest `foregroundServiceType="mediaProcessing|dataSync"`
  *   (`MEDIA_PROCESSING` on API 35+, `DATA_SYNC` on API 34, fallback to `DATA_SYNC` if needed).
  * - Never crashes the host process if OS/OEM policies block FGS startup
  *   (`ForegroundServiceStartNotAllowedException`, `SecurityException`, etc.):
  *   records diagnostic details and gracefully falls back to foreground-only execution.
+ * - Routes the notification cancel action through private `ExportCancelReceiver`
+ *   (`PendingIntent.getBroadcast`) instead of `PendingIntent.getService`.
  * - Updates notifications directly via `NotificationManager` and stops via `stopService()`,
  *   never calling `startService()` from background states.
  */
@@ -90,10 +95,10 @@ class ExportForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
 
-            val cancelIntent = Intent(context, ExportForegroundService::class.java).apply {
+            val cancelIntent = Intent(context, ExportCancelReceiver::class.java).apply {
                 action = ACTION_CANCEL_REQUESTED
             }
-            val cancelPi = PendingIntent.getService(
+            val cancelPi = PendingIntent.getBroadcast(
                 context,
                 1,
                 cancelIntent,
@@ -125,9 +130,9 @@ class ExportForegroundService : Service() {
         }
 
         /**
-         * Safely requests Foreground Service start; returns false (never throws)
-         * when blocked by Android 14/15 or OEM background restrictions so export
-         * continues seamlessly in foreground-only mode.
+         * Safely requests service start via standard `startService()` (called while the app
+         * is in foreground) and promotes to foreground inside `onStartCommand()`.
+         * Returns false (never throws) when blocked so export continues in foreground-only mode.
          */
         fun startSafely(
             context: Context,
@@ -145,7 +150,7 @@ class ExportForegroundService : Service() {
                     putExtra(EXTRA_PROGRESS, progress)
                     putExtra(EXTRA_ELAPSED_SEC, elapsedSec)
                 }
-                ContextCompat.startForegroundService(context, intent)
+                context.startService(intent)
                 true
             } catch (t: Throwable) {
                 isForegroundActive = false
@@ -156,6 +161,31 @@ class ExportForegroundService : Service() {
                     "${t::class.java.simpleName}: ${t.message}",
                 )
                 false
+            }
+        }
+
+        /**
+         * Handles notification cancel requests from `ExportCancelReceiver` safely
+         * even if the service has already stopped or the app is backgrounded.
+         */
+        fun dispatchCancelRequested(context: Context) {
+            onEventCallback?.invoke(mapOf("type" to "cancel_requested"))
+            if (!isForegroundActive) return
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(
+                        context,
+                        "DAYTOOL",
+                        "キャンセル中...",
+                        0,
+                        0,
+                        indeterminate = true,
+                    ),
+                )
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(context, "fgs_cancel_notify_error", t)
             }
         }
 
@@ -216,7 +246,8 @@ class ExportForegroundService : Service() {
                 val elapsed = intent.getIntExtra(EXTRA_ELAPSED_SEC, 0)
 
                 if (!promoteToForegroundSafely(title, subtitle, progress, elapsed)) {
-                    // Fallback gracefully to foreground-only execution without crashing the app
+                    // Fallback gracefully to foreground-only execution without crashing the app.
+                    // Safe because the service was launched with standard `startService()`.
                     isForegroundActive = false
                     releaseWakeLock()
                     stopSelf(startId)
@@ -225,21 +256,7 @@ class ExportForegroundService : Service() {
                 acquireWakeLock()
             }
             ACTION_CANCEL_REQUESTED -> {
-                onEventCallback?.invoke(mapOf("type" to "cancel_requested"))
-                try {
-                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    nm?.notify(
-                        NOTIFICATION_ID,
-                        buildNotification(
-                            this,
-                            "DAYTOOL",
-                            "キャンセル中...",
-                            0,
-                            0,
-                            indeterminate = true,
-                        ),
-                    )
-                } catch (_: Throwable) {}
+                dispatchCancelRequested(this)
             }
             else -> {
                 // System null intent or unexpected action: stop safely without throwing

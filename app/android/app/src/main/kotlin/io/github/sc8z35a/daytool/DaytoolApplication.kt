@@ -12,5 +12,6 @@ class DaytoolApplication : Application() {
     override fun onCreate() {
         CrashRecorder.installUncaughtExceptionHandler(this)
         super.onCreate()
+        CrashRecorder.captureHistoricalExitIfNeeded(this)
     }
 }

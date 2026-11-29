@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
-import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit_config.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as p;
@@ -84,15 +83,12 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
 
   @override
   Future<String> resolveInputPath(String uri) async {
+    // Never use FFmpegKitConfig.getSafParameterForRead (`saf:`): upstream FFmpegKit's
+    // saf_open()/saf_close() crashes with SIGSEGV on detached input_thread pthreads.
     if (uri.startsWith('content://')) {
-      try {
-        final safParam = await FFmpegKitConfig.getSafParameterForRead(uri);
-        if (safParam != null && safParam.isNotEmpty) {
-          return safParam;
-        }
-      } catch (e) {
-        throw StateError('SAF URI の読込ハンドル取得に失敗しました ($uri): $e');
-      }
+      throw StateError(
+        'content:// URI は MediaPickerChannel.prepareInputForExport でローカル実パスへ解決する必要があります ($uri)',
+      );
     }
     if (uri.startsWith('file://')) {
       return Uri.parse(uri).toFilePath();
@@ -269,7 +265,8 @@ class BatchExportPipeline {
 
     await logStage(
       'ffmpeg_probe',
-      'format=${settings.format.id}, dims=${dimensions.width}x${dimensions.height}, fps=${settings.fps}',
+      'format=${settings.format.id}, dims=${dimensions.width}x${dimensions.height}, '
+      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
     );
     final caps = await _ffmpeg.probeCapabilities();
     var activeEncoder = CodecSelector.select(
@@ -279,10 +276,12 @@ class BatchExportPipeline {
       videoBitrateBps: predicted.effectiveVideoBitrateBps,
       deviceSpec: deviceSpec,
       availableFfmpegEncoders: caps.encoders.isEmpty ? null : caps.encoders,
+      forceSoftware: !settings.preferHardwareEncoder,
     );
     await logStage(
       'encoder_selected',
-      '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} (cbr=${activeEncoder.supportsCbr})',
+      '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} '
+      '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
     );
 
     final tempRoot = await (_tempRootProvider ?? getTemporaryDirectory)();
@@ -323,81 +322,26 @@ class BatchExportPipeline {
           'chunk_${i.toString().padLeft(5, '0')}.$interExt',
         );
 
-        String? predecodedTempPath;
-        String inputPath;
-        var usedImagePredecode = false;
-
-        await logStage(
-          'uri_resolve',
-          'clip ${i + 1}/$totalClips (${clip.isVideo ? 'video' : 'image'}, predecode=${clip.requiresImagePredecode})',
-        );
-        if (!clip.isVideo && clip.requiresImagePredecode) {
-          predecodedTempPath = p.join(
-            workDir.path,
-            'pre_${i.toString().padLeft(5, '0')}.png',
-          );
-          await _mediaPicker.predecodeImage(
-            uri: clip.uri,
-            targetPath: predecodedTempPath,
-            maxDimension: _maxPredecodeDimension(dimensions),
-          );
-          inputPath = predecodedTempPath;
-          usedImagePredecode = true;
-        } else {
-          inputPath = await _ffmpeg.resolveInputPath(clip.uri);
-        }
-
         final segDurationMs = (segment.exactDurationSec * 1000.0).clamp(1.0, 1e9);
 
-        void emitChunkProgress(int innerTimeMs) {
-          final clampedInner = innerTimeMs.toDouble().clamp(0.0, segDurationMs);
-          // Stage 1 occupies 0%..90%; Stage 2 final stitch occupies 90%..98%; save occupies 98%..100%
-          final rawRatio = (completedDurationMs + clampedInner) / totalDurationMs;
-          final overall = (rawRatio.clamp(0.0, 1.0)) * 0.90;
-          onProgress(
-            ExportProgressSnapshot(
-              progress: overall,
-              phaseLabel: 'エンコード中 (${i + 1}/$totalClips)',
-              detailLabel: clip.displayName,
-              encoder: activeEncoder,
-            ),
+        String? predecodedTempPath;
+        String? stagedInputTempPath;
+        late FfmpegRunResult result;
+
+        try {
+          String inputPath;
+          var usedImagePredecode = false;
+          String resolveMode;
+
+          await logStage(
+            'uri_resolve',
+            'clip ${i + 1}/$totalClips (${clip.isVideo ? 'video' : 'image'}, predecode=${clip.requiresImagePredecode})',
           );
-        }
 
-        emitChunkProgress(0);
-
-        Future<FfmpegRunResult> runChunk({
-          required String pathToUse,
-          required SelectedEncoder encoderToUse,
-        }) {
-          final args = FfmpegCommandBuilder.buildMicroChunkCommand(
-            segment: segment,
-            resolvedInputPath: pathToUse,
-            outputPath: chunkPath,
-            settings: settings,
-            dimensions: dimensions,
-            encoder: encoderToUse,
-            useZscaleTonemap: caps.hasZscaleTonemap,
-          );
-          return _ffmpeg.run(arguments: args, onTimeMs: emitChunkProgress);
-        }
-
-        await logStage(
-          'ffmpeg_exec',
-          'clip ${i + 1}/$totalClips encoder=${activeEncoder.ffmpegEncoderName}',
-        );
-        var result = await runChunk(
-          pathToUse: inputPath,
-          encoderToUse: activeEncoder,
-        );
-
-        // Fallback 1: Image format unsupported by FFmpeg (e.g. exotic HEIC/RAW) -> Android ImageDecoder
-        if (!result.success && !result.cancelled && !_cancelled && !clip.isVideo && !usedImagePredecode) {
-          try {
-            await logStage('image_decoder_fallback', 'clip ${i + 1}/$totalClips');
+          if (!clip.isVideo && clip.requiresImagePredecode) {
             predecodedTempPath = p.join(
               workDir.path,
-              'pre_fb_${i.toString().padLeft(5, '0')}.png',
+              'pre_${i.toString().padLeft(5, '0')}.png',
             );
             await _mediaPicker.predecodeImage(
               uri: clip.uri,
@@ -406,35 +350,122 @@ class BatchExportPipeline {
             );
             inputPath = predecodedTempPath;
             usedImagePredecode = true;
-            result = await runChunk(
-              pathToUse: inputPath,
-              encoderToUse: activeEncoder,
+            resolveMode = 'predecoded';
+          } else {
+            final prepared = await _mediaPicker.prepareInputForExport(
+              uri: clip.uri,
+              targetDirPath: workDir.path,
+              baseName: 'in_${i.toString().padLeft(5, '0')}',
+              isVideo: clip.isVideo,
+              displayName: clip.displayName,
+              mimeType: clip.mimeType,
             );
-          } catch (_) {
-            // Keep original error if ImageDecoder also fails
+            inputPath = prepared.path;
+            if (prepared.isTempCopy) {
+              stagedInputTempPath = prepared.path;
+            }
+            resolveMode = prepared.isTempCopy ? 'staged' : 'direct';
           }
-        }
 
-        // Fallback 2: HW MediaCodec HAL runtime error -> automatic Full GPL SW fallback
-        if (!result.success && !result.cancelled && !_cancelled && activeEncoder.isHardware) {
-          activeEncoder = CodecSelector.softwareFallbackFor(
-            settings.format,
-            reason: 'HW MediaCodec 失敗のため SW (${CodecSelector.softwareFallbackFor(settings.format).ffmpegEncoderName}) へ自動切替',
-          );
-          await logStage(
-            'hw_fallback_sw',
-            'clip ${i + 1}/$totalClips -> ${activeEncoder.ffmpegEncoderName}',
-          );
+          void emitChunkProgress(int innerTimeMs) {
+            final clampedInner = innerTimeMs.toDouble().clamp(0.0, segDurationMs);
+            // Stage 1 occupies 0%..90%; Stage 2 final stitch occupies 90%..98%; save occupies 98%..100%
+            final rawRatio = (completedDurationMs + clampedInner) / totalDurationMs;
+            final overall = (rawRatio.clamp(0.0, 1.0)) * 0.90;
+            onProgress(
+              ExportProgressSnapshot(
+                progress: overall,
+                phaseLabel: 'エンコード中 (${i + 1}/$totalClips)',
+                detailLabel: clip.displayName,
+                encoder: activeEncoder,
+              ),
+            );
+          }
+
           emitChunkProgress(0);
+
+          Future<FfmpegRunResult> runChunk({
+            required String pathToUse,
+            required SelectedEncoder encoderToUse,
+          }) {
+            final args = FfmpegCommandBuilder.buildMicroChunkCommand(
+              segment: segment,
+              resolvedInputPath: pathToUse,
+              outputPath: chunkPath,
+              settings: settings,
+              dimensions: dimensions,
+              encoder: encoderToUse,
+              useZscaleTonemap: caps.hasZscaleTonemap,
+            );
+            return _ffmpeg.run(arguments: args, onTimeMs: emitChunkProgress);
+          }
+
+          await logStage(
+            'ffmpeg_exec',
+            'clip ${i + 1}/$totalClips mode=$resolveMode encoder=${activeEncoder.ffmpegEncoderName}',
+          );
           result = await runChunk(
             pathToUse: inputPath,
             encoderToUse: activeEncoder,
           );
-        }
 
-        // Always delete pre-decoded PNG immediately to minimize temp storage footprint
-        if (predecodedTempPath != null) {
-          await _safeDeleteFile(predecodedTempPath);
+          // Fallback 1: Image format unsupported by FFmpeg (e.g. exotic HEIC/RAW) -> Android ImageDecoder
+          if (!result.success &&
+              !result.cancelled &&
+              !_cancelled &&
+              !clip.isVideo &&
+              !usedImagePredecode) {
+            try {
+              await logStage(
+                'image_decoder_fallback',
+                'clip ${i + 1}/$totalClips mode=predecoded encoder=${activeEncoder.ffmpegEncoderName}',
+              );
+              predecodedTempPath = p.join(
+                workDir.path,
+                'pre_fb_${i.toString().padLeft(5, '0')}.png',
+              );
+              await _mediaPicker.predecodeImage(
+                uri: clip.uri,
+                targetPath: predecodedTempPath,
+                maxDimension: _maxPredecodeDimension(dimensions),
+              );
+              inputPath = predecodedTempPath;
+              usedImagePredecode = true;
+              resolveMode = 'predecoded';
+              result = await runChunk(
+                pathToUse: inputPath,
+                encoderToUse: activeEncoder,
+              );
+            } catch (_) {
+              // Keep original error if ImageDecoder also fails
+            }
+          }
+
+          // Fallback 2: HW MediaCodec HAL runtime error -> automatic Full GPL SW fallback
+          if (!result.success && !result.cancelled && !_cancelled && activeEncoder.isHardware) {
+            activeEncoder = CodecSelector.softwareFallbackFor(
+              settings.format,
+              reason:
+                  'HW MediaCodec 失敗のため SW (${CodecSelector.softwareFallbackFor(settings.format).ffmpegEncoderName}) へ自動切替',
+            );
+            await logStage(
+              'hw_fallback_sw',
+              'clip ${i + 1}/$totalClips mode=$resolveMode -> ${activeEncoder.ffmpegEncoderName}',
+            );
+            emitChunkProgress(0);
+            result = await runChunk(
+              pathToUse: inputPath,
+              encoderToUse: activeEncoder,
+            );
+          }
+        } finally {
+          // Immediately delete per-clip temp files (never touch direct-read original files)
+          if (predecodedTempPath != null) {
+            await _safeDeleteFile(predecodedTempPath);
+          }
+          if (stagedInputTempPath != null) {
+            await _safeDeleteFile(stagedInputTempPath);
+          }
         }
 
         if (_cancelled || result.cancelled) {

@@ -13,12 +13,14 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -32,12 +34,16 @@ import java.util.concurrent.ConcurrentHashMap
  * Also handles:
  *  - Accurate orientation-adjusted metadata probing (EXIF + video rotation + HDR detection)
  *  - Android ImageDecoder fallback pre-decoding for HEIC/HEIF/AVIF/RAW/EXIF-rotated images
+ *  - Safe POSIX local input staging for FFmpeg without FFmpegKit's unsafe `saf:` protocol
  */
 class MediaPickerHandler(private val context: Context) {
 
     companion object {
         const val REQ_PICK_DOCUMENTS = 42001
         const val REQ_PICK_TREE = 42002
+
+        private const val EXPORT_COPY_BUFFER_BYTES = 256 * 1024
+        private const val MIN_FREE_STORAGE_MARGIN_BYTES = 64L * 1024L * 1024L
 
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif",
@@ -444,6 +450,240 @@ class MediaPickerHandler(private val context: Context) {
     }
 
     /**
+     * Resolves a media URI into a real local POSIX file path readable by FFmpeg
+     * without FFmpegKit's `saf:` protocol (which causes JNI SIGSEGV on detached
+     * input_thread pthreads and fails on repeated opens).
+     *
+     * Resolution order:
+     *  1. Local `file://` or plain path readable directly (and for images, no `%` in path)
+     *     -> zero-copy (`isTempCopy = false`).
+     *  2. MediaStore `content://media/...` video whose `DATA` path is directly readable
+     *     -> zero-copy (`isTempCopy = false`).
+     *  3. All other `content://` URIs (images, SAF documents/trees, Android 14+ selected
+     *     access, SD cards, cloud providers, or non-directly-readable MediaStore items)
+     *     -> verify free storage (>= size + 64MB) and stream-copy with a 256KB buffer
+     *     into `targetDirPath/<baseName>.<ext>` (`isTempCopy = true`).
+     */
+    fun prepareInputFileForExport(
+        uriString: String,
+        targetDirPath: String,
+        baseName: String,
+        isVideo: Boolean,
+        displayNameHint: String?,
+        mimeTypeHint: String?,
+    ): Map<String, Any> {
+        val uri = Uri.parse(uriString)
+        val isContentUri = uri.scheme.equals("content", ignoreCase = true)
+
+        // 1. Direct local file path (`file://` or plain path)
+        if (!isContentUri) {
+            val rawPath = if (uri.scheme.equals("file", ignoreCase = true)) {
+                uri.path ?: uriString
+            } else {
+                uriString
+            }
+            val localFile = File(rawPath)
+            if (canOpenFileDirectly(localFile) && (isVideo || !localFile.absolutePath.contains('%'))) {
+                return mapOf(
+                    "path" to localFile.absolutePath,
+                    "isTempCopy" to false,
+                    "sizeBytes" to localFile.length(),
+                )
+            }
+        }
+
+        // 2. Zero-copy direct path for readable MediaStore videos
+        if (isContentUri && isVideo && uri.authority == "media") {
+            val directFile = queryReadableMediaStoreFile(uri)
+            if (directFile != null) {
+                return mapOf(
+                    "path" to directFile.absolutePath,
+                    "isTempCopy" to false,
+                    "sizeBytes" to directFile.length(),
+                )
+            }
+        }
+
+        // 3. Stream copy into export work directory with 256KB buffer (O(1) RAM)
+        var displayName = displayNameHint?.takeIf { it.isNotBlank() }
+        var expectedSize = 0L
+        var mimeType = mimeTypeHint?.takeIf { it.isNotBlank() } ?: ""
+
+        if (isContentUri) {
+            if (mimeType.isBlank()) {
+                mimeType = try {
+                    context.contentResolver.getType(uri) ?: ""
+                } catch (_: Throwable) {
+                    ""
+                }
+            }
+            try {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                        if (displayName.isNullOrBlank() && nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                            displayName = cursor.getString(nameIdx)
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            expectedSize = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        } else {
+            val localFile = File(uri.path ?: uriString)
+            if (localFile.exists()) {
+                if (displayName.isNullOrBlank()) displayName = localFile.name
+                expectedSize = localFile.length().coerceAtLeast(0L)
+            }
+        }
+
+        val resolvedDisplayName = displayName
+            ?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment
+            ?: if (isVideo) "clip.mp4" else "image.jpg"
+        if (mimeType.isBlank()) {
+            mimeType = guessMimeFromName(resolvedDisplayName)
+        }
+
+        val targetDir = File(targetDirPath)
+        targetDir.mkdirs()
+
+        // Verify sufficient free disk space (expectedSize + 64MB safety margin)
+        val requiredBytes = expectedSize + MIN_FREE_STORAGE_MARGIN_BYTES
+        val availableBytes = try {
+            StatFs(targetDir.absolutePath).availableBytes
+        } catch (_: Throwable) {
+            Long.MAX_VALUE
+        }
+        if (availableBytes < requiredBytes) {
+            val reqMb = (requiredBytes + (1024L * 1024L - 1L)) / (1024L * 1024L)
+            val availMb = availableBytes / (1024L * 1024L)
+            throw IllegalStateException(
+                "ストレージの空き容量が不足しています（必要: 約${reqMb}MB / 空き: 約${availMb}MB）。不要なファイルを整理してから再試行してください。",
+            )
+        }
+
+        val safeBase = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "in_clip" }
+        val safeExt = resolveSafeExtension(resolvedDisplayName, mimeType, isVideo)
+        val outFile = File(targetDir, "$safeBase.$safeExt")
+
+        var copiedBytes = 0L
+        try {
+            val inputStream = openInputStream(uri, isContentUri)
+                ?: throw IllegalStateException("入力ファイルを開けませんでした: $resolvedDisplayName")
+            inputStream.use { input ->
+                FileOutputStream(outFile).use { output ->
+                    val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        copiedBytes += read
+                    }
+                    output.flush()
+                }
+            }
+            if (copiedBytes <= 0L) {
+                throw IllegalStateException("入力ファイルが空のため読み込めませんでした: $resolvedDisplayName")
+            }
+        } catch (t: Throwable) {
+            try {
+                if (outFile.exists()) outFile.delete()
+            } catch (_: Throwable) {}
+            throw t
+        }
+
+        return mapOf(
+            "path" to outFile.absolutePath,
+            "isTempCopy" to true,
+            "sizeBytes" to copiedBytes,
+        )
+    }
+
+    private fun canOpenFileDirectly(file: File): Boolean {
+        if (!file.exists() || !file.isFile || !file.canRead()) return false
+        return try {
+            FileInputStream(file).use { it.read() }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryReadableMediaStoreFile(uri: Uri): File? {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val dataIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                if (dataIdx < 0 || cursor.isNull(dataIdx)) return null
+                val dataPath = cursor.getString(dataIdx)
+                if (dataPath.isNullOrBlank()) return null
+                val candidate = File(dataPath)
+                if (canOpenFileDirectly(candidate)) candidate else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveSafeExtension(
+        displayName: String?,
+        mimeType: String?,
+        isVideo: Boolean,
+    ): String {
+        val rawFromName = displayName
+            ?.takeIf { it.contains('.') }
+            ?.substringAfterLast('.', "")
+            ?.lowercase()
+            ?.replace(Regex("[^a-z0-9]"), "")
+            ?.takeIf { it.length in 1..8 }
+        if (rawFromName != null && (rawFromName in IMAGE_EXTENSIONS || rawFromName in VIDEO_EXTENSIONS)) {
+            return rawFromName
+        }
+
+        val lowerMime = mimeType?.lowercase()?.substringBefore(';')?.trim() ?: ""
+        val fromMimeMap = MimeTypeMap.getSingleton()
+            .getExtensionFromMimeType(lowerMime)
+            ?.lowercase()
+            ?.replace(Regex("[^a-z0-9]"), "")
+            ?.takeIf { it.length in 1..8 }
+        if (fromMimeMap != null) {
+            return fromMimeMap
+        }
+
+        return when (lowerMime) {
+            "image/jpeg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heic" -> "heic"
+            "image/heif" -> "heif"
+            "image/avif" -> "avif"
+            "video/mp4" -> "mp4"
+            "video/quicktime" -> "mov"
+            "video/x-matroska" -> "mkv"
+            "video/webm" -> "webm"
+            "video/3gpp" -> "3gp"
+            else -> rawFromName ?: if (isVideo) "mp4" else "jpg"
+        }
+    }
+
+    /**
      * Pre-decodes HEIC/HEIF/AVIF/RAW/WebP/EXIF-rotated images into a clean,
      * orientation-corrected 8-bit sRGB PNG using Android's ImageDecoder (API 28+)
      * or BitmapFactory + ExifInterface (API 24-27).
@@ -477,8 +717,23 @@ class MediaPickerHandler(private val context: Context) {
                 }
             }
         } else {
-            val raw = openInputStream(uri, isContentUri)?.use { BitmapFactory.decodeStream(it) }
-                ?: throw IllegalStateException("画像をデコードできませんでした: $uriString")
+            val decodeOpts = BitmapFactory.Options()
+            if (maxDimension != null && maxDimension > 0) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                openInputStream(uri, isContentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                    var sampleSize = 1
+                    var longest = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (longest / 2 >= maxDimension) {
+                        sampleSize *= 2
+                        longest /= 2
+                    }
+                    decodeOpts.inSampleSize = sampleSize
+                }
+            }
+            val raw = openInputStream(uri, isContentUri)?.use {
+                BitmapFactory.decodeStream(it, null, decodeOpts)
+            } ?: throw IllegalStateException("画像をデコードできませんでした: $uriString")
             val orientation = openInputStream(uri, isContentUri)?.use {
                 ExifInterface(it).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION,

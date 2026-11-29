@@ -8,21 +8,25 @@ import 'package:daytool/features/media_concat/domain/media_clip.dart';
 import 'package:daytool/features/media_concat/engine/batch_export_pipeline.dart';
 import 'package:daytool/features/media_concat/engine/codec_selector.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 
 class _FakeFfmpegExecutor implements FfmpegExecutor {
   _FakeFfmpegExecutor({
     this.failOnceOnHw = false,
-    this.failRawImageBeforePredecode = false,
+    this.failStagedHeicBeforePredecode = false,
     this.cancelOnCallIndex,
+    this.onBeforeRun,
   });
 
   final bool failOnceOnHw;
-  final bool failRawImageBeforePredecode;
+  final bool failStagedHeicBeforePredecode;
   final int? cancelOnCallIndex;
+  final void Function(List<String> arguments)? onBeforeRun;
 
   final List<List<String>> recordedCalls = [];
   bool _hwFailedOnce = false;
   bool cancelledFlag = false;
+  int resolveInputPathCalls = 0;
 
   @override
   Future<FfmpegCapabilities> probeCapabilities() async => const FfmpegCapabilities(
@@ -31,13 +35,17 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
       );
 
   @override
-  Future<String> resolveInputPath(String uri) async => uri;
+  Future<String> resolveInputPath(String uri) async {
+    resolveInputPathCalls++;
+    return uri;
+  }
 
   @override
   Future<FfmpegRunResult> run({
     required List<String> arguments,
     void Function(int timeMs)? onTimeMs,
   }) async {
+    onBeforeRun?.call(arguments);
     recordedCalls.add(List<String>.from(arguments));
     final callIdx = recordedCalls.length - 1;
     if (cancelOnCallIndex != null && callIdx >= cancelOnCallIndex!) {
@@ -46,7 +54,7 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
     }
 
     final joined = arguments.join(' ');
-    if (failRawImageBeforePredecode && joined.contains('content://heic_photo')) {
+    if (failStagedHeicBeforePredecode && joined.contains('.heic')) {
       return const FfmpegRunResult(
         success: false,
         cancelled: false,
@@ -79,7 +87,13 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
 }
 
 class _FakeMediaPickerChannel extends MediaPickerChannel {
+  _FakeMediaPickerChannel({this.directPathByUri = const {}});
+
+  final Map<String, String> directPathByUri;
+
   int predecodeCalls = 0;
+  int prepareInputCalls = 0;
+  final List<String> createdStagedPaths = [];
 
   @override
   Future<PredecodedImageInfo> predecodeImage({
@@ -92,6 +106,41 @@ class _FakeMediaPickerChannel extends MediaPickerChannel {
     await file.parent.create(recursive: true);
     await file.writeAsBytes(const [137, 80, 78, 71]); // PNG header stub
     return PredecodedImageInfo(path: targetPath, width: 1920, height: 1080);
+  }
+
+  @override
+  Future<PreparedExportInput> prepareInputForExport({
+    required String uri,
+    required String targetDirPath,
+    required String baseName,
+    required bool isVideo,
+    String? displayName,
+    String? mimeType,
+  }) async {
+    prepareInputCalls++;
+    final direct = directPathByUri[uri];
+    if (direct != null) {
+      final f = File(direct);
+      return PreparedExportInput(
+        path: direct,
+        isTempCopy: false,
+        sizeBytes: await f.exists() ? await f.length() : 1024,
+      );
+    }
+
+    final ext = (displayName != null && displayName.contains('.'))
+        ? displayName.split('.').last.toLowerCase()
+        : (isVideo ? 'mp4' : 'jpg');
+    final stagedPath = p.join(targetDirPath, '$baseName.$ext');
+    final stagedFile = File(stagedPath);
+    await stagedFile.parent.create(recursive: true);
+    await stagedFile.writeAsBytes(const [1, 2, 3, 4, 5, 6, 7, 8]);
+    createdStagedPaths.add(stagedPath);
+    return PreparedExportInput(
+      path: stagedPath,
+      isTempCopy: true,
+      sizeBytes: 8,
+    );
   }
 }
 
@@ -149,20 +198,26 @@ DeviceSpec _hwCapableSpec() => const DeviceSpec(
       },
     );
 
-MediaClip _clip(String id, {String uri = 'content://img', bool requiresPredecode = false}) {
+MediaClip _clip(
+  String id, {
+  String uri = 'content://img',
+  String? displayName,
+  bool isVideo = false,
+  bool requiresPredecode = false,
+}) {
   return MediaClip(
     id: id,
     uri: uri,
-    displayName: '$id.jpg',
-    mimeType: 'image/jpeg',
-    isVideo: false,
+    displayName: displayName ?? (isVideo ? '$id.mp4' : '$id.jpg'),
+    mimeType: isVideo ? 'video/mp4' : 'image/jpeg',
+    isVideo: isVideo,
     width: 1920,
     height: 1080,
-    sourceDurationMs: 0,
+    sourceDurationMs: isVideo ? 2000 : 0,
     durationTicks: 10,
     trimStartTicks: 0,
     trimEndTicks: 10,
-    hasAudio: false,
+    hasAudio: isVideo,
     rotationDegrees: 0,
     exifOrientation: 1,
     isHdr: false,
@@ -172,7 +227,7 @@ MediaClip _clip(String id, {String uri = 'content://img', bool requiresPredecode
 }
 
 void main() {
-  test('2-stage micro-chunk + batch compaction runs end-to-end, falls back HW->SW and ImageDecoder, and cleans all temp dirs', () async {
+  test('2-stage micro-chunk + batch compaction runs end-to-end, falls back HW->SW and ImageDecoder, never uses saf:, and cleans all temp dirs', () async {
     final tempRoot = await Directory.systemTemp.createTemp('daytool_pipe_test_');
     addTearDown(() async {
       if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
@@ -180,7 +235,7 @@ void main() {
 
     final ffmpeg = _FakeFfmpegExecutor(
       failOnceOnHw: true,
-      failRawImageBeforePredecode: true,
+      failStagedHeicBeforePredecode: true,
     );
     final picker = _FakeMediaPickerChannel();
     final exporter = _FakeExportServiceChannel();
@@ -194,7 +249,7 @@ void main() {
     );
 
     final clips = [
-      _clip('c1', uri: 'content://heic_photo'), // triggers ImageDecoder fallback + HW->SW fallback
+      _clip('c1', uri: 'content://heic_photo', displayName: 'c1.heic'), // triggers ImageDecoder fallback + HW->SW fallback
       _clip('c2', uri: 'content://img2', requiresPredecode: true), // proactive ImageDecoder predecode
       _clip('c3', uri: 'content://img3'),
       _clip('c4', uri: 'content://img4'),
@@ -202,13 +257,17 @@ void main() {
     ];
 
     final stages = <String>[];
+    final stageDetails = <String>[];
     final result = await pipeline.execute(
       clips: clips,
       settings: const ExportSettings(format: ExportFormat.h264Mp4),
       dimensions: const OutputDimensions(1920, 1080),
       deviceSpec: _hwCapableSpec(),
       onProgress: (_) {},
-      onStage: (stage, _) async => stages.add(stage),
+      onStage: (stage, detail) async {
+        stages.add(stage);
+        stageDetails.add('$stage: $detail');
+      },
     );
 
     expect(result.status, 'success');
@@ -224,10 +283,18 @@ void main() {
       'mediastore_save',
       'completed',
     ]));
+    expect(stageDetails.any((s) => s.contains('mode=staged')), isTrue);
+    expect(stageDetails.any((s) => s.contains('mode=predecoded')), isTrue);
     expect(result.encoder.backend, EncoderBackend.swFfmpeg);
     expect(result.encoder.ffmpegEncoderName, 'libx264');
     expect(result.actualSizeBytes, 4096);
     expect(picker.predecodeCalls, 2); // c1 fallback + c2 proactive
+    expect(picker.prepareInputCalls, 4); // c1, c3, c4, c5 (c2 was proactively predecoded)
+    expect(ffmpeg.resolveInputPathCalls, 0); // never uses FFmpegExecutor.resolveInputPath / saf:
+    for (final call in ffmpeg.recordedCalls) {
+      expect(call.join(' '), isNot(contains('saf:')));
+      expect(call.join(' '), isNot(contains('content://')));
+    }
     expect(exporter.lastSaved?.relativePath, startsWith('Movies/DAYTOOL/DAYTOOL_'));
 
     // Final call must be lossless video copy + AAC encode
@@ -239,6 +306,113 @@ void main() {
     // Temp work directory MUST be 100% deleted
     final leftovers = await tempRoot.list().toList();
     expect(leftovers, isEmpty);
+  });
+
+  test('Per-clip staged temp copy is deleted immediately after each clip while direct original file is never deleted', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_stage_cleanup_');
+    final originalDir = await Directory.systemTemp.createTemp('daytool_orig_media_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+      if (await originalDir.exists()) await originalDir.delete(recursive: true);
+    });
+
+    final originalVideoFile = File(p.join(originalDir.path, 'keep_me.mp4'));
+    await originalVideoFile.writeAsBytes(const [0, 0, 0, 24, 102, 116, 121, 112]);
+
+    late _FakeMediaPickerChannel picker;
+    final previousStagedExistedOnNextClip = <bool>[];
+
+    final ffmpeg = _FakeFfmpegExecutor(
+      onBeforeRun: (args) {
+        // When clip 2 (direct video) starts running, clip 1's staged copy must already be deleted!
+        if (args.contains(originalVideoFile.path) && picker.createdStagedPaths.isNotEmpty) {
+          previousStagedExistedOnNextClip.add(
+            File(picker.createdStagedPaths.first).existsSync(),
+          );
+        }
+      },
+    );
+
+    picker = _FakeMediaPickerChannel(
+      directPathByUri: {
+        'content://media/external/video/42': originalVideoFile.path,
+      },
+    );
+
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: picker,
+      exportServiceChannel: _FakeExportServiceChannel(),
+      tempRootProvider: () async => tempRoot,
+      overrideBatchSize: 10,
+    );
+
+    final stageDetails = <String>[];
+    final result = await pipeline.execute(
+      clips: [
+        _clip('img1', uri: 'content://media/external/images/1'), // staged temp copy (isTempCopy: true)
+        _clip('vid1', uri: 'content://media/external/video/42', isVideo: true), // direct file (isTempCopy: false)
+      ],
+      settings: const ExportSettings(format: ExportFormat.h264Mp4),
+      dimensions: const OutputDimensions(1280, 720),
+      deviceSpec: _hwCapableSpec(),
+      onProgress: (_) {},
+      onStage: (stage, detail) async => stageDetails.add('$stage: $detail'),
+    );
+
+    expect(result.status, 'success');
+    expect(picker.createdStagedPaths, hasLength(1));
+    // Clip 1's staged copy MUST already be deleted before clip 2 starts encoding
+    expect(previousStagedExistedOnNextClip, equals([false]));
+    expect(File(picker.createdStagedPaths.first).existsSync(), isFalse);
+    // Direct-read original file MUST remain intact
+    expect(await originalVideoFile.exists(), isTrue);
+    expect(stageDetails.any((s) => s.contains('mode=staged')), isTrue);
+    expect(stageDetails.any((s) => s.contains('mode=direct')), isTrue);
+  });
+
+  test('preferHardwareEncoder: false forces SW encoder even on HW-capable devices and RealFfmpegKitExecutor rejects content://', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_sw_pref_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+    });
+
+    final ffmpeg = _FakeFfmpegExecutor();
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: _FakeMediaPickerChannel(),
+      exportServiceChannel: _FakeExportServiceChannel(),
+      tempRootProvider: () async => tempRoot,
+    );
+
+    final result = await pipeline.execute(
+      clips: [_clip('img1', uri: 'content://img1')],
+      settings: const ExportSettings(
+        format: ExportFormat.h264Mp4,
+        preferHardwareEncoder: false,
+      ),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: _hwCapableSpec(),
+      onProgress: (_) {},
+    );
+
+    expect(result.status, 'success');
+    expect(result.encoder.backend, EncoderBackend.swFfmpeg);
+    expect(result.encoder.ffmpegEncoderName, 'libx264');
+    for (final call in ffmpeg.recordedCalls) {
+      expect(call.join(' '), isNot(contains('h264_mediacodec')));
+    }
+
+    // RealFfmpegKitExecutor must never invoke SAF for content:// URIs
+    final realExecutor = RealFfmpegKitExecutor();
+    expect(
+      () => realExecutor.resolveInputPath('content://media/external/images/media/1'),
+      throwsStateError,
+    );
+    expect(
+      await realExecutor.resolveInputPath('file:///tmp/sample.jpg'),
+      '/tmp/sample.jpg',
+    );
   });
 
   test('Cancellation mid-pipeline returns cancelled status and deletes 100% of temp files', () async {

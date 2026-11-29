@@ -59,6 +59,7 @@ void main() {
     );
 
     final joined = args.join(' ');
+    expect(joined, contains('-loop 1 -framerate 30 -pattern_type none -i /tmp/photo.jpg'));
     expect(joined, contains('-c:v h264_mediacodec'));
     expect(joined, contains('-bitrate_mode cbr'));
     expect(joined, contains('-b:v 6000000'));
@@ -71,7 +72,7 @@ void main() {
     expect(joined, contains('format=yuv420p'));
   });
 
-  test('10-bit HDR video clip includes -autorotate, HDR->SDR color conversion, and BT.709 tags', () {
+  test('10-bit HDR video clip omits bare -autorotate, preserves -ss/-i argument pairs, and applies HDR->SDR + BT.709 tags', () {
     final hdrVideo = _sampleClip(
       isVideo: true,
       hasAudio: true,
@@ -92,18 +93,26 @@ void main() {
       supportsCbr: true,
     );
 
-    final argsNoZscale = FfmpegCommandBuilder.buildMicroChunkCommand(
+    final argsListNoZscale = FfmpegCommandBuilder.buildMicroChunkCommand(
       segment: plan.segments.first,
-      resolvedInputPath: 'saf:1',
+      resolvedInputPath: '/tmp/clip.mp4',
       outputPath: '/tmp/chunk_00000.mkv',
       settings: settings,
       dimensions: const OutputDimensions(1080, 1920),
       encoder: swEncoder,
       useZscaleTonemap: false,
-    ).join(' ');
+    );
+    final argsNoZscale = argsListNoZscale.join(' ');
 
-    expect(argsNoZscale, contains('-autorotate'));
-    expect(argsNoZscale, contains('-ss 0.500'));
+    // Bare -autorotate must NEVER be emitted (FFmpegKit treats it as HAS_ARG and consumes -ss / -i).
+    expect(argsListNoZscale, isNot(contains('-autorotate')));
+    final ssIdx = argsListNoZscale.indexOf('-ss');
+    expect(ssIdx, greaterThanOrEqualTo(0));
+    expect(argsListNoZscale[ssIdx + 1], '0.500');
+    final inputIdx = argsListNoZscale.indexOf('-i');
+    expect(inputIdx, equals(ssIdx + 2));
+    expect(argsListNoZscale[inputIdx + 1], '/tmp/clip.mp4');
+
     expect(argsNoZscale, contains('colorspace=all=bt709:iall=bt2020'));
     expect(argsNoZscale, contains('boxblur='));
     expect(argsNoZscale, contains('-colorspace bt709'));
@@ -113,7 +122,7 @@ void main() {
 
     final argsWithZscale = FfmpegCommandBuilder.buildMicroChunkCommand(
       segment: plan.segments.first,
-      resolvedInputPath: 'saf:1',
+      resolvedInputPath: '/tmp/clip.mp4',
       outputPath: '/tmp/chunk_00000.mkv',
       settings: settings,
       dimensions: const OutputDimensions(1080, 1920),
@@ -121,6 +130,28 @@ void main() {
       useZscaleTonemap: true,
     ).join(' ');
     expect(argsWithZscale, contains('tonemap=tonemap=hable'));
+
+    // Untrimmed video clip must also keep -i immediately paired with input path without bare -autorotate
+    final untrimmedVideo = _sampleClip(
+      isVideo: true,
+      hasAudio: false,
+      trimStartTicks: 0,
+      trimEndTicks: 20,
+    );
+    final untrimmedPlan = TimelineMath.buildPlan(clips: [untrimmedVideo], fps: 30);
+    final untrimmedArgs = FfmpegCommandBuilder.buildMicroChunkCommand(
+      segment: untrimmedPlan.segments.first,
+      resolvedInputPath: '/tmp/untrimmed.mp4',
+      outputPath: '/tmp/chunk_00001.mkv',
+      settings: settings,
+      dimensions: const OutputDimensions(1920, 1080),
+      encoder: swEncoder,
+    );
+    expect(untrimmedArgs, isNot(contains('-autorotate')));
+    expect(untrimmedArgs, isNot(contains('-ss')));
+    final untrimmedInputIdx = untrimmedArgs.indexOf('-i');
+    expect(untrimmedInputIdx, greaterThanOrEqualTo(0));
+    expect(untrimmedArgs[untrimmedInputIdx + 1], '/tmp/untrimmed.mp4');
   });
 
   test('Final concat command strictly enforces -c:v copy and container-specific audio codecs for all 8 formats', () {

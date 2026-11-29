@@ -123,4 +123,27 @@ void main() {
     expect(av1.backend, EncoderBackend.swFfmpeg);
     expect(av1.ffmpegEncoderName, 'libaom-av1');
   });
+
+  test('forceSoftware selects SW encoder even when HW MediaCodec is supported and ExportSettings JSON is backwards compatible', () {
+    final forcedSw = CodecSelector.select(
+      format: ExportFormat.h264Mp4,
+      dimensions: const OutputDimensions(1920, 1080),
+      fps: 30,
+      videoBitrateBps: 8000000,
+      deviceSpec: _mockSpec(),
+      availableFfmpegEncoders: const {'h264_mediacodec', 'libx264'},
+      forceSoftware: true,
+    );
+    expect(forcedSw.backend, EncoderBackend.swFfmpeg);
+    expect(forcedSw.ffmpegEncoderName, 'libx264');
+
+    // Legacy saved JSON without preferHardwareEncoder defaults to true
+    final restoredLegacy = ExportSettings.fromJson({'format': 'h264_mp4', 'fps': 60});
+    expect(restoredLegacy.preferHardwareEncoder, isTrue);
+
+    // Explicit false round-trips cleanly
+    const swSettings = ExportSettings(preferHardwareEncoder: false);
+    final restoredSw = ExportSettings.fromJson(swSettings.toJson());
+    expect(restoredSw.preferHardwareEncoder, isFalse);
+  });
 }

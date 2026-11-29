@@ -16,6 +16,7 @@ import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
 import io.github.sc8z35a.daytool.service.ExportForegroundService
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -23,6 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : FlutterActivity() {
 
@@ -51,6 +53,10 @@ class MainActivity : FlutterActivity() {
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingNotifPermissionResult: MethodChannel.Result? = null
     private var exportEventSink: EventChannel.EventSink? = null
+
+    @Volatile
+    private var isActivityResumed: Boolean = false
+    private var resumeWaiter: CompletableDeferred<Unit>? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -183,6 +189,31 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "prepareInputForExport" -> {
+                    val uri = call.argument<String>("uri") ?: ""
+                    val targetDirPath = call.argument<String>("targetDirPath") ?: ""
+                    val baseName = call.argument<String>("baseName") ?: "in_clip"
+                    val isVideo = call.argument<Boolean>("isVideo") ?: false
+                    val displayName = call.argument<String>("displayName")
+                    val mimeType = call.argument<String>("mimeType")
+                    scope.launch {
+                        try {
+                            val info = withContext(Dispatchers.IO) {
+                                mediaPickerHandler.prepareInputFileForExport(
+                                    uriString = uri,
+                                    targetDirPath = targetDirPath,
+                                    baseName = baseName,
+                                    isVideo = isVideo,
+                                    displayNameHint = displayName,
+                                    mimeTypeHint = mimeType,
+                                )
+                            }
+                            result.success(info)
+                        } catch (e: Exception) {
+                            result.error("PREPARE_INPUT_FAILED", e.message, null)
+                        }
+                    }
+                }
                 "loadThumbnail" -> {
                     val uri = call.argument<String>("uri") ?: ""
                     val isVideo = call.argument<Boolean>("isVideo") ?: false
@@ -211,14 +242,37 @@ class MainActivity : FlutterActivity() {
                     handleNotificationPermissionRequest(result)
                 }
                 "startForegroundExport" -> {
-                    val started = ExportForegroundService.startSafely(
-                        context = applicationContext,
-                        title = call.argument<String>("title") ?: "DAYTOOL 書き出し中",
-                        subtitle = call.argument<String>("subtitle") ?: "準備中...",
-                        progress = call.argument<Int>("progress") ?: 0,
-                        elapsedSec = call.argument<Int>("elapsedSec") ?: 0,
-                    )
-                    result.success(started)
+                    val title = call.argument<String>("title") ?: "DAYTOOL 書き出し中"
+                    val subtitle = call.argument<String>("subtitle") ?: "準備中..."
+                    val progress = call.argument<Int>("progress") ?: 0
+                    val elapsedSec = call.argument<Int>("elapsedSec") ?: 0
+                    scope.launch {
+                        if (!isActivityResumed) {
+                            val waiter = CompletableDeferred<Unit>()
+                            resumeWaiter = waiter
+                            withTimeoutOrNull(800L) { waiter.await() }
+                            if (resumeWaiter === waiter) {
+                                resumeWaiter = null
+                            }
+                        }
+                        if (!isActivityResumed) {
+                            CrashRecorder.recordExportStage(
+                                applicationContext,
+                                "fgs_fallback",
+                                "activity_not_resumed",
+                            )
+                            result.success(false)
+                            return@launch
+                        }
+                        val started = ExportForegroundService.startSafely(
+                            context = applicationContext,
+                            title = title,
+                            subtitle = subtitle,
+                            progress = progress,
+                            elapsedSec = elapsedSec,
+                        )
+                        result.success(started)
+                    }
                 }
                 "updateForegroundExport" -> {
                     ExportForegroundService.updateNotificationSafely(
@@ -427,7 +481,22 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        resumeWaiter?.complete(Unit)
+        resumeWaiter = null
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        isActivityResumed = false
+        resumeWaiter?.cancel()
+        resumeWaiter = null
         ExportForegroundService.onEventCallback = null
         scope.cancel()
         super.onDestroy()

@@ -253,6 +253,7 @@ class ExportSettings {
     this.format = ExportFormat.h264Mp4,
     this.videoBitrateBps = 8000000,
     this.proResProfile = ProResProfile.standard,
+    this.preferHardwareEncoder = true,
   });
 
   final AspectRatioPreset aspectRatioPreset;
@@ -264,6 +265,7 @@ class ExportSettings {
   final ExportFormat format;
   final int videoBitrateBps;
   final ProResProfile proResProfile;
+  final bool preferHardwareEncoder;
 
   static const int minBitrateBps = 100000; // 100 kbps
 
@@ -358,6 +360,7 @@ class ExportSettings {
     ExportFormat? format,
     int? videoBitrateBps,
     ProResProfile? proResProfile,
+    bool? preferHardwareEncoder,
   }) {
     return ExportSettings(
       aspectRatioPreset: aspectRatioPreset ?? this.aspectRatioPreset,
@@ -369,6 +372,8 @@ class ExportSettings {
       format: format ?? this.format,
       videoBitrateBps: videoBitrateBps ?? this.videoBitrateBps,
       proResProfile: proResProfile ?? this.proResProfile,
+      preferHardwareEncoder:
+          preferHardwareEncoder ?? this.preferHardwareEncoder,
     );
   }
 
@@ -382,6 +387,7 @@ class ExportSettings {
         'format': format.id,
         'videoBitrateBps': videoBitrateBps,
         'proResProfile': proResProfile.profileId,
+        'preferHardwareEncoder': preferHardwareEncoder,
       };
 
   factory ExportSettings.fromJson(Map<String, dynamic> json) {
@@ -403,6 +409,7 @@ class ExportSettings {
         (p) => p.profileId == profileId,
         orElse: () => ProResProfile.standard,
       ),
+      preferHardwareEncoder: (json['preferHardwareEncoder'] as bool?) ?? true,
     );
   }
 }

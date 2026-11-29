@@ -130,23 +130,51 @@ class _UnreadCrashAlertHostState extends ConsumerState<_UnreadCrashAlertHost> {
         ),
         content: SizedBox(
           width: double.maxFinite,
-          height: 300,
-          child: Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: DaytoolColors.surface,
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: DaytoolColors.border, width: 0.75),
-            ),
-            child: SingleChildScrollView(
-              child: SelectableText(
-                copyText,
-                style: DaytoolTheme.monoNumeric.copyWith(
-                  fontSize: 10,
-                  height: 1.4,
+          height: report.looksLikeHardwareEncoderCrash ? 340 : 300,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (report.looksLikeHardwareEncoderCrash) ...[
+                Container(
+                  padding: const EdgeInsets.all(9),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    color: DaytoolColors.surface,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: DaytoolColors.warning, width: 0.8),
+                  ),
+                  child: const Text(
+                    'ハードウェアエンコード（MediaCodec）中に異常終了した可能性があります。'
+                    '書き出し設定の「ハードウェアエンコード優先」を OFF（SW固定）にすると回避できる場合があります。',
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 1.4,
+                      color: DaytoolColors.warning,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+              Expanded(
+                child: Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: DaytoolColors.surface,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: DaytoolColors.border, width: 0.75),
+                  ),
+                  child: SingleChildScrollView(
+                    child: SelectableText(
+                      copyText,
+                      style: DaytoolTheme.monoNumeric.copyWith(
+                        fontSize: 10,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            ),
+            ],
           ),
         ),
         actions: [
