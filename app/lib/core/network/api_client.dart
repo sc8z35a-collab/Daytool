@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../features/auth/auth_models.dart';
 import '../config/app_config.dart';
@@ -82,11 +85,28 @@ class ApiClient {
   ApiClient({
     String? baseUrl,
     http.Client? httpClient,
+    Set<String>? tlsCertPins,
+    bool Function()? isCloudBlockedBySecurity,
+    String Function()? clientIntegrityHeader,
   })  : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
-        _http = httpClient ?? http.Client();
+        _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
+        _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
+        _clientIntegrityHeader = clientIntegrityHeader,
+        _http = httpClient ?? _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
 
   final String _baseUrl;
+  final Set<String> _tlsCertPins;
+  final bool Function()? _isCloudBlockedBySecurity;
+  final String Function()? _clientIntegrityHeader;
   final http.Client _http;
+  final Uuid _uuid = const Uuid();
+
+  static http.Client _buildPinnedClient(Set<String> pins) {
+    final inner = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    // Reject all invalid/self-signed/untrusted certificates unconditionally.
+    inner.badCertificateCallback = (cert, host, port) => false;
+    return IOClient(inner);
+  }
 
   bool get isConfigured => _baseUrl.isNotEmpty;
 
@@ -94,7 +114,55 @@ class ApiClient {
     final normalized = _baseUrl.endsWith('/')
         ? _baseUrl.substring(0, _baseUrl.length - 1)
         : _baseUrl;
-    return Uri.parse('$normalized$path');
+    final parsed = Uri.parse('$normalized$path');
+    // Enterprise transport rule: strictly require HTTPS for non-localhost endpoints.
+    final isLocalhost = parsed.host == 'localhost' || parsed.host == '127.0.0.1';
+    if (parsed.scheme != 'https' && !isLocalhost) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_TRANSPORT',
+        message: '暗号化されていない通信はセキュリティポリシーにより遮断されました。',
+      );
+    }
+    return parsed;
+  }
+
+  Future<void> _verifyTlsPinIfConfigured(Uri target) async {
+    if (_tlsCertPins.isEmpty || target.scheme != 'https') return;
+    SecureSocket? socket;
+    try {
+      socket = await SecureSocket.connect(
+        target.host,
+        target.hasPort ? target.port : 443,
+        timeout: const Duration(seconds: 10),
+      );
+      final peerCert = socket.peerCertificate;
+      if (peerCert == null) {
+        throw const ApiException(
+          statusCode: 0,
+          code: 'TLS_PIN_MISMATCH',
+          message: 'サーバ証明書を検証できませんでした。',
+        );
+      }
+      final sha256Hex = crypto.sha256.convert(peerCert.der).toString().toLowerCase();
+      if (!_tlsCertPins.contains(sha256Hex)) {
+        throw const ApiException(
+          statusCode: 0,
+          code: 'TLS_PIN_MISMATCH',
+          message: 'TLS 証明書ピン不一致のため通信を遮断しました（MITM 防御）。',
+        );
+      }
+    } on ApiException {
+      rethrow;
+    } catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        code: 'TLS_VERIFY_FAILED',
+        message: 'TLS 証明書検証に失敗しました: $e',
+      );
+    } finally {
+      await socket?.close();
+    }
   }
 
   Future<AuthSession> exchangeGoogleIdToken({
@@ -175,13 +243,28 @@ class ApiClient {
       );
     }
 
+    if (_isCloudBlockedBySecurity?.call() == true) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'SECURITY_POLICY_BLOCKED',
+        message: 'セキュリティ保護ポリシーによりクラウド通信を一時遮断しています。',
+      );
+    }
+
+    final targetUri = _uri(path);
+    await _verifyTlsPinIfConfigured(targetUri);
+
     http.Response response;
     try {
+      final integrity = _clientIntegrityHeader?.call();
       response = await _http
           .post(
-            _uri(path),
+            targetUri,
             headers: {
               'content-type': 'application/json; charset=utf-8',
+              'x-daytool-timestamp': DateTime.now().millisecondsSinceEpoch.toString(),
+              'x-daytool-nonce': _uuid.v4(),
+              'x-daytool-client-integrity': ?integrity,
               'authorization': ?accessToken == null ? null : 'Bearer $accessToken',
             },
             body: jsonEncode(body),

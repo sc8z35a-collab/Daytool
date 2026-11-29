@@ -1,15 +1,25 @@
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../../core/motion/daytool_motion.dart';
 import '../../../../core/platform/device_spec_channel.dart';
 import '../../../../core/theme/daytool_theme.dart';
 import '../../../device_info/device_info_screen.dart';
 import '../../../export_logs/export_logs_screen.dart';
 import '../../domain/export_preset.dart';
 import '../../state/export_settings_controller.dart';
+import '../../state/timeline_controller.dart';
 
+/// Streamlined, minimalist Export Settings Panel:
+/// - Filename customization with live token preview
+/// - Format: H.264 (MP4) forced default only + "カスタマイズ" accordion for other 7 formats
+/// - Aspect Ratio: Auto forced default only + "カスタマイズ" accordion for fixed/custom ratios
+/// - Resolution: FHD (1080p) & QHD (1440p) primary + "カスタマイズ" accordion for 240p..8K
+/// - FPS: Dynamic slider spanning the active codec's real supported min..max FPS
+/// - Bottom "その他" accordion: Fit Mode, Dynamic Aspect Switch (experimental), HW Encoder toggle
 class ExportSettingsPanel extends ConsumerStatefulWidget {
   const ExportSettingsPanel({super.key});
 
@@ -20,11 +30,27 @@ class ExportSettingsPanel extends ConsumerStatefulWidget {
 class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
   final TextEditingController _customW = TextEditingController();
   final TextEditingController _customH = TextEditingController();
+  final TextEditingController _filenameCtrl = TextEditingController();
+
+  bool _showCustomFormat = false;
+  bool _showCustomAspect = false;
+  bool _showCustomResolution = false;
+  bool _showOtherOptions = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = ref.read(exportSettingsControllerProvider);
+    _filenameCtrl.text = initial.outputFilenamePattern;
+    _customW.text = initial.customAspectW.toString();
+    _customH.text = initial.customAspectH.toString();
+  }
 
   @override
   void dispose() {
     _customW.dispose();
     _customH.dispose();
+    _filenameCtrl.dispose();
     super.dispose();
   }
 
@@ -50,9 +76,17 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     final raw = math.exp(
       math.log(safeMin) + t.clamp(0.0, 1.0) * (math.log(safeMax) - math.log(safeMin)),
     );
-    // Round cleanly to 50 kbps (< 1 Mbps) or 100 kbps (>= 1 Mbps)
     final step = raw < 1000000 ? 50000 : 100000;
     return ((raw / step).round() * step).clamp(minBps, maxBps);
+  }
+
+  void _insertFilenameToken(String token) {
+    final ctrl = ref.read(exportSettingsControllerProvider.notifier);
+    final cur = _filenameCtrl.text;
+    final next = cur.isEmpty || cur.endsWith('_') ? '$cur$token' : '${cur}_$token';
+    _filenameCtrl.text = next;
+    _filenameCtrl.selection = TextSelection.collapsed(offset: next.length);
+    ctrl.setOutputFilenamePattern(next);
   }
 
   @override
@@ -61,19 +95,13 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     final ctrl = ref.read(exportSettingsControllerProvider.notifier);
     final dims = ref.watch(resolvedOutputDimensionsProvider);
     final predicted = ref.watch(predictedFileSizeProvider);
+    final fpsRange = ref.watch(codecFpsRangeProvider);
+    final encoder = ref.watch(activePredictedEncoderProvider);
     final spec = ref.watch(deviceSpecProvider).asData?.value;
+    final clips = ref.watch(timelineControllerProvider.select((s) => s.clips));
     final CodecCapability? cap = spec?.capabilityFor(settings.format.videoCodec);
 
-    final hwSupported = settings.preferHardwareEncoder &&
-        !settings.format.isProRes &&
-        cap != null &&
-        cap.supportsConfig(
-          width: dims.width,
-          height: dims.height,
-          fps: settings.fps,
-          bitrateBps: settings.effectiveVideoBitrateBps(dims),
-        );
-
+    final hwSupported = encoder.isHardware;
     final maxBitrateSliderBps = () {
       if (cap != null && cap.hardwareAccelerated && cap.maxBitrateBps > 0) {
         return math.max(cap.maxBitrateBps, settings.format.maxSwBitrateBps);
@@ -81,10 +109,19 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
       return settings.format.maxSwBitrateBps;
     }();
 
+    final previewFilename = settings.resolveOutputFilename(
+      clipCount: clips.isEmpty ? 1 : clips.length,
+      firstClipName: clips.isNotEmpty ? clips.first.displayName : 'sample.mp4',
+      resolvedDims: dims,
+    );
+
+    final clampedFps = fpsRange.clampFps(settings.fps);
+    final sliderDivisions = math.max(1, fpsRange.maxFps - fpsRange.minFps);
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 24),
+      padding: const EdgeInsets.fromLTRB(14, 10, 14, 28),
       children: [
-        // Real-time predicted file size & HW/SW encoder indicator card
+        // 0. Real-time 2-tier Predicted File Size & HW/SW Encoder Card
         Container(
           padding: const EdgeInsets.all(12),
           decoration: BoxDecoration(
@@ -98,18 +135,52 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      '予測ファイル容量',
-                      style: TextStyle(fontSize: 11, color: DaytoolColors.inkMuted),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 3,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        const Text(
+                          '予測ファイル容量',
+                          style: TextStyle(fontSize: 11, color: DaytoolColors.inkMuted),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: DaytoolColors.background,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: DaytoolColors.border, width: 0.6),
+                          ),
+                          child: Text(
+                            predicted.confidenceLabel,
+                            style: const TextStyle(
+                              fontSize: 9,
+                              color: DaytoolColors.inkSecondary,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
+                    const SizedBox(height: 3),
+                    AnimatedMetricText(
                       formatBytesCompact(predicted.totalBytes),
                       style: DaytoolTheme.monoNumeric.copyWith(
-                        fontSize: 18,
+                        fontSize: 19,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    if (predicted.totalBytes > 0 &&
+                        predicted.minRangeBytes < predicted.maxRangeBytes) ...[
+                      const SizedBox(height: 1),
+                      Text(
+                        '目安 ${formatBytesCompact(predicted.minRangeBytes)} 〜 ${formatBytesCompact(predicted.maxRangeBytes)}',
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 9.5,
+                          color: DaytoolColors.inkMuted,
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 2),
                     Text(
                       '映像 ${_formatBitrate(predicted.effectiveVideoBitrateBps)} / 音声 ${settings.format.audioCodec.label} ${_formatBitrate(predicted.effectiveAudioBitrateBps)}',
@@ -144,7 +215,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
                   ),
                   const SizedBox(height: 4),
                   Text(
-                    '${dims.width}×${dims.height} • ${settings.fps}fps',
+                    '${dims.width}×${dims.height} • ${clampedFps}fps',
                     style: DaytoolTheme.monoNumeric.copyWith(
                       fontSize: 10,
                       color: DaytoolColors.inkSecondary,
@@ -157,180 +228,373 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         ),
         const SizedBox(height: 16),
 
-        // 1. Export Format (8 formats with 20-30 char Japanese descriptions)
-        const _SettingHeader('フォーマット'),
+        // 1. Output Filename Customization
+        const _SettingHeader('ファイル名カスタマイズ'),
         const SizedBox(height: 6),
-        ...ExportFormat.values.map((fmt) {
-          final selected = settings.format == fmt;
-          return Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: InkWell(
-              onTap: () => ctrl.setFormat(fmt),
-              borderRadius: BorderRadius.circular(8),
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-                decoration: BoxDecoration(
-                  color: selected ? DaytoolColors.ink : DaytoolColors.surface,
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(
-                    color: selected ? DaytoolColors.ink : DaytoolColors.border,
-                    width: 0.75,
+        TextField(
+          controller: _filenameCtrl,
+          style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
+          decoration: InputDecoration(
+            hintText: ExportSettings.defaultFilenamePattern,
+            hintStyle: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+            suffixText: '.${settings.format.container}',
+            suffixStyle: DaytoolTheme.monoNumeric.copyWith(
+              fontSize: 11,
+              color: DaytoolColors.inkMuted,
+            ),
+          ),
+          onChanged: ctrl.setOutputFilenamePattern,
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 5,
+          runSpacing: 5,
+          children: [
+            for (final token in const [
+              ('{date}', '日付'),
+              ('{time}', '時刻'),
+              ('{res}', '解像度'),
+              ('{fps}', 'FPS'),
+              ('{count}', '件数'),
+              ('{first}', '先頭名'),
+            ])
+              InkWell(
+                onTap: () => _insertFilenameToken(token.$1),
+                borderRadius: BorderRadius.circular(5),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: DaytoolColors.surface,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(color: DaytoolColors.border, width: 0.7),
+                  ),
+                  child: Text(
+                    '+${token.$2}',
+                    style: const TextStyle(
+                      fontSize: 10,
+                      color: DaytoolColors.inkSecondary,
+                      fontWeight: FontWeight.w500,
+                    ),
                   ),
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            fmt.label,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: selected
-                                  ? DaytoolColors.background
-                                  : DaytoolColors.ink,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            fmt.descriptionJa,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: selected
-                                  ? DaytoolColors.background.withValues(alpha: 0.8)
-                                  : DaytoolColors.inkSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    Text(
-                      fmt.audioCodec.label,
-                      style: DaytoolTheme.monoNumeric.copyWith(
-                        fontSize: 10,
-                        color: selected
-                            ? DaytoolColors.background.withValues(alpha: 0.8)
-                            : DaytoolColors.inkMuted,
-                      ),
-                    ),
-                  ],
-                ),
               ),
-            ),
-          );
-        }),
-
-        const SizedBox(height: 12),
-
-        // 2. Fit Mode
-        const _SettingHeader('収め方'),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: FitMode.values
-              .map(
-                (m) => ChoiceChip(
-                  label: Text(m.labelJa),
-                  selected: settings.fitMode == m,
-                  onSelected: (_) => ctrl.setFitMode(m),
-                ),
-              )
-              .toList(),
+          ],
         ),
-        const SizedBox(height: 14),
-
-        // 3. Aspect Ratio + Custom W:H
-        const _SettingHeader('アスペクト比'),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: AspectRatioPreset.values
-              .map(
-                (ar) => ChoiceChip(
-                  label: Text(ar.label),
-                  selected: settings.aspectRatioPreset == ar,
-                  onSelected: (_) => ctrl.setAspectRatio(ar),
-                ),
-              )
-              .toList(),
+        const SizedBox(height: 4),
+        Text(
+          '保存名: $previewFilename',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: DaytoolTheme.monoNumeric.copyWith(
+            fontSize: 10.5,
+            color: DaytoolColors.inkMuted,
+          ),
         ),
-        if (settings.aspectRatioPreset == AspectRatioPreset.custom) ...[
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              SizedBox(
-                width: 72,
-                child: TextField(
-                  controller: _customW..text = settings.customAspectW.toString(),
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '横 W'),
-                ),
-              ),
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 8),
-                child: Text(':'),
-              ),
-              SizedBox(
-                width: 72,
-                child: TextField(
-                  controller: _customH..text = settings.customAspectH.toString(),
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: '縦 H'),
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton(
-                onPressed: () {
-                  final w = int.tryParse(_customW.text.trim()) ?? settings.customAspectW;
-                  final h = int.tryParse(_customH.text.trim()) ?? settings.customAspectH;
-                  ctrl.setCustomAspectRatio(w, h);
-                },
-                child: const Text('適用'),
-              ),
-            ],
+        const SizedBox(height: 16),
+
+        // 2. Format: H.264 (MP4) primary forced default ONLY + "カスタマイズ" below
+        const _SettingHeader('フォーマット'),
+        const SizedBox(height: 6),
+        _FormatCard(
+          format: ExportFormat.h264Mp4,
+          selected: settings.format == ExportFormat.h264Mp4,
+          onTap: () => ctrl.setFormat(ExportFormat.h264Mp4),
+        ),
+        if (settings.format != ExportFormat.h264Mp4 && !_showCustomFormat) ...[
+          const SizedBox(height: 6),
+          _FormatCard(
+            format: settings.format,
+            selected: true,
+            onTap: () => setState(() => _showCustomFormat = true),
           ),
         ],
-        const SizedBox(height: 14),
+        const SizedBox(height: 6),
+        _CustomizeToggleButton(
+          key: const ValueKey('customize_format_btn'),
+          label: 'カスタマイズ',
+          activeBadge: settings.format != ExportFormat.h264Mp4
+              ? settings.format.label
+              : null,
+          expanded: _showCustomFormat,
+          onTap: () => setState(() => _showCustomFormat = !_showCustomFormat),
+        ),
+        AnimatedAccordion(
+          expanded: _showCustomFormat,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Column(
+              children: ExportFormat.values
+                  .where((f) => f != ExportFormat.h264Mp4)
+                  .map(
+                    (fmt) => Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: _FormatCard(
+                        format: fmt,
+                        selected: settings.format == fmt,
+                        onTap: () => ctrl.setFormat(fmt),
+                      ),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
 
-        // 4. Resolution
+        // 3. Aspect Ratio: Auto primary forced default ONLY + "カスタマイズ" button
+        const _SettingHeader('アスペクト比'),
+        const SizedBox(height: 6),
+        Row(
+          children: [
+            ChoiceChip(
+              label: const Text('自動（元比率保持）'),
+              selected: settings.aspectRatioPreset == AspectRatioPreset.auto,
+              onSelected: (_) => ctrl.setAspectRatio(AspectRatioPreset.auto),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: _CustomizeToggleButton(
+                key: const ValueKey('customize_aspect_btn'),
+                label: 'カスタマイズ',
+                activeBadge: settings.aspectRatioPreset != AspectRatioPreset.auto
+                    ? (settings.aspectRatioPreset == AspectRatioPreset.custom
+                        ? '${settings.customAspectW}:${settings.customAspectH}'
+                        : settings.aspectRatioPreset.label)
+                    : null,
+                expanded: _showCustomAspect,
+                onTap: () => setState(() => _showCustomAspect = !_showCustomAspect),
+              ),
+            ),
+          ],
+        ),
+        AnimatedAccordion(
+          expanded: _showCustomAspect,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: AspectRatioPreset.values
+                      .where((ar) => ar != AspectRatioPreset.auto)
+                      .map(
+                        (ar) => ChoiceChip(
+                          label: Text(ar.label),
+                          selected: settings.aspectRatioPreset == ar,
+                          onSelected: (_) => ctrl.setAspectRatio(ar),
+                        ),
+                      )
+                      .toList(),
+                ),
+                if (settings.aspectRatioPreset == AspectRatioPreset.custom) ...[
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 72,
+                        child: TextField(
+                          controller: _customW,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: '横 W'),
+                        ),
+                      ),
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(':'),
+                      ),
+                      SizedBox(
+                        width: 72,
+                        child: TextField(
+                          controller: _customH,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(labelText: '縦 H'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton(
+                        onPressed: () {
+                          final w =
+                              int.tryParse(_customW.text.trim()) ?? settings.customAspectW;
+                          final h =
+                              int.tryParse(_customH.text.trim()) ?? settings.customAspectH;
+                          ctrl.setCustomAspectRatio(w, h);
+                        },
+                        child: const Text('適用'),
+                      ),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // 4. Resolution: FHD & QHD primary + "カスタマイズ" for 240p, 360p, HD, 4K, 8K
         _SettingHeader('解像度  (${dims.width}×${dims.height})'),
         const SizedBox(height: 6),
         Wrap(
           spacing: 6,
           runSpacing: 6,
-          children: ResolutionPreset.values
-              .map(
-                (r) => ChoiceChip(
-                  label: Text(r.label),
-                  selected: settings.resolutionPreset == r,
-                  onSelected: (_) => ctrl.setResolution(r),
-                ),
-              )
-              .toList(),
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ChoiceChip(
+              label: const Text('FHD (1080p)'),
+              selected: settings.resolutionPreset == ResolutionPreset.p1080,
+              onSelected: (_) => ctrl.setResolution(ResolutionPreset.p1080),
+            ),
+            ChoiceChip(
+              label: const Text('QHD (1440p)'),
+              selected: settings.resolutionPreset == ResolutionPreset.p1440,
+              onSelected: (_) => ctrl.setResolution(ResolutionPreset.p1440),
+            ),
+          ],
         ),
-        const SizedBox(height: 14),
-
-        // 5. FPS
-        const _SettingHeader('フレームレート (FPS)'),
         const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: kSupportedFpsOptions
-              .map(
-                (f) => ChoiceChip(
-                  label: Text('$f fps'),
-                  selected: settings.fps == f,
-                  onSelected: (_) => ctrl.setFps(f),
-                ),
-              )
-              .toList(),
+        _CustomizeToggleButton(
+          key: const ValueKey('customize_resolution_btn'),
+          label: 'カスタマイズ',
+          activeBadge: (settings.resolutionPreset != ResolutionPreset.p1080 &&
+                  settings.resolutionPreset != ResolutionPreset.p1440)
+              ? settings.resolutionPreset.label
+              : null,
+          expanded: _showCustomResolution,
+          onTap: () => setState(() => _showCustomResolution = !_showCustomResolution),
         ),
-        const SizedBox(height: 14),
+        AnimatedAccordion(
+          expanded: _showCustomResolution,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: ResolutionPreset.values
+                  .where(
+                    (r) =>
+                        r != ResolutionPreset.p1080 && r != ResolutionPreset.p1440,
+                  )
+                  .map(
+                    (r) => ChoiceChip(
+                      label: Text(r.label),
+                      selected: settings.resolutionPreset == r,
+                      onSelected: (_) => ctrl.setResolution(r),
+                    ),
+                  )
+                  .toList(),
+            ),
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        // 5. Dynamic Codec Min-to-Max FPS Slider
+        Row(
+          children: [
+            const _SettingHeader('フレームレート (FPS)'),
+            const Spacer(),
+            AnimatedMetricText(
+              '$clampedFps fps',
+              style: DaytoolTheme.monoNumeric.copyWith(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          '${fpsRange.sourceLabel}: ${fpsRange.minFps}〜${fpsRange.maxFps} fps',
+          style: DaytoolTheme.monoNumeric.copyWith(
+            fontSize: 10,
+            color: DaytoolColors.inkMuted,
+          ),
+        ),
+        Slider(
+          key: const ValueKey('fps_slider'),
+          min: fpsRange.minFps.toDouble(),
+          max: math.max(fpsRange.minFps + 1, fpsRange.maxFps).toDouble(),
+          divisions: sliderDivisions,
+          value: clampedFps.toDouble(),
+          label: '$clampedFps fps',
+          onChanged: (v) {
+            final rounded = v.round();
+            if (rounded != clampedFps) {
+              if (kStandardFpsMarks.contains(rounded)) {
+                HapticFeedback.selectionClick();
+              }
+              ctrl.setFps(rounded);
+            }
+          },
+        ),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              '${fpsRange.minFps} fps',
+              style: DaytoolTheme.monoNumeric.copyWith(
+                fontSize: 10,
+                color: DaytoolColors.inkMuted,
+              ),
+            ),
+            Flexible(
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: fpsRange.availableMarks.map((mark) {
+                    final active = clampedFps == mark;
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 2),
+                      child: InkWell(
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          ctrl.setFps(mark);
+                        },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: active
+                                ? DaytoolColors.ink
+                                : DaytoolColors.surface,
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(
+                              color: active
+                                  ? DaytoolColors.ink
+                                  : DaytoolColors.border,
+                              width: 0.7,
+                            ),
+                          ),
+                          child: Text(
+                            '$mark',
+                            style: DaytoolTheme.monoNumeric.copyWith(
+                              fontSize: 9.5,
+                              color: active
+                                  ? DaytoolColors.background
+                                  : DaytoolColors.inkSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ),
+            Text(
+              '${fpsRange.maxFps} fps',
+              style: DaytoolTheme.monoNumeric.copyWith(
+                fontSize: 10,
+                color: DaytoolColors.inkMuted,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
 
         // 6. Bitrate Slider (Log scale) OR ProRes 4-profile snapped slider
         if (settings.format.isProRes) ...[
@@ -424,52 +688,284 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
           ),
         ],
 
-        const SizedBox(height: 16),
+        const SizedBox(height: 18),
 
-        // 7. Hardware Encoder Preference (default ON; turn OFF to force SW on problematic MediaCodec drivers)
-        const _SettingHeader('エンコードエンジン'),
-        const SizedBox(height: 6),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: DaytoolColors.surface,
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: DaytoolColors.border, width: 0.75),
-          ),
-          child: Row(
-            children: [
-              const Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'ハードウェアエンコード優先',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: DaytoolColors.ink,
-                      ),
-                    ),
-                    SizedBox(height: 2),
-                    Text(
-                      '端末相性で書き出しが不安定な場合は OFF（SW固定）',
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: DaytoolColors.inkSecondary,
-                      ),
-                    ),
-                  ],
+        // 7. Bottom "その他" expandable section: Fit Mode, Experimental Dynamic Aspect, HW Encoder
+        _CustomizeToggleButton(
+          key: const ValueKey('other_settings_btn'),
+          label: 'その他',
+          activeBadge: settings.fitMode.labelJa,
+          expanded: _showOtherOptions,
+          onTap: () => setState(() => _showOtherOptions = !_showOtherOptions),
+        ),
+        AnimatedAccordion(
+          expanded: _showOtherOptions,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // Fit Mode (moved inside bottom "その他" per specification)
+                const _SettingHeader('収め方'),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: FitMode.values
+                      .map(
+                        (m) => ChoiceChip(
+                          label: Text(m.labelJa),
+                          selected: settings.fitMode == m,
+                          onSelected: (_) => ctrl.setFitMode(m),
+                        ),
+                      )
+                      .toList(),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Switch(
-                value: settings.preferHardwareEncoder,
-                onChanged: ctrl.setPreferHardwareEncoder,
-              ),
-            ],
+                const SizedBox(height: 12),
+
+                // Experimental Dynamic Aspect Switch for Auto + H.264/HEVC
+                if (settings.aspectRatioPreset == AspectRatioPreset.auto &&
+                    settings.format.supportsDynamicAspectSwitch) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: DaytoolColors.surface,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: DaytoolColors.border, width: 0.75),
+                    ),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '動的アスペクト比切替（実験的）',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: DaytoolColors.ink,
+                                ),
+                              ),
+                              SizedBox(height: 2),
+                              Text(
+                                '縦横混在時にフレーム解像度自体を途中切替（avc3/hev1。一部ギャラリー・SNS非対応）',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  color: DaytoolColors.inkSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Switch(
+                          key: const ValueKey('dynamic_aspect_switch'),
+                          value: settings.autoDynamicAspectSwitch,
+                          onChanged: ctrl.setAutoDynamicAspectSwitch,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+
+                // Hardware Encoder Preference
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: DaytoolColors.surface,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: DaytoolColors.border, width: 0.75),
+                  ),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'ハードウェアエンコード優先',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: DaytoolColors.ink,
+                              ),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              '端末相性で書き出しが不安定な場合は OFF（SW固定）',
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: DaytoolColors.inkSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Switch(
+                        key: const ValueKey('hw_encoder_switch'),
+                        value: settings.preferHardwareEncoder,
+                        onChanged: ctrl.setPreferHardwareEncoder,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ],
+    );
+  }
+}
+
+class _FormatCard extends StatelessWidget {
+  const _FormatCard({
+    required this.format,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final ExportFormat format;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return DaytoolPressable(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: AnimatedContainer(
+        duration: DaytoolMotion.fast,
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+        decoration: BoxDecoration(
+          color: selected ? DaytoolColors.ink : DaytoolColors.surface,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: selected ? DaytoolColors.ink : DaytoolColors.border,
+            width: 0.75,
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    format.label,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: selected ? DaytoolColors.background : DaytoolColors.ink,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    format.descriptionJa,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: selected
+                          ? DaytoolColors.background.withValues(alpha: 0.8)
+                          : DaytoolColors.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Text(
+              format.audioCodec.label,
+              style: DaytoolTheme.monoNumeric.copyWith(
+                fontSize: 10,
+                color: selected
+                    ? DaytoolColors.background.withValues(alpha: 0.8)
+                    : DaytoolColors.inkMuted,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CustomizeToggleButton extends StatelessWidget {
+  const _CustomizeToggleButton({
+    super.key,
+    required this.label,
+    required this.expanded,
+    required this.onTap,
+    this.activeBadge,
+  });
+
+  final String label;
+  final bool expanded;
+  final VoidCallback onTap;
+  final String? activeBadge;
+
+  @override
+  Widget build(BuildContext context) {
+    return DaytoolPressable(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        decoration: BoxDecoration(
+          color: DaytoolColors.background,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: expanded ? DaytoolColors.ink : DaytoolColors.borderStrong,
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          children: [
+            Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: DaytoolColors.ink,
+              ),
+            ),
+            if (activeBadge != null) ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+                  decoration: BoxDecoration(
+                    color: DaytoolColors.surface,
+                    borderRadius: BorderRadius.circular(4),
+                    border: Border.all(color: DaytoolColors.border, width: 0.6),
+                  ),
+                  child: Text(
+                    activeBadge!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 10,
+                      color: DaytoolColors.inkSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            const Spacer(),
+            AnimatedRotation(
+              turns: expanded ? 0.5 : 0.0,
+              duration: DaytoolMotion.fast,
+              curve: DaytoolMotion.snappy,
+              child: const Icon(
+                Icons.keyboard_arrow_down_rounded,
+                size: 18,
+                color: DaytoolColors.inkSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

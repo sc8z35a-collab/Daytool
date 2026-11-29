@@ -312,23 +312,6 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
     };
     expect(rotated.refreshToken).not.toBe(loginBody.refreshToken);
 
-    // Reusing old token returns REFRESH_TOKEN_REVOKED
-    const reuseRes = await routeRequest(
-      new Request('https://api.daytool.test/v1/auth/refresh', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          refreshToken: loginBody.refreshToken,
-          deviceId: 'dev-ref',
-        }),
-      }),
-      env,
-    );
-    expect(reuseRes.status).toBe(401);
-    expect(((await reuseRes.json()) as { error: { code: string } }).error.code).toBe(
-      'REFRESH_TOKEN_REVOKED',
-    );
-
     // Force-expire rotated token in D1 to test long-offline expiration handling
     const rotatedHash = await sha256Hex(rotated.refreshToken);
     await env.DB.prepare('UPDATE refresh_tokens SET expires_at = ?1 WHERE token_hash = ?2')
@@ -364,5 +347,92 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       env,
     );
     expect(logoutRes.status).toBe(200);
+  });
+
+  it('enforces enterprise security headers, 512KB DoS guard, and RFC 9700 reuse revocation', async () => {
+    const healthRes = await routeRequest(new Request('https://api.daytool.test/v1/health'), env);
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('strict-transport-security')).toContain('max-age=');
+    expect(healthRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(healthRes.headers.get('x-frame-options')).toBe('DENY');
+    expect(healthRes.headers.get('content-security-policy')).toContain("default-src 'none'");
+    expect(healthRes.headers.get('cache-control')).toBe('no-store');
+
+    // Oversized body > 512KB -> 413 PAYLOAD_TOO_LARGE
+    const hugeBody = JSON.stringify({ idToken: 'x'.repeat(600_000), deviceId: 'dev-dos' });
+    const dosRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: hugeBody,
+      }),
+      env,
+    );
+    expect(dosRes.status).toBe(413);
+    expect(((await dosRes.json()) as { error: { code: string } }).error.code).toBe(
+      'PAYLOAD_TOO_LARGE',
+    );
+
+    // RFC 9700 Token Theft Detection: replaying an already-rotated token revokes the active rotated successor
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idToken = await signGoogleIdToken(keyV1, {
+      iss: 'https://accounts.google.com',
+      aud: 'test-web-client.apps.googleusercontent.com',
+      sub: 'google-sub-theft',
+      email: 'theft@example.com',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const { fetcher } = createJwksFetcher(() => [keyV1.publicJwk]);
+
+    const loginRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken, deviceId: 'dev-theft' }),
+      }),
+      env,
+      fetcher,
+    );
+    const { refreshToken: token1 } = (await loginRes.json()) as { refreshToken: string };
+
+    const rotRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: token1, deviceId: 'dev-theft' }),
+      }),
+      env,
+    );
+    expect(rotRes.status).toBe(200);
+    const { refreshToken: token2 } = (await rotRes.json()) as { refreshToken: string };
+
+    // Attacker replays revoked token1 -> rejected AND revokes active token2
+    const replayRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: token1, deviceId: 'dev-theft' }),
+      }),
+      env,
+    );
+    expect(replayRes.status).toBe(401);
+    expect(((await replayRes.json()) as { error: { code: string } }).error.code).toBe(
+      'REFRESH_TOKEN_REVOKED',
+    );
+
+    // Legitimate successor token2 is now also revoked to contain theft
+    const afterTheftRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: token2, deviceId: 'dev-theft' }),
+      }),
+      env,
+    );
+    expect(afterTheftRes.status).toBe(401);
+    expect(((await afterTheftRes.json()) as { error: { code: string } }).error.code).toBe(
+      'REFRESH_TOKEN_REVOKED',
+    );
   });
 });

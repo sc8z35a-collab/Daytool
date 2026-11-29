@@ -1,6 +1,7 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/platform/security_channel.dart';
 import 'auth_models.dart';
 
 abstract class SessionStore {
@@ -10,33 +11,55 @@ abstract class SessionStore {
   Future<String> getOrCreateDeviceId();
 }
 
-/// Encrypted Android Keystore backed session store (`flutter_secure_storage` v11+).
+/// Encrypted Android Keystore backed session store (`flutter_secure_storage` v11+)
+/// augmented with hardware-backed HMAC-SHA256 tamper-evident sealing.
 class SecureSessionStore implements SessionStore {
-  SecureSessionStore({FlutterSecureStorage? storage})
-      : _storage = storage ??
+  SecureSessionStore({
+    FlutterSecureStorage? storage,
+    SecurityChannel? securityChannel,
+  })  : _storage = storage ??
             const FlutterSecureStorage(
               aOptions: AndroidOptions(),
-            );
+            ),
+        _security = securityChannel ?? const SecurityChannel();
 
   static const _sessionKey = 'daytool.auth.session.v1';
+  static const _sessionMacKey = 'daytool.auth.session.mac.v1';
   static const _deviceIdKey = 'daytool.device.id.v1';
 
   final FlutterSecureStorage _storage;
+  final SecurityChannel _security;
 
   @override
   Future<AuthSession?> readSession() async {
     final raw = await _storage.read(key: _sessionKey);
+    if (raw == null || raw.isEmpty) return null;
+    final storedMac = await _storage.read(key: _sessionMacKey);
+    if (storedMac != null && storedMac.isNotEmpty) {
+      final intact = await _security.verifyIntegrityHmac(raw, storedMac);
+      if (!intact) {
+        // Tampered local session detected -> quarantine immediately
+        await clearSession();
+        return null;
+      }
+    }
     return AuthSession.tryDecode(raw);
   }
 
   @override
   Future<void> writeSession(AuthSession session) async {
-    await _storage.write(key: _sessionKey, value: session.encode());
+    final encoded = session.encode();
+    await _storage.write(key: _sessionKey, value: encoded);
+    final mac = await _security.computeIntegrityHmac(encoded);
+    if (mac != null && mac.isNotEmpty) {
+      await _storage.write(key: _sessionMacKey, value: mac);
+    }
   }
 
   @override
   Future<void> clearSession() async {
     await _storage.delete(key: _sessionKey);
+    await _storage.delete(key: _sessionMacKey);
   }
 
   @override

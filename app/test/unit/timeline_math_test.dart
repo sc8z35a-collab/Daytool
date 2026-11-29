@@ -95,4 +95,34 @@ void main() {
     expect(plan.totalFrames, 81); // 1.35 * 60 = 81 frames
     expect(plan.totalAudioSamples, 81 * 800); // 64,800 samples = 1.35s @ 48kHz
   });
+
+  test('Arbitrary dynamic codec FPS (1..240 including non-divisors of 48000) maintain zero cumulative A/V drift', () {
+    // 100 clips * 1.00s (20 ticks) = 100.000s total nominal duration (valid down to 1 fps!)
+    final clips = List.generate(100, (i) => _imageClip(i, 20));
+    const dynamicFpsValues = [1, 7, 12, 15, 24, 25, 29, 30, 48, 50, 60, 90, 120, 144, 240];
+
+    for (final fps in dynamicFpsValues) {
+      final plan = TimelineMath.buildPlan(clips: clips, fps: fps);
+      expect(plan.totalFrames, 100 * fps, reason: 'fps=$fps totalFrames');
+      expect(plan.totalExactDurationSec, closeTo(100.0, 1e-9), reason: 'fps=$fps duration');
+      expect(plan.totalAudioSamples, 100 * kAudioSampleRate, reason: 'fps=$fps audio samples');
+
+      var sumSamples = 0;
+      var sumFrames = 0;
+      for (final seg in plan.segments) {
+        expect(seg.allocatedFrames, greaterThanOrEqualTo(1));
+        expect(seg.exactAudioSamples, greaterThanOrEqualTo(1));
+        sumFrames += seg.allocatedFrames;
+        sumSamples += seg.exactAudioSamples;
+      }
+      expect(sumFrames, plan.totalFrames);
+      expect(sumSamples, plan.totalAudioSamples);
+    }
+
+    // Sub-frame clip at 1fps (0.5s clip) still receives minimum 1 frame and exact synchronized audio
+    final halfSecClips = List.generate(10, (i) => _imageClip(i, 10));
+    final oneFpsPlan = TimelineMath.buildPlan(clips: halfSecClips, fps: 1);
+    expect(oneFpsPlan.totalFrames, 10);
+    expect(oneFpsPlan.totalAudioSamples, 10 * kAudioSampleRate);
+  });
 }

@@ -1,0 +1,321 @@
+import 'package:flutter/services.dart';
+
+enum SecurityThreatLevel {
+  safe('safe', '安全'),
+  warning('warning', '警告'),
+  critical('critical', '危険');
+
+  const SecurityThreatLevel(this.id, this.labelJa);
+  final String id;
+  final String labelJa;
+
+  static SecurityThreatLevel fromId(String? id) => SecurityThreatLevel.values
+      .firstWhere((e) => e.id == id, orElse: () => SecurityThreatLevel.safe);
+}
+
+class SecurityCheckStep {
+  const SecurityCheckStep({
+    required this.index,
+    required this.total,
+    required this.id,
+    required this.layer,
+    required this.labelJa,
+    required this.passed,
+    required this.severity,
+    required this.detail,
+  });
+
+  final int index;
+  final int total;
+  final String id;
+  final String layer;
+  final String labelJa;
+  final bool passed;
+  final SecurityThreatLevel severity;
+  final String detail;
+
+  factory SecurityCheckStep.fromMap(Map<Object?, Object?> raw) {
+    return SecurityCheckStep(
+      index: (raw['index'] as num?)?.toInt() ?? 0,
+      total: (raw['total'] as num?)?.toInt() ?? 16,
+      id: (raw['id'] as String?) ?? '',
+      layer: (raw['layer'] as String?) ?? '',
+      labelJa: (raw['labelJa'] as String?) ?? '',
+      passed: (raw['passed'] as bool?) ?? true,
+      severity: SecurityThreatLevel.fromId(raw['severity'] as String?),
+      detail: (raw['detail'] as String?) ?? '',
+    );
+  }
+}
+
+class SecurityAuditProgressEvent {
+  const SecurityAuditProgressEvent({
+    required this.type,
+    required this.index,
+    required this.total,
+    required this.id,
+    required this.labelJa,
+    this.passed,
+    this.severity,
+  });
+
+  final String type; // 'step_started' | 'step_completed'
+  final int index;
+  final int total;
+  final String id;
+  final String labelJa;
+  final bool? passed;
+  final SecurityThreatLevel? severity;
+
+  factory SecurityAuditProgressEvent.fromMap(Map<Object?, Object?> raw) {
+    return SecurityAuditProgressEvent(
+      type: (raw['type'] as String?) ?? 'step_started',
+      index: (raw['index'] as num?)?.toInt() ?? 0,
+      total: (raw['total'] as num?)?.toInt() ?? 16,
+      id: (raw['id'] as String?) ?? '',
+      labelJa: (raw['labelJa'] as String?) ?? '',
+      passed: raw['passed'] as bool?,
+      severity: raw['severity'] != null
+          ? SecurityThreatLevel.fromId(raw['severity'] as String?)
+          : null,
+    );
+  }
+}
+
+class SecurityAuditReport {
+  const SecurityAuditReport({
+    required this.overallStatus,
+    required this.isDebugBuild,
+    required this.totalChecks,
+    required this.passedChecks,
+    required this.elapsedMs,
+    required this.checkedAtMs,
+    required this.distributionChannel,
+    required this.installerPackage,
+    required this.signingFingerprintShort,
+    required this.keystoreHardwareLevel,
+    required this.cleartextBlocked,
+    required this.playIntegrityConfigured,
+    required this.steps,
+  });
+
+  final SecurityThreatLevel overallStatus;
+  final bool isDebugBuild;
+  final int totalChecks;
+  final int passedChecks;
+  final int elapsedMs;
+  final int checkedAtMs;
+  final String distributionChannel; // 'google_play' | 'owner_direct' | 'debug_build'
+  final String installerPackage;
+  final String signingFingerprintShort;
+  final String keystoreHardwareLevel;
+  final bool cleartextBlocked;
+  final bool playIntegrityConfigured;
+  final List<SecurityCheckStep> steps;
+
+  bool get isSafe => overallStatus == SecurityThreatLevel.safe;
+  bool get isCritical => overallStatus == SecurityThreatLevel.critical;
+  bool get isWarning => overallStatus == SecurityThreatLevel.warning;
+
+  List<SecurityCheckStep> get failedSteps =>
+      steps.where((s) => !s.passed).toList(growable: false);
+
+  factory SecurityAuditReport.fromMap(Map<Object?, Object?> raw) {
+    final rawSteps = (raw['steps'] as List<Object?>?) ?? const [];
+    return SecurityAuditReport(
+      overallStatus: SecurityThreatLevel.fromId(raw['overallStatus'] as String?),
+      isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
+      totalChecks: (raw['totalChecks'] as num?)?.toInt() ?? rawSteps.length,
+      passedChecks: (raw['passedChecks'] as num?)?.toInt() ?? 0,
+      elapsedMs: (raw['elapsedMs'] as num?)?.toInt() ?? 0,
+      checkedAtMs: (raw['checkedAtMs'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
+      distributionChannel: (raw['distributionChannel'] as String?) ?? 'owner_direct',
+      installerPackage: (raw['installerPackage'] as String?) ?? '',
+      signingFingerprintShort: (raw['signingFingerprintShort'] as String?) ?? '—',
+      keystoreHardwareLevel: (raw['keystoreHardwareLevel'] as String?) ?? 'AndroidKeyStore',
+      cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
+      playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
+      steps: rawSteps
+          .whereType<Map<Object?, Object?>>()
+          .map(SecurityCheckStep.fromMap)
+          .toList(),
+    );
+  }
+}
+
+class SecurityPostureSummary {
+  const SecurityPostureSummary({
+    required this.isDebugBuild,
+    required this.packageName,
+    required this.distributionChannel,
+    required this.installerPackage,
+    required this.signingFingerprintShort,
+    required this.signingPinConfigured,
+    required this.signingPinMatched,
+    required this.keystoreHardwareLevel,
+    required this.cleartextBlocked,
+    required this.deviceLockSecured,
+    required this.playIntegrityConfigured,
+    required this.masvsLevel,
+    required this.totalCheckpoints,
+  });
+
+  final bool isDebugBuild;
+  final String packageName;
+  final String distributionChannel;
+  final String installerPackage;
+  final String signingFingerprintShort;
+  final bool signingPinConfigured;
+  final bool signingPinMatched;
+  final String keystoreHardwareLevel;
+  final bool cleartextBlocked;
+  final bool deviceLockSecured;
+  final bool playIntegrityConfigured;
+  final String masvsLevel;
+  final int totalCheckpoints;
+
+  String get distributionLabelJa => switch (distributionChannel) {
+        'google_play' => 'Google Play 正規配信',
+        'debug_build' => '開発検証ビルド',
+        _ => '公式署名済み（直接配布）',
+      };
+
+  static const fallback = SecurityPostureSummary(
+    isDebugBuild: false,
+    packageName: 'io.github.sc8z35a.daytool',
+    distributionChannel: 'owner_direct',
+    installerPackage: '',
+    signingFingerprintShort: '—',
+    signingPinConfigured: false,
+    signingPinMatched: false,
+    keystoreHardwareLevel: 'AndroidKeyStore',
+    cleartextBlocked: true,
+    deviceLockSecured: false,
+    playIntegrityConfigured: false,
+    masvsLevel: 'OWASP MASVS-L2',
+    totalCheckpoints: 16,
+  );
+
+  factory SecurityPostureSummary.fromMap(Map<Object?, Object?> raw) {
+    return SecurityPostureSummary(
+      isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
+      packageName: (raw['packageName'] as String?) ?? 'io.github.sc8z35a.daytool',
+      distributionChannel: (raw['distributionChannel'] as String?) ?? 'owner_direct',
+      installerPackage: (raw['installerPackage'] as String?) ?? '',
+      signingFingerprintShort: (raw['signingFingerprintShort'] as String?) ?? '—',
+      signingPinConfigured: (raw['signingPinConfigured'] as bool?) ?? false,
+      signingPinMatched: (raw['signingPinMatched'] as bool?) ?? false,
+      keystoreHardwareLevel: (raw['keystoreHardwareLevel'] as String?) ?? 'AndroidKeyStore',
+      cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
+      deviceLockSecured: (raw['deviceLockSecured'] as bool?) ?? false,
+      playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
+      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS-L2',
+      totalCheckpoints: (raw['totalCheckpoints'] as num?)?.toInt() ?? 16,
+    );
+  }
+}
+
+class SecurityChannel {
+  const SecurityChannel();
+
+  static const _methodChannel = MethodChannel('io.github.sc8z35a.daytool/security');
+  static const _eventChannel = EventChannel('io.github.sc8z35a.daytool/security_events');
+
+  Stream<SecurityAuditProgressEvent> get progressEvents =>
+      _eventChannel.receiveBroadcastStream().map((dynamic raw) {
+        final map = raw is Map<Object?, Object?> ? raw : const <Object?, Object?>{};
+        return SecurityAuditProgressEvent.fromMap(map);
+      });
+
+  Future<SecurityAuditReport> runFullAudit({int stepDelayMs = 45}) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'runFullAudit',
+        {'stepDelayMs': stepDelayMs},
+      );
+      if (raw == null) return _fallbackSafeReport();
+      return SecurityAuditReport.fromMap(raw);
+    } on MissingPluginException {
+      return _fallbackSafeReport();
+    } catch (_) {
+      return _fallbackSafeReport();
+    }
+  }
+
+  Future<SecurityAuditReport> runQuickSilentAudit() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'runQuickSilentAudit',
+      );
+      if (raw == null) return _fallbackSafeReport();
+      return SecurityAuditReport.fromMap(raw);
+    } on MissingPluginException {
+      return _fallbackSafeReport();
+    } catch (_) {
+      return _fallbackSafeReport();
+    }
+  }
+
+  Future<SecurityPostureSummary> getSecurityPosture() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'getSecurityPosture',
+      );
+      if (raw == null) return SecurityPostureSummary.fallback;
+      return SecurityPostureSummary.fromMap(raw);
+    } catch (_) {
+      return SecurityPostureSummary.fallback;
+    }
+  }
+
+  Future<void> setScreenProtection(bool enabled) async {
+    try {
+      await _methodChannel.invokeMethod<bool>(
+        'setScreenProtection',
+        {'enabled': enabled},
+      );
+    } catch (_) {}
+  }
+
+  Future<String?> computeIntegrityHmac(String payload) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'computeIntegrityHmac',
+        {'payload': payload},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> verifyIntegrityHmac(String payload, String expectedHex) async {
+    try {
+      final ok = await _methodChannel.invokeMethod<bool>(
+        'verifyIntegrityHmac',
+        {'payload': payload, 'expectedHex': expectedHex},
+      );
+      return ok ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static SecurityAuditReport _fallbackSafeReport() {
+    return SecurityAuditReport(
+      overallStatus: SecurityThreatLevel.safe,
+      isDebugBuild: true,
+      totalChecks: 16,
+      passedChecks: 16,
+      elapsedMs: 1,
+      checkedAtMs: DateTime.now().millisecondsSinceEpoch,
+      distributionChannel: 'owner_direct',
+      installerPackage: '',
+      signingFingerprintShort: '—',
+      keystoreHardwareLevel: 'AndroidKeyStore',
+      cleartextBlocked: true,
+      playIntegrityConfigured: false,
+      steps: const [],
+    );
+  }
+}

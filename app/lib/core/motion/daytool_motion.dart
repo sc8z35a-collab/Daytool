@@ -1,0 +1,908 @@
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../theme/daytool_theme.dart';
+
+/// Precision monochrome motion constants for DAYTOOL.
+class DaytoolMotion {
+  const DaytoolMotion._();
+
+  static const Duration fast = Duration(milliseconds: 160);
+  static const Duration standard = Duration(milliseconds: 260);
+  static const Duration emphasized = Duration(milliseconds: 420);
+  static const Duration pageTransition = Duration(milliseconds: 300);
+
+  static const Curve snappy = Cubic(0.2, 0.9, 0.2, 1.0);
+  static const Curve smooth = Curves.easeOutCubic;
+  static const Curve emphasizedCurve = Curves.easeOutExpo;
+
+  static bool reduceMotion(BuildContext context) {
+    final mq = MediaQuery.maybeOf(context);
+    return (mq?.disableAnimations ?? false) || (mq?.accessibleNavigation ?? false);
+  }
+}
+
+/// Refined shared-axis monochrome page route (subtle slide + fade + micro scale).
+class DaytoolPageRoute<T> extends PageRouteBuilder<T> {
+  DaytoolPageRoute({
+    required WidgetBuilder builder,
+    super.settings,
+  }) : super(
+          transitionDuration: DaytoolMotion.pageTransition,
+          reverseTransitionDuration: const Duration(milliseconds: 230),
+          pageBuilder: (context, animation, secondaryAnimation) => builder(context),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            if (DaytoolMotion.reduceMotion(context)) {
+              return child;
+            }
+            final curved = CurvedAnimation(
+              parent: animation,
+              curve: DaytoolMotion.snappy,
+              reverseCurve: Curves.easeInCubic,
+            );
+            final fade = Tween<double>(begin: 0.0, end: 1.0).animate(
+              CurvedAnimation(
+                parent: animation,
+                curve: const Interval(0.0, 0.72, curve: Curves.easeOut),
+              ),
+            );
+            final slide = Tween<Offset>(
+              begin: const Offset(0.05, 0.0),
+              end: Offset.zero,
+            ).animate(curved);
+            final scale = Tween<double>(begin: 0.985, end: 1.0).animate(curved);
+
+            return FadeTransition(
+              opacity: fade,
+              child: SlideTransition(
+                position: slide,
+                child: ScaleTransition(scale: scale, child: child),
+              ),
+            );
+          },
+        );
+}
+
+/// Spring-like micro press feedback wrapper with optional haptic tap.
+class DaytoolPressable extends StatefulWidget {
+  const DaytoolPressable({
+    super.key,
+    required this.child,
+    this.onTap,
+    this.onLongPress,
+    this.enabled = true,
+    this.pressedScale = 0.975,
+    this.haptic = true,
+    this.borderRadius = const BorderRadius.all(Radius.circular(10)),
+  });
+
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  final bool enabled;
+  final double pressedScale;
+  final bool haptic;
+  final BorderRadius borderRadius;
+
+  @override
+  State<DaytoolPressable> createState() => _DaytoolPressableState();
+}
+
+class _DaytoolPressableState extends State<DaytoolPressable> {
+  bool _pressed = false;
+
+  void _setPressed(bool next) {
+    if (!widget.enabled || _pressed == next) return;
+    setState(() => _pressed = next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final active = widget.enabled && (widget.onTap != null || widget.onLongPress != null);
+    final reduced = DaytoolMotion.reduceMotion(context);
+
+    return AnimatedScale(
+      scale: (_pressed && !reduced) ? widget.pressedScale : 1.0,
+      duration: const Duration(milliseconds: 110),
+      curve: DaytoolMotion.snappy,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: widget.borderRadius,
+        child: InkWell(
+          borderRadius: widget.borderRadius,
+          onTapDown: active ? (_) => _setPressed(true) : null,
+          onTapCancel: () => _setPressed(false),
+          onTapUp: (_) => _setPressed(false),
+          onTap: active && widget.onTap != null
+              ? () {
+                  if (widget.haptic) HapticFeedback.selectionClick();
+                  widget.onTap!();
+                }
+              : null,
+          onLongPress: active && widget.onLongPress != null
+              ? () {
+                  if (widget.haptic) HapticFeedback.mediumImpact();
+                  widget.onLongPress!();
+                }
+              : null,
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Choreographed staggered fade+slide entrance for cards and sections.
+class StaggeredEntrance extends StatefulWidget {
+  const StaggeredEntrance({
+    super.key,
+    required this.child,
+    this.index = 0,
+    this.baseDelayMs = 45,
+    this.offsetY = 12.0,
+  });
+
+  final Widget child;
+  final int index;
+  final int baseDelayMs;
+  final double offsetY;
+
+  @override
+  State<StaggeredEntrance> createState() => _StaggeredEntranceState();
+}
+
+class _StaggeredEntranceState extends State<StaggeredEntrance>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final Animation<double> _opacity;
+  late final Animation<double> _translateY;
+  bool _started = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: DaytoolMotion.emphasized,
+    );
+    _opacity = CurvedAnimation(
+      parent: _ctrl,
+      curve: const Interval(0.0, 0.75, curve: Curves.easeOut),
+    );
+    _translateY = Tween<double>(begin: widget.offsetY, end: 0.0).animate(
+      CurvedAnimation(parent: _ctrl, curve: DaytoolMotion.snappy),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (DaytoolMotion.reduceMotion(context)) {
+      _ctrl.value = 1.0;
+    } else {
+      final delay = Duration(milliseconds: (widget.index * widget.baseDelayMs).clamp(0, 320));
+      if (delay == Duration.zero) {
+        _ctrl.forward();
+      } else {
+        Future<void>.delayed(delay, () {
+          if (mounted) _ctrl.forward();
+        });
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _ctrl,
+      builder: (context, child) => Opacity(
+        opacity: _opacity.value,
+        child: Transform.translate(
+          offset: Offset(0, _translateY.value),
+          child: child,
+        ),
+      ),
+      child: widget.child,
+    );
+  }
+}
+
+/// Smooth rolling cross-fade transition for changing numeric metrics (file size, %, FPS, ETA).
+class AnimatedMetricText extends StatelessWidget {
+  const AnimatedMetricText(
+    this.text, {
+    super.key,
+    required this.style,
+    this.textAlign,
+  });
+
+  final String text;
+  final TextStyle style;
+  final TextAlign? textAlign;
+
+  @override
+  Widget build(BuildContext context) {
+    if (DaytoolMotion.reduceMotion(context)) {
+      return Text(text, style: style, textAlign: textAlign);
+    }
+    return AnimatedSwitcher(
+      duration: DaytoolMotion.fast,
+      switchInCurve: DaytoolMotion.snappy,
+      switchOutCurve: Curves.easeIn,
+      layoutBuilder: (currentChild, previousChildren) => Stack(
+        alignment: textAlign == TextAlign.right
+            ? Alignment.centerRight
+            : (textAlign == TextAlign.center ? Alignment.center : Alignment.centerLeft),
+        children: [
+          ...previousChildren,
+          ?currentChild,
+        ],
+      ),
+      transitionBuilder: (child, animation) => FadeTransition(
+        opacity: animation,
+        child: SlideTransition(
+          position: Tween<Offset>(
+            begin: const Offset(0, 0.14),
+            end: Offset.zero,
+          ).animate(animation),
+          child: child,
+        ),
+      ),
+      child: Text(
+        text,
+        key: ValueKey<String>(text),
+        style: style,
+        textAlign: textAlign,
+      ),
+    );
+  }
+}
+
+/// Smooth accordion container for "カスタマイズ" and "その他" expandable setting sections.
+class AnimatedAccordion extends StatelessWidget {
+  const AnimatedAccordion({
+    super.key,
+    required this.expanded,
+    required this.child,
+  });
+
+  final bool expanded;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedSize(
+      duration: DaytoolMotion.standard,
+      curve: DaytoolMotion.snappy,
+      alignment: Alignment.topCenter,
+      child: expanded
+          ? AnimatedOpacity(
+              duration: DaytoolMotion.fast,
+              opacity: 1.0,
+              child: child,
+            )
+          : const SizedBox.shrink(),
+    );
+  }
+}
+
+/// Minimalist animated 2x2 geometric DAYTOOL brand mark for Login & App Info screens.
+class DaytoolBrandMark extends StatefulWidget {
+  const DaytoolBrandMark({
+    super.key,
+    this.size = 44,
+    this.animate = true,
+  });
+
+  final double size;
+  final bool animate;
+
+  @override
+  State<DaytoolBrandMark> createState() => _DaytoolBrandMarkState();
+}
+
+class _DaytoolBrandMarkState extends State<DaytoolBrandMark>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 3600),
+    );
+  }
+
+  void _syncAnimation() {
+    final shouldRun = widget.animate && !DaytoolMotion.reduceMotion(context);
+    if (shouldRun) {
+      if (!_ctrl.isAnimating) _ctrl.repeat();
+    } else {
+      if (_ctrl.isAnimating) _ctrl.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant DaytoolBrandMark oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animate != widget.animate) {
+      _syncAnimation();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = DaytoolMotion.reduceMotion(context) || !widget.animate;
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) => CustomPaint(
+          painter: _DaytoolBrandMarkPainter(phase: reduced ? 0.0 : _ctrl.value),
+        ),
+      ),
+    );
+  }
+}
+
+class _DaytoolBrandMarkPainter extends CustomPainter {
+  const _DaytoolBrandMarkPainter({required this.phase});
+
+  final double phase;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final gap = size.width * 0.11;
+    final cell = (size.width - gap * 3) / 2;
+    final radius = Radius.circular(size.width * 0.14);
+
+    final borderPaint = Paint()
+      ..color = DaytoolColors.borderStrong
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0;
+
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1),
+        Radius.circular(size.width * 0.24),
+      ),
+      borderPaint,
+    );
+
+    final offsets = [
+      Offset(gap, gap),
+      Offset(gap * 2 + cell, gap),
+      Offset(gap, gap * 2 + cell),
+      Offset(gap * 2 + cell, gap * 2 + cell),
+    ];
+
+    for (var i = 0; i < 4; i++) {
+      final wave = 0.5 + 0.5 * math.sin((phase * 2 * math.pi) - (i * math.pi / 2));
+      final fillAlpha = i == 0 ? 1.0 : (0.14 + wave * 0.72);
+      final paint = Paint()
+        ..color = DaytoolColors.ink.withValues(alpha: fillAlpha)
+        ..style = PaintingStyle.fill;
+      final rect = Rect.fromLTWH(offsets[i].dx, offsets[i].dy, cell, cell);
+      canvas.drawRRect(RRect.fromRectAndRadius(rect, radius), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DaytoolBrandMarkPainter oldDelegate) =>
+      oldDelegate.phase != phase;
+}
+
+/// Multi-layer concentric radar scan & shield-check morph motion graphic for Security Audit.
+class SecurityRadarGraphic extends StatefulWidget {
+  const SecurityRadarGraphic({
+    super.key,
+    required this.scanning,
+    required this.progress,
+    required this.status, // 'scanning' | 'safe' | 'warning' | 'critical'
+    this.size = 136,
+  });
+
+  final bool scanning;
+  final double progress;
+  final String status;
+  final double size;
+
+  @override
+  State<SecurityRadarGraphic> createState() => _SecurityRadarGraphicState();
+}
+
+class _SecurityRadarGraphicState extends State<SecurityRadarGraphic>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    );
+  }
+
+  void _syncAnimation() {
+    final shouldRun = widget.scanning && !DaytoolMotion.reduceMotion(context);
+    if (shouldRun) {
+      if (!_ctrl.isAnimating) _ctrl.repeat();
+    } else {
+      if (_ctrl.isAnimating) _ctrl.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant SecurityRadarGraphic oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scanning != widget.scanning) {
+      _syncAnimation();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = DaytoolMotion.reduceMotion(context);
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) => CustomPaint(
+          painter: _SecurityRadarPainter(
+            phase: reduced || !widget.scanning ? 0.25 : _ctrl.value,
+            scanning: widget.scanning,
+            progress: widget.progress.clamp(0.0, 1.0),
+            status: widget.status,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SecurityRadarPainter extends CustomPainter {
+  const _SecurityRadarPainter({
+    required this.phase,
+    required this.scanning,
+    required this.progress,
+    required this.status,
+  });
+
+  final double phase;
+  final bool scanning;
+  final double progress;
+  final String status;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final maxR = size.width * 0.46;
+
+    final primaryColor = switch (status) {
+      'critical' => DaytoolColors.danger,
+      'warning' => DaytoolColors.warning,
+      _ => DaytoolColors.ink,
+    };
+
+    // 5 concentric security-layer rings
+    for (var i = 1; i <= 4; i++) {
+      final r = maxR * (i / 4.0);
+      final ringPaint = Paint()
+        ..color = primaryColor.withValues(alpha: scanning ? (0.07 + i * 0.03) : 0.10)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = i == 4 ? 1.1 : 0.75;
+      canvas.drawCircle(center, r, ringPaint);
+    }
+
+    if (scanning) {
+      // Sweeping radar gradient arc
+      final sweepAngle = phase * 2 * math.pi;
+      final sweepPaint = Paint()
+        ..shader = SweepGradient(
+          startAngle: 0,
+          endAngle: math.pi * 0.7,
+          colors: [
+            primaryColor.withValues(alpha: 0.0),
+            primaryColor.withValues(alpha: 0.20),
+          ],
+          transform: GradientRotation(sweepAngle),
+        ).createShader(Rect.fromCircle(center: center, radius: maxR));
+      canvas.drawCircle(center, maxR, sweepPaint);
+
+      // Leading precision needle
+      final needleEnd = Offset(
+        center.dx + math.cos(sweepAngle + math.pi * 0.7) * maxR,
+        center.dy + math.sin(sweepAngle + math.pi * 0.7) * maxR,
+      );
+      canvas.drawLine(
+        center,
+        needleEnd,
+        Paint()
+          ..color = primaryColor.withValues(alpha: 0.55)
+          ..strokeWidth = 1.1,
+      );
+
+      // Outer progress arc showing exact audit completion ratio
+      final progressArc = Paint()
+        ..color = primaryColor
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeWidth = 2.0;
+      canvas.drawArc(
+        Rect.fromCircle(center: center, radius: maxR),
+        -math.pi / 2,
+        math.max(0.06, progress * 2 * math.pi),
+        false,
+        progressArc,
+      );
+
+      // Orbiting layer verification dots
+      for (var n = 0; n < 3; n++) {
+        final angle = sweepAngle * (n.isEven ? 1.0 : -0.75) + n * 2.1;
+        final r = maxR * (0.42 + n * 0.18);
+        final dot = Offset(center.dx + math.cos(angle) * r, center.dy + math.sin(angle) * r);
+        canvas.drawCircle(
+          dot,
+          2.2,
+          Paint()..color = primaryColor.withValues(alpha: 0.75),
+        );
+      }
+    } else {
+      // Settled refined outer ring + subtle breath pulse
+      final pulse = 1.0 + 0.025 * math.sin(phase * 2 * math.pi);
+      canvas.drawCircle(
+        center,
+        maxR * pulse,
+        Paint()
+          ..color = primaryColor.withValues(alpha: 0.18)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
+      );
+      canvas.drawCircle(
+        center,
+        maxR * 0.78,
+        Paint()
+          ..color = primaryColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.8,
+      );
+
+      // Center precision glyph: clean check for safe, exclamation for warning/critical
+      final glyphPaint = Paint()
+        ..color = primaryColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.6
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round;
+
+      if (status == 'safe') {
+        final path = Path()
+          ..moveTo(center.dx - maxR * 0.24, center.dy + maxR * 0.01)
+          ..lineTo(center.dx - maxR * 0.05, center.dy + maxR * 0.20)
+          ..lineTo(center.dx + maxR * 0.27, center.dy - maxR * 0.17);
+        canvas.drawPath(path, glyphPaint);
+      } else {
+        canvas.drawLine(
+          Offset(center.dx, center.dy - maxR * 0.22),
+          Offset(center.dx, center.dy + maxR * 0.08),
+          glyphPaint,
+        );
+        canvas.drawCircle(
+          Offset(center.dx, center.dy + maxR * 0.22),
+          1.8,
+          Paint()..color = primaryColor,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SecurityRadarPainter oldDelegate) =>
+      oldDelegate.phase != phase ||
+      oldDelegate.scanning != scanning ||
+      oldDelegate.progress != progress ||
+      oldDelegate.status != status;
+}
+
+/// Bespoke monochrome kinetic sculpture for the ultra-minimal Export Progress overlay.
+class ExportKineticArt extends StatefulWidget {
+  const ExportKineticArt({
+    super.key,
+    required this.progress,
+    this.size = 96,
+  });
+
+  final double progress;
+  final double size;
+
+  @override
+  State<ExportKineticArt> createState() => _ExportKineticArtState();
+}
+
+class _ExportKineticArtState extends State<ExportKineticArt>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2800),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (DaytoolMotion.reduceMotion(context)) {
+      if (_ctrl.isAnimating) _ctrl.stop();
+    } else {
+      if (!_ctrl.isAnimating) _ctrl.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = DaytoolMotion.reduceMotion(context);
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) => CustomPaint(
+          painter: _ExportKineticArtPainter(
+            phase: reduced ? 0.0 : _ctrl.value,
+            progress: widget.progress.clamp(0.0, 1.0),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ExportKineticArtPainter extends CustomPainter {
+  const _ExportKineticArtPainter({
+    required this.phase,
+    required this.progress,
+  });
+
+  final double phase;
+  final double progress;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final outerR = size.width * 0.45;
+    final innerR = size.width * 0.30;
+    final theta = phase * 2 * math.pi;
+
+    // Fine precision tick dial (24 film-frame ticks)
+    for (var i = 0; i < 24; i++) {
+      final a = (i / 24.0) * 2 * math.pi - math.pi / 2;
+      final active = (i / 24.0) <= progress;
+      final p1 = Offset(center.dx + math.cos(a) * (outerR - 4), center.dy + math.sin(a) * (outerR - 4));
+      final p2 = Offset(center.dx + math.cos(a) * outerR, center.dy + math.sin(a) * outerR);
+      canvas.drawLine(
+        p1,
+        p2,
+        Paint()
+          ..color = active
+              ? DaytoolColors.ink
+              : DaytoolColors.borderStrong.withValues(alpha: 0.7)
+          ..strokeWidth = active ? 1.5 : 0.9
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    // Outer continuous progress sweep
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: outerR - 8),
+      -math.pi / 2,
+      math.max(0.08, progress * 2 * math.pi),
+      false,
+      Paint()
+        ..color = DaytoolColors.ink
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.0
+        ..strokeCap = StrokeCap.round,
+    );
+
+    // Counter-rotating kinetic inner arcs
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: innerR),
+      theta,
+      math.pi * 0.65,
+      false,
+      Paint()
+        ..color = DaytoolColors.ink.withValues(alpha: 0.55)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawArc(
+      Rect.fromCircle(center: center, radius: innerR * 0.68),
+      -theta * 1.4,
+      math.pi * 0.85,
+      false,
+      Paint()
+        ..color = DaytoolColors.inkSecondary.withValues(alpha: 0.45)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2
+        ..strokeCap = StrokeCap.round,
+    );
+
+    // Breathing geometric core square (rotated 45deg)
+    final breath = 1.0 + 0.14 * math.sin(theta * 2);
+    final coreSize = size.width * 0.095 * breath;
+    canvas.save();
+    canvas.translate(center.dx, center.dy);
+    canvas.rotate(math.pi / 4 + theta * 0.5);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(center: Offset.zero, width: coreSize, height: coreSize),
+        const Radius.circular(2.2),
+      ),
+      Paint()..color = DaytoolColors.ink,
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ExportKineticArtPainter oldDelegate) =>
+      oldDelegate.phase != phase || oldDelegate.progress != progress;
+}
+
+/// Sleek monochrome progress bar with continuous 60fps sheen sweep.
+class ExportKineticBar extends StatefulWidget {
+  const ExportKineticBar({
+    super.key,
+    required this.progress,
+    this.indeterminate = false,
+    this.height = 6,
+  });
+
+  final double progress;
+  final bool indeterminate;
+  final double height;
+
+  @override
+  State<ExportKineticBar> createState() => _ExportKineticBarState();
+}
+
+class _ExportKineticBarState extends State<ExportKineticBar>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _shimmer;
+
+  @override
+  void initState() {
+    super.initState();
+    _shimmer = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1600),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (DaytoolMotion.reduceMotion(context)) {
+      if (_shimmer.isAnimating) _shimmer.stop();
+    } else {
+      if (!_shimmer.isAnimating) _shimmer.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _shimmer.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final clamped = widget.progress.clamp(0.0, 1.0);
+    final reduced = DaytoolMotion.reduceMotion(context);
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(widget.height),
+      child: Container(
+        height: widget.height,
+        width: double.infinity,
+        color: DaytoolColors.surfaceElevated,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            return AnimatedBuilder(
+              animation: _shimmer,
+              builder: (_, _) {
+                final fillFraction = widget.indeterminate ? 0.35 : clamped;
+                final fillWidth = (width * fillFraction).clamp(0.0, width);
+                final sheenX = (_shimmer.value * (width + 100)) - 100;
+
+                return Stack(
+                  children: [
+                    AnimatedContainer(
+                      duration: const Duration(milliseconds: 220),
+                      curve: DaytoolMotion.smooth,
+                      width: fillWidth,
+                      height: widget.height,
+                      decoration: BoxDecoration(
+                        color: DaytoolColors.ink,
+                        borderRadius: BorderRadius.circular(widget.height),
+                      ),
+                    ),
+                    if (!reduced && fillWidth > 8)
+                      Positioned(
+                        left: widget.indeterminate ? sheenX : sheenX.clamp(-80.0, fillWidth),
+                        top: 0,
+                        bottom: 0,
+                        width: 72,
+                        child: IgnorePointer(
+                          child: Container(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  Colors.white.withValues(alpha: 0.0),
+                                  Colors.white.withValues(alpha: 0.32),
+                                  Colors.white.withValues(alpha: 0.0),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            );
+          },
+        ),
+      ),
+    );
+  }
+}

@@ -1,5 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:intl/intl.dart';
+
+import '../../../core/platform/device_spec_channel.dart';
+import 'media_clip.dart';
+
 enum FitMode {
   fit('fit', 'Fit（黒帯）'),
   fill('fill', 'Fill（中央切り抜き）'),
@@ -56,6 +61,25 @@ enum ResolutionPreset {
 }
 
 const List<int> kSupportedFpsOptions = [24, 30, 60, 120, 240];
+const List<int> kStandardFpsMarks = [15, 24, 30, 48, 60, 90, 120, 240];
+
+/// Dynamic FPS bounds supported by the active codec + resolution + HW/SW backend.
+class CodecFpsRange {
+  const CodecFpsRange({
+    required this.minFps,
+    required this.maxFps,
+    required this.sourceLabel,
+  });
+
+  final int minFps;
+  final int maxFps;
+  final String sourceLabel;
+
+  List<int> get availableMarks =>
+      kStandardFpsMarks.where((f) => f >= minFps && f <= maxFps).toList();
+
+  int clampFps(int fps) => fps.clamp(minFps, maxFps);
+}
 
 /// Strict container-to-audio-codec mapping per specification:
 /// - MP4 / MOV (H.264/HEVC/AV1/MPEG-4) -> AAC
@@ -108,6 +132,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 8000000,
     maxSwBitrateBps: 120000000,
+    minSwFps: 1,
+    maxSwFps: 240,
   ),
   hevcMp4(
     id: 'hevc_mp4',
@@ -120,6 +146,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 6000000,
     maxSwBitrateBps: 120000000,
+    minSwFps: 1,
+    maxSwFps: 240,
   ),
   hevcMov(
     id: 'hevc_mov',
@@ -132,6 +160,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 8000000,
     maxSwBitrateBps: 160000000,
+    minSwFps: 1,
+    maxSwFps: 240,
   ),
   vp9Webm(
     id: 'vp9_webm',
@@ -144,6 +174,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 5000000,
     maxSwBitrateBps: 80000000,
+    minSwFps: 1,
+    maxSwFps: 120,
   ),
   av1Mp4(
     id: 'av1_mp4',
@@ -156,6 +188,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 4000000,
     maxSwBitrateBps: 80000000,
+    minSwFps: 1,
+    maxSwFps: 120,
   ),
   av1Mkv(
     id: 'av1_mkv',
@@ -168,6 +202,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 4000000,
     maxSwBitrateBps: 80000000,
+    minSwFps: 1,
+    maxSwFps: 120,
   ),
   mpeg4Mp4(
     id: 'mpeg4_mp4',
@@ -180,6 +216,8 @@ enum ExportFormat {
     intermediateExt: 'mkv',
     defaultBitrateBps: 6000000,
     maxSwBitrateBps: 60000000,
+    minSwFps: 1,
+    maxSwFps: 120,
   ),
   proresMov(
     id: 'prores_mov',
@@ -192,6 +230,8 @@ enum ExportFormat {
     intermediateExt: 'mov',
     defaultBitrateBps: 147000000,
     maxSwBitrateBps: 1800000000,
+    minSwFps: 1,
+    maxSwFps: 120,
   );
 
   const ExportFormat({
@@ -205,6 +245,8 @@ enum ExportFormat {
     required this.intermediateExt,
     required this.defaultBitrateBps,
     required this.maxSwBitrateBps,
+    required this.minSwFps,
+    required this.maxSwFps,
   });
 
   final String id;
@@ -219,8 +261,14 @@ enum ExportFormat {
   final String intermediateExt;
   final int defaultBitrateBps;
   final int maxSwBitrateBps;
+  final int minSwFps;
+  final int maxSwFps;
 
   bool get isProRes => this == ExportFormat.proresMov;
+
+  /// True for codecs that support in-band parameter sets (`avc3` / `hev1` / MKV) for dynamic resolution switch.
+  bool get supportsDynamicAspectSwitch =>
+      videoCodec == 'h264' || videoCodec == 'hevc';
 
   static ExportFormat fromId(String id) => ExportFormat.values
       .firstWhere((e) => e.id == id, orElse: () => ExportFormat.h264Mp4);
@@ -230,6 +278,8 @@ class OutputDimensions {
   const OutputDimensions(this.width, this.height);
   final int width;
   final int height;
+
+  double get aspectRatio => height > 0 ? width / height : 16.0 / 9.0;
 
   @override
   String toString() => '$width×$height';
@@ -254,7 +304,27 @@ class ExportSettings {
     this.videoBitrateBps = 8000000,
     this.proResProfile = ProResProfile.standard,
     this.preferHardwareEncoder = true,
+    this.outputFilenamePattern = defaultFilenamePattern,
+    this.autoDynamicAspectSwitch = false,
   });
+
+  /// Guaranteed forced defaults when starting a fresh Media Concat session:
+  /// H.264 (MP4), Aspect Ratio = Auto, Resolution = FHD (1080p), Fit = Fit.
+  factory ExportSettings.forcedDefaults() => const ExportSettings(
+        aspectRatioPreset: AspectRatioPreset.auto,
+        resolutionPreset: ResolutionPreset.p1080,
+        fps: 30,
+        fitMode: FitMode.fit,
+        format: ExportFormat.h264Mp4,
+        videoBitrateBps: 8000000,
+        proResProfile: ProResProfile.standard,
+        preferHardwareEncoder: true,
+        outputFilenamePattern: defaultFilenamePattern,
+        autoDynamicAspectSwitch: false,
+      );
+
+  static const String defaultFilenamePattern = 'DAYTOOL_{date}_{time}';
+  static const int minBitrateBps = 100000; // 100 kbps
 
   final AspectRatioPreset aspectRatioPreset;
   final int customAspectW;
@@ -266,14 +336,77 @@ class ExportSettings {
   final int videoBitrateBps;
   final ProResProfile proResProfile;
   final bool preferHardwareEncoder;
-
-  static const int minBitrateBps = 100000; // 100 kbps
+  final String outputFilenamePattern;
+  final bool autoDynamicAspectSwitch;
 
   String get aspectRatioLabel {
     if (aspectRatioPreset == AspectRatioPreset.custom) {
       return 'custom:$customAspectW:$customAspectH';
     }
+    if (aspectRatioPreset == AspectRatioPreset.auto && autoDynamicAspectSwitch) {
+      return 'auto:dynamic';
+    }
     return aspectRatioPreset.id;
+  }
+
+  /// Resolves the active codec's real supported `[minFps, maxFps]` range.
+  CodecFpsRange resolveFpsRange({DeviceSpec? deviceSpec}) {
+    final cap = deviceSpec?.capabilityFor(format.videoCodec);
+    if (preferHardwareEncoder &&
+        !format.isProRes &&
+        cap != null &&
+        cap.hardwareAccelerated) {
+      final probed = cap.fpsRangeForResolutionId(resolutionPreset.id);
+      if (probed != null) {
+        return CodecFpsRange(
+          minFps: probed.minFps,
+          maxFps: probed.maxFps,
+          sourceLabel: '${format.videoCodec.toUpperCase()} HW 実測対応範囲',
+        );
+      }
+    }
+    return CodecFpsRange(
+      minFps: format.minSwFps,
+      maxFps: format.maxSwFps,
+      sourceLabel: '${format.videoCodec.toUpperCase()} コーデック対応範囲',
+    );
+  }
+
+  /// Returns true when clips contain multiple materially distinct aspect ratios (> 3% diff).
+  static bool hasMixedAspectRatios(List<MediaClip> clips) {
+    double? baseline;
+    for (final c in clips) {
+      final ar = c.aspectRatio;
+      if (ar == null || ar <= 0) continue;
+      if (baseline == null) {
+        baseline = ar;
+      } else {
+        final diff = (ar - baseline).abs() / baseline;
+        if (diff > 0.03) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Resolves exact dimensions for a single clip preserving its submitted aspect ratio.
+  OutputDimensions resolveClipDimensions(
+    MediaClip clip, {
+    int alignment = 2,
+  }) {
+    final safeAlign = math.max(2, alignment);
+    final arW = (clip.width > 0 ? clip.width : 16).toDouble();
+    final arH = (clip.height > 0 ? clip.height : 9).toDouble();
+    final shortSide = resolutionPreset.shortSide.toDouble();
+    int w;
+    int h;
+    if (arW >= arH) {
+      h = _align(shortSide.round(), safeAlign);
+      w = _align((shortSide * (arW / arH)).round(), safeAlign);
+    } else {
+      w = _align(shortSide.round(), safeAlign);
+      h = _align((shortSide * (arH / arW)).round(), safeAlign);
+    }
+    return OutputDimensions(math.max(16, w), math.max(16, h));
   }
 
   /// Resolves concrete even-aligned W×H from aspect ratio preset, optional first clip dims, and resolution.
@@ -316,6 +449,127 @@ class ExportSettings {
       h = _align((shortSide * (arH / arW)).round(), safeAlign);
     }
     return OutputDimensions(math.max(16, w), math.max(16, h));
+  }
+
+  /// Resolves optimal canvas dimensions for a full clip list:
+  /// - Single or uniform aspect ratio in Auto -> exact submitted clip aspect ratio.
+  /// - Mixed aspect ratios in Auto (compatible mode) -> optimal encompassing canvas so each clip
+  ///   preserves its submitted aspect ratio completely uncropped.
+  OutputDimensions resolveDimensionsForClips(
+    List<MediaClip> clips, {
+    int alignment = 2,
+  }) {
+    if (clips.isEmpty || aspectRatioPreset != AspectRatioPreset.auto) {
+      return resolveDimensions(
+        firstClipWidth: clips.isEmpty ? null : clips.first.width,
+        firstClipHeight: clips.isEmpty ? null : clips.first.height,
+        alignment: alignment,
+      );
+    }
+
+    if (!hasMixedAspectRatios(clips)) {
+      final firstValid = clips.firstWhere(
+        (c) => c.width > 0 && c.height > 0,
+        orElse: () => clips.first,
+      );
+      return resolveDimensions(
+        firstClipWidth: firstValid.width,
+        firstClipHeight: firstValid.height,
+        alignment: alignment,
+      );
+    }
+
+    // Mixed aspect ratios under Auto: build an encompassing envelope canvas anchored
+    // at the target resolution's shortSide, keeping total dimensions bounded and even-aligned.
+    final safeAlign = math.max(2, alignment);
+    var maxW = 0;
+    var maxH = 0;
+    for (final clip in clips) {
+      if (clip.width <= 0 || clip.height <= 0) continue;
+      final d = resolveClipDimensions(clip, alignment: safeAlign);
+      if (d.width > maxW) maxW = d.width;
+      if (d.height > maxH) maxH = d.height;
+    }
+    if (maxW <= 0 || maxH <= 0) {
+      return resolveDimensions(alignment: safeAlign);
+    }
+    // Cap extreme panoramic/tall mixtures safely at 2.4x shortSide so hardware codecs stay happy
+    final maxAllowed = _align((resolutionPreset.shortSide * 2.4).round(), safeAlign);
+    return OutputDimensions(
+      _align(maxW.clamp(16, maxAllowed), safeAlign),
+      _align(maxH.clamp(16, maxAllowed), safeAlign),
+    );
+  }
+
+  /// Resolves a safe, sanitized final output display filename including container extension.
+  String resolveOutputFilename({
+    required int clipCount,
+    String? firstClipName,
+    DateTime? now,
+    OutputDimensions? resolvedDims,
+    String? overridePattern,
+  }) {
+    final ts = now ?? DateTime.now();
+    final dateStr = DateFormat('yyyyMMdd').format(ts);
+    final timeStr = DateFormat('HHmmss').format(ts);
+    final resStr = resolvedDims != null
+        ? '${resolvedDims.width}x${resolvedDims.height}'
+        : resolutionPreset.id;
+    final firstBase = _stripExtension(firstClipName ?? 'clip');
+
+    var raw = (overridePattern ?? outputFilenamePattern).trim();
+    if (raw.isEmpty) {
+      raw = defaultFilenamePattern;
+    }
+
+    raw = raw
+        .replaceAll('{date}', dateStr)
+        .replaceAll('{time}', timeStr)
+        .replaceAll('{res}', resStr)
+        .replaceAll('{fps}', '${fps}fps')
+        .replaceAll('{codec}', format.videoCodec.toUpperCase())
+        .replaceAll('{count}', '${clipCount}clips')
+        .replaceAll('{first}', firstBase);
+
+    // Strip any duplicate trailing container extension before re-appending canonical extension
+    final extSuffix = '.${format.container}';
+    if (raw.toLowerCase().endsWith(extSuffix)) {
+      raw = raw.substring(0, raw.length - extSuffix.length);
+    }
+
+    final sanitized = sanitizeFilenameBase(raw, fallbackNow: ts);
+    return '$sanitized.${format.container}';
+  }
+
+  /// Security-hardened filename sanitizer removing path traversal (`..`, `/`, `\`)
+  /// and OS-forbidden filesystem characters.
+  static String sanitizeFilenameBase(String input, {DateTime? fallbackNow}) {
+    var s = input
+        .replaceAll('..', '_')
+        .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F\x7F]'), '_')
+        .replaceAll(RegExp(r'\s+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .trim();
+    while (s.startsWith('.') || s.startsWith('_')) {
+      s = s.substring(1);
+    }
+    while (s.endsWith('.') || s.endsWith('_')) {
+      s = s.substring(0, s.length - 1);
+    }
+    if (s.isEmpty) {
+      return 'DAYTOOL_${DateFormat('yyyyMMdd_HHmmss').format(fallbackNow ?? DateTime.now())}';
+    }
+    if (s.length > 96) {
+      s = s.substring(0, 96);
+    }
+    return s;
+  }
+
+  static String _stripExtension(String name) {
+    final dot = name.lastIndexOf('.');
+    final base = dot > 0 ? name.substring(0, dot) : name;
+    final clean = base.replaceAll(RegExp(r'[/\\:*?"<>|\s]+'), '_');
+    return clean.isEmpty ? 'clip' : (clean.length > 32 ? clean.substring(0, 32) : clean);
   }
 
   int effectiveVideoBitrateBps(OutputDimensions dims) {
@@ -361,6 +615,8 @@ class ExportSettings {
     int? videoBitrateBps,
     ProResProfile? proResProfile,
     bool? preferHardwareEncoder,
+    String? outputFilenamePattern,
+    bool? autoDynamicAspectSwitch,
   }) {
     return ExportSettings(
       aspectRatioPreset: aspectRatioPreset ?? this.aspectRatioPreset,
@@ -374,6 +630,10 @@ class ExportSettings {
       proResProfile: proResProfile ?? this.proResProfile,
       preferHardwareEncoder:
           preferHardwareEncoder ?? this.preferHardwareEncoder,
+      outputFilenamePattern:
+          outputFilenamePattern ?? this.outputFilenamePattern,
+      autoDynamicAspectSwitch:
+          autoDynamicAspectSwitch ?? this.autoDynamicAspectSwitch,
     );
   }
 
@@ -388,6 +648,8 @@ class ExportSettings {
         'videoBitrateBps': videoBitrateBps,
         'proResProfile': proResProfile.profileId,
         'preferHardwareEncoder': preferHardwareEncoder,
+        'outputFilenamePattern': outputFilenamePattern,
+        'autoDynamicAspectSwitch': autoDynamicAspectSwitch,
       };
 
   factory ExportSettings.fromJson(Map<String, dynamic> json) {
@@ -401,7 +663,7 @@ class ExportSettings {
       resolutionPreset: ResolutionPreset.fromId(
         (json['resolutionPreset'] as String?) ?? '1080p',
       ),
-      fps: (json['fps'] as num?)?.toInt() ?? 30,
+      fps: ((json['fps'] as num?)?.toInt() ?? 30).clamp(1, 480),
       fitMode: FitMode.fromId((json['fitMode'] as String?) ?? 'fit'),
       format: ExportFormat.fromId((json['format'] as String?) ?? 'h264_mp4'),
       videoBitrateBps: (json['videoBitrateBps'] as num?)?.toInt() ?? 8000000,
@@ -410,6 +672,10 @@ class ExportSettings {
         orElse: () => ProResProfile.standard,
       ),
       preferHardwareEncoder: (json['preferHardwareEncoder'] as bool?) ?? true,
+      outputFilenamePattern:
+          (json['outputFilenamePattern'] as String?) ?? defaultFilenamePattern,
+      autoDynamicAspectSwitch:
+          (json['autoDynamicAspectSwitch'] as bool?) ?? false,
     );
   }
 }

@@ -443,4 +443,89 @@ void main() {
     final leftovers = await tempRoot.list().toList();
     expect(leftovers, isEmpty);
   });
+
+  test('Pipeline emits byte-ratio progress, applies custom filename pattern, and encodes per-clip aspect ratios in experimental dynamic switch mode', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_dyn_aspect_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+    });
+
+    final ffmpeg = _FakeFfmpegExecutor();
+    final exporter = _FakeExportServiceChannel();
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: _FakeMediaPickerChannel(),
+      exportServiceChannel: exporter,
+      tempRootProvider: () async => tempRoot,
+      overrideBatchSize: 10,
+    );
+
+    const landscapeClip = MediaClip(
+      id: 'land1',
+      uri: 'content://land1',
+      displayName: 'sunset_wide.mp4',
+      mimeType: 'video/mp4',
+      isVideo: true,
+      width: 1920,
+      height: 1080,
+      sourceDurationMs: 2000,
+      durationTicks: 40,
+      trimStartTicks: 0,
+      trimEndTicks: 40,
+      hasAudio: true,
+      rotationDegrees: 0,
+      exifOrientation: 1,
+      isHdr: false,
+      requiresImagePredecode: false,
+      metadataProbed: true,
+    );
+    const portraitClip = MediaClip(
+      id: 'port1',
+      uri: 'content://port1',
+      displayName: 'vertical_reel.mp4',
+      mimeType: 'video/mp4',
+      isVideo: true,
+      width: 1080,
+      height: 1920,
+      sourceDurationMs: 2000,
+      durationTicks: 40,
+      trimStartTicks: 0,
+      trimEndTicks: 40,
+      hasAudio: true,
+      rotationDegrees: 0,
+      exifOrientation: 1,
+      isHdr: false,
+      requiresImagePredecode: false,
+      metadataProbed: true,
+    );
+
+    final snapshots = <ExportProgressSnapshot>[];
+    final result = await pipeline.execute(
+      clips: [landscapeClip, portraitClip],
+      settings: const ExportSettings(
+        aspectRatioPreset: AspectRatioPreset.auto,
+        resolutionPreset: ResolutionPreset.p1080,
+        format: ExportFormat.h264Mp4,
+        fps: 30,
+        outputFilenamePattern: 'MyCustom_{first}_{count}',
+        autoDynamicAspectSwitch: true,
+      ),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: _hwCapableSpec(),
+      onProgress: snapshots.add,
+    );
+
+    expect(result.status, 'success');
+    expect(exporter.lastSaved?.displayName, 'MyCustom_sunset_wide_2clips.mp4');
+    expect(snapshots, isNotEmpty);
+    expect(snapshots.first.totalEstimatedBytes, greaterThan(0));
+    expect(snapshots.last.progress, 1.0);
+    expect(snapshots.last.processedBytes, snapshots.last.totalEstimatedBytes);
+
+    // Clip 1 encoded at 1920x1080, Clip 2 encoded at 1080x1920, Final concat uses avc3 + dump_extra
+    expect(ffmpeg.recordedCalls[0].join(' '), contains('1920:1080'));
+    expect(ffmpeg.recordedCalls[1].join(' '), contains('1080:1920'));
+    expect(ffmpeg.recordedCalls.last.join(' '), contains('-bsf:v dump_extra'));
+    expect(ffmpeg.recordedCalls.last.join(' '), contains('-tag:v avc3'));
+  });
 }
