@@ -321,4 +321,105 @@ CREATE TABLE timeline_draft_items (id TEXT NOT NULL, draft_id TEXT NOT NULL,
     expect((await db.loadTimelineDraft('A')).items.single.id, 'clip-1');
     expect((await db.loadTimelineDraft('B')).items.single.id, 'clip-1');
   });
+
+  test('overlapping sync calls refresh the session once (a second refresh would trip theft detection)', () async {
+    final (db, store) = await _setup();
+    addTearDown(db.close);
+    // Access token expired: the next sync must rotate the refresh token first
+    await store.writeSession(_session().copyWith(accessExpiresAtMs: 0));
+
+    final usedRefreshTokens = <String>[];
+    var syncRequests = 0;
+    final refreshGate = Completer<void>();
+    final future = DateTime.now().millisecondsSinceEpoch + 3600000;
+    final api = ApiClient(
+      baseUrl: 'https://api.daytool.test',
+      tlsCertPins: const {},
+      httpClient: MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        if (request.url.path == '/v1/auth/refresh') {
+          usedRefreshTokens.add(body['refreshToken'] as String);
+          await refreshGate.future;
+          return _ok({
+            'user': {'id': 'u1', 'email': 'tester@example.com'},
+            'accessToken': 'access-2',
+            'accessExpiresAt': future,
+            'refreshToken': 'refresh-2',
+            'refreshExpiresAt': future,
+          });
+        }
+        syncRequests++;
+        return _ok({'serverTimeMs': future, 'settings': <Object>[], 'exportLogs': <Object>[]});
+      }),
+    );
+    final sync = SyncService(database: db, sessionStore: store, apiClient: api, minSyncCooldown: Duration.zero);
+    addTearDown(sync.dispose);
+
+    // e.g. app resume and a connectivity change firing together
+    final first = sync.syncIfPossible(force: true);
+    final second = sync.syncIfPossible(force: true);
+    for (var i = 0; i < 10; i++) {
+      await Future<void>.delayed(Duration.zero);
+    }
+    refreshGate.complete();
+    final results = await Future.wait([first, second]);
+
+    expect(usedRefreshTokens, ['refresh']); // rotated exactly once
+    expect(results.where((ok) => ok), hasLength(1));
+    expect((await store.readSession())!.refreshToken, 'refresh-2');
+
+    // The request made during the first sync runs once that one has finished
+    await pumpEventQueue();
+    expect(syncRequests, 2);
+  });
+
+  test('a storage failure before the network round-trip does not leave sync stuck', () async {
+    final (db, store) = await _setup();
+    addTearDown(db.close);
+    final failing = _FailingOnceStore(store);
+    var syncCalls = 0;
+    final api = ApiClient(
+      baseUrl: 'https://api.daytool.test',
+      tlsCertPins: const {},
+      httpClient: MockClient((request) async {
+        syncCalls++;
+        return _ok({'serverTimeMs': 1, 'settings': <Object>[], 'exportLogs': <Object>[]});
+      }),
+    );
+    final sync = SyncService(database: db, sessionStore: failing, apiClient: api, minSyncCooldown: Duration.zero);
+    addTearDown(sync.dispose);
+
+    // The first attempt hits a Keystore / storage error: reported as a failed sync,
+    // not thrown to the caller (where it became a false crash report)
+    expect(await sync.syncIfPossible(force: true), isFalse);
+    // ...and the next attempt runs normally
+    expect(await sync.syncIfPossible(force: true), isTrue);
+    expect(syncCalls, 1);
+  });
+}
+
+/// Session store whose first read fails like a Keystore hiccup.
+class _FailingOnceStore implements SessionStore {
+  _FailingOnceStore(this._inner);
+
+  final SessionStore _inner;
+  var _failed = false;
+
+  @override
+  Future<AuthSession?> readSession() async {
+    if (!_failed) {
+      _failed = true;
+      throw StateError('keystore unavailable');
+    }
+    return _inner.readSession();
+  }
+
+  @override
+  Future<void> writeSession(AuthSession session) => _inner.writeSession(session);
+
+  @override
+  Future<void> clearSession() => _inner.clearSession();
+
+  @override
+  Future<String> getOrCreateDeviceId() => _inner.getOrCreateDeviceId();
 }
