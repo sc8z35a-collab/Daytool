@@ -339,7 +339,7 @@ class _DaytoolLifecycleAndCrashHostState
         actions: [
           OutlinedButton.icon(
             onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: copyText));
+              await ref.read(securityChannelProvider).copyDiagnosticText(copyText);
               if (dlgCtx.mounted) {
                 ScaffoldMessenger.of(dlgCtx).showSnackBar(
                   const SnackBar(content: Text('クラッシュログをコピーしました')),

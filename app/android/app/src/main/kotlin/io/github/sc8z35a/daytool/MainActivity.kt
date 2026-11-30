@@ -2,14 +2,20 @@ package io.github.sc8z35a.daytool
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PersistableBundle
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
@@ -109,6 +115,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         CrashRecorder.installUncaughtExceptionHandler(applicationContext)
         SecurityEngine.applyTapjackingDefense(this)
+        SecurityEngine.applyOverlayHiding(this)
 
         deviceSpecProber = DeviceSpecProber(applicationContext)
         mediaPickerHandler = MediaPickerHandler(applicationContext)
@@ -489,10 +496,11 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "runFullAudit" -> {
                     val stepDelayMs = (call.argument<Number>("stepDelayMs")?.toLong() ?: 45L).coerceIn(0L, 120L)
+                    val facts = clientFactsOf(call)
                     scope.launch {
                         try {
                             val report = withContext(Dispatchers.IO) {
-                                securityEngine.runAudit(stepDelayMs = stepDelayMs) { event ->
+                                securityEngine.runAudit(stepDelayMs = stepDelayMs, clientFacts = facts) { event ->
                                     runOnUiThread {
                                         try {
                                             securityEventSink?.success(event)
@@ -507,10 +515,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "runQuickSilentAudit" -> {
+                    val facts = clientFactsOf(call)
                     scope.launch {
                         try {
                             val report = withContext(Dispatchers.IO) {
-                                securityEngine.runAudit(stepDelayMs = 0L, onStepProgress = null)
+                                securityEngine.runAudit(stepDelayMs = 0L, clientFacts = facts, onStepProgress = null)
                             }
                             result.success(report)
                         } catch (e: Exception) {
@@ -534,6 +543,47 @@ class MainActivity : FlutterActivity() {
                     val enabled = call.argument<Boolean>("enabled") ?: false
                     SecurityEngine.setScreenProtection(this, enabled)
                     result.success(true)
+                }
+                "getDeviceBindingPublicKey" -> {
+                    scope.launch {
+                        val key = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.publicKeySpkiBase64()
+                        }
+                        result.success(key)
+                    }
+                }
+                "signDeviceProof" -> {
+                    val message = call.argument<String>("message") ?: ""
+                    scope.launch {
+                        val signature = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.signProof(message)
+                        }
+                        result.success(signature)
+                    }
+                }
+                "copySensitiveText" -> {
+                    // TEPPEKI L16: diagnostics copied to the clipboard are flagged sensitive,
+                    // so Android 13+ hides them from the clipboard preview overlay.
+                    val text = call.argument<String>("text") ?: ""
+                    val label = call.argument<String>("label") ?: "DAYTOOL"
+                    try {
+                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = ClipData.newPlainText(label, text)
+                        clip.description.extras = PersistableBundle().apply {
+                            putBoolean(
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    ClipDescription.EXTRA_IS_SENSITIVE
+                                } else {
+                                    "android.content.extra.IS_SENSITIVE"
+                                },
+                                true,
+                            )
+                        }
+                        clipboard.setPrimaryClip(clip)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("CLIPBOARD_FAILED", e.message, null)
+                    }
                 }
                 "computeIntegrityHmac" -> {
                     val payload = call.argument<String>("payload") ?: ""
@@ -660,7 +710,8 @@ class MainActivity : FlutterActivity() {
                     val uri = call.argument<String>("uri") ?: ""
                     scope.launch {
                         try {
-                            val info = withContext(Dispatchers.IO) { manager.open(uri) }
+                            // Decoder setup on an I/O thread, the Flutter texture on main
+                            val info = manager.open(uri)
                             result.success(info)
                         } catch (e: Exception) {
                             result.error("VIDEO_OPEN_FAILED", e.message, null)
@@ -823,6 +874,7 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         isActivityResumed = true
         SecurityEngine.applyTapjackingDefense(this)
+        SecurityEngine.applyOverlayHiding(this)
         resumeWaiter?.complete(Unit)
         resumeWaiter = null
     }
@@ -844,4 +896,13 @@ class MainActivity : FlutterActivity() {
         scope.cancel()
         super.onDestroy()
     }
+
+    /** Build facts only the Dart side knows (obfuscation, TLS pinning) for the audit. */
+    private fun clientFactsOf(call: MethodCall): SecurityEngine.ClientFacts =
+        SecurityEngine.ClientFacts(
+            dartObfuscated = call.argument<Boolean>("dartObfuscated") ?: false,
+            tlsPinningEnabled = call.argument<Boolean>("tlsPinning") ?: false,
+            signedIn = call.argument<Boolean>("signedIn") ?: false,
+            sessionDeviceBound = call.argument<Boolean>("sessionDeviceBound") ?: false,
+        )
 }

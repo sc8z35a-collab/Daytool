@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:daytool/core/db/app_database.dart';
 import 'package:daytool/core/network/api_client.dart';
 import 'package:daytool/core/network/sync_service.dart';
@@ -14,9 +16,11 @@ import 'package:flutter_test/flutter_test.dart';
 class _BrokenStore extends MemorySessionStore {
   bool failRead = false;
   bool failClear = false;
+  Completer<void>? readGate;
 
   @override
   Future<AuthSession?> readSession() async {
+    await readGate?.future;
     if (failRead) throw PlatformException(code: 'Exception encountered', message: 'read');
     return super.readSession();
   }
@@ -83,5 +87,28 @@ void main() {
     store.failClear = true;
     await container.read(authControllerProvider.notifier).signOut();
     expect(container.read(authControllerProvider).status, AuthStatus.unauthenticated);
+  });
+
+  test('a session restore that outlives its controller does not throw', () async {
+    final store = _BrokenStore();
+    await store.writeSession(_session);
+    store.readGate = Completer<void>();
+    final container = _container(store);
+    container.read(authControllerProvider); // restore starts and waits on storage
+    await Future<void>.delayed(Duration.zero);
+
+    // The controller is recreated (e.g. by a security finding) mid-restore
+    container.invalidate(authControllerProvider);
+    container.read(authControllerProvider);
+
+    final errors = <Object>[];
+    await runZonedGuarded(() async {
+      store.readGate!.complete();
+      for (var i = 0; i < 20; i++) {
+        await Future<void>.delayed(Duration.zero);
+      }
+    }, (e, _) => errors.add(e));
+    expect(errors, isEmpty);
+    expect(container.read(authControllerProvider).status, AuthStatus.authenticated);
   });
 }

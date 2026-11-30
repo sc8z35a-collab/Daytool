@@ -88,6 +88,11 @@ class SyncService {
 
   SyncStatusState _state = const SyncStatusState(phase: SyncPhase.idle);
   bool _syncInFlight = false;
+
+  /// A sync was requested while one was running: run once more when it ends, so the
+  /// change behind that request (e.g. a deleted log) is not left waiting.
+  bool _rerunRequested = false;
+  bool _disposed = false;
   DateTime? _lastAttemptAt;
   Timer? _trailingSyncTimer;
 
@@ -174,7 +179,38 @@ class SyncService {
   }
 
   Future<bool> syncIfPossible({bool force = false}) async {
-    if (_syncInFlight) return false;
+    // Claimed before the first await. Two overlapping calls (app resume + connectivity
+    // change, or a tap during an automatic sync) used to both pass this check, and each
+    // rotated the same refresh token: the server takes the second use of a rotated token
+    // as theft and revokes every token of the device, which forced a new sign-in.
+    if (_syncInFlight) {
+      _rerunRequested = true;
+      return false;
+    }
+    _syncInFlight = true;
+    try {
+      return await _syncOnce(force: force);
+    } catch (_) {
+      // Storage / database failures outside the network round-trip (e.g. Keystore):
+      // everything stays local and the next attempt retries. Throwing here reached
+      // fire-and-forget callers and was recorded as an app crash.
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.error,
+          message: '同期を一時保留しました（ローカル保存済み）',
+        ),
+      );
+      return false;
+    } finally {
+      _syncInFlight = false;
+      if (_rerunRequested && !_disposed) {
+        _rerunRequested = false;
+        unawaited(Future<void>(() => syncIfPossible()));
+      }
+    }
+  }
+
+  Future<bool> _syncOnce({required bool force}) async {
     if (!_apiClient.isConfigured) return false;
     if (_isSyncBlockedBySecurity?.call() == true) {
       final pending = await _db.countPendingSyncItems();
@@ -233,7 +269,6 @@ class SyncService {
       }
     }
 
-    _syncInFlight = true;
     _lastAttemptAt = now;
     final initialPending = await _db.countPendingSyncItems();
     _emit(
@@ -358,8 +393,6 @@ class SyncService {
         ),
       );
       return false;
-    } finally {
-      _syncInFlight = false;
     }
   }
 
@@ -477,6 +510,7 @@ class SyncService {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
     _trailingSyncTimer?.cancel();
     await _connSub?.cancel();
     await _controller.close();

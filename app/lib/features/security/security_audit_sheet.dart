@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/motion/daytool_motion.dart';
 import '../../core/platform/security_channel.dart';
+import '../../core/security/secua_z1.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
 
@@ -140,12 +141,22 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
     final idx = sec.currentStepIndex.clamp(0, sec.totalSteps);
     final label = sec.currentStepLabel.isNotEmpty
         ? sec.currentStepLabel
-        : 'セキュリティ層を検査中...';
+        : '${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層を検査中...';
 
     return Column(
       key: const ValueKey('scanning'),
       mainAxisSize: MainAxisSize.min,
       children: [
+        Text(
+          SecuaZ1.systemName,
+          style: TextStyle(
+            fontSize: 10,
+            color: DaytoolColors.inkMuted.withValues(alpha: 0.7),
+            fontWeight: FontWeight.w600,
+            letterSpacing: 1.6,
+          ),
+        ),
+        const SizedBox(height: 3),
         Text(
           label,
           textAlign: TextAlign.center,

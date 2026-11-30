@@ -6,6 +6,7 @@ import '../../core/motion/daytool_motion.dart';
 import '../../core/platform/diagnostics_channel.dart';
 import '../../core/platform/security_channel.dart';
 import '../../core/providers.dart';
+import '../../core/security/secua_z1.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
 import '../security/security_audit_sheet.dart';
@@ -85,7 +86,7 @@ class AppInfoScreen extends ConsumerWidget {
                       // Wraps instead of pushing the badge off screen with large fonts
                       const Expanded(
                         child: Text(
-                          'ENTERPRISE SECURITY GUARANTEE',
+                          'SECUA Z1 SECURITY',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -126,35 +127,41 @@ class AppInfoScreen extends ConsumerWidget {
                     ),
                     child: Column(
                       children: [
+                        _TeppekiLayerList(steps: sec.lastReport?.steps ?? const []),
+                        const SizedBox(height: 14),
                         _SecurityGuaranteeItem(
                           icon: Icons.verified_user_outlined,
-                          title: '${posture.masvsLevel} 準拠・5層多層防御',
+                          title:
+                              '${posture.systemName}・${posture.defenseName} ${posture.totalLayers}層防御',
                           subtitle:
-                              '署名整合性・ランタイム侵入・OS保護・暗号通信・自動隔離の${posture.totalCheckpoints}項目を常時監視',
+                              '署名・APK 構造・デバッガ・フック・Root・OS/ブート・通信・鍵・改ざん封印・画面・解析耐性など'
+                              '${posture.totalCheckpoints} 項目を、起動時とアプリに戻るたびに検査（${posture.masvsLevel} を参考に設計）',
                         ),
                         _SecurityGuaranteeItem(
                           icon: Icons.memory_rounded,
                           title: 'ハードウェア支援暗号 (${posture.keystoreHardwareLevel})',
                           subtitle:
-                              '非抽出 Android Keystore 鍵＋AES-256-GCM ＆ HMAC-SHA256 改ざん検知シールで認証情報を保護',
+                              '取り出せない Android Keystore の鍵で認証情報を暗号化し、HMAC-SHA256 の封印で改ざんを検知',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.lock_outline_rounded,
-                          title: 'TLS 1.3 強制・MITM 遮断・RFC 9700 盗難検知',
+                          title: 'HTTPS 専用通信・トークン盗用の検知',
                           subtitle:
-                              '平文HTTP全面禁止、ユーザー導入MITM証明書拒否、リフレッシュトークン不正再利用時の全セッション即時失効を実装',
+                              '平文 HTTP は遮断し、ユーザーが追加した証明書は信頼しません。更新トークンの再利用（盗用）を'
+                              '検知すると、その端末のログインをすべて無効化。サーバーはログインの試行回数も制限',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.radar_rounded,
-                          title: '内部侵入検知 & 段階的アクティブ自動対処',
+                          title: '侵入を検知したときの自動防御',
                           subtitle:
-                              'Frida / Xposed / TracerPid / デバッガ / 再署名APK検知時にトークン即時消去・FLAG_SECURE・ロックダウンを自動実行',
+                              'Frida・Xposed・デバッガ・再署名 APK などを検知すると、トークン消去・画面の撮影遮断・'
+                              'クラウド通信の遮断・ロックダウンを自動で実行',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.visibility_off_outlined,
-                          title: 'ゼロ知識オンデバイス・メディア処理',
+                          title: 'オンデバイス・メディア処理',
                           subtitle:
-                              '動画・画像ファイル本体は端末内FFmpegのみで完結処理。外部サーバへのメディア送信は0バイト',
+                              '動画・画像ファイル本体は端末内の FFmpeg だけで処理。外部サーバーへのメディア送信は 0 バイト',
                           isLast: true,
                         ),
                         const SizedBox(height: 12),
@@ -163,7 +170,7 @@ class AppInfoScreen extends ConsumerWidget {
                           child: OutlinedButton.icon(
                             onPressed: () => showForcedSecurityAuditModal(context),
                             icon: const Icon(Icons.shield_outlined, size: 16),
-                            label: const Text('強制 Security チェックを実行'),
+                            label: const Text('${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層を今すぐ検査'),
                           ),
                         ),
                       ],
@@ -273,6 +280,98 @@ class _InfoRow extends StatelessWidget {
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// TEPPEKI's 16 layers with the result of the latest check (startup / resume / forced).
+class _TeppekiLayerList extends StatelessWidget {
+  const _TeppekiLayerList({required this.steps});
+
+  final List<SecurityCheckStep> steps;
+
+  @override
+  Widget build(BuildContext context) {
+    final byIndex = {for (final s in steps) s.index: s};
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          '${SecuaZ1.defenseName}（${SecuaZ1.defenseNameLatin}）${SecuaZ1.layerCount}層',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: DaytoolColors.ink,
+            letterSpacing: 0.4,
+          ),
+        ),
+        const SizedBox(height: 6),
+        for (var i = 0; i < SecuaZ1.layerCount; i++)
+          _TeppekiLayerRow(
+            number: i + 1,
+            name: SecuaZ1.layerNames[i],
+            step: byIndex[i + 1],
+          ),
+      ],
+    );
+  }
+}
+
+class _TeppekiLayerRow extends StatelessWidget {
+  const _TeppekiLayerRow({required this.number, required this.name, this.step});
+
+  final int number;
+  final String name;
+  final SecurityCheckStep? step;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = step;
+    final (IconData icon, Color color, String status) = switch (s) {
+      null => (Icons.radio_button_unchecked, DaytoolColors.inkMuted, '未検査'),
+      _ when s.severity == SecurityThreatLevel.critical =>
+        (Icons.error_rounded, DaytoolColors.danger, '危険'),
+      _ when s.severity == SecurityThreatLevel.warning =>
+        (Icons.warning_amber_rounded, DaytoolColors.warning, '警告'),
+      _ when !s.passed => (Icons.info_outline_rounded, DaytoolColors.inkSecondary, '情報'),
+      _ => (Icons.check_circle_rounded, DaytoolColors.ink, '正常'),
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 30,
+            child: Text(
+              'L$number',
+              style: DaytoolTheme.monoNumeric.copyWith(
+                fontSize: 11,
+                color: DaytoolColors.inkMuted,
+              ),
+            ),
+          ),
+          Icon(icon, size: 14, color: color),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text.rich(
+              TextSpan(
+                children: [
+                  TextSpan(
+                    text: name,
+                    style: const TextStyle(fontWeight: FontWeight.w600, color: DaytoolColors.ink),
+                  ),
+                  TextSpan(
+                    text: s == null || s.detail.isEmpty ? '  $status' : '  ${s.detail}',
+                    style: TextStyle(color: s == null ? DaytoolColors.inkMuted : DaytoolColors.inkSecondary),
+                  ),
+                ],
+              ),
+              style: const TextStyle(fontSize: 11, height: 1.4),
+            ),
+          ),
+        ],
       ),
     );
   }

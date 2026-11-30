@@ -45,6 +45,10 @@ final apiClientProvider = Provider<ApiClient>((ref) {
         ref.read(securityControllerProvider).cloudSyncBlocked,
     clientIntegrityHeader: () =>
         ref.read(securityControllerProvider).level.id,
+    deviceBindingPublicKey: () =>
+        ref.read(securityChannelProvider).getDeviceBindingPublicKey(),
+    signDeviceProof: (message) =>
+        ref.read(securityChannelProvider).signDeviceProof(message),
   );
   ref.onDispose(client.dispose);
   return client;

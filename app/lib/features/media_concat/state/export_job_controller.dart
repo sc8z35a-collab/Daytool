@@ -146,12 +146,8 @@ class ExportJobController extends Notifier<ExportJobState> {
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
     final initialDims = settings.resolveDimensionsForClips(initialClips);
 
-    await diagnostics.resetExportStageLog(
-      'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
-      'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
-      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
-    );
-
+    // Marked running before the first await: until then a double tap on 書き出し
+    // passed the `state.running` check twice and started two exports at once.
     final initialPredBytes = ref.read(predictedFileSizeProvider).totalBytes;
     state = ExportJobState(
       running: true,
@@ -164,6 +160,12 @@ class ExportJobController extends Notifier<ExportJobState> {
       detailLabel: '',
       elapsedSeconds: 0,
       encoderLabel: '',
+    );
+
+    await diagnostics.resetExportStageLog(
+      'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
+      'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
+      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
     );
 
     var fgsActive = false;

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../security/secua_z1.dart';
 import '../theme/daytool_theme.dart';
 
 /// Precision monochrome motion constants for DAYTOOL.
@@ -522,7 +523,7 @@ class _SecurityRadarPainter extends CustomPainter {
       _ => DaytoolColors.ink,
     };
 
-    // 5 concentric security-layer rings
+    // Concentric radar rings
     for (var i = 1; i <= 4; i++) {
       final r = maxR * (i / 4.0);
       final ringPaint = Paint()
@@ -531,6 +532,14 @@ class _SecurityRadarPainter extends CustomPainter {
         ..strokeWidth = i == 4 ? 1.1 : 0.75;
       canvas.drawCircle(center, r, ringPaint);
     }
+
+    // TEPPEKI: one segment per defense layer, lit as each layer is checked
+    _paintLayerSegments(
+      canvas,
+      center,
+      math.min(maxR + 5, size.width / 2 - 2),
+      primaryColor,
+    );
 
     if (scanning) {
       // Sweeping radar gradient arc
@@ -631,6 +640,26 @@ class _SecurityRadarPainter extends CustomPainter {
           Paint()..color = primaryColor,
         );
       }
+    }
+  }
+
+  void _paintLayerSegments(Canvas canvas, Offset center, double radius, Color color) {
+    const layers = SecuaZ1.layerCount;
+    const gap = 0.07; // radians between segments
+    const step = 2 * math.pi / layers;
+    final lit = scanning ? (progress * layers).floor().clamp(0, layers) : layers;
+    final rect = Rect.fromCircle(center: center, radius: radius);
+    for (var i = 0; i < layers; i++) {
+      canvas.drawArc(
+        rect,
+        -math.pi / 2 + i * step + gap / 2,
+        step - gap,
+        false,
+        Paint()
+          ..color = color.withValues(alpha: i < lit ? 0.85 : 0.14)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.2,
+      );
     }
   }
 

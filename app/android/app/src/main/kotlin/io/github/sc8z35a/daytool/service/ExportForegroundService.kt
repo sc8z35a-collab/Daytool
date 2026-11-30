@@ -126,6 +126,17 @@ class ExportForegroundService : Service() {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .setProgress(100, clamped, indeterminate)
                 .addAction(R.drawable.ic_stat_daytool_cancel, "キャンセル", cancelPi)
+                // TEPPEKI L16: the lock screen shows only a generic line, not the details
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setPublicVersion(
+                    NotificationCompat.Builder(context, CHANNEL_ID)
+                        .setSmallIcon(R.drawable.ic_stat_daytool_export)
+                        .setContentTitle("DAYTOOL")
+                        .setContentText("処理中")
+                        .setOngoing(true)
+                        .setSilent(true)
+                        .build(),
+                )
                 .build()
         }
 
@@ -251,6 +262,16 @@ class ExportForegroundService : Service() {
                     .setContentIntent(pi)
                     .setAutoCancel(true)
                     .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                    // TEPPEKI L16: the file name / folder is not shown on the lock screen
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(
+                        NotificationCompat.Builder(context, RESULT_CHANNEL_ID)
+                            .setSmallIcon(R.drawable.ic_stat_daytool_export)
+                            .setContentTitle("DAYTOOL")
+                            .setContentText("書き出しが終わりました")
+                            .setAutoCancel(true)
+                            .build(),
+                    )
                     .build()
                 nm.notify(RESULT_NOTIFICATION_ID, notif)
             } catch (t: Throwable) {

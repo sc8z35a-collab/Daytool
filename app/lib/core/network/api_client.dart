@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../features/auth/auth_models.dart';
 import '../config/app_config.dart';
+import '../security/device_binding.dart';
 
 class ApiException implements Exception {
   const ApiException({
@@ -22,11 +23,15 @@ class ApiException implements Exception {
   final String code;
   final String message;
 
+  /// The stored session can no longer be refreshed and needs a new sign-in.
+  /// `DEVICE_PROOF_INVALID`: the session is bound to a device key (TEPPEKI L15) and
+  /// the refresh came without a valid signature from it; the server revoked it.
   bool get isRefreshTokenDead =>
       statusCode == 401 &&
       (code == 'REFRESH_TOKEN_EXPIRED' ||
           code == 'REFRESH_TOKEN_REVOKED' ||
           code == 'REFRESH_TOKEN_INVALID' ||
+          code == 'DEVICE_PROOF_INVALID' ||
           code == 'USER_NOT_FOUND');
 
   bool get isAccessTokenExpired =>
@@ -96,10 +101,14 @@ class ApiClient {
     Set<String>? tlsCertPins,
     bool Function()? isCloudBlockedBySecurity,
     String Function()? clientIntegrityHeader,
+    Future<String?> Function()? deviceBindingPublicKey,
+    Future<String?> Function(String message)? signDeviceProof,
   }) : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
        _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
        _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
        _clientIntegrityHeader = clientIntegrityHeader,
+       _deviceBindingPublicKey = deviceBindingPublicKey,
+       _signDeviceProof = signDeviceProof,
        _http =
            httpClient ??
            _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
@@ -108,6 +117,11 @@ class ApiClient {
   final Set<String> _tlsCertPins;
   final bool Function()? _isCloudBlockedBySecurity;
   final String Function()? _clientIntegrityHeader;
+
+  /// TEPPEKI L15: the hardware-held device key (public half as base64 SPKI) and
+  /// its signer. Both null in tests and on devices without a usable key store.
+  final Future<String?> Function()? _deviceBindingPublicKey;
+  final Future<String?> Function(String message)? _signDeviceProof;
   final http.Client _http;
   final Uuid _uuid = const Uuid();
 
@@ -176,29 +190,34 @@ class ApiClient {
     required String idToken,
     required String deviceId,
   }) async {
+    final binding = await _deviceBindingFields(
+      DeviceBindingMessages.signIn(deviceId: deviceId, idToken: idToken),
+    );
     final data = await _postJson(
       '/v1/auth/google',
-      body: {'idToken': idToken, 'deviceId': deviceId},
+      body: {'idToken': idToken, 'deviceId': deviceId, ...?binding},
     );
-    return AuthSession(
-      user: AuthUser.fromJson(data['user'] as Map<String, dynamic>),
-      deviceId: deviceId,
-      accessToken: data['accessToken'] as String,
-      accessExpiresAtMs: data['accessExpiresAt'] as int,
-      refreshToken: data['refreshToken'] as String,
-      refreshExpiresAtMs: data['refreshExpiresAt'] as int,
-      reauthRequired: false,
-    );
+    return _sessionFrom(data, deviceId);
   }
 
+  /// Rotates the refresh token. A session bound to the device key (TEPPEKI L15) is
+  /// only refreshed with a valid signature from that key; an unbound one (signed in
+  /// before 1.3.0) is bound by the same request when the key can sign.
   Future<AuthSession> refreshSession({
     required String refreshToken,
     required String deviceId,
   }) async {
+    final binding = await _deviceBindingFields(
+      DeviceBindingMessages.refresh(deviceId: deviceId, refreshToken: refreshToken),
+    );
     final data = await _postJson(
       '/v1/auth/refresh',
-      body: {'refreshToken': refreshToken, 'deviceId': deviceId},
+      body: {'refreshToken': refreshToken, 'deviceId': deviceId, ...?binding},
     );
+    return _sessionFrom(data, deviceId);
+  }
+
+  AuthSession _sessionFrom(Map<String, dynamic> data, String deviceId) {
     return AuthSession(
       user: AuthUser.fromJson(data['user'] as Map<String, dynamic>),
       deviceId: deviceId,
@@ -207,7 +226,32 @@ class ApiClient {
       refreshToken: data['refreshToken'] as String,
       refreshExpiresAtMs: data['refreshExpiresAt'] as int,
       reauthRequired: false,
+      deviceBound: data['deviceBound'] == true,
     );
+  }
+
+  /// `devicePublicKey` + `deviceProof` (a signature over [message]), or null when
+  /// the device key cannot sign. The server decides what an absent proof means.
+  Future<Map<String, String>?> _deviceBindingFields(String message) async {
+    final publicKeyOf = _deviceBindingPublicKey;
+    final sign = _signDeviceProof;
+    if (publicKeyOf == null || sign == null || !isConfigured) return null;
+    // The request will be refused anyway: do not touch the key store for it
+    if (_isCloudBlockedBySecurity?.call() == true) return null;
+    try {
+      final publicKey = await publicKeyOf().timeout(const Duration(seconds: 10));
+      if (publicKey == null || publicKey.isEmpty) return null;
+      // One retry: the key store can be briefly busy right after boot.
+      var proof = await sign(message).timeout(const Duration(seconds: 10));
+      if (proof == null || proof.isEmpty) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        proof = await sign(message).timeout(const Duration(seconds: 10));
+      }
+      if (proof == null || proof.isEmpty) return null;
+      return {'devicePublicKey': publicKey, 'deviceProof': proof};
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> logout({
@@ -307,6 +351,16 @@ class ApiClient {
         statusCode: 0,
         code: 'NETWORK_ERROR',
         message: e.toString(),
+      );
+    }
+
+    // The server limits sign-in attempts per IP (Secua Z1); Cloudflare itself can also
+    // answer 429 without a JSON body. Either way: a temporary, explained refusal.
+    if (response.statusCode == 429) {
+      throw const ApiException(
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        message: '短時間にアクセスが集中したため、一時的に制限しています。1 分ほど待ってからもう一度お試しください。',
       );
     }
 

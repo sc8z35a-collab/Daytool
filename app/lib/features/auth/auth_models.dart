@@ -39,6 +39,7 @@ class AuthSession {
     required this.refreshToken,
     required this.refreshExpiresAtMs,
     this.reauthRequired = false,
+    this.deviceBound = false,
   });
 
   final AuthUser user;
@@ -52,6 +53,10 @@ class AuthSession {
   /// Local tool execution and log browsing MUST remain fully unlocked.
   final bool reauthRequired;
 
+  /// TEPPEKI L15: the server tied this session to the device's hardware key, so every
+  /// refresh must carry a signature only this phone can make.
+  final bool deviceBound;
+
   bool get isAccessTokenLikelyExpired =>
       DateTime.now().millisecondsSinceEpoch >= accessExpiresAtMs - 60000;
 
@@ -63,6 +68,7 @@ class AuthSession {
     String? refreshToken,
     int? refreshExpiresAtMs,
     bool? reauthRequired,
+    bool? deviceBound,
   }) {
     return AuthSession(
       user: user ?? this.user,
@@ -72,6 +78,7 @@ class AuthSession {
       refreshToken: refreshToken ?? this.refreshToken,
       refreshExpiresAtMs: refreshExpiresAtMs ?? this.refreshExpiresAtMs,
       reauthRequired: reauthRequired ?? this.reauthRequired,
+      deviceBound: deviceBound ?? this.deviceBound,
     );
   }
 
@@ -84,6 +91,7 @@ class AuthSession {
       refreshToken: json['refreshToken'] as String,
       refreshExpiresAtMs: json['refreshExpiresAtMs'] as int,
       reauthRequired: (json['reauthRequired'] as bool?) ?? false,
+      deviceBound: (json['deviceBound'] as bool?) ?? false,
     );
   }
 
@@ -95,6 +103,7 @@ class AuthSession {
         'refreshToken': refreshToken,
         'refreshExpiresAtMs': refreshExpiresAtMs,
         'reauthRequired': reauthRequired,
+        'deviceBound': deviceBound,
       };
 
   String encode() => jsonEncode(toJson());

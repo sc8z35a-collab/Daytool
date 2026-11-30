@@ -244,7 +244,12 @@ jobs:
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
+          # Secua Z1 / TEPPEKI L13: obfuscate Dart code; the symbol files (needed to read
+          # obfuscated crash stacks with `flutter symbolize`) are kept as an artifact.
           flutter build apk --release \
+            --obfuscate \
+            --split-debug-info=build/debug-info \
+            --dart-define=DAYTOOL_OBFUSCATED=true \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
             --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
@@ -274,10 +279,20 @@ jobs:
             export DAYTOOL_EXPECTED_SIGNING_SHA256=""
           fi
           flutter build appbundle --release \
+            --obfuscate \
+            --split-debug-info=build/debug-info \
+            --dart-define=DAYTOOL_OBFUSCATED=true \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
             --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
             --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}"
+
+      # Kotlin unit tests (TEPPEKI attestation parser, attestation chain, device-binding
+      # helpers). After the Flutter build, which writes the Gradle wrapper and
+      # android/local.properties; before the uploads, so a failure publishes nothing.
+      - name: Kotlin unit tests
+        working-directory: app/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
 
       - name: Upload Release APK Artifact
         if: inputs.build_format == 'apk' || inputs.build_format == 'both'
@@ -296,6 +311,14 @@ jobs:
           path: app/build/app/outputs/bundle/release/app-release.aab
           retention-days: 14
           if-no-files-found: error
+
+      - name: Upload Dart symbol files (for reading obfuscated crash stacks)
+        uses: actions/upload-artifact@v4
+        with:
+          name: daytool-dart-symbols-${{ steps.git_meta.outputs.short_sha }}
+          path: app/build/debug-info/
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Cleanup temporary keystore files
         if: always()

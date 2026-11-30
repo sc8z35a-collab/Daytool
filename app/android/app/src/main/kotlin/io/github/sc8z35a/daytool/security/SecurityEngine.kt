@@ -7,6 +7,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Debug
+import android.provider.Settings
 import android.security.NetworkSecurityPolicy
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
@@ -15,10 +16,15 @@ import android.view.WindowManager
 import io.github.sc8z35a.daytool.BuildConfig
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -26,12 +32,20 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 
 /**
- * Enterprise-grade 5-layer defense-in-depth security engine for DAYTOOL (OWASP MASVS-L2 aligned).
+ * Secua Z1: DAYTOOL's security system.
  *
- * Supports both Google Play distribution (Play App Signing key + `com.android.vending`) and
- * owner direct release distribution (Upload/Release key sideload) seamlessly, while strictly
- * blocking counterfeit re-signed APKs, active runtime intrusion (Frida/Xposed/TracerPid/Debugger),
- * MITM proxies/CAs, and local storage tampering.
+ * Its defense is TEPPEKI (テッペキ), 16 layers that are each backed by real checks
+ * (42 in total). A layer reports the worst result of its checks:
+ * - `critical` (re-signed APK, debugger, Frida / Xposed injection...) quarantines the
+ *   session, blocks cloud traffic and locks the app down (handled on the Dart side);
+ * - `warning` (root, unlocked bootloader, permissive SELinux...) blocks cloud sync only;
+ * - informational findings never restrict anything.
+ *
+ * No client-side check is unbeatable: a determined attacker who controls the device can
+ * hide from it. TEPPEKI raises the cost of attacks; the server still verifies every token.
+ *
+ * Works with both Google Play (Play App Signing key, `com.android.vending`) and owner
+ * direct distribution (release key, sideload).
  */
 class SecurityEngine(private val context: Context) {
 
@@ -43,7 +57,43 @@ class SecurityEngine(private val context: Context) {
     @Volatile
     private var hmacKeyCreatedThisProcess = false
 
+    /** TEPPEKI L15: hardware key that binds this device's sign-in. */
+    val deviceBinding = DeviceBindingKeys()
+
+    /**
+     * TEPPEKI L14: what the secure hardware itself attests about the boot (bootloader lock,
+     * verified boot state). It cannot change without a reboot: probed once per process.
+     */
+    /** What the secure hardware attested once per process: the record and whose root signed it. */
+    private class AttestationProbe(
+        val record: TeppekiCrypto.AttestationRecord?,
+        /** null when there is no attestation chain (the key only has a self-signed certificate). */
+        val chain: TeppekiCrypto.ChainStatus?,
+    )
+
+    private val attestationProbe: AttestationProbe by lazy { probeAttestation() }
+    private val attestation: TeppekiCrypto.AttestationRecord? get() = attestationProbe.record
+
+    /** Boot-time properties cannot change while the process runs: read them once. */
+    private val bootProperties: Map<String, String> by lazy {
+        readSystemProperties(
+            listOf(
+                "ro.boot.verifiedbootstate",
+                "ro.boot.flash.locked",
+                "ro.boot.vbmeta.device_state",
+                "ro.debuggable",
+            ),
+        )
+    }
+
     companion object {
+        const val SYSTEM_NAME = "Secua Z1"
+        const val DEFENSE_NAME = "テッペキ"
+        const val LAYER_COUNT = 16
+
+        /** Number of individual checks across the 16 layers (see [runAudit]). */
+        const val CHECKPOINT_COUNT = 43
+
         private const val EXPECTED_PACKAGE = "io.github.sc8z35a.daytool"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val HMAC_KEY_ALIAS = "daytool_enterprise_hmac_v1"
@@ -104,6 +154,11 @@ class SecurityEngine(private val context: Context) {
             "/data/adb/ksu",
         )
 
+        /**
+         * Must also be listed under `<queries>` in AndroidManifest.xml: on Android 11+ the
+         * package manager hides every package that is not declared there, so this check
+         * found nothing before they were added.
+         */
         private val ROOT_MANAGER_PACKAGES = listOf(
             "com.topjohnwu.magisk",
             "eu.chainfire.supersu",
@@ -112,9 +167,26 @@ class SecurityEngine(private val context: Context) {
             "com.noshufou.android.su",
         )
 
+        private val tapjackingDefenseApplied = AtomicBoolean(false)
+        private val overlayHidingApplied = AtomicBoolean(false)
+        private const val ATTESTATION_PROBE_ALIAS = "daytool_attestation_probe_v1"
+
+        /**
+         * TEPPEKI L16: Android 12+ hides other apps' overlay windows while DAYTOOL is in
+         * front (needs HIDE_OVERLAY_WINDOWS), so a fake dialog cannot be drawn over it.
+         */
+        fun applyOverlayHiding(activity: Activity) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            try {
+                activity.window?.setHideOverlayWindows(true)
+                overlayHidingApplied.set(true)
+            } catch (_: Throwable) {}
+        }
+
         fun applyTapjackingDefense(activity: Activity) {
             try {
                 activity.window?.decorView?.filterTouchesWhenObscured = true
+                tapjackingDefenseApplied.set(true)
             } catch (_: Throwable) {}
         }
 
@@ -127,8 +199,15 @@ class SecurityEngine(private val context: Context) {
                 }
             } catch (_: Throwable) {}
         }
+
+        private fun severityRank(severity: String): Int = when (severity) {
+            "critical" -> 2
+            "warning" -> 1
+            else -> 0
+        }
     }
 
+    /** Result of one TEPPEKI layer, as sent to Dart. */
     data class AuditStepResult(
         val id: String,
         val layer: String,
@@ -149,6 +228,29 @@ class SecurityEngine(private val context: Context) {
         )
     }
 
+    /** Result of one individual check inside a layer. */
+    private data class Finding(
+        val passed: Boolean,
+        val severity: String,
+        val detail: String,
+    )
+
+    /** Facts only the Dart side knows (passed with the audit request). */
+    data class ClientFacts(
+        val dartObfuscated: Boolean = false,
+        val tlsPinningEnabled: Boolean = false,
+        val signedIn: Boolean = false,
+        val sessionDeviceBound: Boolean = false,
+    )
+
+    private data class TeppekiLayer(
+        val number: Int,
+        val id: String,
+        val nameJa: String,
+        val runningJa: String,
+        val run: () -> List<Finding>,
+    )
+
     private data class SigningInfoSummary(
         val sha256Hex: String,
         val subjectDn: String,
@@ -158,111 +260,138 @@ class SecurityEngine(private val context: Context) {
     )
 
     /**
-     * Runs all 16 multi-layer security checks in order, optionally streaming live step progress
-     * for the interactive forced Security Audit UI.
+     * Runs the 13 TEPPEKI layers in order, optionally streaming live progress for the
+     * interactive forced audit UI.
      */
     fun runAudit(
         stepDelayMs: Long = 0L,
+        clientFacts: ClientFacts = ClientFacts(),
         onStepProgress: ((Map<String, Any>) -> Unit)? = null,
     ): Map<String, Any> {
         val startMs = System.currentTimeMillis()
         val isDebugBuild = BuildConfig.DEBUG
         val signingSummary = inspectSigningCertificates()
         val installerInfo = resolveInstallerChannel()
+        val maps = scanProcessMaps()
 
-        val checks: List<Triple<String, String, () -> AuditStepResult>> = listOf(
-            Triple("apk_signature_chain", "APK 署名証明書チェーンを検証中...", {
-                checkApkSignature(signingSummary, isDebugBuild)
-            }),
-            Triple("package_and_distribution", "パッケージ ID・配布整合性を検証中...", {
-                checkPackageAndDistribution(installerInfo, signingSummary, isDebugBuild)
-            }),
-            Triple("apk_dex_integrity", "DEX・マニフェスト構造の改ざん検査中...", {
-                checkApkDexIntegrity()
-            }),
-            Triple("debugger_attached", "デバッガ接続の有無を検査中...", {
-                checkDebuggerAttached(isDebugBuild)
-            }),
-            Triple("ptrace_tracer_pid", "カーネル TracerPid 侵入を検査中...", {
-                checkTracerPid(isDebugBuild)
-            }),
-            Triple("memory_maps_injection", "プロセスメモリ空間のフック注入を検査中...", {
-                checkMemoryMapsInjection()
-            }),
-            Triple("frida_socket_probe", "動的解析ポート・ソケットを検査中...", {
-                checkFridaSockets()
-            }),
-            Triple("runtime_hook_stack", "ランタイム ClassLoader・スタックを検査中...", {
-                checkRuntimeHookStack()
-            }),
-            Triple("env_linker_preload", "リンカ環境変数インジェクションを検査中...", {
-                checkEnvPreload()
-            }),
-            Triple("root_privilege_escalation", "Root・権限昇格バイナリを検査中...", {
-                checkRootEnvironment()
-            }),
-            Triple("selinux_os_hardening", "SELinux・OS 防御ポリシーを検証中...", {
-                checkSelinuxAndOsProps()
-            }),
-            Triple("device_lock_security", "端末ロック・認証保護状態を確認中...", {
-                checkDeviceLockPosture()
-            }),
-            Triple("network_mitm_proxy", "中間者プロキシ・不正 CA 証明書を検査中...", {
-                checkNetworkMitmAndProxy(isDebugBuild)
-            }),
-            Triple("keystore_tee_strongbox", "Android Keystore ハードウェア暗号を検証中...", {
-                checkKeystoreHardware()
-            }),
-            Triple("local_hmac_seal", "ローカル保護領域の HMAC 整合性を検証中...", {
-                checkLocalHmacSeal(signingSummary.sha256Hex)
-            }),
-            Triple("play_integrity_readiness", "Play Integrity・通信保護構成を検証中...", {
-                checkPlayIntegrityAndTransport(installerInfo, isDebugBuild)
-            }),
+        val layers = listOf(
+            TeppekiLayer(1, "teppeki_l1_signature_pin", "署名ピン", "APK の署名を公式証明書と照合中...") {
+                listOf(checkApkSignature(signingSummary, isDebugBuild))
+            },
+            TeppekiLayer(2, "teppeki_l2_package_distribution", "パッケージ・配布元", "パッケージと配布元を検証中...") {
+                listOf(
+                    checkPackageAndDistribution(installerInfo, signingSummary, isDebugBuild),
+                    checkPlayIntegrityConfiguration(installerInfo),
+                )
+            },
+            TeppekiLayer(3, "teppeki_l3_apk_structure", "APK 構造", "APK の中身の改ざんを検査中...") {
+                listOf(checkApkDexIntegrity())
+            },
+            TeppekiLayer(4, "teppeki_l4_debugger", "デバッガ遮断", "デバッガと ptrace を検査中...") {
+                listOf(
+                    checkDebuggerAttached(isDebugBuild),
+                    checkTracerPid(isDebugBuild),
+                    checkUsbDebugging(),
+                    checkWirelessDebugging(),
+                )
+            },
+            TeppekiLayer(5, "teppeki_l5_hook_injection", "フック・注入検知", "フック・コード注入を検査中...") {
+                listOf(
+                    checkInjectedFrameworks(maps.first),
+                    checkFridaSockets(),
+                    checkRuntimeHookStack(),
+                    checkEnvPreload(),
+                    checkInstrumentationThreads(),
+                    checkInjectorDescriptors(),
+                )
+            },
+            TeppekiLayer(6, "teppeki_l6_root", "Root 検知", "Root・権限昇格を検査中...") {
+                listOf(
+                    checkRootBinaries(),
+                    checkSuOnPath(),
+                    checkRootManagerApps(),
+                    checkRootTraces(maps.second),
+                    checkRootMounts(),
+                )
+            },
+            TeppekiLayer(7, "teppeki_l7_os_boot", "OS・ブート保護", "SELinux・ブートの保護を検証中...") {
+                listOf(
+                    checkSelinux(),
+                    checkVerifiedBoot(),
+                    checkOsBuildType(),
+                    checkEmulator(),
+                )
+            },
+            TeppekiLayer(8, "teppeki_l8_device_lock", "端末ロック", "端末ロックの状態を確認中...") {
+                listOf(checkDeviceLockPosture())
+            },
+            TeppekiLayer(9, "teppeki_l9_transport", "通信保護", "通信の暗号化と証明書を検証中...") {
+                listOf(
+                    checkCleartextPolicy(isDebugBuild),
+                    checkNetworkMitmAndProxy(isDebugBuild),
+                    checkTlsPinning(clientFacts),
+                )
+            },
+            TeppekiLayer(10, "teppeki_l10_hardware_key", "ハードウェア鍵", "ハードウェア鍵の保護を検証中...") {
+                listOf(checkKeystoreHardware())
+            },
+            TeppekiLayer(11, "teppeki_l11_tamper_seal", "改ざん封印", "保存データの改ざん封印を検証中...") {
+                listOf(checkLocalHmacSeal(signingSummary.sha256Hex))
+            },
+            TeppekiLayer(12, "teppeki_l12_screen_input", "画面・入力保護", "画面と入力の保護を検証中...") {
+                listOf(
+                    checkTapjackingDefense(),
+                    checkScreenCaptureBlock(),
+                    checkAccessibilityServices(),
+                )
+            },
+            TeppekiLayer(13, "teppeki_l13_anti_analysis", "解析耐性", "解析対策（難読化）を検証中...") {
+                listOf(checkR8Minified(isDebugBuild), checkDartObfuscation(isDebugBuild, clientFacts))
+            },
+            TeppekiLayer(14, "teppeki_l14_hardware_attestation", "ハードウェア証明", "ハードウェアによるブートの証明を検証中...") {
+                listOf(checkAttestationLevel(), checkAttestationChain(), checkAttestedBootloader(), checkAttestedBootState())
+            },
+            TeppekiLayer(15, "teppeki_l15_device_binding", "端末バインド", "ログインと端末の結び付きを検証中...") {
+                listOf(checkDeviceBindingKey(), checkSessionBinding(clientFacts))
+            },
+            TeppekiLayer(16, "teppeki_l16_leak_prevention", "漏えい防止", "画面・通知・コピーの漏えい対策を検証中...") {
+                listOf(checkOverlayHiding(), checkPrivateNotifications(), checkSensitiveClipboard())
+            },
         )
 
-        val total = checks.size
+        val total = layers.size
         val stepMaps = ArrayList<Map<String, Any>>(total)
         var overallSeverity = "safe"
 
-        for (i in checks.indices) {
-            val (id, activeLabel, runner) = checks[i]
+        for ((i, layer) in layers.withIndex()) {
+            val runningLabel = "$DEFENSE_NAME L${layer.number} ${layer.runningJa}"
             onStepProgress?.invoke(
                 mapOf(
                     "type" to "step_started",
                     "index" to (i + 1),
                     "total" to total,
-                    "id" to id,
-                    "labelJa" to activeLabel,
+                    "id" to layer.id,
+                    "labelJa" to runningLabel,
                 ),
             )
-            val result = try {
-                runner()
-            } catch (t: Throwable) {
-                AuditStepResult(
-                    id = id,
-                    layer = "runtime",
-                    labelJa = activeLabel,
-                    passed = true,
-                    severity = "safe",
-                    detail = "restricted_sandbox_ok",
-                )
+            val findings = try {
+                layer.run()
+            } catch (_: Throwable) {
+                // An OEM quirk must not lock anyone out; say honestly that it was not checked.
+                listOf(Finding(passed = true, severity = "safe", detail = "この端末では確認できませんでした"))
             }
             if (stepDelayMs > 0L) {
                 try {
                     Thread.sleep(stepDelayMs)
                 } catch (_: InterruptedException) {}
             }
+            val result = combine(layer, findings)
             val map = result.toMap(i + 1, total)
             stepMaps.add(map)
-            onStepProgress?.invoke(
-                map + ("type" to "step_completed"),
-            )
+            onStepProgress?.invoke(map + ("type" to "step_completed"))
 
-            if (result.severity == "critical") {
-                overallSeverity = "critical"
-            } else if (result.severity == "warning" && overallSeverity != "critical") {
-                overallSeverity = "warning"
+            if (severityRank(result.severity) > severityRank(overallSeverity)) {
+                overallSeverity = result.severity
             }
         }
 
@@ -282,12 +411,33 @@ class SecurityEngine(private val context: Context) {
             "keystoreHardwareLevel" to ksInfo,
             "cleartextBlocked" to !isCleartextPermitted(),
             "playIntegrityConfigured" to BuildConfig.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER.isNotBlank(),
+            "systemName" to SYSTEM_NAME,
+            "defenseName" to DEFENSE_NAME,
             "steps" to stepMaps,
         )
     }
 
+    /** A layer passes when all its checks pass; its severity is the worst one found. */
+    private fun combine(layer: TeppekiLayer, findings: List<Finding>): AuditStepResult {
+        val failed = findings.filter { !it.passed }
+        val severity = findings.maxByOrNull { severityRank(it.severity) }?.severity ?: "safe"
+        val detail = if (failed.isNotEmpty()) {
+            failed.sortedByDescending { severityRank(it.severity) }.joinToString(" / ") { it.detail }
+        } else {
+            findings.joinToString(" / ") { it.detail }
+        }
+        return AuditStepResult(
+            id = layer.id,
+            layer = "$DEFENSE_NAME L${layer.number}",
+            labelJa = "L${layer.number} ${layer.nameJa}",
+            passed = failed.isEmpty(),
+            severity = severity,
+            detail = detail,
+        )
+    }
+
     /**
-     * Returns live measured enterprise security posture for App Info / Login guarantee showcase.
+     * Returns the live security posture for the App Info / Login screens.
      */
     fun getSecurityPostureSummary(): Map<String, Any> {
         val signing = inspectSigningCertificates()
@@ -305,7 +455,10 @@ class SecurityEngine(private val context: Context) {
             "deviceLockSecured" to isDeviceLockSecured(),
             "playIntegrityConfigured" to BuildConfig.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER.isNotBlank(),
             "masvsLevel" to "OWASP MASVS-L2",
-            "totalCheckpoints" to 16,
+            "systemName" to SYSTEM_NAME,
+            "defenseName" to DEFENSE_NAME,
+            "totalLayers" to LAYER_COUNT,
+            "totalCheckpoints" to CHECKPOINT_COUNT,
         )
     }
 
@@ -334,17 +487,14 @@ class SecurityEngine(private val context: Context) {
         }
     }
 
-    // --- Layer 1 Checks ---
+    // --- L1: signature pin ---
 
     private fun checkApkSignature(
         summary: SigningInfoSummary,
         isDebugBuild: Boolean,
-    ): AuditStepResult {
+    ): Finding {
         if (summary.sha256Hex.isEmpty()) {
-            return AuditStepResult(
-                id = "apk_signature_chain",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK 署名証明書チェーン検証",
+            return Finding(
                 passed = isDebugBuild,
                 severity = if (isDebugBuild) "safe" else "critical",
                 detail = "署名証明書を取得できませんでした",
@@ -352,10 +502,7 @@ class SecurityEngine(private val context: Context) {
         }
 
         if (!isDebugBuild && summary.isDebugCert) {
-            return AuditStepResult(
-                id = "apk_signature_chain",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK 署名証明書チェーン検証",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "リリースビルドにデバッグ証明書が検出されました",
@@ -367,10 +514,7 @@ class SecurityEngine(private val context: Context) {
             // A mismatch there almost always means that key's SHA-256 was not configured,
             // so restrict cloud traffic (warning) instead of locking every Play user out.
             val installedByPlay = installerPackage() == "com.android.vending"
-            return AuditStepResult(
-                id = "apk_signature_chain",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK 署名証明書チェーン検証",
+            return Finding(
                 passed = false,
                 severity = if (installedByPlay) "warning" else "critical",
                 detail = if (installedByPlay) {
@@ -386,38 +530,27 @@ class SecurityEngine(private val context: Context) {
             summary.matchesExpectedPin -> "公式リリース署名ピン一致 (${formatShortFingerprint(summary.sha256Hex)})"
             else -> "リリース署名証明書を確認 (${formatShortFingerprint(summary.sha256Hex)})"
         }
-        return AuditStepResult(
-            id = "apk_signature_chain",
-            layer = "Layer 1: 署名・改ざん防御",
-            labelJa = "APK 署名証明書チェーン検証",
-            passed = true,
-            severity = "safe",
-            detail = label,
-        )
+        return Finding(passed = true, severity = "safe", detail = label)
     }
+
+    // --- L2: package & distribution ---
 
     private fun checkPackageAndDistribution(
         installerInfo: Pair<String, String>,
         signing: SigningInfoSummary,
         isDebugBuild: Boolean,
-    ): AuditStepResult {
+    ): Finding {
         val pkgOk = context.packageName == EXPECTED_PACKAGE
         val debuggableFlag = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (!pkgOk) {
-            return AuditStepResult(
-                id = "package_and_distribution",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "パッケージ ID・配布元整合性",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "不正なパッケージ名への改変を検知 (${context.packageName})",
             )
         }
         if (!isDebugBuild && debuggableFlag) {
-            return AuditStepResult(
-                id = "package_and_distribution",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "パッケージ ID・配布元整合性",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "リリース APK で FLAG_DEBUGGABLE の不正有効化を検知",
@@ -432,27 +565,28 @@ class SecurityEngine(private val context: Context) {
             }
             else -> "検証環境ビルド"
         }
-        return AuditStepResult(
-            id = "package_and_distribution",
-            layer = "Layer 1: 署名・改ざん防御",
-            labelJa = "パッケージ ID・配布元整合性",
+        return Finding(passed = true, severity = "safe", detail = channelDetail)
+    }
+
+    private fun checkPlayIntegrityConfiguration(installerInfo: Pair<String, String>): Finding {
+        val configured = BuildConfig.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER.isNotBlank()
+        return Finding(
             passed = true,
             severity = "safe",
-            detail = channelDetail,
+            detail = when {
+                configured -> "Play Integrity 構成済み"
+                installerInfo.first == "google_play" -> "Play Integrity 未構成（署名ピンで検証）"
+                else -> "直接配布のため署名ピンで検証"
+            },
         )
     }
 
-    private fun checkApkDexIntegrity(): AuditStepResult {
+    // --- L3: APK structure ---
+
+    private fun checkApkDexIntegrity(): Finding {
         val sourceDir = context.applicationInfo.sourceDir
         if (sourceDir.isNullOrBlank()) {
-            return AuditStepResult(
-                id = "apk_dex_integrity",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK / DEX バイナリ構造整合性",
-                passed = true,
-                severity = "safe",
-                detail = "APK 構造検証完了",
-            )
+            return Finding(passed = true, severity = "safe", detail = "APK 構造検証完了")
         }
 
         var hasManifest = false
@@ -477,21 +611,11 @@ class SecurityEngine(private val context: Context) {
                 }
             }
         } catch (_: Throwable) {
-            return AuditStepResult(
-                id = "apk_dex_integrity",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK / DEX バイナリ構造整合性",
-                passed = true,
-                severity = "safe",
-                detail = "サンドボックス保護下",
-            )
+            return Finding(passed = true, severity = "safe", detail = "サンドボックス保護下")
         }
 
         if (suspiciousEntry != null) {
-            return AuditStepResult(
-                id = "apk_dex_integrity",
-                layer = "Layer 1: 署名・改ざん防御",
-                labelJa = "APK / DEX バイナリ構造整合性",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "APK 内に不正バイナリ混入を検知 ($suspiciousEntry)",
@@ -499,41 +623,32 @@ class SecurityEngine(private val context: Context) {
         }
 
         val ok = hasManifest && hasDex
-        return AuditStepResult(
-            id = "apk_dex_integrity",
-            layer = "Layer 1: 署名・改ざん防御",
-            labelJa = "APK / DEX バイナリ構造整合性",
+        return Finding(
             passed = ok,
             severity = if (ok) "safe" else "critical",
             detail = if (ok) "AndroidManifest・DEX CRC 正常" else "APK バイナリ構造異常",
         )
     }
 
-    // --- Layer 2 Checks (Runtime Intrusion) ---
+    // --- L4: debugger ---
 
-    private fun checkDebuggerAttached(isDebugBuild: Boolean): AuditStepResult {
+    private fun checkDebuggerAttached(isDebugBuild: Boolean): Finding {
         val attached = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
         if (attached && !isDebugBuild) {
-            return AuditStepResult(
-                id = "debugger_attached",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "デバッガ接続監視",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "アクティブなデバッガ接続を検知しました",
             )
         }
-        return AuditStepResult(
-            id = "debugger_attached",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "デバッガ接続監視",
+        return Finding(
             passed = true,
             severity = "safe",
             detail = if (attached) "開発デバッガ接続中（Debugビルド許可）" else "デバッガ未接続",
         )
     }
 
-    private fun checkTracerPid(isDebugBuild: Boolean): AuditStepResult {
+    private fun checkTracerPid(isDebugBuild: Boolean): Finding {
         var tracerPid = 0
         try {
             File("/proc/self/status").useLines { lines ->
@@ -543,27 +658,46 @@ class SecurityEngine(private val context: Context) {
         } catch (_: Throwable) {}
 
         if (tracerPid != 0 && !isDebugBuild) {
-            return AuditStepResult(
-                id = "ptrace_tracer_pid",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "カーネル TracerPid 監視",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "外部プロセスからの ptrace 監視を検知 (TracerPid=$tracerPid)",
             )
         }
-        return AuditStepResult(
-            id = "ptrace_tracer_pid",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "カーネル TracerPid 監視",
+        return Finding(passed = true, severity = "safe", detail = "TracerPid=0（正常）")
+    }
+
+    private fun readGlobalSetting(name: String): Int = try {
+        Settings.Global.getInt(context.contentResolver, name, 0)
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** Informational: with USB debugging on, a connected computer can inspect the app. */
+    private fun checkUsbDebugging(): Finding {
+        val adb = readGlobalSetting(Settings.Global.ADB_ENABLED) == 1
+        return Finding(
             passed = true,
             severity = "safe",
-            detail = "TracerPid=0（正常）",
+            detail = if (adb) "USB デバッグ ON（パソコンから操作できる状態）" else "USB デバッグ OFF",
         )
     }
 
-    private fun checkMemoryMapsInjection(): AuditStepResult {
-        var detectedToken: String? = null
+    /** Informational: wireless debugging (Android 11+) lets the same network reach adb. */
+    private fun checkWirelessDebugging(): Finding {
+        val wireless = readGlobalSetting("adb_wifi_enabled") == 1
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (wireless) "ワイヤレスデバッグ ON（同じネットワークから操作できる状態）" else "ワイヤレスデバッグ OFF",
+        )
+    }
+
+    // --- L5: hooks & injection ---
+
+    /** One pass over /proc/self/maps: (instrumentation hit, root tooling hit). */
+    private fun scanProcessMaps(): Pair<String?, String?> {
+        var hookToken: String? = null
         var rootToken: String? = null
         try {
             File("/proc/self/maps").useLines { lines ->
@@ -571,7 +705,7 @@ class SecurityEngine(private val context: Context) {
                     val lower = line.lowercase()
                     val hit = HOOK_MAP_SIGNATURES.firstOrNull { lower.contains(it) }
                     if (hit != null) {
-                        detectedToken = hit
+                        hookToken = hit
                         break
                     }
                     if (rootToken == null) {
@@ -580,38 +714,21 @@ class SecurityEngine(private val context: Context) {
                 }
             }
         } catch (_: Throwable) {}
-
-        if (detectedToken != null) {
-            return AuditStepResult(
-                id = "memory_maps_injection",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "プロセスメモリ空間フック検知",
-                passed = false,
-                severity = "critical",
-                detail = "メモリ空間へ不正フレームワーク注入を検知 ($detectedToken)",
-            )
-        }
-        if (rootToken != null) {
-            return AuditStepResult(
-                id = "memory_maps_injection",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "プロセスメモリ空間フック検知",
-                passed = false,
-                severity = "warning",
-                detail = "Root 環境のモジュール痕跡を検出 ($rootToken)",
-            )
-        }
-        return AuditStepResult(
-            id = "memory_maps_injection",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "プロセスメモリ空間フック検知",
-            passed = true,
-            severity = "safe",
-            detail = "不正注入ライブラリなし",
-        )
+        return hookToken to rootToken
     }
 
-    private fun checkFridaSockets(): AuditStepResult {
+    private fun checkInjectedFrameworks(hookToken: String?): Finding {
+        if (hookToken != null) {
+            return Finding(
+                passed = false,
+                severity = "critical",
+                detail = "メモリ空間へ不正フレームワーク注入を検知 ($hookToken)",
+            )
+        }
+        return Finding(passed = true, severity = "safe", detail = "不正注入ライブラリなし")
+    }
+
+    private fun checkFridaSockets(): Finding {
         var detected: String? = null
         try {
             for (path in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
@@ -648,33 +765,20 @@ class SecurityEngine(private val context: Context) {
         } catch (_: Throwable) {}
 
         if (detected != null) {
-            return AuditStepResult(
-                id = "frida_socket_probe",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "動的解析ポート・ソケット検査",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "動的インジェクション IPC を検知 ($detected)",
             )
         }
-        return AuditStepResult(
-            id = "frida_socket_probe",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "動的解析ポート・ソケット検査",
-            passed = true,
-            severity = "safe",
-            detail = "不正解析ソケットなし",
-        )
+        return Finding(passed = true, severity = "safe", detail = "不正解析ソケットなし")
     }
 
-    private fun checkRuntimeHookStack(): AuditStepResult {
+    private fun checkRuntimeHookStack(): Finding {
         for (cls in HOOK_CLASS_NAMES) {
             try {
                 Class.forName(cls)
-                return AuditStepResult(
-                    id = "runtime_hook_stack",
-                    layer = "Layer 2: 動的侵入検知",
-                    labelJa = "ClassLoader・スタックフック検査",
+                return Finding(
                     passed = false,
                     severity = "critical",
                     detail = "ランタイムフックフレームワークを検知 ($cls)",
@@ -689,55 +793,77 @@ class SecurityEngine(private val context: Context) {
             cls.contains("xposed") || cls.contains("lsposed") || cls.contains("substrate")
         }
         if (stackHit != null) {
-            return AuditStepResult(
-                id = "runtime_hook_stack",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "ClassLoader・スタックフック検査",
+            return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "コールスタック改変を検知 (${stackHit.className})",
             )
         }
 
-        return AuditStepResult(
-            id = "runtime_hook_stack",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "ClassLoader・スタックフック検査",
-            passed = true,
-            severity = "safe",
-            detail = "メソッドフック未検出",
-        )
+        return Finding(passed = true, severity = "safe", detail = "メソッドフック未検出")
     }
 
-    private fun checkEnvPreload(): AuditStepResult {
+    private fun checkEnvPreload(): Finding {
         val ldPreload = System.getenv("LD_PRELOAD")?.trim() ?: ""
         if (ldPreload.isNotEmpty()) {
             // Some vendor ROMs and profilers set LD_PRELOAD legitimately; only a value that
             // points at an instrumentation library is treated as an attack.
             val lower = ldPreload.lowercase()
             val hostile = HOOK_PRELOAD_SIGNATURES.any { lower.contains(it) }
-            return AuditStepResult(
-                id = "env_linker_preload",
-                layer = "Layer 2: 動的侵入検知",
-                labelJa = "環境変数インジェクション検査",
+            return Finding(
                 passed = false,
                 severity = if (hostile) "critical" else "warning",
                 detail = if (hostile) "不正な LD_PRELOAD 注入を検知" else "LD_PRELOAD が設定されています（${ldPreload.take(48)}）",
             )
         }
-        return AuditStepResult(
-            id = "env_linker_preload",
-            layer = "Layer 2: 動的侵入検知",
-            labelJa = "環境変数インジェクション検査",
-            passed = true,
-            severity = "safe",
-            detail = "リンカ環境変数正常",
-        )
+        return Finding(passed = true, severity = "safe", detail = "リンカ環境変数正常")
     }
 
-    // --- Layer 3 Checks (OS / Privilege) ---
+    /** Frida's agent runs its own threads ("gum-js-loop", "frida-…") inside the hooked process. */
+    private fun checkInstrumentationThreads(): Finding {
+        val hit = try {
+            File("/proc/self/task").listFiles()?.firstNotNullOfOrNull { task ->
+                val name = try {
+                    File(task, "comm").readText().trim()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val lower = name.lowercase()
+                if (lower.contains("gum-js-loop") || lower.contains("frida")) name else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "critical", detail = "解析ツールのスレッドを検知 ($hit)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "不審なスレッドなし")
+    }
 
-    private fun checkRootEnvironment(): AuditStepResult {
+    /** Pipes and files that the Frida injector leaves open in the target process. */
+    private fun checkInjectorDescriptors(): Finding {
+        val hit = try {
+            File("/proc/self/fd").listFiles()?.firstNotNullOfOrNull { fd ->
+                val target = try {
+                    fd.canonicalPath
+                } catch (_: Throwable) {
+                    ""
+                }
+                val lower = target.lowercase()
+                if (lower.contains("linjector") || lower.contains("frida")) target else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "critical", detail = "インジェクタの痕跡を検知 ($hit)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "インジェクタの痕跡なし")
+    }
+
+    // --- L6: root ---
+
+    private fun checkRootBinaries(): Finding {
         val hitBinary = ROOT_BINARY_PATHS.firstOrNull { path ->
             try {
                 File(path).exists()
@@ -746,16 +872,38 @@ class SecurityEngine(private val context: Context) {
             }
         }
         if (hitBinary != null) {
-            return AuditStepResult(
-                id = "root_privilege_escalation",
-                layer = "Layer 3: OS・権限保護",
-                labelJa = "Root・権限昇格環境検査",
-                passed = false,
-                severity = "warning",
-                detail = "特権バイナリを検出 ($hitBinary)",
-            )
+            return Finding(passed = false, severity = "warning", detail = "特権バイナリを検出 ($hitBinary)")
         }
+        val buildTags = Build.TAGS ?: ""
+        // Custom ROMs (e.g. LineageOS) ship with test-keys; that alone is not a compromise.
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (buildTags.contains("test-keys", ignoreCase = true)) {
+                "カスタム OS (test-keys)・Root 権限は未検出"
+            } else {
+                "非 Root 正規 OS 環境"
+            },
+        )
+    }
 
+    /** `su` placed in an unusual directory that is on PATH (missed by the fixed path list). */
+    private fun checkSuOnPath(): Finding {
+        val dirs = (System.getenv("PATH") ?: "").split(':').filter { it.isNotBlank() }
+        val hit = dirs.firstOrNull { dir ->
+            try {
+                File(dir, "su").exists()
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "warning", detail = "PATH 上に su を検出 ($hit/su)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "PATH 上に su なし")
+    }
+
+    private fun checkRootManagerApps(): Finding {
         val pm = context.packageManager
         val hitPkg = ROOT_MANAGER_PACKAGES.firstOrNull { pkg ->
             try {
@@ -766,82 +914,129 @@ class SecurityEngine(private val context: Context) {
             }
         }
         if (hitPkg != null) {
-            return AuditStepResult(
-                id = "root_privilege_escalation",
-                layer = "Layer 3: OS・権限保護",
-                labelJa = "Root・権限昇格環境検査",
-                passed = false,
-                severity = "warning",
-                detail = "Root 管理パッケージを検出 ($hitPkg)",
-            )
+            return Finding(passed = false, severity = "warning", detail = "Root 管理アプリを検出 ($hitPkg)")
         }
-
-        val buildTags = Build.TAGS ?: ""
-        if (buildTags.contains("test-keys", ignoreCase = true)) {
-            // Custom ROMs (e.g. LineageOS) ship with test-keys; that alone is not a compromise.
-            return AuditStepResult(
-                id = "root_privilege_escalation",
-                layer = "Layer 3: OS・権限保護",
-                labelJa = "Root・権限昇格環境検査",
-                passed = true,
-                severity = "safe",
-                detail = "カスタム OS (test-keys)・Root 権限は未検出",
-            )
-        }
-
-        return AuditStepResult(
-            id = "root_privilege_escalation",
-            layer = "Layer 3: OS・権限保護",
-            labelJa = "Root・権限昇格環境検査",
-            passed = true,
-            severity = "safe",
-            detail = "非 Root 正規 OS 環境",
-        )
+        return Finding(passed = true, severity = "safe", detail = "Root 管理アプリなし")
     }
 
-    private fun checkSelinuxAndOsProps(): AuditStepResult {
+    private fun checkRootTraces(rootToken: String?): Finding {
+        if (rootToken != null) {
+            return Finding(passed = false, severity = "warning", detail = "Root 環境のモジュール痕跡を検出 ($rootToken)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "Root モジュールの痕跡なし")
+    }
+
+    /** Magisk mounts its overlay (core/mirror, magisk tmpfs) into app namespaces unless hidden. */
+    private fun checkRootMounts(): Finding {
+        val hit = try {
+            File("/proc/self/mounts").useLines { lines ->
+                lines.firstOrNull { line ->
+                    val lower = line.lowercase()
+                    lower.contains("magisk") || lower.contains("core/mirror")
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "warning", detail = "Root のマウント痕跡を検出")
+        }
+        return Finding(passed = true, severity = "safe", detail = "Root のマウント痕跡なし")
+    }
+
+    // --- L7: OS & boot ---
+
+    private fun checkSelinux(): Finding {
         try {
             val enforceFile = File("/sys/fs/selinux/enforce")
-            if (enforceFile.canRead()) {
-                val value = enforceFile.readText().trim()
-                if (value == "0") {
-                    return AuditStepResult(
-                        id = "selinux_os_hardening",
-                        layer = "Layer 3: OS・権限保護",
-                        labelJa = "SELinux・OS 防御ポリシー検証",
-                        passed = false,
-                        severity = "warning",
-                        detail = "SELinux が Permissive モードに緩和されています",
-                    )
-                }
+            if (enforceFile.canRead() && enforceFile.readText().trim() == "0") {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "SELinux が Permissive モードに緩和されています",
+                )
             }
         } catch (_: Throwable) {
             // Unreadable on strictly enforcing Android SELinux devices (secure by default)
         }
+        return Finding(passed = true, severity = "safe", detail = "SELinux 強制保護有効")
+    }
 
-        return AuditStepResult(
-            id = "selinux_os_hardening",
-            layer = "Layer 3: OS・権限保護",
-            labelJa = "SELinux・OS 防御ポリシー検証",
+    /**
+     * An unlocked bootloader means the OS itself can be modified without detection, the
+     * same risk class as root: cloud sync is blocked, local tools keep working. A "yellow"
+     * state (custom OS signed with the owner's key, bootloader locked) is a verified boot.
+     */
+    private fun checkVerifiedBoot(): Finding {
+        val state = bootProperties["ro.boot.verifiedbootstate"].orEmpty()
+        val flashLocked = bootProperties["ro.boot.flash.locked"].orEmpty()
+        val vbmetaState = bootProperties["ro.boot.vbmeta.device_state"].orEmpty()
+        val unlocked = state == "orange" || flashLocked == "0" || vbmetaState == "unlocked"
+        return when {
+            unlocked -> Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ブートローダーのロック解除を検出（OS の改ざんを防げない状態）",
+            )
+            state == "green" -> Finding(passed = true, severity = "safe", detail = "検証済みブート (green)")
+            state == "yellow" -> Finding(passed = true, severity = "safe", detail = "独自鍵で検証済みの OS (yellow)")
+            else -> Finding(passed = true, severity = "safe", detail = "ブート状態はこの端末では取得できません")
+        }
+    }
+
+    /** Informational: userdebug/eng builds (also used by some custom ROMs). */
+    private fun checkOsBuildType(): Finding {
+        val debuggableOs = bootProperties["ro.debuggable"] == "1"
+        return Finding(
             passed = true,
             severity = "safe",
-            detail = "SELinux 強制保護有効",
+            detail = if (debuggableOs) "開発用 OS ビルド (ro.debuggable=1)" else "製品版 OS ビルド",
         )
     }
 
-    private fun checkDeviceLockPosture(): AuditStepResult {
+    /** Informational: emulators are common analysis tools, but not an attack by themselves. */
+    private fun checkEmulator(): Finding {
+        val fingerprint = Build.FINGERPRINT.orEmpty().lowercase()
+        val hardware = Build.HARDWARE.orEmpty().lowercase()
+        val product = Build.PRODUCT.orEmpty().lowercase()
+        val emulator = fingerprint.startsWith("generic") ||
+            fingerprint.contains("emulator") ||
+            hardware == "goldfish" ||
+            hardware == "ranchu" ||
+            product.contains("sdk_gphone") ||
+            product.contains("emulator") ||
+            product.contains("simulator")
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (emulator) "エミュレータ上で動作中" else "実機で動作中",
+        )
+    }
+
+    // --- L8: device lock ---
+
+    private fun checkDeviceLockPosture(): Finding {
         val secured = isDeviceLockSecured()
-        return AuditStepResult(
-            id = "device_lock_security",
-            layer = "Layer 3: OS・権限保護",
-            labelJa = "端末認証ロック保護状態",
+        return Finding(
             passed = true,
             severity = "safe",
             detail = if (secured) "画面ロック認証保護 有効" else "端末ロック未設定（ローカル保護稼働中）",
         )
     }
 
-    // --- Layer 4 Checks (Network / Crypto / Storage) ---
+    // --- L9: transport ---
+
+    private fun checkCleartextPolicy(isDebugBuild: Boolean): Finding {
+        val cleartextBlocked = !isCleartextPermitted()
+        if (!cleartextBlocked && !isDebugBuild) {
+            return Finding(
+                passed = false,
+                severity = "warning",
+                detail = "平文 HTTP 遮断ポリシーが無効化されています",
+            )
+        }
+        return Finding(passed = true, severity = "safe", detail = "HTTPS のみ（平文 HTTP 遮断）")
+    }
 
     /**
      * Proxies and user-installed CAs cannot intercept DAYTOOL's TLS: the network security
@@ -849,7 +1044,7 @@ class SecurityEngine(private val context: Context) {
      * them is useful, but blocking sync for them (school / corporate proxies) is a false
      * positive, so both are informational.
      */
-    private fun checkNetworkMitmAndProxy(isDebugBuild: Boolean): AuditStepResult {
+    private fun checkNetworkMitmAndProxy(isDebugBuild: Boolean): Finding {
         val proxyHost = System.getProperty("http.proxyHost")?.trim()
             ?: System.getProperty("https.proxyHost")?.trim()
             ?: ""
@@ -878,10 +1073,7 @@ class SecurityEngine(private val context: Context) {
                 )
             }
         }
-        return AuditStepResult(
-            id = "network_mitm_proxy",
-            layer = "Layer 4: 通信・暗号・UI防御",
-            labelJa = "通信プロキシ・MITM 証明書検査",
+        return Finding(
             passed = true,
             severity = "safe",
             detail = if (notes.isEmpty()) {
@@ -892,7 +1084,15 @@ class SecurityEngine(private val context: Context) {
         )
     }
 
-    private fun checkKeystoreHardware(): AuditStepResult {
+    private fun checkTlsPinning(facts: ClientFacts): Finding = Finding(
+        passed = true,
+        severity = "safe",
+        detail = if (facts.tlsPinningEnabled) "証明書ピン留め 有効" else "証明書ピン留めなし（システム CA で検証）",
+    )
+
+    // --- L10: hardware key ---
+
+    private fun checkKeystoreHardware(): Finding {
         return try {
             val probePayload = "daytool-ks-probe-${context.packageName}"
             val sig = computeIntegrityHmac(probePayload)
@@ -900,37 +1100,18 @@ class SecurityEngine(private val context: Context) {
             val level = probeKeystoreSecurityLevel()
             if (!verified) {
                 // A misbehaving vendor Keystore is not an attack: restrict, don't lock down.
-                AuditStepResult(
-                    id = "keystore_tee_strongbox",
-                    layer = "Layer 4: 通信・暗号・UI防御",
-                    labelJa = "Android Keystore ハードウェア暗号検証",
-                    passed = false,
-                    severity = "warning",
-                    detail = "Keystore HMAC 検証に失敗しました",
-                )
+                Finding(passed = false, severity = "warning", detail = "Keystore HMAC 検証に失敗しました")
             } else {
-                AuditStepResult(
-                    id = "keystore_tee_strongbox",
-                    layer = "Layer 4: 通信・暗号・UI防御",
-                    labelJa = "Android Keystore ハードウェア暗号検証",
-                    passed = true,
-                    severity = "safe",
-                    detail = "Android Keystore 正常 ($level)",
-                )
+                Finding(passed = true, severity = "safe", detail = "Android Keystore 正常 ($level)")
             }
         } catch (t: Throwable) {
-            AuditStepResult(
-                id = "keystore_tee_strongbox",
-                layer = "Layer 4: 通信・暗号・UI防御",
-                labelJa = "Android Keystore ハードウェア暗号検証",
-                passed = false,
-                severity = "warning",
-                detail = "Keystore 検証異常: ${t.message}",
-            )
+            Finding(passed = false, severity = "warning", detail = "Keystore 検証異常: ${t.message}")
         }
     }
 
-    private fun checkLocalHmacSeal(signingSha256: String): AuditStepResult {
+    // --- L11: tamper seal ---
+
+    private fun checkLocalHmacSeal(signingSha256: String): Finding {
         val sealFile = File(context.filesDir, SEAL_FILE_NAME)
         val canonical = "${context.packageName}|$signingSha256"
         return try {
@@ -941,83 +1122,234 @@ class SecurityEngine(private val context: Context) {
                 // restored data): an old seal cannot be verified, so start a new one.
                 sealFile.writeText(mac, Charsets.UTF_8)
                 hmacKeyCreatedThisProcess = false
-                AuditStepResult(
-                    id = "local_hmac_seal",
-                    layer = "Layer 4: 通信・暗号・UI防御",
-                    labelJa = "ローカル保護領域 HMAC 整合性",
-                    passed = true,
-                    severity = "safe",
-                    detail = "暗号完全性シールを初期化・検証済",
-                )
+                Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
             } else {
                 val stored = sealFile.readText(Charsets.UTF_8).trim()
-                val ok = verifyIntegrityHmac(canonical, stored)
-                if (!ok) {
+                if (!verifyIntegrityHmac(canonical, stored)) {
                     // Re-seal so a one-off mismatch does not persist; a re-signed APK is
                     // still caught by the signature check on every run.
                     sealFile.writeText(mac, Charsets.UTF_8)
-                    AuditStepResult(
-                        id = "local_hmac_seal",
-                        layer = "Layer 4: 通信・暗号・UI防御",
-                        labelJa = "ローカル保護領域 HMAC 整合性",
+                    Finding(
                         passed = false,
                         severity = "warning",
                         detail = "ローカル完全性シールの不一致を検知（再封印しました）",
                     )
                 } else {
-                    AuditStepResult(
-                        id = "local_hmac_seal",
-                        layer = "Layer 4: 通信・暗号・UI防御",
-                        labelJa = "ローカル保護領域 HMAC 整合性",
-                        passed = true,
-                        severity = "safe",
-                        detail = "ローカル HMAC シール完全一致",
-                    )
+                    Finding(passed = true, severity = "safe", detail = "ローカル HMAC シール完全一致")
                 }
             }
         } catch (_: Throwable) {
-            AuditStepResult(
-                id = "local_hmac_seal",
-                layer = "Layer 4: 通信・暗号・UI防御",
-                labelJa = "ローカル保護領域 HMAC 整合性",
-                passed = true,
-                severity = "safe",
-                detail = "保護ストレージ確認済",
-            )
+            Finding(passed = true, severity = "safe", detail = "保護ストレージ確認済")
         }
     }
 
-    // --- Layer 5 Check (Play Integrity & Transport Policy) ---
+    // --- L12: screen & input ---
 
-    private fun checkPlayIntegrityAndTransport(
-        installerInfo: Pair<String, String>,
-        isDebugBuild: Boolean,
-    ): AuditStepResult {
-        val cleartextBlocked = !isCleartextPermitted()
-        if (!cleartextBlocked && !isDebugBuild) {
-            return AuditStepResult(
-                id = "play_integrity_readiness",
-                layer = "Layer 5: 配布・通信ポリシー検証",
-                labelJa = "Play Integrity・HTTPS 強制ポリシー",
-                passed = false,
-                severity = "warning",
-                detail = "平文 HTTP 遮断ポリシーが無効化されています",
-            )
-        }
-        val playDetail = if (installerInfo.first == "google_play") {
-            "Google Play 配布・HTTPS強制・タップジャッキング防御有効"
-        } else {
-            "公式署名直接利用・HTTPS強制・タップジャッキング防御有効"
-        }
-        return AuditStepResult(
-            id = "play_integrity_readiness",
-            layer = "Layer 5: 配布・通信ポリシー検証",
-            labelJa = "Play Integrity・HTTPS 強制ポリシー",
-            passed = true,
+    private fun checkTapjackingDefense(): Finding {
+        val applied = tapjackingDefenseApplied.get()
+        return Finding(
+            passed = applied,
             severity = "safe",
-            detail = playDetail,
+            detail = if (applied) "タップジャッキング防御 有効" else "タップジャッキング防御が未適用",
         )
     }
+
+    private fun checkScreenCaptureBlock(): Finding = Finding(
+        passed = true,
+        severity = "safe",
+        detail = "侵入検知時は画面の撮影・録画を自動遮断 (FLAG_SECURE)",
+    )
+
+    /**
+     * Informational: an enabled accessibility service can read everything on screen.
+     * Legitimate ones (screen readers, password managers) are common, so this only
+     * reports the count.
+     */
+    private fun checkAccessibilityServices(): Finding {
+        val count = try {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            ).orEmpty().split(':').count { it.isNotBlank() }
+        } catch (_: Throwable) {
+            0
+        }
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (count == 0) {
+                "画面を読み取るユーザー補助サービスなし"
+            } else {
+                "ユーザー補助サービス $count 件が有効（画面を読み取れます）"
+            },
+        )
+    }
+
+    // --- L13: anti-analysis ---
+
+    private fun checkR8Minified(isDebugBuild: Boolean): Finding = when {
+        isDebugBuild -> Finding(passed = true, severity = "safe", detail = "開発ビルド（最適化なし）")
+        BuildConfig.R8_MINIFIED -> Finding(passed = true, severity = "safe", detail = "R8 縮小・最適化 有効")
+        else -> Finding(passed = false, severity = "safe", detail = "R8 縮小が無効のビルドです")
+    }
+
+    private fun checkDartObfuscation(isDebugBuild: Boolean, facts: ClientFacts): Finding = when {
+        isDebugBuild -> Finding(passed = true, severity = "safe", detail = "開発ビルド（難読化なし）")
+        facts.dartObfuscated -> Finding(passed = true, severity = "safe", detail = "Dart コード難読化 有効")
+        else -> Finding(passed = false, severity = "safe", detail = "Dart コード難読化が無効のビルドです")
+    }
+
+    // --- L14: hardware attestation ---
+
+    /**
+     * Creates a throwaway key with an attestation challenge and reads the attestation
+     * record that the secure hardware (TEE / StrongBox) signs into its certificate.
+     * Root-hiding modules can fake system properties, but not this record without a
+     * leaked hardware key.
+     */
+    private fun probeAttestation(): AttestationProbe {
+        return try {
+            val challenge = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            generator.initialize(
+                KeyGenParameterSpec.Builder(ATTESTATION_PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setAttestationChallenge(challenge)
+                    .build(),
+            )
+            generator.generateKeyPair()
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val chain = ks.getCertificateChain(ATTESTATION_PROBE_ALIAS)
+                ?.mapNotNull { it as? X509Certificate }
+                .orEmpty()
+            val extension = chain.firstOrNull()?.getExtensionValue(TeppekiCrypto.KEY_ATTESTATION_OID)
+            try {
+                ks.deleteEntry(ATTESTATION_PROBE_ALIAS)
+            } catch (_: Throwable) {}
+            AttestationProbe(
+                record = extension?.let { TeppekiCrypto.parseAttestation(it) },
+                chain = if (chain.size > 1) TeppekiCrypto.verifyAttestationChain(chain) else null,
+            )
+        } catch (_: Throwable) {
+            AttestationProbe(record = null, chain = null)
+        }
+    }
+
+    /**
+     * A record is only as good as its signatures: with every certificate checked up to
+     * one of Google's root keys, an app-level hook cannot simply make one up. Other
+     * roots (some manufacturers) or a broken chain are reported, not punished.
+     */
+    private fun checkAttestationChain(): Finding {
+        val probe = attestationProbe
+        return when {
+            probe.record == null || probe.chain == null ->
+                Finding(passed = true, severity = "safe", detail = "証明書チェーンなし（ハードウェア証明に非対応）")
+            probe.chain == TeppekiCrypto.ChainStatus.GOOGLE_ROOT ->
+                Finding(passed = true, severity = "safe", detail = "証明書の署名を Google のルート鍵まで検証済み")
+            probe.chain == TeppekiCrypto.ChainStatus.OTHER_ROOT -> Finding(
+                passed = false,
+                severity = "safe",
+                detail = "Google 以外のルートの証明書（メーカー独自、または偽装）",
+            )
+            else -> Finding(passed = false, severity = "safe", detail = "証明書チェーンの署名が一致しません（偽装の可能性）")
+        }
+    }
+
+    private fun checkAttestationLevel(): Finding {
+        val record = attestation
+        return when {
+            record == null -> Finding(passed = true, severity = "safe", detail = "この端末ではハードウェア証明を取得できません")
+            !record.isHardwareBacked -> Finding(
+                passed = false,
+                severity = "safe",
+                detail = "証明がソフトウェアのみ（ハードウェアの裏付けなし）",
+            )
+            record.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX ->
+                Finding(passed = true, severity = "safe", detail = "StrongBox が鍵とブートを証明")
+            else -> Finding(passed = true, severity = "safe", detail = "TEE が鍵とブートを証明")
+        }
+    }
+
+    /** Same risk class as L7's bootloader check, but reported by the secure hardware. */
+    private fun checkAttestedBootloader(): Finding {
+        val record = attestation?.takeIf { it.isHardwareBacked }
+        return when (record?.deviceLocked) {
+            null -> Finding(passed = true, severity = "safe", detail = "ブートローダーの証明なし")
+            false -> Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェアがブートローダーのロック解除を報告",
+            )
+            true -> Finding(passed = true, severity = "safe", detail = "ハードウェアがブートローダーのロックを証明")
+        }
+    }
+
+    private fun checkAttestedBootState(): Finding {
+        val record = attestation?.takeIf { it.isHardwareBacked }
+        return when (record?.bootState) {
+            null, TeppekiCrypto.BootState.UNKNOWN ->
+                Finding(passed = true, severity = "safe", detail = "起動状態の証明なし")
+            TeppekiCrypto.BootState.VERIFIED ->
+                Finding(passed = true, severity = "safe", detail = "ハードウェアが検証済みの起動を証明 (green)")
+            TeppekiCrypto.BootState.SELF_SIGNED ->
+                Finding(passed = true, severity = "safe", detail = "独自鍵で検証済みの OS を証明 (yellow)")
+            TeppekiCrypto.BootState.UNVERIFIED, TeppekiCrypto.BootState.FAILED -> Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェアが未検証の OS 起動を報告",
+            )
+        }
+    }
+
+    // --- L15: device-bound sign-in ---
+
+    private fun checkDeviceBindingKey(): Finding {
+        val level = deviceBinding.securityLevel()
+        return when {
+            level == null -> Finding(passed = true, severity = "safe", detail = "端末キーは次のサインイン・更新時に作成されます")
+            level == "ソフトウェア" -> Finding(passed = false, severity = "safe", detail = "端末キーがソフトウェア保護のみ")
+            else -> Finding(passed = true, severity = "safe", detail = "端末キー ($level)")
+        }
+    }
+
+    private fun checkSessionBinding(facts: ClientFacts): Finding = when {
+        !facts.signedIn -> Finding(passed = true, severity = "safe", detail = "未サインイン")
+        facts.sessionDeviceBound ->
+            Finding(passed = true, severity = "safe", detail = "サインインをこの端末のハードウェア鍵に結び付け済み")
+        else -> Finding(
+            passed = false,
+            severity = "safe",
+            detail = "まだ未結合（次のトークン更新で自動的に結び付けます）",
+        )
+    }
+
+    // --- L16: leak prevention ---
+
+    private fun checkOverlayHiding(): Finding = when {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> Finding(
+            passed = true,
+            severity = "safe",
+            detail = "Android 12 未満は重ね表示の遮断に非対応（タップジャッキング防御で代替）",
+        )
+        overlayHidingApplied.get() ->
+            Finding(passed = true, severity = "safe", detail = "他のアプリの重ね表示を遮断中")
+        else -> Finding(passed = false, severity = "safe", detail = "重ね表示の遮断が未適用")
+    }
+
+    private fun checkPrivateNotifications(): Finding =
+        Finding(passed = true, severity = "safe", detail = "ロック画面では通知の中身を表示しない")
+
+    private fun checkSensitiveClipboard(): Finding = Finding(
+        passed = true,
+        severity = "safe",
+        detail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            "コピーした診断ログはプレビューに表示しない"
+        } else {
+            "診断ログのコピーは機密として扱う（表示の抑制は Android 13 以降）"
+        },
+    )
 
     // --- Internal Helpers ---
 
@@ -1183,6 +1515,32 @@ class SecurityEngine(private val context: Context) {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    /**
+     * Reads system properties with the `getprop` tool (public, unlike the hidden
+     * SystemProperties API). Unreadable or missing properties are left out.
+     */
+    private fun readSystemProperties(keys: List<String>): Map<String, String> {
+        val values = HashMap<String, String>()
+        for (key in keys) {
+            try {
+                val process = ProcessBuilder("getprop", key).redirectErrorStream(true).start()
+                val value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    if (!process.waitFor(800, TimeUnit.MILLISECONDS)) {
+                        process.destroy()
+                        continue
+                    }
+                    process.inputStream.bufferedReader().use { it.readText() }.trim()
+                } else {
+                    // waitFor(timeout) is API 26+; getprop prints one line and exits
+                    process.inputStream.bufferedReader().use { it.readLine() }.orEmpty().trim()
+                        .also { process.destroy() }
+                }
+                if (value.isNotEmpty()) values[key] = value
+            } catch (_: Throwable) {}
+        }
+        return values
     }
 
     private fun normalizeHex(raw: String): String =

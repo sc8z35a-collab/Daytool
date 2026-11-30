@@ -112,6 +112,8 @@ android {
             "PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER",
             "\"$playIntegrityProject\"",
         )
+        // Reported by TEPPEKI L13 (anti-analysis); true only in the minified release build
+        buildConfigField("boolean", "R8_MINIFIED", "false")
     }
 
     signingConfigs {
@@ -131,6 +133,7 @@ android {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
+            buildConfigField("boolean", "R8_MINIFIED", "true")
             ndk {
                 // Google Play Console native crash symbolication requirement
                 debugSymbolLevel = "SYMBOL_TABLE"
@@ -162,6 +165,9 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("androidx.exifinterface:exifinterface:1.4.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    // JVM unit tests for the pure-Kotlin TEPPEKI helpers (DER / attestation / ECDSA)
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

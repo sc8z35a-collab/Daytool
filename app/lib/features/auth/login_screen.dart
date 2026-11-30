@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
 import '../../core/motion/daytool_motion.dart';
+import '../../core/security/secua_z1.dart';
 import '../../core/theme/daytool_theme.dart';
 import 'auth_controller.dart';
 
@@ -142,7 +143,7 @@ class LoginScreen extends ConsumerWidget {
                               SizedBox(width: 6),
                               Flexible(
                                 child: Text(
-                                  'OWASP MASVS-L2 多層セキュリティ保護',
+                                  '${SecuaZ1.systemName} セキュリティ（${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層）',
                                   style: TextStyle(
                                     fontSize: 11,
                                     fontWeight: FontWeight.w700,
@@ -154,9 +155,10 @@ class LoginScreen extends ConsumerWidget {
                           ),
                           SizedBox(height: 6),
                           Text(
-                            '• Android Keystore TEE ハードウェア暗号 & HMAC 改ざん検知\n'
-                            '• TLS 1.3 強制・MITM 遮断・RFC 9700 トークン盗難防御\n'
-                            '• 動画・画像本体はクラウドへ一切送信されません (0バイト送信)',
+                            '• ${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層：署名・改ざん・侵入・Root・通信などを起動時と復帰時に検査\n'
+                            '• 認証情報は Android Keystore（ハードウェア）の鍵で暗号化し、改ざんを検知\n'
+                            '• HTTPS のみで通信し、トークンの盗用を検知すると無効化\n'
+                            '• 動画・画像本体はクラウドへ一切送信されません (0 バイト)',
                             style: TextStyle(
                               fontSize: 10.5,
                               height: 1.55,

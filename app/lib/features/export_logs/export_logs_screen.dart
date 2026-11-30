@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -74,7 +76,7 @@ class ExportLogsScreen extends ConsumerWidget {
           padding: const EdgeInsets.all(12),
           itemCount: logs.length,
           separatorBuilder: (_, _) => const SizedBox(height: 8),
-          itemBuilder: (context, index) => _ExportLogTile(log: logs[index]),
+          itemBuilder: (context, index) => _ExportLogTile(key: ValueKey(logs[index].id), log: logs[index]),
         );
       },
     );
@@ -89,9 +91,51 @@ class ExportLogsScreen extends ConsumerWidget {
 }
 
 class _ExportLogTile extends ConsumerWidget {
-  const _ExportLogTile({required this.log});
+  const _ExportLogTile({super.key, required this.log});
 
   final ExportLogsTableData log;
+
+  /// The trash icon deleted at once (also from the other devices, via sync) with a
+  /// 24 px target and no way back; a database error became a false crash report.
+  Future<void> _confirmAndDelete(BuildContext context, WidgetRef ref) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        scrollable: true,
+        title: const Text(
+          'この書き出し履歴を削除しますか？',
+          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+        ),
+        content: const Text(
+          '書き出した動画ファイルは消えません。履歴は、同じアカウントのほかの端末からも消えます。',
+          style: TextStyle(fontSize: 12.5, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dlgCtx).pop(false),
+            child: const Text('キャンセル'),
+          ),
+          FilledButton(
+            key: const ValueKey('confirm_delete_log_btn'),
+            onPressed: () => Navigator.of(dlgCtx).pop(true),
+            child: const Text('削除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !context.mounted) return;
+    try {
+      await ref.read(appDatabaseProvider).softDeleteExportLog(log.id);
+      final sync = ref.read(syncServiceProvider);
+      await sync.refreshPendingCount();
+      unawaited(sync.syncIfPossible());
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('履歴を削除できませんでした。もう一度お試しください')),
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -147,17 +191,14 @@ class _ExportLogTile extends ConsumerWidget {
                 ),
               ),
               const SizedBox(width: 4),
-              InkWell(
-                onTap: () async {
-                  await ref.read(appDatabaseProvider).softDeleteExportLog(log.id);
-                  await ref.read(syncServiceProvider).refreshPendingCount();
-                  await ref.read(syncServiceProvider).syncIfPossible(force: false);
-                },
-                borderRadius: BorderRadius.circular(4),
-                child: const Padding(
-                  padding: EdgeInsets.all(4),
-                  child: Icon(Icons.delete_outline, size: 16, color: DaytoolColors.inkMuted),
-                ),
+              IconButton(
+                key: ValueKey('delete_log_${log.id}'),
+                tooltip: '履歴を削除',
+                onPressed: () => _confirmAndDelete(context, ref),
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+                padding: EdgeInsets.zero,
+                icon: const Icon(Icons.delete_outline, size: 18, color: DaytoolColors.inkMuted),
               ),
             ],
           ),

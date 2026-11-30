@@ -27,10 +27,16 @@ class _FakeSecurityChannel extends SecurityChannel {
   Stream<SecurityAuditProgressEvent> get progressEvents => _controller.stream;
 
   @override
-  Future<SecurityAuditReport> runQuickSilentAudit() async => silentReport;
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async =>
+      silentReport;
 
   @override
-  Future<SecurityAuditReport> runFullAudit({int stepDelayMs = 45}) async {
+  Future<SecurityAuditReport> runFullAudit({
+    int stepDelayMs = 45,
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
     for (final ev in emitSteps) {
       _controller.add(ev);
       await Future<void>.delayed(Duration.zero);
@@ -247,4 +253,129 @@ void main() {
     // Session tokens MUST be wiped immediately
     expect(await store.readSession(), isNull);
   });
+
+  test('overlapping silent checks (bursts of resume events) share one audit', () async {
+    final channel = _CountingSecurityChannel();
+    addTearDown(channel.dispose);
+    final container = ProviderContainer(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(MemorySessionStore()),
+        securityChannelProvider.overrideWithValue(channel),
+      ],
+    );
+    addTearDown(container.dispose);
+    final ctrl = container.read(securityControllerProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 30)); // let the startup check finish
+    final before = channel.silentCalls;
+
+    final results = await Future.wait([ctrl.runSilentCheck(), ctrl.runSilentCheck(), ctrl.runSilentCheck()]);
+    expect(channel.silentCalls - before, 1);
+    expect(results.toSet(), hasLength(1));
+
+    await ctrl.runSilentCheck(); // a later resume runs a new check
+    expect(channel.silentCalls - before, 2);
+  });
+
+  test('audits tell TEPPEKI L15 whether the stored sign-in is bound to the device key', () async {
+    final channel = _SessionRecordingChannel();
+    addTearDown(channel.dispose);
+    final store = MemorySessionStore();
+    final container = ProviderContainer(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        securityChannelProvider.overrideWithValue(channel),
+      ],
+    );
+    addTearDown(container.dispose);
+    final ctrl = container.read(securityControllerProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 30)); // startup check
+
+    // Signed out
+    expect(channel.sessions.last.signedIn, isFalse);
+
+    AuthSession session({required bool bound}) => AuthSession(
+          user: const AuthUser(id: 'u1', email: 'a@example.com', displayName: 'A', avatarUrl: null),
+          deviceId: 'dev-1',
+          accessToken: 'a',
+          accessExpiresAtMs: 1,
+          refreshToken: 'r',
+          refreshExpiresAtMs: 2,
+          reauthRequired: false,
+          deviceBound: bound,
+        );
+
+    await store.writeSession(session(bound: false));
+    await ctrl.runSilentCheck();
+    expect(channel.sessions.last.signedIn, isTrue);
+    expect(channel.sessions.last.deviceBound, isFalse);
+
+    await store.writeSession(session(bound: true));
+    await ctrl.runForcedAudit(stepDelayMs: 0);
+    expect(channel.sessions.last.signedIn, isTrue);
+    expect(channel.sessions.last.deviceBound, isTrue);
+  });
+
+  test('a session store that never answers does not hold up the audit', () async {
+    final channel = _SessionRecordingChannel();
+    addTearDown(channel.dispose);
+    final container = ProviderContainer(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(_HangingSessionStore()),
+        securityChannelProvider.overrideWithValue(channel),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final watch = Stopwatch()..start();
+    final report = await container
+        .read(securityControllerProvider.notifier)
+        .runForcedAudit(stepDelayMs: 0)
+        .timeout(const Duration(seconds: 10));
+    expect(report.overallStatus, SecurityThreatLevel.safe);
+    expect(watch.elapsed, lessThan(const Duration(seconds: 8)));
+    expect(channel.sessions.last.signedIn, isFalse);
+  });
+}
+
+class _SessionRecordingChannel extends _FakeSecurityChannel {
+  _SessionRecordingChannel() : super(silentReport: _safeReport, fullReport: _safeReport);
+
+  final List<AuditSessionFacts> sessions = [];
+
+  @override
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
+    sessions.add(session);
+    return silentReport;
+  }
+
+  @override
+  Future<SecurityAuditReport> runFullAudit({
+    int stepDelayMs = 45,
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
+    sessions.add(session);
+    return fullReport;
+  }
+}
+
+class _HangingSessionStore extends MemorySessionStore {
+  @override
+  Future<AuthSession?> readSession() => Completer<AuthSession?>().future;
+}
+
+class _CountingSecurityChannel extends _FakeSecurityChannel {
+  _CountingSecurityChannel() : super(silentReport: _safeReport, fullReport: _safeReport);
+
+  int silentCalls = 0;
+
+  @override
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
+    silentCalls++;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    return silentReport;
+  }
 }
