@@ -183,7 +183,7 @@ void main() {
     expect(await store.readSession(), isNotNull);
   });
 
-  test('SecurityController warning level blocks cloud sync and enables FLAG_SECURE without locking offline tools', () async {
+  test('SecurityController warning level blocks cloud sync but keeps screenshots allowed (FLAG_SECURE only on lockdown)', () async {
     final store = MemorySessionStore();
     await store.writeSession(_sampleSession);
     final channel = _FakeSecurityChannel(
@@ -208,9 +208,9 @@ void main() {
     expect(state.level, SecurityThreatLevel.warning);
     expect(state.lockedDown, isFalse);
     expect(state.cloudSyncBlocked, isTrue);
-    expect(state.screenProtected, isTrue);
+    expect(state.screenProtected, isFalse);
     expect(state.tokensQuarantined, isFalse);
-    expect(channel.screenProtectionCalls, contains(true));
+    expect(channel.screenProtectionCalls, isNot(contains(true)));
     // Offline session remains intact on warning
     expect(await store.readSession(), isNotNull);
   });

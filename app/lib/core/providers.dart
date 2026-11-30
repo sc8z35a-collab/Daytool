@@ -66,6 +66,11 @@ final diagnosticsChannelProvider = Provider<DiagnosticsChannel>((ref) {
   return const DiagnosticsChannel();
 });
 
+/// Installed versionName / versionCode (follows pubspec `version`).
+final appVersionProvider = FutureProvider<AppVersionInfo>((ref) async {
+  return ref.watch(diagnosticsChannelProvider).getAppVersion();
+});
+
 final diagnosticsReportProvider = FutureProvider<DiagnosticsReport>((ref) async {
   return ref.watch(diagnosticsChannelProvider).getDiagnostics();
 });

@@ -35,12 +35,25 @@ import javax.crypto.SecretKeyFactory
  */
 class SecurityEngine(private val context: Context) {
 
+    /** Keystore lookups are slow (binder IPC); the key never changes once created. */
+    @Volatile
+    private var cachedHmacKey: SecretKey? = null
+
+    /** True when the HMAC key had to be (re)generated during this process lifetime. */
+    @Volatile
+    private var hmacKeyCreatedThisProcess = false
+
     companion object {
         private const val EXPECTED_PACKAGE = "io.github.sc8z35a.daytool"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val HMAC_KEY_ALIAS = "daytool_enterprise_hmac_v1"
-        private const val SEAL_FILE_NAME = "daytool_integrity_seal.v1"
 
+        // v2 seal: package | signing certificate only. v1 also bound Build.FINGERPRINT,
+        // so every OS update looked like "tampering" and locked the app down.
+        private const val SEAL_FILE_NAME = "daytool_integrity_seal.v2"
+        private const val LEGACY_SEAL_FILE_NAME = "daytool_integrity_seal.v1"
+
+        /** Active instrumentation frameworks injected into our process: confirmed tampering. */
         private val HOOK_MAP_SIGNATURES = listOf(
             "frida",
             "frida-agent",
@@ -50,9 +63,22 @@ class SecurityEngine(private val context: Context) {
             "edxposed",
             "libsubstrate",
             "cycript",
+        )
+
+        /** Root tooling traces (Magisk / Zygisk / Riru): rooted device, not proof of an attack. */
+        private val ROOT_MAP_SIGNATURES = listOf(
             "libriru",
             "zygisk",
             "magisk",
+        )
+
+        /** LD_PRELOAD values that point at instrumentation libraries. */
+        private val HOOK_PRELOAD_SIGNATURES = listOf(
+            "frida",
+            "gadget",
+            "substrate",
+            "xposed",
+            "inject",
         )
 
         private val FRIDA_HEX_PORTS = setOf("69A2", "69A3") // 27042, 27043
@@ -337,13 +363,21 @@ class SecurityEngine(private val context: Context) {
         }
 
         if (!isDebugBuild && summary.hasExpectedPinsConfigured && !summary.matchesExpectedPin) {
+            // Installed by Google Play: the APK is re-signed with the Play App Signing key.
+            // A mismatch there almost always means that key's SHA-256 was not configured,
+            // so restrict cloud traffic (warning) instead of locking every Play user out.
+            val installedByPlay = installerPackage() == "com.android.vending"
             return AuditStepResult(
                 id = "apk_signature_chain",
                 layer = "Layer 1: 署名・改ざん防御",
                 labelJa = "APK 署名証明書チェーン検証",
                 passed = false,
-                severity = "critical",
-                detail = "公式署名証明書と不一致（再署名・改ざんの可能性）",
+                severity = if (installedByPlay) "warning" else "critical",
+                detail = if (installedByPlay) {
+                    "Play 配信版の署名が登録済みの証明書と不一致（Play アプリ署名鍵の SHA-256 が未登録の可能性）"
+                } else {
+                    "公式署名証明書と不一致（再署名・改ざんの可能性）"
+                },
             )
         }
 
@@ -530,6 +564,7 @@ class SecurityEngine(private val context: Context) {
 
     private fun checkMemoryMapsInjection(): AuditStepResult {
         var detectedToken: String? = null
+        var rootToken: String? = null
         try {
             File("/proc/self/maps").useLines { lines ->
                 for (line in lines) {
@@ -538,6 +573,9 @@ class SecurityEngine(private val context: Context) {
                     if (hit != null) {
                         detectedToken = hit
                         break
+                    }
+                    if (rootToken == null) {
+                        rootToken = ROOT_MAP_SIGNATURES.firstOrNull { lower.contains(it) }
                     }
                 }
             }
@@ -551,6 +589,16 @@ class SecurityEngine(private val context: Context) {
                 passed = false,
                 severity = "critical",
                 detail = "メモリ空間へ不正フレームワーク注入を検知 ($detectedToken)",
+            )
+        }
+        if (rootToken != null) {
+            return AuditStepResult(
+                id = "memory_maps_injection",
+                layer = "Layer 2: 動的侵入検知",
+                labelJa = "プロセスメモリ空間フック検知",
+                passed = false,
+                severity = "warning",
+                detail = "Root 環境のモジュール痕跡を検出 ($rootToken)",
             )
         }
         return AuditStepResult(
@@ -664,13 +712,17 @@ class SecurityEngine(private val context: Context) {
     private fun checkEnvPreload(): AuditStepResult {
         val ldPreload = System.getenv("LD_PRELOAD")?.trim() ?: ""
         if (ldPreload.isNotEmpty()) {
+            // Some vendor ROMs and profilers set LD_PRELOAD legitimately; only a value that
+            // points at an instrumentation library is treated as an attack.
+            val lower = ldPreload.lowercase()
+            val hostile = HOOK_PRELOAD_SIGNATURES.any { lower.contains(it) }
             return AuditStepResult(
                 id = "env_linker_preload",
                 layer = "Layer 2: 動的侵入検知",
                 labelJa = "環境変数インジェクション検査",
                 passed = false,
-                severity = "critical",
-                detail = "不正な LD_PRELOAD 注入を検知",
+                severity = if (hostile) "critical" else "warning",
+                detail = if (hostile) "不正な LD_PRELOAD 注入を検知" else "LD_PRELOAD が設定されています（${ldPreload.take(48)}）",
             )
         }
         return AuditStepResult(
@@ -726,13 +778,14 @@ class SecurityEngine(private val context: Context) {
 
         val buildTags = Build.TAGS ?: ""
         if (buildTags.contains("test-keys", ignoreCase = true)) {
+            // Custom ROMs (e.g. LineageOS) ship with test-keys; that alone is not a compromise.
             return AuditStepResult(
                 id = "root_privilege_escalation",
                 layer = "Layer 3: OS・権限保護",
                 labelJa = "Root・権限昇格環境検査",
-                passed = false,
-                severity = "warning",
-                detail = "非公式 OS 署名 (test-keys) を検出",
+                passed = true,
+                severity = "safe",
+                detail = "カスタム OS (test-keys)・Root 権限は未検出",
             )
         }
 
@@ -790,20 +843,16 @@ class SecurityEngine(private val context: Context) {
 
     // --- Layer 4 Checks (Network / Crypto / Storage) ---
 
+    /**
+     * Proxies and user-installed CAs cannot intercept DAYTOOL's TLS: the network security
+     * config trusts system CAs only and Dart's HttpClient never loads user CAs. Reporting
+     * them is useful, but blocking sync for them (school / corporate proxies) is a false
+     * positive, so both are informational.
+     */
     private fun checkNetworkMitmAndProxy(isDebugBuild: Boolean): AuditStepResult {
         val proxyHost = System.getProperty("http.proxyHost")?.trim()
             ?: System.getProperty("https.proxyHost")?.trim()
             ?: ""
-        if (proxyHost.isNotEmpty() && !isDebugBuild) {
-            return AuditStepResult(
-                id = "network_mitm_proxy",
-                layer = "Layer 4: 通信・暗号・UI防御",
-                labelJa = "通信プロキシ・MITM 証明書検査",
-                passed = false,
-                severity = "warning",
-                detail = "アクティブな HTTP プロキシを検出 ($proxyHost)",
-            )
-        }
 
         var userCaCount = 0
         try {
@@ -817,24 +866,29 @@ class SecurityEngine(private val context: Context) {
             }
         } catch (_: Throwable) {}
 
-        if (userCaCount > 0 && !isDebugBuild) {
-            return AuditStepResult(
-                id = "network_mitm_proxy",
-                layer = "Layer 4: 通信・暗号・UI防御",
-                labelJa = "通信プロキシ・MITM 証明書検査",
-                passed = false,
-                severity = "warning",
-                detail = "ユーザー導入 CA 証明書 ($userCaCount 件) を検出（通信時自動拒否）",
-            )
+        val notes = buildList {
+            if (proxyHost.isNotEmpty()) add("プロキシ経由 ($proxyHost)")
+            if (userCaCount > 0) {
+                add(
+                    if (isDebugBuild) {
+                        "ユーザー CA $userCaCount 件（Debug ビルドのみ信頼）"
+                    } else {
+                        "ユーザー CA $userCaCount 件（通信では信頼しません）"
+                    },
+                )
+            }
         }
-
         return AuditStepResult(
             id = "network_mitm_proxy",
             layer = "Layer 4: 通信・暗号・UI防御",
             labelJa = "通信プロキシ・MITM 証明書検査",
             passed = true,
             severity = "safe",
-            detail = "不審なプロキシ・ユーザー CA なし",
+            detail = if (notes.isEmpty()) {
+                "不審なプロキシ・ユーザー CA なし"
+            } else {
+                notes.joinToString(" / ") + " — システム CA のみで TLS 検証"
+            },
         )
     }
 
@@ -845,12 +899,13 @@ class SecurityEngine(private val context: Context) {
             val verified = verifyIntegrityHmac(probePayload, sig)
             val level = probeKeystoreSecurityLevel()
             if (!verified) {
+                // A misbehaving vendor Keystore is not an attack: restrict, don't lock down.
                 AuditStepResult(
                     id = "keystore_tee_strongbox",
                     layer = "Layer 4: 通信・暗号・UI防御",
                     labelJa = "Android Keystore ハードウェア暗号検証",
                     passed = false,
-                    severity = "critical",
+                    severity = "warning",
                     detail = "Keystore HMAC 検証に失敗しました",
                 )
             } else {
@@ -877,11 +932,15 @@ class SecurityEngine(private val context: Context) {
 
     private fun checkLocalHmacSeal(signingSha256: String): AuditStepResult {
         val sealFile = File(context.filesDir, SEAL_FILE_NAME)
-        val canonical = "${context.packageName}|$signingSha256|${Build.FINGERPRINT}"
+        val canonical = "${context.packageName}|$signingSha256"
         return try {
-            if (!sealFile.exists()) {
-                val mac = computeIntegrityHmac(canonical)
+            File(context.filesDir, LEGACY_SEAL_FILE_NAME).delete()
+            val mac = computeIntegrityHmac(canonical)
+            if (!sealFile.exists() || hmacKeyCreatedThisProcess) {
+                // First run, or the Keystore key was regenerated (cleared credentials,
+                // restored data): an old seal cannot be verified, so start a new one.
                 sealFile.writeText(mac, Charsets.UTF_8)
+                hmacKeyCreatedThisProcess = false
                 AuditStepResult(
                     id = "local_hmac_seal",
                     layer = "Layer 4: 通信・暗号・UI防御",
@@ -894,13 +953,16 @@ class SecurityEngine(private val context: Context) {
                 val stored = sealFile.readText(Charsets.UTF_8).trim()
                 val ok = verifyIntegrityHmac(canonical, stored)
                 if (!ok) {
+                    // Re-seal so a one-off mismatch does not persist; a re-signed APK is
+                    // still caught by the signature check on every run.
+                    sealFile.writeText(mac, Charsets.UTF_8)
                     AuditStepResult(
                         id = "local_hmac_seal",
                         layer = "Layer 4: 通信・暗号・UI防御",
                         labelJa = "ローカル保護領域 HMAC 整合性",
                         passed = false,
-                        severity = "critical",
-                        detail = "ローカル完全性シールの改ざん・複製移動を検知",
+                        severity = "warning",
+                        detail = "ローカル完全性シールの不一致を検知（再封印しました）",
                     )
                 } else {
                     AuditStepResult(
@@ -959,10 +1021,19 @@ class SecurityEngine(private val context: Context) {
 
     // --- Internal Helpers ---
 
+    @Synchronized
     private fun getOrCreateHmacKey(): SecretKey {
+        cachedHmacKey?.let { return it }
+        val key = loadOrGenerateHmacKey()
+        cachedHmacKey = key
+        return key
+    }
+
+    private fun loadOrGenerateHmacKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = ks.getKey(HMAC_KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
+        hmacKeyCreatedThisProcess = true
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
         val specBuilder = KeyGenParameterSpec.Builder(
@@ -1094,6 +1165,8 @@ class SecurityEngine(private val context: Context) {
         }
         return channel to installer
     }
+
+    private fun installerPackage(): String = resolveInstallerChannel().second
 
     private fun isDeviceLockSecured(): Boolean {
         return try {

@@ -46,11 +46,15 @@ class SecureSessionStore implements SessionStore {
     return AuthSession.tryDecode(raw);
   }
 
+  /// Writes the session and its MAC so a reader never pairs the new session with
+  /// the previous MAC: that pairing (after a failed HMAC call or a crash between
+  /// the two writes) used to be treated as tampering and silently signed the user out.
   @override
   Future<void> writeSession(AuthSession session) async {
     final encoded = session.encode();
-    await _storage.write(key: _sessionKey, value: encoded);
     final mac = await _security.computeIntegrityHmac(encoded);
+    await _storage.delete(key: _sessionMacKey);
+    await _storage.write(key: _sessionKey, value: encoded);
     if (mac != null && mac.isNotEmpty) {
       await _storage.write(key: _sessionMacKey, value: mac);
     }

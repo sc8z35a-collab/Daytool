@@ -3,7 +3,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
 import '../../core/motion/daytool_motion.dart';
+import '../../core/platform/diagnostics_channel.dart';
 import '../../core/platform/security_channel.dart';
+import '../../core/providers.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
 import '../security/security_audit_sheet.dart';
@@ -17,6 +19,7 @@ class AppInfoScreen extends ConsumerWidget {
     final postureAsync = ref.watch(securityPostureProvider);
     final posture = postureAsync.asData?.value ?? SecurityPostureSummary.fallback;
     final sec = ref.watch(securityControllerProvider);
+    final version = ref.watch(appVersionProvider).asData?.value ?? AppVersionInfo.fallback;
 
     return Scaffold(
       backgroundColor: DaytoolColors.background,
@@ -50,7 +53,7 @@ class AppInfoScreen extends ConsumerWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      'Version ${AppConfig.appVersion} (Build ${AppConfig.appBuildNumber})',
+                      version.label,
                       style: DaytoolTheme.monoNumeric.copyWith(
                         fontSize: 12,
                         color: DaytoolColors.inkSecondary,
@@ -209,8 +212,7 @@ class AppInfoScreen extends ConsumerWidget {
                           onPressed: () => showLicensePage(
                             context: context,
                             applicationName: 'DAYTOOL',
-                            applicationVersion:
-                                '${AppConfig.appVersion}+${AppConfig.appBuildNumber}',
+                            applicationVersion: version.shortLabel,
                           ),
                           child: const Text('サードパーティライセンス一覧を表示'),
                         ),

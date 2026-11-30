@@ -106,6 +106,9 @@ class AuthController extends Notifier<AuthState> {
         status: AuthStatus.authenticated,
         session: existing,
       );
+      try {
+        await ref.read(appDatabaseProvider).bindSyncOwner(existing.user.id);
+      } catch (_) {}
       await ref.read(syncServiceProvider).startMonitoring();
     } else {
       state = const AuthState(status: AuthStatus.unauthenticated);
@@ -141,6 +144,9 @@ class AuthController extends Notifier<AuthState> {
       );
 
       await store.writeSession(session);
+      // Another account on this device must not inherit the previous delta cursor
+      // or upload the previous account's pending rows.
+      await ref.read(appDatabaseProvider).bindSyncOwner(session.user.id);
       state = AuthState(
         status: AuthStatus.authenticated,
         session: session,

@@ -34,6 +34,14 @@ class DaytoolApp extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // A critical finding wipes the stored session: drop the in-memory copy too, so the
+    // app asks for sign-in instead of showing a hub whose sync silently never works.
+    ref.listen<bool>(
+      securityControllerProvider.select((s) => s.tokensQuarantined),
+      (previous, next) {
+        if (next && previous != true) ref.invalidate(authControllerProvider);
+      },
+    );
     final auth = ref.watch(authControllerProvider);
     final security = ref.watch(securityControllerProvider);
 

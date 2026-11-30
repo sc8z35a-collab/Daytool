@@ -66,8 +66,8 @@ class SecurityState {
 
 /// Tiered active intrusion defense coordinator (OWASP MASVS-L2):
 /// - `safe`: normal operation; forced audit displays ONLY "安全".
-/// - `warning` (Root / MITM proxy / permissive SELinux): blocks cloud sync & token transmission,
-///   keeps offline local media tools functional.
+/// - `warning` (Root / permissive SELinux / unverified signature): blocks cloud sync & token
+///   transmission, keeps offline local media tools functional (no FLAG_SECURE).
 /// - `critical` (Frida / Xposed / TracerPid / tampered release APK / broken HMAC):
 ///   immediately quarantines session credentials, enables FLAG_SECURE, blocks all cloud traffic,
 ///   and engages the Security Lockdown screen.
@@ -197,9 +197,12 @@ class SecurityController extends Notifier<SecurityState> {
     if (report.isWarning) {
       // Tier 2 Advisory / Compromised OS Mitigation:
       // Restrict cloud token traffic while preserving local offline media editing.
-      await channel.setScreenProtection(true);
+      // FLAG_SECURE stays off: blocking screenshots app-wide on rooted phones protects
+      // nothing (no secret is on screen) and breaks normal use. Only lockdown sets it.
+      if (state.screenProtected) {
+        await channel.setScreenProtection(false);
+      }
       mitigations.add('クラウド同期・認証トークン送信を一時遮断しました');
-      mitigations.add('画面保護 (FLAG_SECURE) を有効化しました');
       mitigations.add('端末内完結のオフライン動画編集機能は安全に利用可能です');
 
       if (_disposed) return;
@@ -211,7 +214,7 @@ class SecurityController extends Notifier<SecurityState> {
         lastReport: report,
         lockedDown: false,
         cloudSyncBlocked: true,
-        screenProtected: true,
+        screenProtected: false,
         tokensQuarantined: false,
         mitigationSummary: mitigations,
       );
