@@ -52,6 +52,11 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   bool _permissionDenied = false;
   int _totalCount = 0;
 
+  /// Bumped on every album / filter change. A page that arrives for an older query
+  /// is dropped: before, a slow "next page" of the previous album was appended to
+  /// the newly selected album.
+  int _queryGeneration = 0;
+
   @override
   void initState() {
     super.initState();
@@ -72,7 +77,12 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
       _permissionDenied = false;
     });
     final channel = ref.read(mediaPickerChannelProvider);
-    final granted = await channel.requestMediaPermissions();
+    bool granted;
+    try {
+      granted = await channel.requestMediaPermissions();
+    } catch (_) {
+      granted = false;
+    }
     if (!granted) {
       if (mounted) {
         setState(() {
@@ -83,50 +93,86 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
       return;
     }
 
-    final buckets = await channel.listMediaBuckets();
+    List<MediaBucket> buckets;
+    try {
+      buckets = await channel.listMediaBuckets();
+    } catch (_) {
+      buckets = const []; // album filter unavailable; "all media" still works
+    }
     if (!mounted) return;
-    setState(() => _buckets = buckets);
+    setState(() => _buckets = _withAllBucket(buckets));
     await _reloadItems();
   }
 
+  /// The album dropdown needs exactly one item per value, including the selected
+  /// "all" entry (the native side sends it first; this keeps a list without it, or
+  /// with a repeated id, from breaking the dropdown).
+  static List<MediaBucket> _withAllBucket(List<MediaBucket> buckets) {
+    if (buckets.isEmpty) return buckets;
+    final seen = <String>{};
+    final unique = [for (final b in buckets) if (seen.add(b.bucketId)) b];
+    if (seen.contains('__ALL__')) return unique;
+    final total = unique.fold<int>(0, (sum, b) => sum + b.count);
+    return [MediaBucket(bucketId: '__ALL__', name: 'すべて', count: total), ...unique];
+  }
+
   Future<void> _reloadItems() async {
+    final generation = ++_queryGeneration;
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _items.clear();
       _hasMore = false;
       _lastTappedIndex = null;
     });
-    final page = await ref.read(mediaPickerChannelProvider).queryMediaStorePage(
-          bucketId: _selectedBucketId == '__ALL__' ? null : _selectedBucketId,
-          mediaFilter: _mediaFilter,
-          offset: 0,
-          limit: _pageSize,
-        );
-    if (!mounted) return;
-    setState(() {
-      _items.addAll(page.items);
-      _totalCount = page.totalCount;
-      _hasMore = page.hasMore;
-      _loading = false;
-    });
+    try {
+      final page = await ref.read(mediaPickerChannelProvider).queryMediaStorePage(
+            bucketId: _selectedBucketId == '__ALL__' ? null : _selectedBucketId,
+            mediaFilter: _mediaFilter,
+            offset: 0,
+            limit: _pageSize,
+          );
+      if (!mounted || generation != _queryGeneration) return;
+      setState(() {
+        _items.addAll(page.items);
+        _totalCount = page.totalCount;
+        _hasMore = page.hasMore;
+        _loading = false;
+      });
+    } catch (_) {
+      // A failed query used to leave the spinner running forever.
+      if (!mounted || generation != _queryGeneration) return;
+      setState(() {
+        _loading = false;
+        _totalCount = 0;
+      });
+    }
   }
 
   Future<void> _loadNextPage() async {
-    if (_loadingMore || !_hasMore) return;
+    if (_loadingMore || !_hasMore || _loading) return;
+    final generation = _queryGeneration;
     setState(() => _loadingMore = true);
-    final page = await ref.read(mediaPickerChannelProvider).queryMediaStorePage(
-          bucketId: _selectedBucketId == '__ALL__' ? null : _selectedBucketId,
-          mediaFilter: _mediaFilter,
-          offset: _items.length,
-          limit: _pageSize,
-        );
-    if (!mounted) return;
-    setState(() {
-      _items.addAll(page.items);
-      _totalCount = page.totalCount;
-      _hasMore = page.hasMore;
-      _loadingMore = false;
-    });
+    try {
+      final page = await ref.read(mediaPickerChannelProvider).queryMediaStorePage(
+            bucketId: _selectedBucketId == '__ALL__' ? null : _selectedBucketId,
+            mediaFilter: _mediaFilter,
+            offset: _items.length,
+            limit: _pageSize,
+          );
+      if (!mounted || generation != _queryGeneration) return;
+      setState(() {
+        _items.addAll(page.items);
+        _totalCount = page.totalCount;
+        _hasMore = page.hasMore;
+        _loadingMore = false;
+      });
+    } catch (_) {
+      // Allow the next scroll to retry instead of blocking paging for good.
+      if (mounted && generation == _queryGeneration) {
+        setState(() => _loadingMore = false);
+      }
+    }
   }
 
   void _onScroll() {
@@ -154,10 +200,11 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
     final usableWidth = _lastGridWidth - _gridPadding * 2;
     if (usableWidth <= 0) return null;
 
+    // Same formula as SliverGridDelegateWithMaxCrossAxisExtent, so the hit test
+    // maps the finger to the tile that is actually drawn there (the old formula
+    // disagreed on some screen widths and drag-selected the wrong tiles).
     final crossAxisCount =
-        ((usableWidth + _gridSpacing) / (_maxCrossAxisExtent + _gridSpacing))
-            .ceil()
-            .clamp(1, 12);
+        (usableWidth / (_maxCrossAxisExtent + _gridSpacing)).ceil().clamp(1, 1 << 20);
     final tileExtent =
         (usableWidth - _gridSpacing * (crossAxisCount - 1)) / crossAxisCount;
     if (tileExtent <= 0) return null;
@@ -301,32 +348,48 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
         children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
-            child: Row(
+            // The buttons move below the title where they do not fit beside it (the row
+            // overflowed on 360dp phones even at the default font size)
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              runSpacing: 4,
               children: [
-                const Text(
-                  '端末メディア',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text(
+                      '端末メディア',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '$_totalCount件',
+                      style: DaytoolTheme.monoNumeric.copyWith(
+                        fontSize: 12,
+                        color: DaytoolColors.inkMuted,
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 8),
-                Text(
-                  '$_totalCount件',
-                  style: DaytoolTheme.monoNumeric.copyWith(
-                    fontSize: 12,
-                    color: DaytoolColors.inkMuted,
-                  ),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: _items.isEmpty ? null : _selectAllLoaded,
-                  child: const Text('表示分を全選択'),
-                ),
-                FilledButton(
-                  onPressed: _selectedByUri.isEmpty
-                      ? null
-                      : () => Navigator.of(context).pop(
-                            _selectedByUri.values.toList(),
-                          ),
-                  child: Text('追加 (${_selectedByUri.length})'),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    TextButton(
+                      onPressed: _items.isEmpty ? null : _selectAllLoaded,
+                      child: const Text('表示分を全選択'),
+                    ),
+                    FilledButton(
+                      onPressed: _selectedByUri.isEmpty
+                          ? null
+                          : () => Navigator.of(context).pop(
+                                _selectedByUri.values.toList(),
+                              ),
+                      child: Text('追加 (${_selectedByUri.length})'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -340,6 +403,9 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                   child: DropdownButtonFormField<String>(
                     initialValue: _selectedBucketId,
                     isDense: true,
+                    // Fill the width and ellipsize: a long album name otherwise pushed the
+                    // dropdown past the screen edge
+                    isExpanded: true,
                     decoration: const InputDecoration(
                       contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                     ),

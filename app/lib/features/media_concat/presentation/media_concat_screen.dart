@@ -86,8 +86,11 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
   void _openImportMenu() {
     showModalBottomSheet<void>(
       context: context,
+      // Taller than the default 9/16-height sheet in landscape: the third option was cut off
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (sheetCtx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.symmetric(vertical: 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -113,7 +116,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                 ),
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
-                  ref.read(timelineControllerProvider.notifier).importFromSafFiles();
+                  _runImport(ref.read(timelineControllerProvider.notifier).importFromSafFiles);
                 },
               ),
               ListTile(
@@ -125,7 +128,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                 ),
                 onTap: () {
                   Navigator.of(sheetCtx).pop();
-                  ref.read(timelineControllerProvider.notifier).importFromSafFolder();
+                  _runImport(ref.read(timelineControllerProvider.notifier).importFromSafFolder);
                 },
               ),
             ],
@@ -133,6 +136,19 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
         ),
       ),
     );
+  }
+
+  /// Runs a picker import and reports failures (the picker or the import session
+  /// can throw; unawaited, that error was silently recorded as an app crash).
+  Future<void> _runImport(Future<int> Function() run) async {
+    try {
+      await run();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('ファイルを読み込めませんでした。もう一度お試しください')),
+      );
+    }
   }
 
   void _openClipPreview(MediaClip clip) {
@@ -165,8 +181,12 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
 
     await showModalBottomSheet<void>(
       context: context,
+      // Nine rows do not fit the default 9/16-height sheet (the last ones were cut off
+      // even on a 360x640 phone): let it grow, and scroll when it still does not fit.
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (sheetCtx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(18, 14, 18, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -291,9 +311,11 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                 children: [
                   Icon(Icons.restore_rounded, size: 18),
                   SizedBox(width: 8),
-                  Text(
-                    '自動保存から途中再開',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  Flexible(
+                    child: Text(
+                      '自動保存から途中再開',
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                    ),
                   ),
                 ],
               ),
@@ -410,6 +432,8 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
       context: context,
       builder: (dlgCtx) => StatefulBuilder(
         builder: (context, setDlgState) => AlertDialog(
+          // Landscape / large fonts: scroll instead of overflowing
+          scrollable: true,
           title: Text(
             hasSelection
                 ? '選択中 (${timeline.selectedIds.length}件) の尺を一括設定'
@@ -424,8 +448,12 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                 style: DaytoolTheme.monoNumeric.copyWith(fontSize: 22),
               ),
               const SizedBox(height: 10),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
+              // Wraps onto two lines where four buttons do not fit (they overflowed the
+              // dialog on 360dp phones even at the default font size)
+              Wrap(
+                alignment: WrapAlignment.center,
+                spacing: 6,
+                runSpacing: 6,
                 children: [
                   OutlinedButton(
                     onPressed: () => setDlgState(
@@ -433,21 +461,18 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                     ),
                     child: const Text('-1.0s'),
                   ),
-                  const SizedBox(width: 6),
                   OutlinedButton(
                     onPressed: () => setDlgState(
                       () => ticks = (ticks - 1).clamp(kMinClipTicks, kMaxImageTicks),
                     ),
                     child: const Text('-0.05s'),
                   ),
-                  const SizedBox(width: 6),
                   OutlinedButton(
                     onPressed: () => setDlgState(
                       () => ticks = (ticks + 1).clamp(kMinClipTicks, kMaxImageTicks),
                     ),
                     child: const Text('+0.05s'),
                   ),
-                  const SizedBox(width: 6),
                   OutlinedButton(
                     onPressed: () => setDlgState(
                       () => ticks = (ticks + 20).clamp(kMinClipTicks, kMaxImageTicks),
@@ -783,11 +808,13 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
             onOpenAutoSaveHistory: _openAutoSaveHistorySheet,
           ),
         ),
-        _CompactSummaryBar(
-          isLandscape: false,
-          onOpenSettings: _openPortraitSettingsSheet,
-          onOpenImport: _openImportMenu,
-          onExport: () => _triggerExport(),
+        _HeightBoundedBar(
+          child: _CompactSummaryBar(
+            isLandscape: false,
+            onOpenSettings: _openPortraitSettingsSheet,
+            onOpenImport: _openImportMenu,
+            onExport: () => _triggerExport(),
+          ),
         ),
       ],
     );
@@ -808,11 +835,13 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                   onOpenAutoSaveHistory: _openAutoSaveHistorySheet,
                 ),
               ),
-              _CompactSummaryBar(
-                isLandscape: true,
-                onOpenSettings: () => setState(() => _landscapeRightTab = 0),
-                onOpenImport: _openImportMenu,
-                onExport: () => _triggerExport(),
+              _HeightBoundedBar(
+                child: _CompactSummaryBar(
+                  isLandscape: true,
+                  onOpenSettings: () => setState(() => _landscapeRightTab = 0),
+                  onOpenImport: _openImportMenu,
+                  onExport: () => _triggerExport(),
+                ),
               ),
             ],
           ),
@@ -910,6 +939,23 @@ class _FileInfoRow extends StatelessWidget {
   }
 }
 
+/// Keeps the summary bar, and with it the export button, on screen with very large
+/// system fonts (a landscape phone at 200% pushed it below the screen edge): it takes
+/// at most 60% of the screen height and scrolls inside that.
+class _HeightBoundedBar extends StatelessWidget {
+  const _HeightBoundedBar({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.6),
+      child: SingleChildScrollView(child: child),
+    );
+  }
+}
+
 class _CompactSummaryBar extends ConsumerWidget {
   const _CompactSummaryBar({
     required this.isLandscape,
@@ -932,7 +978,10 @@ class _CompactSummaryBar extends ConsumerWidget {
     final predicted = ref.watch(predictedFileSizeProvider);
     final isRunning = ref.watch(exportJobControllerProvider.select((s) => s.running));
 
-    return Container(
+    // A dense control bar: past 1.5x its text squeezed the export button off screen
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.5,
+      child: Container(
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
       decoration: const BoxDecoration(
         color: DaytoolColors.background,
@@ -941,21 +990,22 @@ class _CompactSummaryBar extends ConsumerWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
+          // The summary moves to its own line instead of being squeezed into a sliver
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            spacing: 8,
+            runSpacing: 2,
             children: [
               Text(
                 '$clipCount件 • ${formatDurationMs(plan.totalNominalDurationMs)}',
                 style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11),
               ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: AnimatedMetricText(
-                  '${dims.width}×${dims.height} ${settings.fps}fps • 約${formatBytesCompact(predicted.totalBytes)}',
-                  textAlign: TextAlign.right,
-                  style: DaytoolTheme.monoNumeric.copyWith(
-                    fontSize: 11,
-                    color: DaytoolColors.inkSecondary,
-                  ),
+              AnimatedMetricText(
+                '${dims.width}×${dims.height} ${settings.fps}fps • 約${formatBytesCompact(predicted.totalBytes)}',
+                textAlign: TextAlign.right,
+                style: DaytoolTheme.monoNumeric.copyWith(
+                  fontSize: 11,
+                  color: DaytoolColors.inkSecondary,
                 ),
               ),
             ],
@@ -986,6 +1036,7 @@ class _CompactSummaryBar extends ConsumerWidget {
             ],
           ),
         ],
+      ),
       ),
     );
   }
@@ -1019,6 +1070,8 @@ class _ExportNameDialogState extends State<_ExportNameDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      // The keyboard leaves little height in landscape: scroll instead of overflowing
+      scrollable: true,
       title: Text(
         widget.title,
         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),

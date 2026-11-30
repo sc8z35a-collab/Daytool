@@ -7,12 +7,32 @@ import '../../core/theme/daytool_theme.dart';
 
 /// Active Intrusion Lockdown screen engaged automatically when a Critical security threat
 /// (debugger attach, Frida/Xposed injection, re-signed release APK, broken Keystore HMAC) is detected.
-class SecurityLockdownScreen extends ConsumerWidget {
+class SecurityLockdownScreen extends ConsumerStatefulWidget {
   const SecurityLockdownScreen({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<SecurityLockdownScreen> createState() => _SecurityLockdownScreenState();
+}
+
+class _SecurityLockdownScreenState extends ConsumerState<SecurityLockdownScreen> {
+  /// The re-check is a silent check, which does not set `auditing`: without this the
+  /// button never showed its busy state and repeated taps started parallel checks.
+  bool _rechecking = false;
+
+  Future<void> _recheck() async {
+    if (_rechecking) return;
+    setState(() => _rechecking = true);
+    try {
+      await ref.read(securityControllerProvider.notifier).runSilentCheck();
+    } finally {
+      if (mounted) setState(() => _rechecking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final sec = ref.watch(securityControllerProvider);
+    final busy = sec.auditing || _rechecking;
     final failed = sec.lastReport?.failedSteps ?? const [];
 
     return Scaffold(
@@ -135,13 +155,9 @@ class SecurityLockdownScreen extends ConsumerWidget {
                   ],
                   const SizedBox(height: 20),
                   FilledButton.icon(
-                    onPressed: sec.auditing
-                        ? null
-                        : () => ref
-                            .read(securityControllerProvider.notifier)
-                            .runSilentCheck(),
+                    onPressed: busy ? null : _recheck,
                     icon: const Icon(Icons.shield_outlined, size: 17),
-                    label: Text(sec.auditing ? '再検証中...' : '環境を再検証'),
+                    label: Text(busy ? '再検証中...' : '環境を再検証'),
                   ),
                 ],
               ),

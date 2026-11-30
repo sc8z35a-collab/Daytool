@@ -32,13 +32,20 @@ class LoginScreen extends ConsumerWidget {
                       children: [
                         DaytoolBrandMark(size: 38),
                         SizedBox(width: 12),
-                        Text(
-                          'DAYTOOL',
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 2.2,
-                            color: DaytoolColors.ink,
+                        // Shrinks instead of overflowing with large system font sizes
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              'DAYTOOL',
+                              style: TextStyle(
+                                fontSize: 22,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 2.2,
+                                color: DaytoolColors.ink,
+                              ),
+                            ),
                           ),
                         ),
                       ],
@@ -133,12 +140,14 @@ class LoginScreen extends ConsumerWidget {
                                 color: DaytoolColors.ink,
                               ),
                               SizedBox(width: 6),
-                              Text(
-                                'OWASP MASVS-L2 多層セキュリティ保護',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700,
-                                  color: DaytoolColors.ink,
+                              Flexible(
+                                child: Text(
+                                  'OWASP MASVS-L2 多層セキュリティ保護',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: DaytoolColors.ink,
+                                  ),
                                 ),
                               ),
                             ],

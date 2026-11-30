@@ -85,12 +85,22 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
     _initPreview();
   }
 
+  bool _polling = false;
+
+  /// Native session opened for this modal; released in [dispose] even when the
+  /// modal closes while playback is still being set up.
+  NativeVideoSession? _openedSession;
+  late final VideoPlayerChannel _player = ref.read(videoPlayerChannelProvider);
+
+  int get _trimStartMs => widget.clip.trimStartTicks * kTickDurationMs;
+  int get _trimEndMs => widget.clip.trimEndTicks * kTickDurationMs;
+
   @override
   void dispose() {
     _pollTimer?.cancel();
-    final session = _videoSession;
+    final session = _openedSession;
     if (session != null) {
-      unawaited(ref.read(videoPlayerChannelProvider).dispose(session.textureId));
+      unawaited(_player.dispose(session.textureId));
     }
     super.dispose();
   }
@@ -105,18 +115,21 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
 
   Future<void> _initVideo() async {
     try {
-      final player = ref.read(videoPlayerChannelProvider);
+      final player = _player;
       final session = await player.open(widget.clip.uri);
       if (!mounted) {
         await player.dispose(session.textureId);
         return;
       }
+      _openedSession = session;
       await player.setLooping(session.textureId, true);
-      final trimStartMs = widget.clip.trimStartTicks * kTickDurationMs;
+      final trimStartMs = _trimStartMs;
       if (trimStartMs > 0 && trimStartMs < session.durationMs) {
         await player.seekTo(session.textureId, trimStartMs);
       }
+      if (!mounted) return;
       await player.play(session.textureId);
+      if (!mounted) return;
 
       setState(() {
         _videoSession = session;
@@ -128,16 +141,7 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
         _loading = false;
       });
 
-      _pollTimer = Timer.periodic(const Duration(milliseconds: 120), (_) async {
-        final s = _videoSession;
-        if (s == null || !mounted) return;
-        final st = await player.getStatus(s.textureId);
-        if (!mounted) return;
-        setState(() {
-          _positionMs = st.positionMs;
-          _isPlaying = st.isPlaying;
-        });
-      });
+      _pollTimer = Timer.periodic(const Duration(milliseconds: 120), (_) => _poll());
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -145,6 +149,37 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
           _error = '動画を再生できませんでした';
         });
       }
+    }
+  }
+
+  /// Mirrors the native position, and loops inside the trimmed IN/OUT range so the
+  /// preview shows exactly what will be exported.
+  Future<void> _poll() async {
+    final s = _videoSession;
+    if (s == null || !mounted || _polling) return;
+    _polling = true;
+    try {
+      final st = await _player.getStatus(s.textureId);
+      if (!mounted) return;
+      final trimEnd = _trimEndMs;
+      final trimmed = trimEnd > 0 && (_durationMs <= 0 || trimEnd < _durationMs - 60);
+      if (st.isPlaying && trimmed && st.positionMs >= trimEnd) {
+        await _player.seekTo(s.textureId, _trimStartMs);
+        if (!mounted) return;
+        setState(() {
+          _positionMs = _trimStartMs;
+          _isPlaying = true;
+        });
+        return;
+      }
+      setState(() {
+        _positionMs = st.positionMs;
+        _isPlaying = st.isPlaying;
+      });
+    } catch (_) {
+      // Player already released or busy: try again on the next tick.
+    } finally {
+      _polling = false;
     }
   }
 
@@ -176,29 +211,40 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   Future<void> _togglePlay() async {
     final s = _videoSession;
     if (s == null) return;
-    final player = ref.read(videoPlayerChannelProvider);
-    if (_isPlaying) {
-      await player.pause(s.textureId);
-      setState(() => _isPlaying = false);
-    } else {
-      await player.play(s.textureId);
-      setState(() => _isPlaying = true);
+    final wasPlaying = _isPlaying;
+    try {
+      if (wasPlaying) {
+        await _player.pause(s.textureId);
+      } else {
+        await _player.play(s.textureId);
+      }
+    } catch (_) {
+      return;
     }
+    if (mounted) setState(() => _isPlaying = !wasPlaying);
   }
 
   Future<void> _toggleMute() async {
     final s = _videoSession;
     if (s == null) return;
     final next = !_muted;
-    await ref.read(videoPlayerChannelProvider).setVolume(s.textureId, next ? 0.0 : 1.0);
-    setState(() => _muted = next);
+    try {
+      await _player.setVolume(s.textureId, next ? 0.0 : 1.0);
+    } catch (_) {
+      return;
+    }
+    if (mounted) setState(() => _muted = next);
   }
 
   Future<void> _seekTo(int ms) async {
     final s = _videoSession;
     if (s == null) return;
-    await ref.read(videoPlayerChannelProvider).seekTo(s.textureId, ms);
-    setState(() => _positionMs = ms);
+    try {
+      await _player.seekTo(s.textureId, ms);
+    } catch (_) {
+      return;
+    }
+    if (mounted) setState(() => _positionMs = ms);
   }
 
   String _fmtMs(int ms) {
@@ -212,6 +258,15 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   Widget build(BuildContext context) {
     final clip = widget.clip;
 
+    // showGeneralDialog adds no Material: without this, the Slider, IconButtons and
+    // InkWells in the preview threw "No Material widget found" (grey error boxes).
+    return Material(
+      type: MaterialType.transparency,
+      child: _buildContent(context, clip),
+    );
+  }
+
+  Widget _buildContent(BuildContext context, MediaClip clip) {
     return SafeArea(
       child: Center(
         child: Container(
@@ -363,12 +418,14 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                               size: 19,
                             ),
                           ),
-                          const Spacer(),
-                          Text(
-                            '${_fmtMs(_positionMs)} / ${_fmtMs(_durationMs)}',
-                            style: DaytoolTheme.monoNumeric.copyWith(
-                              fontSize: 11,
-                              color: DaytoolColors.inkSecondary,
+                          Expanded(
+                            child: Text(
+                              '${_fmtMs(_positionMs)} / ${_fmtMs(_durationMs)}',
+                              textAlign: TextAlign.right,
+                              style: DaytoolTheme.monoNumeric.copyWith(
+                                fontSize: 11,
+                                color: DaytoolColors.inkSecondary,
+                              ),
                             ),
                           ),
                         ],
@@ -382,26 +439,41 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
               // Bottom Quick Actions
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+                // The buttons wrap onto a second line where they do not fit next to the
+                // length (they overflowed on 360dp phones even at the default font size)
                 child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text(
-                      '出力尺 ${TimelineMath.formatTicks(clip.effectiveTicks)}',
-                      style: DaytoolTheme.monoNumeric.copyWith(
-                        fontSize: 11,
-                        color: DaytoolColors.inkSecondary,
+                    Expanded(
+                      flex: 2,
+                      child: Text(
+                        '出力尺 ${TimelineMath.formatTicks(clip.effectiveTicks)}',
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 11,
+                          color: DaytoolColors.inkSecondary,
+                        ),
                       ),
                     ),
-                    const Spacer(),
-                    TextButton.icon(
-                      onPressed: widget.onOpenFileInfo,
-                      icon: const Icon(Icons.info_outline_rounded, size: 15),
-                      label: const Text('ファイル情報', style: TextStyle(fontSize: 12)),
-                    ),
-                    const SizedBox(width: 4),
-                    OutlinedButton.icon(
-                      onPressed: widget.onOpenDurationEdit,
-                      icon: const Icon(Icons.timer_outlined, size: 15),
-                      label: const Text('動画の長さ', style: TextStyle(fontSize: 12)),
+                    Flexible(
+                      flex: 5,
+                      child: Wrap(
+                        alignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 4,
+                        runSpacing: 4,
+                        children: [
+                          TextButton.icon(
+                            onPressed: widget.onOpenFileInfo,
+                            icon: const Icon(Icons.info_outline_rounded, size: 15),
+                            label: const Text('ファイル情報', style: TextStyle(fontSize: 12)),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: widget.onOpenDurationEdit,
+                            icon: const Icon(Icons.timer_outlined, size: 15),
+                            label: const Text('動画の長さ', style: TextStyle(fontSize: 12)),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                 ),

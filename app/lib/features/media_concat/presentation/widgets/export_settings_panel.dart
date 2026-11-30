@@ -202,115 +202,123 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
             borderRadius: BorderRadius.circular(10),
             border: Border.all(color: DaytoolColors.border, width: 0.75),
           ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 3,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        const Text(
-                          '予測ファイル容量',
-                          style: TextStyle(
-                            fontSize: 11,
+          child: LayoutBuilder(
+            builder: (context, constraints) => Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 3,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          const Text(
+                            '予測ファイル容量',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: DaytoolColors.inkMuted,
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 5,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: DaytoolColors.background,
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(
+                                color: DaytoolColors.border,
+                                width: 0.6,
+                              ),
+                            ),
+                            child: Text(
+                              predicted.confidenceLabel,
+                              style: const TextStyle(
+                                fontSize: 9,
+                                color: DaytoolColors.inkSecondary,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                      AnimatedMetricText(
+                        formatBytesCompact(predicted.totalBytes),
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (predicted.totalBytes > 0 &&
+                          predicted.minRangeBytes < predicted.maxRangeBytes) ...[
+                        const SizedBox(height: 1),
+                        Text(
+                          '目安 ${formatBytesCompact(predicted.minRangeBytes)} 〜 ${formatBytesCompact(predicted.maxRangeBytes)}',
+                          style: DaytoolTheme.monoNumeric.copyWith(
+                            fontSize: 9.5,
                             color: DaytoolColors.inkMuted,
                           ),
                         ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 5,
-                            vertical: 1,
-                          ),
-                          decoration: BoxDecoration(
-                            color: DaytoolColors.background,
-                            borderRadius: BorderRadius.circular(4),
-                            border: Border.all(
-                              color: DaytoolColors.border,
-                              width: 0.6,
-                            ),
-                          ),
-                          child: Text(
-                            predicted.confidenceLabel,
-                            style: const TextStyle(
-                              fontSize: 9,
-                              color: DaytoolColors.inkSecondary,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ),
                       ],
-                    ),
-                    const SizedBox(height: 3),
-                    AnimatedMetricText(
-                      formatBytesCompact(predicted.totalBytes),
-                      style: DaytoolTheme.monoNumeric.copyWith(
-                        fontSize: 19,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (predicted.totalBytes > 0 &&
-                        predicted.minRangeBytes < predicted.maxRangeBytes) ...[
-                      const SizedBox(height: 1),
+                      const SizedBox(height: 2),
                       Text(
-                        '目安 ${formatBytesCompact(predicted.minRangeBytes)} 〜 ${formatBytesCompact(predicted.maxRangeBytes)}',
+                        '映像 ${_formatBitrate(predicted.effectiveVideoBitrateBps)} / ${_audioSummary(audioCodec, audioBps)}',
                         style: DaytoolTheme.monoNumeric.copyWith(
-                          fontSize: 9.5,
-                          color: DaytoolColors.inkMuted,
+                          fontSize: 10,
+                          color: DaytoolColors.inkSecondary,
                         ),
                       ),
                     ],
-                    const SizedBox(height: 2),
-                    Text(
-                      '映像 ${_formatBitrate(predicted.effectiveVideoBitrateBps)} / ${_audioSummary(audioCodec, audioBps)}',
-                      style: DaytoolTheme.monoNumeric.copyWith(
-                        fontSize: 10,
-                        color: DaytoolColors.inkSecondary,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: hwSupported
-                          ? DaytoolColors.ink
-                          : DaytoolColors.background,
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: DaytoolColors.ink, width: 0.75),
-                    ),
-                    child: Text(
-                      hwSupported ? 'HW MediaCodec' : 'SW Full GPL',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                        color: hwSupported
-                            ? DaytoolColors.background
-                            : DaytoolColors.ink,
+                const SizedBox(width: 8),
+                // Bounded so that, with large fonts, it wraps instead of overflowing the card
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.45),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: hwSupported
+                              ? DaytoolColors.ink
+                              : DaytoolColors.background,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: DaytoolColors.ink, width: 0.75),
+                        ),
+                        child: Text(
+                          hwSupported ? 'HW MediaCodec' : 'SW Full GPL',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w600,
+                            color: hwSupported
+                                ? DaytoolColors.background
+                                : DaytoolColors.ink,
+                          ),
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${dims.width}×${dims.height} • ${clampedFps}fps',
+                        textAlign: TextAlign.end,
+                        style: DaytoolTheme.monoNumeric.copyWith(
+                          fontSize: 10,
+                          color: DaytoolColors.inkSecondary,
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '${dims.width}×${dims.height} • ${clampedFps}fps',
-                    style: DaytoolTheme.monoNumeric.copyWith(
-                      fontSize: 10,
-                      color: DaytoolColors.inkSecondary,
-                    ),
-                  ),
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 16),

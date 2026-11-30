@@ -45,6 +45,7 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
   }
 
   void _snack(String message, {bool error = false}) {
+    if (!mounted) return; // called after awaits (clipboard, save, share)
     final messenger = ScaffoldMessenger.maybeOf(context);
     messenger?.hideCurrentSnackBar();
     messenger?.showSnackBar(

@@ -82,16 +82,19 @@ class AppInfoScreen extends ConsumerWidget {
                 children: [
                   Row(
                     children: [
-                      const Text(
-                        'ENTERPRISE SECURITY GUARANTEE',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.8,
-                          color: DaytoolColors.inkSecondary,
+                      // Wraps instead of pushing the badge off screen with large fonts
+                      const Expanded(
+                        child: Text(
+                          'ENTERPRISE SECURITY GUARANTEE',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 0.8,
+                            color: DaytoolColors.inkSecondary,
+                          ),
                         ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 8),
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                         decoration: BoxDecoration(
@@ -247,22 +250,29 @@ class _InfoRow extends StatelessWidget {
                 bottom: BorderSide(color: DaytoolColors.border, width: 0.6),
               ),
             ),
-      child: Row(
-        children: [
-          Text(
-            label,
-            style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text(
-              value,
-              textAlign: TextAlign.right,
-              overflow: TextOverflow.ellipsis,
-              style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
+      // The label may take at most 45% (it wraps beyond that) so that it can never push
+      // the row past the screen edge on small phones / large fonts.
+      child: LayoutBuilder(
+        builder: (context, constraints) => Row(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.45),
+              child: Text(
+                label,
+                style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+              ),
             ),
-          ),
-        ],
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                value,
+                textAlign: TextAlign.right,
+                overflow: TextOverflow.ellipsis,
+                style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

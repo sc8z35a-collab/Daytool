@@ -64,7 +64,10 @@ class ExportProgressOverlay extends StatelessWidget {
       child: ColoredBox(
         color: DaytoolColors.ink.withValues(alpha: 0.34),
         child: Center(
-          child: ConstrainedBox(
+          // Scrolls when taller than the screen (landscape, large fonts) so that
+          // the cancel button stays reachable
+          child: SingleChildScrollView(
+            child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 320),
             child: Container(
               margin: const EdgeInsets.all(24),
@@ -114,12 +117,15 @@ class ExportProgressOverlay extends StatelessWidget {
                           color: DaytoolColors.ink,
                         ),
                       ),
-                      AnimatedMetricText(
-                        _etaLabel,
-                        textAlign: TextAlign.right,
-                        style: DaytoolTheme.monoNumeric.copyWith(
-                          fontSize: 12,
-                          color: DaytoolColors.inkSecondary,
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: AnimatedMetricText(
+                          _etaLabel,
+                          textAlign: TextAlign.right,
+                          style: DaytoolTheme.monoNumeric.copyWith(
+                            fontSize: 12,
+                            color: DaytoolColors.inkSecondary,
+                          ),
                         ),
                       ),
                     ],
@@ -161,6 +167,7 @@ class ExportProgressOverlay extends StatelessWidget {
                 ],
               ),
             ),
+          ),
           ),
         ),
       ),

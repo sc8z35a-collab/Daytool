@@ -100,7 +100,14 @@ class AuthController extends Notifier<AuthState> {
   /// Even if offline or Refresh Token later expires, local tools stay unlocked.
   Future<void> _restoreSession() async {
     final store = ref.read(sessionStoreProvider);
-    final existing = await store.readSession();
+    AuthSession? existing;
+    try {
+      existing = await store.readSession();
+    } catch (_) {
+      // Unreadable secure storage (Keystore trouble) used to leave the app on the
+      // loading spinner forever. Signing in again writes a fresh session.
+      existing = null;
+    }
     if (existing != null) {
       state = AuthState(
         status: AuthStatus.authenticated,
@@ -198,7 +205,11 @@ class AuthController extends Notifier<AuthState> {
       await google.signOut();
     } catch (_) {}
 
-    await store.clearSession();
+    try {
+      await store.clearSession();
+    } catch (_) {
+      // The server side was already revoked above; never leave the user stuck signed in.
+    }
     state = const AuthState(status: AuthStatus.unauthenticated);
   }
 }
