@@ -10,6 +10,7 @@ import '../../../core/platform/device_spec_channel.dart';
 import '../../../core/platform/export_service_channel.dart';
 import '../../../core/providers.dart';
 import '../../device_info/device_info_screen.dart';
+import '../domain/export_preset.dart';
 import '../domain/media_clip.dart';
 import '../engine/batch_export_pipeline.dart';
 import '../engine/codec_selector.dart';
@@ -47,7 +48,9 @@ class ExportJobState {
 
   /// Percentage derived directly from `processedBytes / totalEstimatedBytes`.
   int get bytePercent {
-    if (totalEstimatedBytes <= 0) return (progress.clamp(0.0, 1.0) * 100).round();
+    if (totalEstimatedBytes <= 0) {
+      return (progress.clamp(0.0, 1.0) * 100).round();
+    }
     final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
     return (ratio * 100).round().clamp(0, 100);
   }
@@ -71,7 +74,8 @@ class ExportJobState {
     return ExportJobState(
       running: running ?? this.running,
       cancelling: cancelling ?? this.cancelling,
-      minimizedToBackground: minimizedToBackground ?? this.minimizedToBackground,
+      minimizedToBackground:
+          minimizedToBackground ?? this.minimizedToBackground,
       progress: progress ?? this.progress,
       processedBytes: processedBytes ?? this.processedBytes,
       totalEstimatedBytes: totalEstimatedBytes ?? this.totalEstimatedBytes,
@@ -123,7 +127,8 @@ class ExportJobController extends Notifier<ExportJobState> {
     if (state.running) return null;
 
     final timelineCtrl = ref.read(timelineControllerProvider.notifier);
-    final initialClips = subsetClips ?? ref.read(timelineControllerProvider).clips;
+    final initialClips =
+        subsetClips ?? ref.read(timelineControllerProvider).clips;
     if (initialClips.isEmpty) return null;
 
     final settings = ref.read(exportSettingsControllerProvider);
@@ -161,7 +166,42 @@ class ExportJobController extends Notifier<ExportJobState> {
     try {
       await diagnostics.recordExportStage('notif_permission', 'requesting');
       final notifGranted = await exportService.requestNotificationPermission();
-      await diagnostics.recordExportStage('notif_permission', 'granted=$notifGranted');
+      await diagnostics.recordExportStage(
+        'notif_permission',
+        'granted=$notifGranted',
+      );
+
+      // API 24-28: the public Movies folder needs WRITE_EXTERNAL_STORAGE. Ask now so a
+      // denial does not throw away a finished encode at the very last step.
+      final canSave = await exportService.ensureLegacyWritePermission();
+      await diagnostics.recordExportStage('storage_permission', 'granted=$canSave');
+      if (!canSave) {
+        final deniedAtMs = DateTime.now().millisecondsSinceEpoch;
+        final denied = ExportExecutionResult(
+          status: 'failed',
+          encoder: CodecSelector.softwareFallbackFor(settings.format),
+          predictedSizeBytes: initialPredBytes,
+          actualSizeBytes: null,
+          dimensions: initialDims,
+          totalDurationMs: initialClips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs),
+          itemCount: initialClips.length,
+          elapsedMs: deniedAtMs - startedAtMs,
+          errorMessage: 'ムービーへの保存が許可されていません（設定 → アプリ → DAYTOOL → 権限 → ストレージ）',
+        );
+        await _recordLog(
+          result: denied,
+          settings: settings,
+          startedAtMs: startedAtMs,
+          finishedAtMs: deniedAtMs,
+        );
+        state = state.copyWith(
+          running: false,
+          cancelling: false,
+          minimizedToBackground: false,
+          lastResult: denied,
+        );
+        return denied;
+      }
 
       await Future<void>.delayed(const Duration(milliseconds: 120));
 
@@ -202,17 +242,17 @@ class ExportJobController extends Notifier<ExportJobState> {
       _activePipeline = pipeline;
 
       await _serviceEventSub?.cancel();
-      _serviceEventSub = exportService.events.listen(
-        (event) {
-          if (event.type == ExportServiceEventType.cancelRequested ||
-              event.type == ExportServiceEventType.fgsTimeout) {
-            unawaited(cancelExport());
-          }
-        },
-        onError: (_) {},
-      );
+      _serviceEventSub = exportService.events.listen((event) {
+        if (event.type == ExportServiceEventType.cancelRequested ||
+            event.type == ExportServiceEventType.fgsTimeout) {
+          unawaited(cancelExport());
+        }
+      }, onError: (_) {});
 
-      await diagnostics.recordExportStage('probe_clips', 'checking ${initialClips.length} clips');
+      await diagnostics.recordExportStage(
+        'probe_clips',
+        'checking ${initialClips.length} clips',
+      );
       final clips = await timelineCtrl.probeAllUnprobedBeforeExport(
         targetClips: initialClips,
       );
@@ -238,7 +278,8 @@ class ExportJobController extends Notifier<ExportJobState> {
         deviceSpec: spec,
         overrideFilenamePattern: overrideFilenamePattern,
         calibration: calibration,
-        onStage: (stage, detail) => diagnostics.recordExportStage(stage, detail),
+        onStage: (stage, detail) =>
+            diagnostics.recordExportStage(stage, detail),
         onProgress: (snap) {
           state = state.copyWith(
             progress: snap.progress,
@@ -255,7 +296,8 @@ class ExportJobController extends Notifier<ExportJobState> {
           if (fgsActive) {
             final now = DateTime.now();
             if (_lastNotifUpdate == null ||
-                now.difference(_lastNotifUpdate!) >= const Duration(milliseconds: 500)) {
+                now.difference(_lastNotifUpdate!) >=
+                    const Duration(milliseconds: 500)) {
               _lastNotifUpdate = now;
               unawaited(
                 exportService.updateForegroundExport(
@@ -273,6 +315,7 @@ class ExportJobController extends Notifier<ExportJobState> {
       final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
       await _recordLog(
         result: result,
+        settings: settings,
         startedAtMs: startedAtMs,
         finishedAtMs: finishedAtMs,
       );
@@ -314,7 +357,10 @@ class ExportJobController extends Notifier<ExportJobState> {
       );
 
       final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
-      final totalMs = initialClips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs);
+      final totalMs = initialClips.fold<int>(
+        0,
+        (acc, c) => acc + c.effectiveDurationMs,
+      );
       final fallbackResult = ExportExecutionResult(
         status: 'failed',
         encoder: CodecSelector.softwareFallbackFor(settings.format),
@@ -328,6 +374,7 @@ class ExportJobController extends Notifier<ExportJobState> {
       );
       await _recordLog(
         result: fallbackResult,
+        settings: settings,
         startedAtMs: startedAtMs,
         finishedAtMs: finishedAtMs,
       );
@@ -367,16 +414,19 @@ class ExportJobController extends Notifier<ExportJobState> {
     state = state.copyWith(clearLastResult: true);
   }
 
+  /// Records the export using the settings snapshot the job actually ran with
+  /// (the user may change the panel while a background export is running).
   Future<void> _recordLog({
     required ExportExecutionResult result,
+    required ExportSettings settings,
     required int startedAtMs,
     required int finishedAtMs,
   }) async {
     try {
       final db = ref.read(appDatabaseProvider);
       final sessionStore = ref.read(sessionStoreProvider);
-      final settings = ref.read(exportSettingsControllerProvider);
       final deviceId = await sessionStore.getOrCreateDeviceId();
+      final audioCodec = result.audioCodec ?? settings.effectiveAudioCodec;
 
       await db.insertExportLog(
         ExportLogsTableCompanion.insert(
@@ -396,8 +446,13 @@ class ExportJobController extends Notifier<ExportJobState> {
           videoCodec: settings.format.videoCodec,
           encoderBackend: result.encoder.backend.id,
           encoderName: result.encoder.ffmpegEncoderName,
-          videoBitrateBps: settings.effectiveVideoBitrateBps(result.dimensions),
-          audioBitrateBps: settings.effectiveAudioBitrateBps(result.dimensions),
+          videoBitrateBps:
+              result.videoBitrateBps ??
+              settings.effectiveVideoBitrateBps(result.dimensions),
+          audioBitrateBps:
+              result.audioBitrateBps ??
+              settings.effectiveAudioBitrateBps(result.dimensions),
+          audioCodec: Value(audioCodec.id),
           predictedSizeBytes: result.predictedSizeBytes,
           actualSizeBytes: Value(result.actualSizeBytes),
           status: result.status,
@@ -417,5 +472,5 @@ class ExportJobController extends Notifier<ExportJobState> {
 
 final exportJobControllerProvider =
     NotifierProvider<ExportJobController, ExportJobState>(
-  ExportJobController.new,
-);
+      ExportJobController.new,
+    );

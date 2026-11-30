@@ -14,16 +14,40 @@ import 'timeline_controller.dart';
 
 class ExportSettingsController extends Notifier<ExportSettings> {
   static const _settingKey = 'concat.export_settings';
+  static const _persistDebounce = Duration(milliseconds: 600);
+
+  Timer? _persistTimer;
+  bool _filenameTouched = false;
 
   @override
   ExportSettings build() {
+    ref.onDispose(() => _persistTimer?.cancel());
+    // The user's filename pattern survives app restarts (everything else starts fresh).
+    Future.microtask(_restorePersistedFilenamePattern);
     // Forced defaults on fresh session: H.264 (MP4), Auto aspect ratio, FHD (1080p)
     return ExportSettings.forcedDefaults();
   }
 
+  Future<void> _restorePersistedFilenamePattern() async {
+    try {
+      final row = await ref.read(appDatabaseProvider).getSetting(_settingKey);
+      if (row == null || _filenameTouched) return;
+      final saved = ExportSettings.fromJson(
+        jsonDecode(row.settingValue) as Map<String, dynamic>,
+      ).outputFilenamePattern;
+      if (saved.trim().isEmpty || saved == state.outputFilenamePattern) return;
+      state = state.copyWith(outputFilenamePattern: saved);
+    } catch (_) {
+      // Missing / corrupt persisted settings: keep defaults.
+    }
+  }
+
   /// Resets to forced defaults (H.264 MP4 + Aspect Ratio Auto + FHD) on fresh open.
+  /// The customised output filename pattern is kept across sessions.
   void resetToForcedDefaults() {
-    state = ExportSettings.forcedDefaults();
+    state = ExportSettings.forcedDefaults().copyWith(
+      outputFilenamePattern: state.outputFilenamePattern,
+    );
   }
 
   /// Restores settings embedded inside an auto-saved draft.
@@ -71,9 +95,13 @@ class ExportSettingsController extends Notifier<ExportSettings> {
     final nextBitrate = format.isProRes
         ? state.videoBitrateBps
         : format.defaultBitrateBps;
+    final audioPref = state.audioCodecPreference;
     final next = state.copyWith(
       format: format,
       videoBitrateBps: nextBitrate,
+      // Keep the chosen audio codec only when the new container can carry it.
+      clearAudioCodecPreference:
+          audioPref != null && !format.supportedAudioCodecs.contains(audioPref),
     );
     final spec = ref.read(deviceSpecProvider).asData?.value;
     final range = next.resolveFpsRange(deviceSpec: spec);
@@ -104,7 +132,30 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   }
 
   void setOutputFilenamePattern(String pattern) {
-    state = state.copyWith(outputFilenamePattern: pattern);
+    _filenameTouched = true;
+    state = state.copyWith(
+      outputFilenamePattern: ExportSettings.clampFilenamePattern(pattern),
+    );
+    _persist();
+  }
+
+  /// Selects the audio codec; ignored when the current container cannot carry it.
+  void setAudioCodec(TargetAudioCodec codec) {
+    if (!state.format.supportedAudioCodecs.contains(codec)) return;
+    state = state.copyWith(audioCodecPreference: codec);
+    _persist();
+  }
+
+  /// Sets the audio bitrate in kbps, or `null` for automatic selection.
+  void setAudioBitrateKbps(int? kbps) {
+    state = kbps == null
+        ? state.copyWith(clearAudioBitrate: true)
+        : state.copyWith(
+            audioBitrateKbps: kbps.clamp(
+              ExportSettings.minAudioBitrateKbps,
+              ExportSettings.maxAudioBitrateKbps,
+            ),
+          );
     _persist();
   }
 
@@ -113,22 +164,27 @@ class ExportSettingsController extends Notifier<ExportSettings> {
     _persist();
   }
 
+  /// Debounced persistence: slider drags and typing would otherwise write the DB
+  /// and kick a sync attempt on every single change event.
   void _persist() {
-    unawaited(() async {
-      try {
-        final db = ref.read(appDatabaseProvider);
-        await db.upsertLocalSetting(_settingKey, jsonEncode(state.toJson()));
-        await ref.read(syncServiceProvider).refreshPendingCount();
-        unawaited(ref.read(syncServiceProvider).syncIfPossible(force: false));
-      } catch (_) {}
-    }());
+    _persistTimer?.cancel();
+    _persistTimer = Timer(_persistDebounce, () => unawaited(_flushPersist()));
+  }
+
+  Future<void> _flushPersist() async {
+    try {
+      final db = ref.read(appDatabaseProvider);
+      await db.upsertLocalSetting(_settingKey, jsonEncode(state.toJson()));
+      await ref.read(syncServiceProvider).refreshPendingCount();
+      unawaited(ref.read(syncServiceProvider).syncIfPossible(force: false));
+    } catch (_) {}
   }
 }
 
 final exportSettingsControllerProvider =
     NotifierProvider<ExportSettingsController, ExportSettings>(
-  ExportSettingsController.new,
-);
+      ExportSettingsController.new,
+    );
 
 /// Dynamic min..max FPS range supported by the currently selected codec, resolution, and HW/SW mode.
 final codecFpsRangeProvider = Provider<CodecFpsRange>((ref) {
@@ -182,6 +238,8 @@ final sizeCalibrationProfileProvider = Provider<SizeCalibrationProfile>((ref) {
     encoderBackend: encoder.backend.id,
     videoCodec: settings.format.videoCodec,
     container: settings.format.container,
+    audioCodecId: settings.effectiveAudioCodec.id,
+    defaultAudioCodecId: settings.format.defaultAudioCodec.id,
   );
 });
 

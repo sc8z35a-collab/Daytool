@@ -81,20 +81,176 @@ class CodecFpsRange {
   int clampFps(int fps) => fps.clamp(minFps, maxFps);
 }
 
-/// Strict container-to-audio-codec mapping per specification:
-/// - MP4 / MOV (H.264/HEVC/AV1/MPEG-4) -> AAC
-/// - WebM (VP9) -> Opus
-/// - MKV (AV1) -> Opus
-/// - MOV (ProRes) -> pcm_s16le
+/// Stage 2 target audio codec.
+///
+/// Stage 1a always normalises every clip to 48 kHz / 16-bit stereo PCM, so only
+/// encoders that make sense from that source are offered (24-bit PCM would only
+/// pad zeros and is intentionally not listed).
 enum TargetAudioCodec {
-  aac('aac', 'AAC'),
-  opus('libopus', 'Opus'),
-  pcmS16le('pcm_s16le', 'PCM 16-bit');
+  aac(
+    id: 'aac',
+    ffmpegEncoder: 'aac',
+    label: 'AAC',
+    descriptionJa: '標準。ほぼすべての端末・SNS で再生できます',
+    bitrateOptionsKbps: [64, 96, 128, 160, 192, 256, 320],
+    autoLowKbps: 128,
+    autoHighKbps: 192,
+    packetsPerSec: 46.875, // 48000 / 1024
+    silenceCapBps: 32000,
+  ),
+  mp3(
+    id: 'mp3',
+    ffmpegEncoder: 'libmp3lame',
+    label: 'MP3',
+    descriptionJa: '古い機器とも互換。同じビットレートなら AAC より音質は控えめ',
+    bitrateOptionsKbps: [96, 128, 160, 192, 256, 320],
+    autoLowKbps: 128,
+    autoHighKbps: 192,
+    packetsPerSec: 41.667, // 48000 / 1152
+    silenceCapBps: null, // CBR: silence costs the full bitrate
+  ),
+  opus(
+    id: 'opus',
+    ffmpegEncoder: 'libopus',
+    label: 'Opus',
+    descriptionJa: '高効率。低いビットレートでも高音質（古い端末・一部アプリは MP4 内の Opus を再生不可）',
+    bitrateOptionsKbps: [32, 48, 64, 96, 128, 160, 192, 256],
+    autoLowKbps: 96,
+    autoHighKbps: 160,
+    packetsPerSec: 50.0,
+    silenceCapBps: 10000,
+  ),
+  vorbis(
+    id: 'vorbis',
+    ffmpegEncoder: 'libvorbis',
+    label: 'Vorbis',
+    descriptionJa: 'WebM / MKV 向けのオープンな形式',
+    bitrateOptionsKbps: [64, 96, 128, 160, 192, 256, 320],
+    autoLowKbps: 128,
+    autoHighKbps: 160,
+    packetsPerSec: 46.875,
+    silenceCapBps: 16000,
+  ),
+  flac(
+    id: 'flac',
+    ffmpegEncoder: 'flac',
+    label: 'FLAC',
+    descriptionJa: '可逆圧縮（音質の劣化なし）。容量は大きめ',
+    nominalBps: 950000,
+    packetsPerSec: 10.42, // 48000 / 4608
+    silenceCapBps: 8000,
+  ),
+  pcmS16le(
+    id: 'pcm_s16le',
+    ffmpegEncoder: 'pcm_s16le',
+    label: 'PCM 16-bit',
+    descriptionJa: '非圧縮（編集向け）。容量が最も大きい',
+    // 48,000 Hz * 2 channels * 16 bit = 1,536,000 bps
+    nominalBps: 1536000,
+    packetsPerSec: 50.0,
+    silenceCapBps: null,
+  ),
+  none(
+    id: 'none',
+    ffmpegEncoder: '',
+    label: 'なし',
+    descriptionJa: '音声トラックを含めずに書き出します（無音の動画）',
+    nominalBps: 0,
+    packetsPerSec: 0,
+    silenceCapBps: 0,
+  );
 
-  const TargetAudioCodec(this.ffmpegEncoder, this.label);
+  const TargetAudioCodec({
+    required this.id,
+    required this.ffmpegEncoder,
+    required this.label,
+    required this.descriptionJa,
+    required this.packetsPerSec,
+    required this.silenceCapBps,
+    this.bitrateOptionsKbps = const [],
+    this.autoLowKbps = 0,
+    this.autoHighKbps = 0,
+    this.nominalBps = 0,
+  });
+
+  /// Stable identifier persisted in settings JSON and export logs.
+  final String id;
   final String ffmpegEncoder;
   final String label;
+  final String descriptionJa;
+
+  /// Selectable constant bitrates (kbps). Empty for lossless/none codecs.
+  final List<int> bitrateOptionsKbps;
+  final int autoLowKbps;
+  final int autoHighKbps;
+
+  /// Fixed or typical bitrate for codecs without a selectable bitrate.
+  final int nominalBps;
+
+  /// Audio packets per second (container index overhead model).
+  final double packetsPerSec;
+
+  /// Upper bound of the bitrate spent on digital silence (null = full bitrate).
+  final int? silenceCapBps;
+
+  bool get hasSelectableBitrate => bitrateOptionsKbps.isNotEmpty;
+  bool get isLossless => this == flac || this == pcmS16le;
+  bool get hasAudioTrack => this != none;
+
+  /// Snaps an arbitrary kbps value to the closest offered option.
+  int nearestBitrateKbps(int kbps) {
+    if (bitrateOptionsKbps.isEmpty) return (nominalBps / 1000).round();
+    var best = bitrateOptionsKbps.first;
+    for (final option in bitrateOptionsKbps) {
+      if ((option - kbps).abs() < (best - kbps).abs()) best = option;
+    }
+    return best;
+  }
+
+  static TargetAudioCodec? fromId(String? id) {
+    if (id == null) return null;
+    for (final c in TargetAudioCodec.values) {
+      if (c.id == id) return c;
+    }
+    return null;
+  }
 }
+
+/// Container-compatible audio codecs (first entry = recommended default).
+/// - MP4 (H.264/HEVC/AV1/MPEG-4): AAC / MP3 / Opus
+/// - MOV (HEVC): AAC / PCM, MOV (ProRes): PCM / AAC
+/// - WebM (VP9): Opus / Vorbis (WebM allows nothing else)
+/// - MKV (AV1): Opus / AAC / FLAC / Vorbis / MP3 / PCM
+const List<TargetAudioCodec> _mp4AudioCodecs = [
+  TargetAudioCodec.aac,
+  TargetAudioCodec.mp3,
+  TargetAudioCodec.opus,
+  TargetAudioCodec.none,
+];
+const List<TargetAudioCodec> _hevcMovAudioCodecs = [
+  TargetAudioCodec.aac,
+  TargetAudioCodec.pcmS16le,
+  TargetAudioCodec.none,
+];
+const List<TargetAudioCodec> _webmAudioCodecs = [
+  TargetAudioCodec.opus,
+  TargetAudioCodec.vorbis,
+  TargetAudioCodec.none,
+];
+const List<TargetAudioCodec> _mkvAudioCodecs = [
+  TargetAudioCodec.opus,
+  TargetAudioCodec.aac,
+  TargetAudioCodec.flac,
+  TargetAudioCodec.vorbis,
+  TargetAudioCodec.mp3,
+  TargetAudioCodec.pcmS16le,
+  TargetAudioCodec.none,
+];
+const List<TargetAudioCodec> _proResAudioCodecs = [
+  TargetAudioCodec.pcmS16le,
+  TargetAudioCodec.aac,
+  TargetAudioCodec.none,
+];
 
 enum ProResProfile {
   proxy(0, 'Proxy', 45000000),
@@ -115,7 +271,8 @@ enum ProResProfile {
   }) {
     const refPixelsPerSec = 1920.0 * 1080.0 * 30.0;
     final actualPixelsPerSec = width * height * fps.toDouble();
-    final scaled = (reference1080p30Bps * (actualPixelsPerSec / refPixelsPerSec)).round();
+    final scaled =
+        (reference1080p30Bps * (actualPixelsPerSec / refPixelsPerSec)).round();
     return scaled.clamp(5000000, 1800000000);
   }
 }
@@ -128,7 +285,8 @@ enum ExportFormat {
     container: 'mp4',
     mimeType: 'video/mp4',
     videoCodec: 'h264',
-    audioCodec: TargetAudioCodec.aac,
+    defaultAudioCodec: TargetAudioCodec.aac,
+    supportedAudioCodecs: _mp4AudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 8000000,
     maxSwBitrateBps: 120000000,
@@ -142,7 +300,8 @@ enum ExportFormat {
     container: 'mp4',
     mimeType: 'video/mp4',
     videoCodec: 'hevc',
-    audioCodec: TargetAudioCodec.aac,
+    defaultAudioCodec: TargetAudioCodec.aac,
+    supportedAudioCodecs: _mp4AudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 6000000,
     maxSwBitrateBps: 120000000,
@@ -156,7 +315,8 @@ enum ExportFormat {
     container: 'mov',
     mimeType: 'video/quicktime',
     videoCodec: 'hevc',
-    audioCodec: TargetAudioCodec.aac,
+    defaultAudioCodec: TargetAudioCodec.aac,
+    supportedAudioCodecs: _hevcMovAudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 8000000,
     maxSwBitrateBps: 160000000,
@@ -170,7 +330,8 @@ enum ExportFormat {
     container: 'webm',
     mimeType: 'video/webm',
     videoCodec: 'vp9',
-    audioCodec: TargetAudioCodec.opus,
+    defaultAudioCodec: TargetAudioCodec.opus,
+    supportedAudioCodecs: _webmAudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 5000000,
     maxSwBitrateBps: 80000000,
@@ -184,7 +345,8 @@ enum ExportFormat {
     container: 'mp4',
     mimeType: 'video/mp4',
     videoCodec: 'av1',
-    audioCodec: TargetAudioCodec.aac,
+    defaultAudioCodec: TargetAudioCodec.aac,
+    supportedAudioCodecs: _mp4AudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 4000000,
     maxSwBitrateBps: 80000000,
@@ -198,7 +360,8 @@ enum ExportFormat {
     container: 'mkv',
     mimeType: 'video/x-matroska',
     videoCodec: 'av1',
-    audioCodec: TargetAudioCodec.opus,
+    defaultAudioCodec: TargetAudioCodec.opus,
+    supportedAudioCodecs: _mkvAudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 4000000,
     maxSwBitrateBps: 80000000,
@@ -212,7 +375,8 @@ enum ExportFormat {
     container: 'mp4',
     mimeType: 'video/mp4',
     videoCodec: 'mpeg4',
-    audioCodec: TargetAudioCodec.aac,
+    defaultAudioCodec: TargetAudioCodec.aac,
+    supportedAudioCodecs: _mp4AudioCodecs,
     intermediateExt: 'mkv',
     defaultBitrateBps: 6000000,
     maxSwBitrateBps: 60000000,
@@ -226,7 +390,8 @@ enum ExportFormat {
     container: 'mov',
     mimeType: 'video/quicktime',
     videoCodec: 'prores',
-    audioCodec: TargetAudioCodec.pcmS16le,
+    defaultAudioCodec: TargetAudioCodec.pcmS16le,
+    supportedAudioCodecs: _proResAudioCodecs,
     intermediateExt: 'mov',
     defaultBitrateBps: 147000000,
     maxSwBitrateBps: 1800000000,
@@ -241,7 +406,8 @@ enum ExportFormat {
     required this.container,
     required this.mimeType,
     required this.videoCodec,
-    required this.audioCodec,
+    required this.defaultAudioCodec,
+    required this.supportedAudioCodecs,
     required this.intermediateExt,
     required this.defaultBitrateBps,
     required this.maxSwBitrateBps,
@@ -255,7 +421,12 @@ enum ExportFormat {
   final String container;
   final String mimeType;
   final String videoCodec;
-  final TargetAudioCodec audioCodec;
+
+  /// Recommended audio codec for this container (used unless the user picks another).
+  final TargetAudioCodec defaultAudioCodec;
+
+  /// Audio codecs this container can carry (first = [defaultAudioCodec]).
+  final List<TargetAudioCodec> supportedAudioCodecs;
 
   /// Intermediate container supporting both the target video bitstream AND uncompressed pcm_s16le.
   final String intermediateExt;
@@ -270,8 +441,10 @@ enum ExportFormat {
   bool get supportsDynamicAspectSwitch =>
       videoCodec == 'h264' || videoCodec == 'hevc';
 
-  static ExportFormat fromId(String id) => ExportFormat.values
-      .firstWhere((e) => e.id == id, orElse: () => ExportFormat.h264Mp4);
+  static ExportFormat fromId(String id) => ExportFormat.values.firstWhere(
+    (e) => e.id == id,
+    orElse: () => ExportFormat.h264Mp4,
+  );
 }
 
 class OutputDimensions {
@@ -286,7 +459,9 @@ class OutputDimensions {
 
   @override
   bool operator ==(Object other) =>
-      other is OutputDimensions && other.width == width && other.height == height;
+      other is OutputDimensions &&
+      other.width == width &&
+      other.height == height;
 
   @override
   int get hashCode => Object.hash(width, height);
@@ -306,25 +481,34 @@ class ExportSettings {
     this.preferHardwareEncoder = true,
     this.outputFilenamePattern = defaultFilenamePattern,
     this.autoDynamicAspectSwitch = false,
+    this.audioCodecPreference,
+    this.audioBitrateKbps,
   });
 
   /// Guaranteed forced defaults when starting a fresh Media Concat session:
   /// H.264 (MP4), Aspect Ratio = Auto, Resolution = FHD (1080p), Fit = Fit.
   factory ExportSettings.forcedDefaults() => const ExportSettings(
-        aspectRatioPreset: AspectRatioPreset.auto,
-        resolutionPreset: ResolutionPreset.p1080,
-        fps: 30,
-        fitMode: FitMode.fit,
-        format: ExportFormat.h264Mp4,
-        videoBitrateBps: 8000000,
-        proResProfile: ProResProfile.standard,
-        preferHardwareEncoder: true,
-        outputFilenamePattern: defaultFilenamePattern,
-        autoDynamicAspectSwitch: false,
-      );
+    aspectRatioPreset: AspectRatioPreset.auto,
+    resolutionPreset: ResolutionPreset.p1080,
+    fps: 30,
+    fitMode: FitMode.fit,
+    format: ExportFormat.h264Mp4,
+    videoBitrateBps: 8000000,
+    proResProfile: ProResProfile.standard,
+    preferHardwareEncoder: true,
+    outputFilenamePattern: defaultFilenamePattern,
+    autoDynamicAspectSwitch: false,
+  );
 
   static const String defaultFilenamePattern = 'DAYTOOL_{date}_{time}';
   static const int minBitrateBps = 100000; // 100 kbps
+
+  /// Upper bound for the raw filename pattern (keeps the synced settings JSON small).
+  static const int maxFilenamePatternLength = 120;
+
+  /// Accepted range for a persisted audio bitrate preference (kbps).
+  static const int minAudioBitrateKbps = 8;
+  static const int maxAudioBitrateKbps = 512;
 
   final AspectRatioPreset aspectRatioPreset;
   final int customAspectW;
@@ -339,11 +523,28 @@ class ExportSettings {
   final String outputFilenamePattern;
   final bool autoDynamicAspectSwitch;
 
+  /// User-chosen audio codec, or null for the container's recommended default.
+  /// Ignored when the current [format] cannot carry it (see [effectiveAudioCodec]).
+  final TargetAudioCodec? audioCodecPreference;
+
+  /// User-chosen audio bitrate in kbps, or null for automatic selection.
+  final int? audioBitrateKbps;
+
+  /// Audio codec actually used for the export (always container-compatible).
+  TargetAudioCodec get effectiveAudioCodec {
+    final pref = audioCodecPreference;
+    if (pref != null && format.supportedAudioCodecs.contains(pref)) return pref;
+    return format.defaultAudioCodec;
+  }
+
+  bool get isAudioBitrateAuto => audioBitrateKbps == null;
+
   String get aspectRatioLabel {
     if (aspectRatioPreset == AspectRatioPreset.custom) {
       return 'custom:$customAspectW:$customAspectH';
     }
-    if (aspectRatioPreset == AspectRatioPreset.auto && autoDynamicAspectSwitch) {
+    if (aspectRatioPreset == AspectRatioPreset.auto &&
+        autoDynamicAspectSwitch) {
       return 'auto:dynamic';
     }
     return aspectRatioPreset.id;
@@ -389,10 +590,7 @@ class ExportSettings {
   }
 
   /// Resolves exact dimensions for a single clip preserving its submitted aspect ratio.
-  OutputDimensions resolveClipDimensions(
-    MediaClip clip, {
-    int alignment = 2,
-  }) {
+  OutputDimensions resolveClipDimensions(MediaClip clip, {int alignment = 2}) {
     final safeAlign = math.max(2, alignment);
     final arW = (clip.width > 0 ? clip.width : 16).toDouble();
     final arH = (clip.height > 0 ? clip.height : 9).toDouble();
@@ -494,7 +692,10 @@ class ExportSettings {
       return resolveDimensions(alignment: safeAlign);
     }
     // Cap extreme panoramic/tall mixtures safely at 2.4x shortSide so hardware codecs stay happy
-    final maxAllowed = _align((resolutionPreset.shortSide * 2.4).round(), safeAlign);
+    final maxAllowed = _align(
+      (resolutionPreset.shortSide * 2.4).round(),
+      safeAlign,
+    );
     return OutputDimensions(
       _align(maxW.clamp(16, maxAllowed), safeAlign),
       _align(maxH.clamp(16, maxAllowed), safeAlign),
@@ -541,6 +742,12 @@ class ExportSettings {
     return '$sanitized.${format.container}';
   }
 
+  /// Trims an over-long raw pattern to [maxFilenamePatternLength] characters.
+  static String clampFilenamePattern(String pattern) =>
+      pattern.length <= maxFilenamePatternLength
+      ? pattern
+      : pattern.substring(0, maxFilenamePatternLength);
+
   /// Security-hardened filename sanitizer removing path traversal (`..`, `/`, `\`)
   /// and OS-forbidden filesystem characters.
   static String sanitizeFilenameBase(String input, {DateTime? fallbackNow}) {
@@ -569,7 +776,9 @@ class ExportSettings {
     final dot = name.lastIndexOf('.');
     final base = dot > 0 ? name.substring(0, dot) : name;
     final clean = base.replaceAll(RegExp(r'[/\\:*?"<>|\s]+'), '_');
-    return clean.isEmpty ? 'clip' : (clean.length > 32 ? clean.substring(0, 32) : clean);
+    return clean.isEmpty
+        ? 'clip'
+        : (clean.length > 32 ? clean.substring(0, 32) : clean);
   }
 
   int effectiveVideoBitrateBps(OutputDimensions dims) {
@@ -583,17 +792,17 @@ class ExportSettings {
     return videoBitrateBps.clamp(minBitrateBps, format.maxSwBitrateBps);
   }
 
-  /// Audio bitrate strictly aligned with container target audio codec.
+  /// Target audio bitrate for the effective audio codec.
+  /// - Lossy codecs: the user's choice (snapped to an offered value) or automatic
+  ///   (lower tier when the video bitrate is below 500 kbps).
+  /// - PCM: fixed 1,536 kbps; FLAC: typical ~950 kbps (content dependent); none: 0.
   int effectiveAudioBitrateBps(OutputDimensions dims) {
-    switch (format.audioCodec) {
-      case TargetAudioCodec.pcmS16le:
-        // 48,000 Hz * 2 channels * 16 bit = 1,536,000 bps uncompressed PCM
-        return 1536000;
-      case TargetAudioCodec.opus:
-        return effectiveVideoBitrateBps(dims) < 500000 ? 96000 : 160000;
-      case TargetAudioCodec.aac:
-        return effectiveVideoBitrateBps(dims) < 500000 ? 128000 : 192000;
-    }
+    final codec = effectiveAudioCodec;
+    if (!codec.hasSelectableBitrate) return codec.nominalBps;
+    final pref = audioBitrateKbps;
+    if (pref != null) return codec.nearestBitrateKbps(pref) * 1000;
+    final lowTier = effectiveVideoBitrateBps(dims) < 500000;
+    return (lowTier ? codec.autoLowKbps : codec.autoHighKbps) * 1000;
   }
 
   static int _align(int value, int alignment) {
@@ -617,6 +826,10 @@ class ExportSettings {
     bool? preferHardwareEncoder,
     String? outputFilenamePattern,
     bool? autoDynamicAspectSwitch,
+    TargetAudioCodec? audioCodecPreference,
+    bool clearAudioCodecPreference = false,
+    int? audioBitrateKbps,
+    bool clearAudioBitrate = false,
   }) {
     return ExportSettings(
       aspectRatioPreset: aspectRatioPreset ?? this.aspectRatioPreset,
@@ -634,23 +847,31 @@ class ExportSettings {
           outputFilenamePattern ?? this.outputFilenamePattern,
       autoDynamicAspectSwitch:
           autoDynamicAspectSwitch ?? this.autoDynamicAspectSwitch,
+      audioCodecPreference: clearAudioCodecPreference
+          ? null
+          : (audioCodecPreference ?? this.audioCodecPreference),
+      audioBitrateKbps: clearAudioBitrate
+          ? null
+          : (audioBitrateKbps ?? this.audioBitrateKbps),
     );
   }
 
   Map<String, dynamic> toJson() => {
-        'aspectRatioPreset': aspectRatioPreset.id,
-        'customAspectW': customAspectW,
-        'customAspectH': customAspectH,
-        'resolutionPreset': resolutionPreset.id,
-        'fps': fps,
-        'fitMode': fitMode.id,
-        'format': format.id,
-        'videoBitrateBps': videoBitrateBps,
-        'proResProfile': proResProfile.profileId,
-        'preferHardwareEncoder': preferHardwareEncoder,
-        'outputFilenamePattern': outputFilenamePattern,
-        'autoDynamicAspectSwitch': autoDynamicAspectSwitch,
-      };
+    'aspectRatioPreset': aspectRatioPreset.id,
+    'customAspectW': customAspectW,
+    'customAspectH': customAspectH,
+    'resolutionPreset': resolutionPreset.id,
+    'fps': fps,
+    'fitMode': fitMode.id,
+    'format': format.id,
+    'videoBitrateBps': videoBitrateBps,
+    'proResProfile': proResProfile.profileId,
+    'preferHardwareEncoder': preferHardwareEncoder,
+    'outputFilenamePattern': outputFilenamePattern,
+    'autoDynamicAspectSwitch': autoDynamicAspectSwitch,
+    'audioCodec': audioCodecPreference?.id,
+    'audioBitrateKbps': audioBitrateKbps,
+  };
 
   factory ExportSettings.fromJson(Map<String, dynamic> json) {
     final profileId = (json['proResProfile'] as num?)?.toInt() ?? 2;
@@ -672,10 +893,18 @@ class ExportSettings {
         orElse: () => ProResProfile.standard,
       ),
       preferHardwareEncoder: (json['preferHardwareEncoder'] as bool?) ?? true,
-      outputFilenamePattern:
-          (json['outputFilenamePattern'] as String?) ?? defaultFilenamePattern,
+      outputFilenamePattern: clampFilenamePattern(
+        (json['outputFilenamePattern'] as String?) ?? defaultFilenamePattern,
+      ),
       autoDynamicAspectSwitch:
           (json['autoDynamicAspectSwitch'] as bool?) ?? false,
+      audioCodecPreference: TargetAudioCodec.fromId(
+        json['audioCodec'] as String?,
+      ),
+      audioBitrateKbps: (json['audioBitrateKbps'] as num?)?.toInt().clamp(
+        minAudioBitrateKbps,
+        maxAudioBitrateKbps,
+      ),
     );
   }
 }
