@@ -97,6 +97,11 @@ class TimelineController extends Notifier<TimelineState> {
   final Set<String> _probingIds = <String>{};
   final List<List<MediaClip>> _undoStack = [];
   final List<List<MediaClip>> _redoStack = [];
+
+  // A continuous edit (slider drag) is recorded as ONE undo step instead of one
+  // step per change event, which used to flush the 80-step history in one drag.
+  bool _gestureOpen = false;
+  bool _gestureSnapshotTaken = false;
   String _activeSessionDraftId = '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
 
   @override
@@ -239,6 +244,25 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   // --- Undo / Redo ---
+
+  /// Starts a continuous edit; call [endEditGesture] when it ends.
+  void beginEditGesture() {
+    _gestureOpen = true;
+    _gestureSnapshotTaken = false;
+  }
+
+  void endEditGesture() {
+    _gestureOpen = false;
+    _gestureSnapshotTaken = false;
+  }
+
+  /// Whether this edit should push an undo snapshot (once per gesture).
+  bool _historyForEdit() {
+    if (!_gestureOpen) return true;
+    if (_gestureSnapshotTaken) return false;
+    _gestureSnapshotTaken = true;
+    return true;
+  }
 
   void _pushUndoSnapshot() {
     _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
@@ -457,22 +481,28 @@ class TimelineController extends Notifier<TimelineState> {
 
   void updateImageDurationTicks(String clipId, int ticks) {
     final clamped = ticks.clamp(kMinClipTicks, kMaxImageTicks);
-    final next = state.clips.map((c) {
-      if (c.id != clipId || c.isVideo) return c;
-      return c.copyWith(durationTicks: clamped);
-    }).toList();
-    _commitClips(next);
+    final idx = state.clips.indexWhere((c) => c.id == clipId);
+    if (idx < 0) return;
+    final clip = state.clips[idx];
+    // No-op edits (already at the clamp limit) must not create empty undo steps.
+    if (clip.isVideo || clip.durationTicks == clamped) return;
+    final next = [...state.clips];
+    next[idx] = clip.copyWith(durationTicks: clamped);
+    _commitClips(next, recordHistory: _historyForEdit());
   }
 
   void updateVideoTrimTicks(String clipId, int startTicks, int endTicks) {
-    final next = state.clips.map((c) {
-      if (c.id != clipId || !c.isVideo) return c;
-      final maxT = c.sourceTotalTicks;
-      final s = startTicks.clamp(0, maxT - kMinClipTicks);
-      final e = endTicks.clamp(s + kMinClipTicks, maxT);
-      return c.copyWith(trimStartTicks: s, trimEndTicks: e);
-    }).toList();
-    _commitClips(next);
+    final idx = state.clips.indexWhere((c) => c.id == clipId);
+    if (idx < 0) return;
+    final clip = state.clips[idx];
+    if (!clip.isVideo) return;
+    final maxT = clip.sourceTotalTicks;
+    final s = startTicks.clamp(0, maxT - kMinClipTicks);
+    final e = endTicks.clamp(s + kMinClipTicks, maxT);
+    if (clip.trimStartTicks == s && clip.trimEndTicks == e) return;
+    final next = [...state.clips];
+    next[idx] = clip.copyWith(trimStartTicks: s, trimEndTicks: e);
+    _commitClips(next, recordHistory: _historyForEdit());
   }
 
   /// Applies 0.05s-precision duration ticks to ALL image clips & saves as default preference.

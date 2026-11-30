@@ -273,7 +273,9 @@ class BatchExportPipeline {
       }
     }
 
-    _cancelled = false;
+    // Do NOT reset `_cancelled` here: a cancel pressed while the job was still
+    // preparing (permission prompts, metadata probing) must stop this run. The flag
+    // is cleared in `finally` so a reused instance starts clean.
     final stopwatch = Stopwatch()..start();
 
     final plan = TimelineMath.buildPlan(clips: clips, fps: settings.fps);
@@ -962,6 +964,7 @@ class BatchExportPipeline {
         errorMessage: _cancelled ? null : e.toString(),
       );
     } finally {
+      _cancelled = false;
       // 100% guaranteed cleanup of all micro-chunks, batches, concat lists, predecoded PNGs, and temp output
       try {
         if (await workDir.exists()) {

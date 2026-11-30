@@ -60,31 +60,25 @@ export async function handleGoogleAuth(
   });
 
   const nowMs = Date.now();
-  const existing = await env.DB.prepare(
-    'SELECT id, google_sub, email, display_name, avatar_url FROM users WHERE google_sub = ?1',
+  // One atomic upsert keyed by the Google `sub`: a SELECT-then-INSERT let two
+  // concurrent first logins both INSERT, and the loser failed on UNIQUE(google_sub).
+  const upserted = await env.DB.prepare(
+    `INSERT INTO users (id, google_sub, email, display_name, avatar_url, created_at, updated_at, last_login_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)
+     ON CONFLICT(google_sub) DO UPDATE SET
+       email = excluded.email,
+       display_name = excluded.display_name,
+       avatar_url = excluded.avatar_url,
+       updated_at = excluded.updated_at,
+       last_login_at = excluded.last_login_at
+     RETURNING id`,
   )
-    .bind(claims.sub)
-    .first<UserRow>();
-
-  let userId: string;
-  if (existing) {
-    userId = existing.id;
-    await env.DB.prepare(
-      `UPDATE users
-       SET email = ?1, display_name = ?2, avatar_url = ?3, updated_at = ?4, last_login_at = ?4
-       WHERE id = ?5`,
-    )
-      .bind(claims.email, claims.name, claims.picture, nowMs, userId)
-      .run();
-  } else {
-    userId = crypto.randomUUID();
-    await env.DB.prepare(
-      `INSERT INTO users (id, google_sub, email, display_name, avatar_url, created_at, updated_at, last_login_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)`,
-    )
-      .bind(userId, claims.sub, claims.email, claims.name, claims.picture, nowMs)
-      .run();
+    .bind(crypto.randomUUID(), claims.sub, claims.email, claims.name, claims.picture, nowMs)
+    .first<{ id: string }>();
+  if (!upserted) {
+    throw new HttpError(500, 'USER_UPSERT_FAILED', 'Unable to create or update the user.');
   }
+  const userId = upserted.id;
 
   const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
   const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
@@ -244,27 +238,32 @@ export async function handleLogout(
   request: Request,
   env: Env,
 ): Promise<Response> {
-  const auth = await authenticateRequest(request, env);
   const body = validateLogoutAuthRequest(await parseJsonBody(request));
   const nowMs = Date.now();
 
   if (body.refreshToken) {
+    // Holding the refresh token is proof enough to revoke that one token, so a
+    // sign-out still revokes it after the 1-hour access token has expired (before,
+    // that 401 left the refresh token valid on the server for up to 90 days).
     const tokenHash = await sha256Hex(body.refreshToken);
     await env.DB.prepare(
-      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND user_id = ?3',
+      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL',
     )
-      .bind(nowMs, tokenHash, auth.userId)
+      .bind(nowMs, tokenHash)
       .run();
-  } else {
-    const targetDeviceId = body.deviceId ?? auth.deviceId;
-    await env.DB.prepare(
-      `UPDATE refresh_tokens
-       SET revoked_at = ?1
-       WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
-    )
-      .bind(nowMs, auth.userId, targetDeviceId)
-      .run();
+    return jsonResponse({ ok: true });
   }
+
+  // Revoking every token of a device needs a valid access token.
+  const auth = await authenticateRequest(request, env);
+  const targetDeviceId = body.deviceId ?? auth.deviceId;
+  await env.DB.prepare(
+    `UPDATE refresh_tokens
+     SET revoked_at = ?1
+     WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+  )
+    .bind(nowMs, auth.userId, targetDeviceId)
+    .run();
 
   return jsonResponse({ ok: true });
 }

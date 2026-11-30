@@ -73,7 +73,7 @@ object CrashRecorder {
                 val maxTs = reasons.maxOf { it.timestamp }
 
                 val newestAbnormal = reasons
-                    .filter { it.timestamp > lastRecordedTs && isAbnormalExitReason(it.reason) }
+                    .filter { it.timestamp > lastRecordedTs && isAbnormalExit(it) }
                     .maxByOrNull { it.timestamp }
 
                 if (maxTs > lastRecordedTs) {
@@ -253,15 +253,23 @@ object CrashRecorder {
         }
     }
 
-    private fun isAbnormalExitReason(reason: Int): Boolean {
-        return when (reason) {
+    /**
+     * Crashes and ANRs always count. Low-memory and signal kills count only when the
+     * user was in the app or an export (foreground service) was running: Android kills
+     * cached background processes all the time, and reporting that as a "forced exit"
+     * at the next launch was a false alarm.
+     */
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private fun isAbnormalExit(info: ApplicationExitInfo): Boolean {
+        return when (info.reason) {
             ApplicationExitInfo.REASON_CRASH_NATIVE,
             ApplicationExitInfo.REASON_CRASH,
-            ApplicationExitInfo.REASON_LOW_MEMORY,
             ApplicationExitInfo.REASON_ANR,
-            ApplicationExitInfo.REASON_SIGNALED,
             ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
             -> true
+            ApplicationExitInfo.REASON_LOW_MEMORY,
+            ApplicationExitInfo.REASON_SIGNALED,
+            -> info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
             else -> false
         }
     }

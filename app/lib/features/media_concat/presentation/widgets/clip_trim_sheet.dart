@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -119,6 +121,9 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                   max: 600, // 30.00s comfortable slider span (direct input goes up to 600s)
                   divisions: 599,
                   value: clip.durationTicks.clamp(kMinClipTicks, 600).toDouble(),
+                  // One drag = one undo step
+                  onChangeStart: (_) => ctrl.beginEditGesture(),
+                  onChangeEnd: (_) => ctrl.endEditGesture(),
                   onChanged: (v) => ctrl.updateImageDurationTicks(clip.id, v.round()),
                 ),
               ] else ...[
@@ -151,6 +156,8 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                       clip.trimStartTicks.toDouble().clamp(0, clip.sourceTotalTicks.toDouble()),
                       clip.trimEndTicks.toDouble().clamp(0, clip.sourceTotalTicks.toDouble()),
                     ),
+                    onChangeStart: (_) => ctrl.beginEditGesture(),
+                    onChangeEnd: (_) => ctrl.endEditGesture(),
                     onChanged: (range) {
                       final s = range.start.round();
                       var e = range.end.round();
@@ -255,31 +262,89 @@ class _StepperRow extends StatelessWidget {
   final String valueLabel;
   final void Function(int deltaTicks) onStep;
 
+  static const double _labelWidth = 72;
+  static const List<(String, int)> _steps = [('-1.0s', -20), ('-0.05s', -1), ('+0.05s', 1), ('+1.0s', 20)];
+
+  /// Natural width of the four buttons and the value at the current font size.
+  double _stepperWidth(BuildContext context) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final inherited = DefaultTextStyle.of(context).style;
+    double measure(String text, TextStyle style) {
+      final painter = TextPainter(
+        text: TextSpan(text: text, style: inherited.merge(style)),
+        textDirection: TextDirection.ltr,
+        textScaler: scaler,
+        maxLines: 1,
+      )..layout();
+      final width = painter.width;
+      painter.dispose();
+      return width;
+    }
+
+    var width = measure(valueLabel, _StepperRow.valueStyle) + 16; // value + breathing room
+    for (final (text, _) in _steps) {
+      width += measure(text, _StepBtn.textStyle) + 18; // padding + border
+    }
+    return width + 8; // the two 4px gaps
+  }
+
+  static final TextStyle valueStyle = DaytoolTheme.monoNumeric.copyWith(fontSize: 14);
+
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final stepperWidth = _stepperWidth(context);
+    final stepper = Row(
       children: [
-        SizedBox(
-          width: 72,
-          child: Text(
-            label,
-            style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
-          ),
-        ),
-        _StepBtn('-1.0s', () => onStep(-20)),
+        _StepBtn(_steps[0].$1, () => onStep(_steps[0].$2)),
         const SizedBox(width: 4),
-        _StepBtn('-0.05s', () => onStep(-1)),
+        _StepBtn(_steps[1].$1, () => onStep(_steps[1].$2)),
         Expanded(
           child: Text(
             valueLabel,
             textAlign: TextAlign.center,
-            style: DaytoolTheme.monoNumeric.copyWith(fontSize: 14),
+            maxLines: 1,
+            softWrap: false,
+            style: valueStyle,
           ),
         ),
-        _StepBtn('+0.05s', () => onStep(1)),
+        _StepBtn(_steps[2].$1, () => onStep(_steps[2].$2)),
         const SizedBox(width: 4),
-        _StepBtn('+1.0s', () => onStep(20)),
+        _StepBtn(_steps[3].$1, () => onStep(_steps[3].$2)),
       ],
+    );
+    final labelText = Text(
+      label,
+      style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= _labelWidth + stepperWidth) {
+          return Row(
+            children: [
+              SizedBox(width: _labelWidth, child: labelText),
+              Expanded(child: stepper),
+            ],
+          );
+        }
+        // Small phones / large fonts: the label goes above, and the buttons shrink to the
+        // width instead of being pushed off screen (or the value wrapping onto two lines).
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            labelText,
+            const SizedBox(height: 4),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: SizedBox(
+                width: math.max(stepperWidth, constraints.maxWidth),
+                child: stepper,
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -302,11 +367,10 @@ class _StepBtn extends StatelessWidget {
           borderRadius: BorderRadius.circular(6),
           border: Border.all(color: DaytoolColors.border, width: 0.75),
         ),
-        child: Text(
-          text,
-          style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11),
-        ),
+        child: Text(text, maxLines: 1, softWrap: false, style: textStyle),
       ),
     );
   }
+
+  static final TextStyle textStyle = DaytoolTheme.monoNumeric.copyWith(fontSize: 11);
 }

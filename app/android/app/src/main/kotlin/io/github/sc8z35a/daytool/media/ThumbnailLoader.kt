@@ -38,7 +38,8 @@ class ThumbnailLoader(private val context: Context) {
     private val maxDiskCacheBytes = 48L * 1024L * 1024L
 
     fun loadThumbnail(uriString: String, isVideo: Boolean, sizePx: Int): ByteArray? {
-        val clampedSize = sizePx.coerceIn(64, 512)
+        // The full-screen image preview asks for 1280 px; the old 512 px cap made it blurry.
+        val clampedSize = sizePx.coerceIn(64, 1600)
         val cacheKey = sha256("$uriString|$isVideo|$clampedSize")
 
         memoryCache.get(cacheKey)?.let { return it }

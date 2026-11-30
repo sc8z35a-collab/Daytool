@@ -245,6 +245,11 @@ class FfmpegCommandBuilder {
     final preSteps = <String>[];
     if (isVideo) {
       preSteps.add('fps=$fps');
+      // Container durations (and the 50 ms tick rounding of trims) can exceed the
+      // real video stream by a few frames. Clone the last frame so every chunk has
+      // exactly its planned frame count; otherwise each short chunk leaves a video
+      // gap at the clip boundary while its audio is padded to the exact length.
+      preSteps.add('tpad=stop=-1:stop_mode=clone');
       preSteps.add('trim=duration=$exactDurStr');
       preSteps.add('setpts=PTS-STARTPTS');
     } else {

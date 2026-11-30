@@ -32,6 +32,17 @@ class HubScreen extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // Re-sign-in runs from here (notice bar, sync pill, menu). Its error was only shown on
+    // the login screen, so a failure here looked like the button did nothing.
+    ref.listen<String?>(
+      authControllerProvider.select((s) => s.errorMessage),
+      (previous, next) {
+        if (next == null || next == previous) return;
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        messenger?.hideCurrentSnackBar();
+        messenger?.showSnackBar(SnackBar(content: Text(next)));
+      },
+    );
     final auth = ref.watch(authControllerProvider);
     final syncAsync = ref.watch(syncStatusProvider);
     final sync = syncAsync.asData?.value ?? const SyncStatusState(phase: SyncPhase.idle);
@@ -77,12 +88,17 @@ class HubScreen extends ConsumerWidget {
           children: [
             Icon(Icons.grid_view_rounded, size: 18),
             SizedBox(width: 8),
-            Text(
-              'DAYTOOL',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.6,
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  'DAYTOOL',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.6,
+                  ),
+                ),
               ),
             ),
           ],
@@ -119,6 +135,7 @@ class HubScreen extends ConsumerWidget {
                   final confirmed = await showDialog<bool>(
                     context: context,
                     builder: (dlgCtx) => AlertDialog(
+                      scrollable: true,
                       title: const Text(
                         'ログアウトしますか？',
                         style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
@@ -153,7 +170,7 @@ class HubScreen extends ConsumerWidget {
                   children: [
                     Icon(Icons.history_rounded, size: 17),
                     SizedBox(width: 10),
-                    Text('書き出しログ'),
+                    Flexible(child: Text('書き出しログ')),
                   ],
                 ),
               ),
@@ -163,7 +180,7 @@ class HubScreen extends ConsumerWidget {
                   children: [
                     Icon(Icons.memory_rounded, size: 17),
                     SizedBox(width: 10),
-                    Text('端末スペック'),
+                    Flexible(child: Text('端末スペック')),
                   ],
                 ),
               ),
@@ -173,7 +190,7 @@ class HubScreen extends ConsumerWidget {
                   children: [
                     Icon(Icons.info_outline_rounded, size: 17),
                     SizedBox(width: 10),
-                    Text('DAYTOOL バージョンと情報'),
+                    Flexible(child: Text('DAYTOOL バージョンと情報')),
                   ],
                 ),
               ),
@@ -183,7 +200,7 @@ class HubScreen extends ConsumerWidget {
                   children: [
                     Icon(Icons.shield_outlined, size: 17),
                     SizedBox(width: 10),
-                    Text('強制 Security チェック'),
+                    Flexible(child: Text('強制 Security チェック')),
                   ],
                 ),
               ),
@@ -289,32 +306,52 @@ class HubScreen extends ConsumerWidget {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     Expanded(
-                      child: GridView.count(
-                        crossAxisCount: isLandscape ? 2 : 1,
-                        mainAxisSpacing: 12,
-                        crossAxisSpacing: 12,
-                        childAspectRatio: isLandscape ? 2.2 : 3.0,
-                        children: [
-                          StaggeredEntrance(
-                            index: 0,
-                            child: _HubToolCard(
-                              icon: Icons.movie_creation_outlined,
-                              title: 'メディア連結',
-                              subtitle: '画像・動画の無制限連結と精密尺調整',
-                              onTap: onOpenMediaConcat,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final columns = isLandscape ? 2 : 1;
+                          final cardWidth =
+                              (constraints.maxWidth - 12 * (columns - 1)) / columns;
+                          // Fixed grid cells cut the card text off with large system font
+                          // sizes: keep the usual proportions as a minimum and let cards grow.
+                          final minCardHeight = cardWidth / (isLandscape ? 2.2 : 3.0);
+                          final cards = [
+                            StaggeredEntrance(
+                              index: 0,
+                              child: _HubToolCard(
+                                icon: Icons.movie_creation_outlined,
+                                title: 'メディア連結',
+                                subtitle: '画像・動画の無制限連結と精密尺調整',
+                                onTap: onOpenMediaConcat,
+                              ),
                             ),
-                          ),
-                          StaggeredEntrance(
-                            index: 1,
-                            child: _HubToolCard(
-                              key: const ValueKey('hub_ai_plugin_card'),
-                              icon: Icons.smart_toy_outlined,
-                              title: 'AI アプリ化プラグイン',
-                              subtitle: 'android-play-forge の保存・共有・起動プロンプト・説明書',
-                              onTap: openAiPlugin,
+                            StaggeredEntrance(
+                              index: 1,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_ai_plugin_card'),
+                                icon: Icons.smart_toy_outlined,
+                                title: 'AI アプリ化プラグイン',
+                                subtitle: 'android-play-forge の保存・共有・起動プロンプト・説明書',
+                                onTap: openAiPlugin,
+                              ),
                             ),
-                          ),
-                        ],
+                          ];
+                          return SingleChildScrollView(
+                            child: Wrap(
+                              spacing: 12,
+                              runSpacing: 12,
+                              children: [
+                                for (final card in cards)
+                                  SizedBox(
+                                    width: cardWidth,
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(minHeight: minCardHeight),
+                                      child: card,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          );
+                        },
                       ),
                     ),
 
@@ -351,16 +388,19 @@ class HubScreen extends ConsumerWidget {
                                       : DaytoolColors.warning,
                                 ),
                                 const SizedBox(width: 6),
-                                Text(
-                                  sec.level == SecurityThreatLevel.safe
-                                      ? 'OWASP MASVS-L2 多層保護稼働中'
-                                      : 'セキュリティ警告あり（タップして検査）',
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    color: sec.level == SecurityThreatLevel.safe
-                                        ? DaytoolColors.inkMuted
-                                        : DaytoolColors.warning,
-                                    fontWeight: FontWeight.w500,
+                                Flexible(
+                                  child: Text(
+                                    sec.level == SecurityThreatLevel.safe
+                                        ? 'OWASP MASVS-L2 多層保護稼働中'
+                                        : 'セキュリティ警告あり（タップして検査）',
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      color: sec.level == SecurityThreatLevel.safe
+                                          ? DaytoolColors.inkMuted
+                                          : DaytoolColors.warning,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -482,26 +522,35 @@ class _SyncStatusPill extends StatelessWidget {
         ),
     };
 
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        decoration: BoxDecoration(
-          color: DaytoolColors.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: DaytoolColors.border, width: 0.75),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 14, color: color),
-            const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w500),
-            ),
-          ],
+    return ConstrainedBox(
+      // With large system fonts the pill used to push the app bar past the screen edge
+      constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.45),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: DaytoolColors.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: DaytoolColors.border, width: 0.75),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: color),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:flutter/services.dart';
@@ -22,7 +23,7 @@ import 'features/media_concat/presentation/media_concat_screen.dart';
 import 'features/media_concat/state/export_job_controller.dart';
 import 'features/security/security_lockdown_screen.dart';
 
-class DaytoolApp extends ConsumerWidget {
+class DaytoolApp extends ConsumerStatefulWidget {
   const DaytoolApp({
     super.key,
     this.mediaConcatBuilder,
@@ -33,7 +34,16 @@ class DaytoolApp extends ConsumerWidget {
   final WidgetBuilder? deviceInfoBuilder;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<DaytoolApp> createState() => _DaytoolAppState();
+}
+
+class _DaytoolAppState extends ConsumerState<DaytoolApp> {
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
+
+  @override
+  Widget build(BuildContext context) {
+    final mediaConcatBuilder = widget.mediaConcatBuilder;
+    final deviceInfoBuilder = widget.deviceInfoBuilder;
     // A critical finding wipes the stored session: drop the in-memory copy too, so the
     // app asks for sign-in instead of showing a hub whose sync silently never works.
     ref.listen<bool>(
@@ -42,10 +52,22 @@ class DaytoolApp extends ConsumerWidget {
         if (next && previous != true) ref.invalidate(authControllerProvider);
       },
     );
+    // The lockdown only replaces the home screen. Screens, sheets and dialogs opened on
+    // top of it would stay in front, so the app kept working with the lockdown hidden
+    // underneath: close them all.
+    ref.listen<bool>(
+      securityControllerProvider.select((s) => s.lockedDown),
+      (previous, next) {
+        if (next && previous != true) {
+          _navigatorKey.currentState?.popUntil((route) => route.isFirst);
+        }
+      },
+    );
     final auth = ref.watch(authControllerProvider);
     final security = ref.watch(securityControllerProvider);
 
     return MaterialApp(
+      navigatorKey: _navigatorKey,
       title: 'DAYTOOL',
       debugShowCheckedModeBanner: false,
       theme: DaytoolTheme.build(),
@@ -237,7 +259,15 @@ class _DaytoolLifecycleAndCrashHostState
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (dlgCtx) => AlertDialog(
+      builder: (dlgCtx) {
+        // Fits landscape phones (shorter than the old fixed 300-340 px box)
+        final boxHeight = math.min(
+          report.looksLikeHardwareEncoderCrash ? 340.0 : 300.0,
+          math.max(160.0, MediaQuery.sizeOf(dlgCtx).height * 0.5),
+        );
+        return AlertDialog(
+        // Landscape phones are shorter than this dialog: scroll instead of overflowing
+        scrollable: true,
         title: const Row(
           children: [
             Icon(Icons.bug_report_outlined, size: 19, color: DaytoolColors.danger),
@@ -252,12 +282,17 @@ class _DaytoolLifecycleAndCrashHostState
         ),
         content: SizedBox(
           width: double.maxFinite,
-          height: report.looksLikeHardwareEncoderCrash ? 340 : 300,
+          height: boxHeight,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               if (report.looksLikeHardwareEncoderCrash) ...[
-                Container(
+                // Bounded (scrolls beyond) so that with large fonts the hint cannot take
+                // the whole box and push the log out of it
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxHeight: boxHeight * 0.45),
+                  child: SingleChildScrollView(
+                    child: Container(
                   padding: const EdgeInsets.all(9),
                   margin: const EdgeInsets.only(bottom: 8),
                   decoration: BoxDecoration(
@@ -273,6 +308,8 @@ class _DaytoolLifecycleAndCrashHostState
                       height: 1.4,
                       color: DaytoolColors.warning,
                       fontWeight: FontWeight.w500,
+                    ),
+                  ),
                     ),
                   ),
                 ),
@@ -321,7 +358,8 @@ class _DaytoolLifecycleAndCrashHostState
             child: const Text('閉じる'),
           ),
         ],
-      ),
+      );
+      },
     );
   }
 

@@ -148,8 +148,8 @@ class _DiagnosticsSection extends ConsumerWidget {
       children: [
         Row(
           children: [
-            const _SectionTitle('診断ログ（クラッシュ・書き出しステージ）'),
-            const Spacer(),
+            // Wraps instead of pushing the buttons off screen on small phones / large fonts
+            const Expanded(child: _SectionTitle('診断ログ（クラッシュ・書き出しステージ）')),
             if (report.hasAnyLog) ...[
               TextButton.icon(
                 onPressed: () async {
