@@ -165,6 +165,9 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("androidx.exifinterface:exifinterface:1.4.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+
+    // JVM unit tests for the pure-Kotlin TEPPEKI helpers (DER / attestation / ECDSA)
+    testImplementation("junit:junit:4.13.2")
 }
 
 flutter {

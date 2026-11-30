@@ -7,6 +7,15 @@ import {
 } from '../auth/jwt.js';
 import { authenticateRequest } from '../auth/middleware.js';
 import {
+  boundDeviceKey,
+  ensureDeviceKeysTable,
+  importDevicePublicKey,
+  provenPresentedKey,
+  refreshProofMessage,
+  signInProofMessage,
+  verifyDeviceProof,
+} from '../auth/device_binding.js';
+import {
   parseJsonBody,
   validateGoogleAuthRequest,
   validateLogoutAuthRequest,
@@ -97,7 +106,18 @@ export async function handleGoogleAuth(
   const refreshHash = await sha256Hex(refreshToken);
   const refreshExpiresAt = nowMs + refreshTtl * 1000;
 
-  // Revoke previous active tokens for the same user+device and insert the fresh token atomically
+  // TEPPEKI L15: bind the new session to the device key when the client proves it
+  // holds it. Without a valid proof the session is unbound, and any earlier binding
+  // of this device goes: the sign-in itself is authenticated by Google.
+  await ensureDeviceKeysTable(env);
+  const deviceKey = await provenPresentedKey(
+    body.devicePublicKey,
+    body.deviceProof,
+    signInProofMessage(body.deviceId, await sha256Hex(body.idToken)),
+  );
+
+  // Revoke previous active tokens for the same user+device, insert the fresh token
+  // and set the device binding atomically
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE refresh_tokens
@@ -108,6 +128,18 @@ export async function handleGoogleAuth(
       `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
        VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
     ).bind(refreshHash, userId, body.deviceId, refreshExpiresAt, nowMs),
+    deviceKey
+      ? env.DB.prepare(
+          `INSERT INTO device_keys (user_id, device_id, public_key_spki, created_at)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(user_id, device_id) DO UPDATE SET
+             public_key_spki = excluded.public_key_spki,
+             created_at = excluded.created_at`,
+        ).bind(userId, body.deviceId, deviceKey, nowMs)
+      : env.DB.prepare('DELETE FROM device_keys WHERE user_id = ?1 AND device_id = ?2').bind(
+          userId,
+          body.deviceId,
+        ),
   ]);
 
   return jsonResponse({
@@ -115,6 +147,7 @@ export async function handleGoogleAuth(
     accessExpiresAt,
     refreshToken,
     refreshExpiresAt,
+    deviceBound: deviceKey !== null,
     user: {
       id: userId,
       email: claims.email,
@@ -163,6 +196,37 @@ export async function handleRefreshAuth(
     throw new HttpError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh token has expired.');
   }
 
+  // TEPPEKI L15: a bound session is only refreshed with a signature from its device
+  // key. A missing or wrong proof means the token is being used somewhere else: the
+  // device's sessions are revoked (like reuse detection) and a new sign-in is needed.
+  const proofMessage = refreshProofMessage(body.deviceId, tokenHash);
+  const boundKey = await boundDeviceKey(env, row.user_id, row.device_id);
+  let newDeviceKey: string | null = null;
+  if (boundKey !== null) {
+    const key = await importDevicePublicKey(boundKey);
+    const proven =
+      key !== null &&
+      body.deviceProof !== undefined &&
+      (await verifyDeviceProof(key, proofMessage, body.deviceProof));
+    if (!proven) {
+      await env.DB.prepare(
+        `UPDATE refresh_tokens
+         SET revoked_at = ?1
+         WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+      )
+        .bind(nowMs, row.user_id, row.device_id)
+        .run();
+      throw new HttpError(
+        401,
+        'DEVICE_PROOF_INVALID',
+        'This session is bound to its device key and the proof is missing or wrong (device sessions revoked).',
+      );
+    }
+  } else {
+    // Sessions from before device binding bind themselves on their next refresh
+    newDeviceKey = await provenPresentedKey(body.devicePublicKey, body.deviceProof, proofMessage);
+  }
+
   const user = await env.DB.prepare(
     'SELECT id, email, display_name, avatar_url FROM users WHERE id = ?1',
   )
@@ -195,7 +259,7 @@ export async function handleRefreshAuth(
   // this request is the one that revoked the presented token (`changes() = 1`). Two
   // concurrent refreshes with the same token can therefore no longer both succeed and
   // leave two live refresh tokens behind.
-  const [, insertResult] = await env.DB.batch([
+  const rotation = [
     env.DB.prepare(
       'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL',
     ).bind(nowMs, tokenHash),
@@ -203,7 +267,17 @@ export async function handleRefreshAuth(
       `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
        SELECT ?1, ?2, ?3, ?4, NULL, ?5 WHERE changes() = 1`,
     ).bind(nextRefreshHash, user.id, body.deviceId, nextRefreshExpiresAt, nowMs),
-  ]);
+  ];
+  if (newDeviceKey !== null) {
+    // Bound in the same transaction, and only when this request won the rotation
+    rotation.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO device_keys (user_id, device_id, public_key_spki, created_at)
+         SELECT ?1, ?2, ?3, ?4 WHERE changes() = 1`,
+      ).bind(user.id, body.deviceId, newDeviceKey, nowMs),
+    );
+  }
+  const [, insertResult] = await env.DB.batch(rotation);
   if ((insertResult?.meta.changes ?? 0) !== 1) {
     // Lost a rotation race: indistinguishable from a replay, so apply reuse detection.
     await env.DB.prepare(
@@ -225,6 +299,7 @@ export async function handleRefreshAuth(
     accessExpiresAt,
     refreshToken: nextRefreshToken,
     refreshExpiresAt: nextRefreshExpiresAt,
+    deviceBound: boundKey !== null || newDeviceKey !== null,
     user: {
       id: user.id,
       email: user.email,

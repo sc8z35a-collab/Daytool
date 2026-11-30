@@ -1,6 +1,6 @@
 /// Names and sizes of DAYTOOL's security system, shared by the UI and the models.
 ///
-/// Secua Z1 is the security system; TEPPEKI (テッペキ) is its 13-layer defense. Each
+/// Secua Z1 is the security system; TEPPEKI (テッペキ) is its 16-layer defense. Each
 /// layer is run by the native SecurityEngine (Kotlin) and backed by real checks.
 class SecuaZ1 {
   const SecuaZ1._();
@@ -10,15 +10,15 @@ class SecuaZ1 {
   static const String defenseNameLatin = 'TEPPEKI';
 
   /// Layers of TEPPEKI (one audit step per layer).
-  static const int layerCount = 13;
+  static const int layerCount = 16;
 
-  /// Individual checks across the 13 layers (SecurityEngine.CHECKPOINT_COUNT).
-  static const int checkpointCount = 29;
+  /// Individual checks across the 16 layers (SecurityEngine.CHECKPOINT_COUNT).
+  static const int checkpointCount = 43;
 
   /// Short label used on the hub and in the app info screen.
   static const String tagline = '$systemName · $defenseName $layerCount層';
 
-  /// Layer names in order (L1..L13), for when no audit has run yet.
+  /// Layer names in order (L1..L16), for when no audit has run yet.
   static const List<String> layerNames = [
     '署名ピン',
     'パッケージ・配布元',
@@ -33,5 +33,8 @@ class SecuaZ1 {
     '改ざん封印',
     '画面・入力保護',
     '解析耐性',
+    'ハードウェア証明',
+    '端末バインド',
+    '漏えい防止',
   ];
 }

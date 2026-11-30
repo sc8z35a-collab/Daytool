@@ -65,7 +65,7 @@ class SecurityState {
   }
 }
 
-/// Secua Z1 active defense: reacts to the TEPPEKI 13-layer audit (see SecuaZ1):
+/// Secua Z1 active defense: reacts to the TEPPEKI 16-layer audit (see SecuaZ1):
 /// - `safe`: normal operation; forced audit displays ONLY "安全".
 /// - `warning` (root / unlocked bootloader / permissive SELinux / unverified signature):
 ///   blocks cloud sync & token transmission, keeps offline local media tools functional
@@ -119,10 +119,27 @@ class SecurityController extends Notifier<SecurityState> {
     });
   }
 
+  /// Sign-in state for TEPPEKI L15, read from the stored session. Bounded: a slow
+  /// key store must not hold up the audit (the row is informational).
+  Future<AuditSessionFacts> _sessionFacts() async {
+    try {
+      final session = await ref
+          .read(sessionStoreProvider)
+          .readSession()
+          .timeout(const Duration(seconds: 3));
+      if (session == null) return AuditSessionFacts.none;
+      return AuditSessionFacts(signedIn: true, deviceBound: session.deviceBound);
+    } catch (_) {
+      return AuditSessionFacts.none;
+    }
+  }
+
   Future<SecurityAuditReport> _runSilentCheck() async {
     if (_disposed || state.auditing) return state.lastReport ?? _noopSafeReport();
     final channel = ref.read(securityChannelProvider);
-    final report = await channel.runQuickSilentAudit();
+    final session = await _sessionFacts();
+    if (_disposed) return state.lastReport ?? _noopSafeReport();
+    final report = await channel.runQuickSilentAudit(session: session);
     if (_disposed || state.auditing) return report;
     await _applyTieredResponse(report);
     return report;
@@ -157,7 +174,9 @@ class SecurityController extends Notifier<SecurityState> {
     );
 
     try {
-      final report = await channel.runFullAudit(stepDelayMs: stepDelayMs);
+      final session = await _sessionFacts();
+      if (_disposed) return _noopSafeReport();
+      final report = await channel.runFullAudit(stepDelayMs: stepDelayMs, session: session);
       if (_disposed) return report;
       await _applyTieredResponse(report);
       return report;

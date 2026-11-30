@@ -3,17 +3,21 @@ import 'package:daytool/core/providers.dart';
 import 'package:daytool/core/security/secua_z1.dart';
 import 'package:daytool/core/theme/daytool_theme.dart';
 import 'package:daytool/features/app_info/app_info_screen.dart';
+import 'package:daytool/features/auth/session_store.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _RootedDeviceChannel extends SecurityChannel {
   @override
-  Future<SecurityAuditReport> runQuickSilentAudit() async => SecurityAuditReport(
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async =>
+      SecurityAuditReport(
         overallStatus: SecurityThreatLevel.warning,
         isDebugBuild: false,
-        totalChecks: 13,
-        passedChecks: 12,
+        totalChecks: 16,
+        passedChecks: 15,
         elapsedMs: 9,
         checkedAtMs: 0,
         distributionChannel: 'owner_direct',
@@ -23,10 +27,10 @@ class _RootedDeviceChannel extends SecurityChannel {
         cleartextBlocked: true,
         playIntegrityConfigured: false,
         steps: [
-          for (var i = 1; i <= 13; i++)
+          for (var i = 1; i <= 16; i++)
             SecurityCheckStep(
               index: i,
-              total: 13,
+              total: 16,
               id: 'teppeki_l$i',
               layer: 'テッペキ L$i',
               labelJa: 'L$i ${SecuaZ1.layerNames[i - 1]}',
@@ -45,7 +49,7 @@ class _RootedDeviceChannel extends SecurityChannel {
 }
 
 void main() {
-  testWidgets('app info lists the 13 TEPPEKI layers with the latest result of each', (tester) async {
+  testWidgets('app info lists the 16 TEPPEKI layers with the latest result of each', (tester) async {
     tester.view.physicalSize = const Size(412, 4000);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
@@ -53,7 +57,10 @@ void main() {
 
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [securityChannelProvider.overrideWithValue(_RootedDeviceChannel())],
+        overrides: [
+          securityChannelProvider.overrideWithValue(_RootedDeviceChannel()),
+          sessionStoreProvider.overrideWithValue(MemorySessionStore()),
+        ],
         child: MaterialApp(theme: DaytoolTheme.build(), home: const AppInfoScreen()),
       ),
     );
@@ -67,7 +74,7 @@ void main() {
     // The warning layer shows what was found; the others show their result
     expect(find.textContaining('Root 管理アプリを検出'), findsOneWidget);
     expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(12));
-    expect(find.text('テッペキ 13層を今すぐ検査'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(15));
+    expect(find.text('テッペキ 16層を今すぐ検査'), findsOneWidget);
   });
 }

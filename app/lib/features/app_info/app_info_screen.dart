@@ -285,7 +285,7 @@ class _InfoRow extends StatelessWidget {
   }
 }
 
-/// TEPPEKI's 13 layers with the result of the latest check (startup / resume / forced).
+/// TEPPEKI's 16 layers with the result of the latest check (startup / resume / forced).
 class _TeppekiLayerList extends StatelessWidget {
   const _TeppekiLayerList({required this.steps});
 

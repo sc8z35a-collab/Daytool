@@ -40,14 +40,20 @@ class _SwitchableSecurityChannel extends SecurityChannel {
   Stream<SecurityAuditProgressEvent> get progressEvents => const Stream.empty();
 
   @override
-  Future<SecurityAuditReport> runQuickSilentAudit() async {
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
     silentChecks++;
     await gate?.future;
     return _report(level);
   }
 
   @override
-  Future<SecurityAuditReport> runFullAudit({int stepDelayMs = 45}) async => _report(level);
+  Future<SecurityAuditReport> runFullAudit({
+    int stepDelayMs = 45,
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async =>
+      _report(level);
 
   @override
   Future<void> setScreenProtection(bool enabled) async {}

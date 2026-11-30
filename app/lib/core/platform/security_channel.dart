@@ -229,6 +229,16 @@ class SecurityPostureSummary {
   }
 }
 
+/// The sign-in state the native audit cannot see (TEPPEKI L15).
+class AuditSessionFacts {
+  const AuditSessionFacts({required this.signedIn, required this.deviceBound});
+
+  static const none = AuditSessionFacts(signedIn: false, deviceBound: false);
+
+  final bool signedIn;
+  final bool deviceBound;
+}
+
 class SecurityChannel {
   const SecurityChannel();
 
@@ -241,11 +251,14 @@ class SecurityChannel {
         return SecurityAuditProgressEvent.fromMap(map);
       });
 
-  Future<SecurityAuditReport> runFullAudit({int stepDelayMs = 45}) async {
+  Future<SecurityAuditReport> runFullAudit({
+    int stepDelayMs = 45,
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
         'runFullAudit',
-        {'stepDelayMs': stepDelayMs, ..._clientFacts},
+        {'stepDelayMs': stepDelayMs, ..._clientFacts(session)},
       );
       if (raw == null) return _fallbackSafeReport();
       return SecurityAuditReport.fromMap(raw);
@@ -256,11 +269,13 @@ class SecurityChannel {
     }
   }
 
-  Future<SecurityAuditReport> runQuickSilentAudit() async {
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
         'runQuickSilentAudit',
-        _clientFacts,
+        _clientFacts(session),
       );
       if (raw == null) return _fallbackSafeReport();
       return SecurityAuditReport.fromMap(raw);
@@ -281,6 +296,49 @@ class SecurityChannel {
     } catch (_) {
       return SecurityPostureSummary.fallback;
     }
+  }
+
+  /// TEPPEKI L15: base64 SPKI of this device's hardware key (created on first use);
+  /// null when the key cannot be created (the sign-in then stays unbound).
+  Future<String?> getDeviceBindingPublicKey() async {
+    try {
+      return await _methodChannel.invokeMethod<String>('getDeviceBindingPublicKey');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Signs [message] with the device key (base64url raw P-256 signature); null on failure.
+  Future<String?> signDeviceProof(String message) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'signDeviceProof',
+        {'message': message},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// TEPPEKI L16: copies [text] flagged as sensitive (hidden from Android 13+'s
+  /// clipboard preview). Returns false when the native copy failed.
+  Future<bool> copySensitiveText(String text, {String label = 'DAYTOOL'}) async {
+    try {
+      return await _methodChannel.invokeMethod<bool>(
+            'copySensitiveText',
+            {'text': text, 'label': label},
+          ) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Copies diagnostic text as sensitive (TEPPEKI L16); a plain copy when the native
+  /// copy is not available (tests, a missing clipboard service).
+  Future<void> copyDiagnosticText(String text) async {
+    if (await copySensitiveText(text)) return;
+    await Clipboard.setData(ClipboardData(text: text));
   }
 
   Future<void> setScreenProtection(bool enabled) async {
@@ -315,10 +373,13 @@ class SecurityChannel {
     }
   }
 
-  /// What only the Dart side knows, reported by TEPPEKI L9 (pinning) and L13 (obfuscation).
-  static Map<String, Object> get _clientFacts => {
+  /// What only the Dart side knows: TEPPEKI L9 (pinning), L13 (obfuscation) and
+  /// L15 (whether the current sign-in is bound to the device key).
+  static Map<String, Object> _clientFacts(AuditSessionFacts session) => {
         'dartObfuscated': AppConfig.dartObfuscated,
         'tlsPinning': AppConfig.tlsCertPins.isNotEmpty,
+        'signedIn': session.signedIn,
+        'sessionDeviceBound': session.deviceBound,
       };
 
   static SecurityAuditReport _fallbackSafeReport() {

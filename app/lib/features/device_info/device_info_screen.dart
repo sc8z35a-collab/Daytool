@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -154,7 +153,7 @@ class _DiagnosticsSection extends ConsumerWidget {
               TextButton.icon(
                 onPressed: () async {
                   final text = report.buildCopyText();
-                  await Clipboard.setData(ClipboardData(text: text));
+                  await ref.read(securityChannelProvider).copyDiagnosticText(text);
                   if (context.mounted) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('診断ログをコピーしました')),

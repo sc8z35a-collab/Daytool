@@ -47,13 +47,13 @@ void main() {
           calls.add(call);
           return <String, Object?>{
             'overallStatus': 'safe',
-            'totalChecks': 13,
-            'passedChecks': 13,
+            'totalChecks': 16,
+            'passedChecks': 16,
             'steps': [
-              for (var i = 1; i <= 13; i++)
+              for (var i = 1; i <= 16; i++)
                 {
                   'index': i,
-                  'total': 13,
+                  'total': 16,
                   'id': 'teppeki_l$i',
                   'layer': 'テッペキ L$i',
                   'labelJa': 'L$i ${SecuaZ1.layerNames[i - 1]}',
@@ -72,10 +72,13 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('both audits tell the native engine about obfuscation and TLS pinning', () async {
+    test('both audits tell the native engine about obfuscation, TLS pinning and the sign-in', () async {
       const security = SecurityChannel();
       final quick = await security.runQuickSilentAudit();
-      final full = await security.runFullAudit(stepDelayMs: 0);
+      final full = await security.runFullAudit(
+        stepDelayMs: 0,
+        session: const AuditSessionFacts(signedIn: true, deviceBound: true),
+      );
 
       expect(calls.map((c) => c.method), ['runQuickSilentAudit', 'runFullAudit']);
       for (final call in calls) {
@@ -84,22 +87,30 @@ void main() {
         expect(args['dartObfuscated'], isFalse);
         expect(args['tlsPinning'], isFalse);
       }
-      expect((calls.last.arguments as Map)['stepDelayMs'], 0);
+      final quickArgs = (calls.first.arguments as Map).cast<String, Object?>();
+      expect(quickArgs['signedIn'], isFalse);
+      expect(quickArgs['sessionDeviceBound'], isFalse);
+      final fullArgs = (calls.last.arguments as Map).cast<String, Object?>();
+      expect(fullArgs['stepDelayMs'], 0);
+      expect(fullArgs['signedIn'], isTrue);
+      expect(fullArgs['sessionDeviceBound'], isTrue);
       expect(quick.totalChecks, SecuaZ1.layerCount);
       expect(full.steps, hasLength(SecuaZ1.layerCount));
     });
 
-    test('posture summary carries the system name and the 13 layers', () {
+    test('posture summary carries the system name and the 16 layers', () {
       final posture = SecurityPostureSummary.fromMap(const {
         'systemName': 'Secua Z1',
         'defenseName': 'テッペキ',
-        'totalLayers': 13,
-        'totalCheckpoints': 29,
+        'totalLayers': 16,
+        'totalCheckpoints': 43,
       });
       expect(posture.systemName, 'Secua Z1');
       expect(posture.defenseName, 'テッペキ');
-      expect(posture.totalLayers, 13);
-      expect(posture.totalCheckpoints, 29);
+      expect(posture.totalLayers, 16);
+      expect(posture.totalCheckpoints, 43);
+      expect(SecuaZ1.layerCount, 16);
+      expect(SecuaZ1.checkpointCount, 43);
       expect(SecurityPostureSummary.fallback.totalLayers, SecuaZ1.layerCount);
       expect(SecuaZ1.layerNames, hasLength(SecuaZ1.layerCount));
     });

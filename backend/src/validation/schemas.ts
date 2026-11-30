@@ -1,11 +1,17 @@
 import { HttpError } from '../env.js';
 
-export interface GoogleAuthRequest {
+/** TEPPEKI L15: the device key (base64 SPKI) and a proof signed with it (base64url). */
+export interface DeviceBindingFields {
+  devicePublicKey?: string;
+  deviceProof?: string;
+}
+
+export interface GoogleAuthRequest extends DeviceBindingFields {
   idToken: string;
   deviceId: string;
 }
 
-export interface RefreshAuthRequest {
+export interface RefreshAuthRequest extends DeviceBindingFields {
   refreshToken: string;
   deviceId: string;
 }
@@ -89,6 +95,30 @@ function requireString(
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' exceeds max length ${maxLength}.`);
   }
   return val;
+}
+
+/** Absent, null or empty -> undefined; otherwise a string of at most [maxLength]. */
+function optionalString(
+  obj: Record<string, unknown>,
+  field: string,
+  maxLength: number,
+): string | undefined {
+  const val = obj[field];
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val !== 'string') {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be a string.`);
+  }
+  if (val.length > maxLength) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' exceeds max length ${maxLength}.`);
+  }
+  return val;
+}
+
+function deviceBindingFields(body: Record<string, unknown>): DeviceBindingFields {
+  return {
+    devicePublicKey: optionalString(body, 'devicePublicKey', 512),
+    deviceProof: optionalString(body, 'deviceProof', 256),
+  };
 }
 
 function optionalNullableString(
@@ -186,6 +216,7 @@ export function validateGoogleAuthRequest(body: Record<string, unknown>): Google
   return {
     idToken: requireString(body, 'idToken', 8192),
     deviceId: requireString(body, 'deviceId', 128),
+    ...deviceBindingFields(body),
   };
 }
 
@@ -193,6 +224,7 @@ export function validateRefreshAuthRequest(body: Record<string, unknown>): Refre
   return {
     refreshToken: requireString(body, 'refreshToken', 512),
     deviceId: requireString(body, 'deviceId', 128),
+    ...deviceBindingFields(body),
   };
 }
 

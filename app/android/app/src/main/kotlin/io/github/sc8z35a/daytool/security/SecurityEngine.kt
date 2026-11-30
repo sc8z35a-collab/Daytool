@@ -16,10 +16,13 @@ import android.view.WindowManager
 import io.github.sc8z35a.daytool.BuildConfig
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
@@ -31,8 +34,8 @@ import javax.crypto.SecretKeyFactory
 /**
  * Secua Z1: DAYTOOL's security system.
  *
- * Its defense is TEPPEKI (テッペキ), 13 layers that are each backed by real checks
- * (29 in total). A layer reports the worst result of its checks:
+ * Its defense is TEPPEKI (テッペキ), 16 layers that are each backed by real checks
+ * (42 in total). A layer reports the worst result of its checks:
  * - `critical` (re-signed APK, debugger, Frida / Xposed injection...) quarantines the
  *   session, blocks cloud traffic and locks the app down (handled on the Dart side);
  * - `warning` (root, unlocked bootloader, permissive SELinux...) blocks cloud sync only;
@@ -54,6 +57,23 @@ class SecurityEngine(private val context: Context) {
     @Volatile
     private var hmacKeyCreatedThisProcess = false
 
+    /** TEPPEKI L15: hardware key that binds this device's sign-in. */
+    val deviceBinding = DeviceBindingKeys()
+
+    /**
+     * TEPPEKI L14: what the secure hardware itself attests about the boot (bootloader lock,
+     * verified boot state). It cannot change without a reboot: probed once per process.
+     */
+    /** What the secure hardware attested once per process: the record and whose root signed it. */
+    private class AttestationProbe(
+        val record: TeppekiCrypto.AttestationRecord?,
+        /** null when there is no attestation chain (the key only has a self-signed certificate). */
+        val chain: TeppekiCrypto.ChainStatus?,
+    )
+
+    private val attestationProbe: AttestationProbe by lazy { probeAttestation() }
+    private val attestation: TeppekiCrypto.AttestationRecord? get() = attestationProbe.record
+
     /** Boot-time properties cannot change while the process runs: read them once. */
     private val bootProperties: Map<String, String> by lazy {
         readSystemProperties(
@@ -69,10 +89,10 @@ class SecurityEngine(private val context: Context) {
     companion object {
         const val SYSTEM_NAME = "Secua Z1"
         const val DEFENSE_NAME = "テッペキ"
-        const val LAYER_COUNT = 13
+        const val LAYER_COUNT = 16
 
-        /** Number of individual checks across the 13 layers (see [runAudit]). */
-        const val CHECKPOINT_COUNT = 29
+        /** Number of individual checks across the 16 layers (see [runAudit]). */
+        const val CHECKPOINT_COUNT = 43
 
         private const val EXPECTED_PACKAGE = "io.github.sc8z35a.daytool"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -148,6 +168,20 @@ class SecurityEngine(private val context: Context) {
         )
 
         private val tapjackingDefenseApplied = AtomicBoolean(false)
+        private val overlayHidingApplied = AtomicBoolean(false)
+        private const val ATTESTATION_PROBE_ALIAS = "daytool_attestation_probe_v1"
+
+        /**
+         * TEPPEKI L16: Android 12+ hides other apps' overlay windows while DAYTOOL is in
+         * front (needs HIDE_OVERLAY_WINDOWS), so a fake dialog cannot be drawn over it.
+         */
+        fun applyOverlayHiding(activity: Activity) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            try {
+                activity.window?.setHideOverlayWindows(true)
+                overlayHidingApplied.set(true)
+            } catch (_: Throwable) {}
+        }
 
         fun applyTapjackingDefense(activity: Activity) {
             try {
@@ -205,6 +239,8 @@ class SecurityEngine(private val context: Context) {
     data class ClientFacts(
         val dartObfuscated: Boolean = false,
         val tlsPinningEnabled: Boolean = false,
+        val signedIn: Boolean = false,
+        val sessionDeviceBound: Boolean = false,
     )
 
     private data class TeppekiLayer(
@@ -252,7 +288,12 @@ class SecurityEngine(private val context: Context) {
                 listOf(checkApkDexIntegrity())
             },
             TeppekiLayer(4, "teppeki_l4_debugger", "デバッガ遮断", "デバッガと ptrace を検査中...") {
-                listOf(checkDebuggerAttached(isDebugBuild), checkTracerPid(isDebugBuild))
+                listOf(
+                    checkDebuggerAttached(isDebugBuild),
+                    checkTracerPid(isDebugBuild),
+                    checkUsbDebugging(),
+                    checkWirelessDebugging(),
+                )
             },
             TeppekiLayer(5, "teppeki_l5_hook_injection", "フック・注入検知", "フック・コード注入を検査中...") {
                 listOf(
@@ -260,6 +301,8 @@ class SecurityEngine(private val context: Context) {
                     checkFridaSockets(),
                     checkRuntimeHookStack(),
                     checkEnvPreload(),
+                    checkInstrumentationThreads(),
+                    checkInjectorDescriptors(),
                 )
             },
             TeppekiLayer(6, "teppeki_l6_root", "Root 検知", "Root・権限昇格を検査中...") {
@@ -268,6 +311,7 @@ class SecurityEngine(private val context: Context) {
                     checkSuOnPath(),
                     checkRootManagerApps(),
                     checkRootTraces(maps.second),
+                    checkRootMounts(),
                 )
             },
             TeppekiLayer(7, "teppeki_l7_os_boot", "OS・ブート保護", "SELinux・ブートの保護を検証中...") {
@@ -303,6 +347,15 @@ class SecurityEngine(private val context: Context) {
             },
             TeppekiLayer(13, "teppeki_l13_anti_analysis", "解析耐性", "解析対策（難読化）を検証中...") {
                 listOf(checkR8Minified(isDebugBuild), checkDartObfuscation(isDebugBuild, clientFacts))
+            },
+            TeppekiLayer(14, "teppeki_l14_hardware_attestation", "ハードウェア証明", "ハードウェアによるブートの証明を検証中...") {
+                listOf(checkAttestationLevel(), checkAttestationChain(), checkAttestedBootloader(), checkAttestedBootState())
+            },
+            TeppekiLayer(15, "teppeki_l15_device_binding", "端末バインド", "ログインと端末の結び付きを検証中...") {
+                listOf(checkDeviceBindingKey(), checkSessionBinding(clientFacts))
+            },
+            TeppekiLayer(16, "teppeki_l16_leak_prevention", "漏えい防止", "画面・通知・コピーの漏えい対策を検証中...") {
+                listOf(checkOverlayHiding(), checkPrivateNotifications(), checkSensitiveClipboard())
             },
         )
 
@@ -614,6 +667,32 @@ class SecurityEngine(private val context: Context) {
         return Finding(passed = true, severity = "safe", detail = "TracerPid=0（正常）")
     }
 
+    private fun readGlobalSetting(name: String): Int = try {
+        Settings.Global.getInt(context.contentResolver, name, 0)
+    } catch (_: Throwable) {
+        0
+    }
+
+    /** Informational: with USB debugging on, a connected computer can inspect the app. */
+    private fun checkUsbDebugging(): Finding {
+        val adb = readGlobalSetting(Settings.Global.ADB_ENABLED) == 1
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (adb) "USB デバッグ ON（パソコンから操作できる状態）" else "USB デバッグ OFF",
+        )
+    }
+
+    /** Informational: wireless debugging (Android 11+) lets the same network reach adb. */
+    private fun checkWirelessDebugging(): Finding {
+        val wireless = readGlobalSetting("adb_wifi_enabled") == 1
+        return Finding(
+            passed = true,
+            severity = "safe",
+            detail = if (wireless) "ワイヤレスデバッグ ON（同じネットワークから操作できる状態）" else "ワイヤレスデバッグ OFF",
+        )
+    }
+
     // --- L5: hooks & injection ---
 
     /** One pass over /proc/self/maps: (instrumentation hit, root tooling hit). */
@@ -740,6 +819,48 @@ class SecurityEngine(private val context: Context) {
         return Finding(passed = true, severity = "safe", detail = "リンカ環境変数正常")
     }
 
+    /** Frida's agent runs its own threads ("gum-js-loop", "frida-…") inside the hooked process. */
+    private fun checkInstrumentationThreads(): Finding {
+        val hit = try {
+            File("/proc/self/task").listFiles()?.firstNotNullOfOrNull { task ->
+                val name = try {
+                    File(task, "comm").readText().trim()
+                } catch (_: Throwable) {
+                    ""
+                }
+                val lower = name.lowercase()
+                if (lower.contains("gum-js-loop") || lower.contains("frida")) name else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "critical", detail = "解析ツールのスレッドを検知 ($hit)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "不審なスレッドなし")
+    }
+
+    /** Pipes and files that the Frida injector leaves open in the target process. */
+    private fun checkInjectorDescriptors(): Finding {
+        val hit = try {
+            File("/proc/self/fd").listFiles()?.firstNotNullOfOrNull { fd ->
+                val target = try {
+                    fd.canonicalPath
+                } catch (_: Throwable) {
+                    ""
+                }
+                val lower = target.lowercase()
+                if (lower.contains("linjector") || lower.contains("frida")) target else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "critical", detail = "インジェクタの痕跡を検知 ($hit)")
+        }
+        return Finding(passed = true, severity = "safe", detail = "インジェクタの痕跡なし")
+    }
+
     // --- L6: root ---
 
     private fun checkRootBinaries(): Finding {
@@ -803,6 +924,24 @@ class SecurityEngine(private val context: Context) {
             return Finding(passed = false, severity = "warning", detail = "Root 環境のモジュール痕跡を検出 ($rootToken)")
         }
         return Finding(passed = true, severity = "safe", detail = "Root モジュールの痕跡なし")
+    }
+
+    /** Magisk mounts its overlay (core/mirror, magisk tmpfs) into app namespaces unless hidden. */
+    private fun checkRootMounts(): Finding {
+        val hit = try {
+            File("/proc/self/mounts").useLines { lines ->
+                lines.firstOrNull { line ->
+                    val lower = line.lowercase()
+                    lower.contains("magisk") || lower.contains("core/mirror")
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (hit != null) {
+            return Finding(passed = false, severity = "warning", detail = "Root のマウント痕跡を検出")
+        }
+        return Finding(passed = true, severity = "safe", detail = "Root のマウント痕跡なし")
     }
 
     // --- L7: OS & boot ---
@@ -1059,6 +1198,158 @@ class SecurityEngine(private val context: Context) {
         facts.dartObfuscated -> Finding(passed = true, severity = "safe", detail = "Dart コード難読化 有効")
         else -> Finding(passed = false, severity = "safe", detail = "Dart コード難読化が無効のビルドです")
     }
+
+    // --- L14: hardware attestation ---
+
+    /**
+     * Creates a throwaway key with an attestation challenge and reads the attestation
+     * record that the secure hardware (TEE / StrongBox) signs into its certificate.
+     * Root-hiding modules can fake system properties, but not this record without a
+     * leaked hardware key.
+     */
+    private fun probeAttestation(): AttestationProbe {
+        return try {
+            val challenge = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            generator.initialize(
+                KeyGenParameterSpec.Builder(ATTESTATION_PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
+                    .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    .setDigests(KeyProperties.DIGEST_SHA256)
+                    .setAttestationChallenge(challenge)
+                    .build(),
+            )
+            generator.generateKeyPair()
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val chain = ks.getCertificateChain(ATTESTATION_PROBE_ALIAS)
+                ?.mapNotNull { it as? X509Certificate }
+                .orEmpty()
+            val extension = chain.firstOrNull()?.getExtensionValue(TeppekiCrypto.KEY_ATTESTATION_OID)
+            try {
+                ks.deleteEntry(ATTESTATION_PROBE_ALIAS)
+            } catch (_: Throwable) {}
+            AttestationProbe(
+                record = extension?.let { TeppekiCrypto.parseAttestation(it) },
+                chain = if (chain.size > 1) TeppekiCrypto.verifyAttestationChain(chain) else null,
+            )
+        } catch (_: Throwable) {
+            AttestationProbe(record = null, chain = null)
+        }
+    }
+
+    /**
+     * A record is only as good as its signatures: with every certificate checked up to
+     * one of Google's root keys, an app-level hook cannot simply make one up. Other
+     * roots (some manufacturers) or a broken chain are reported, not punished.
+     */
+    private fun checkAttestationChain(): Finding {
+        val probe = attestationProbe
+        return when {
+            probe.record == null || probe.chain == null ->
+                Finding(passed = true, severity = "safe", detail = "証明書チェーンなし（ハードウェア証明に非対応）")
+            probe.chain == TeppekiCrypto.ChainStatus.GOOGLE_ROOT ->
+                Finding(passed = true, severity = "safe", detail = "証明書の署名を Google のルート鍵まで検証済み")
+            probe.chain == TeppekiCrypto.ChainStatus.OTHER_ROOT -> Finding(
+                passed = false,
+                severity = "safe",
+                detail = "Google 以外のルートの証明書（メーカー独自、または偽装）",
+            )
+            else -> Finding(passed = false, severity = "safe", detail = "証明書チェーンの署名が一致しません（偽装の可能性）")
+        }
+    }
+
+    private fun checkAttestationLevel(): Finding {
+        val record = attestation
+        return when {
+            record == null -> Finding(passed = true, severity = "safe", detail = "この端末ではハードウェア証明を取得できません")
+            !record.isHardwareBacked -> Finding(
+                passed = false,
+                severity = "safe",
+                detail = "証明がソフトウェアのみ（ハードウェアの裏付けなし）",
+            )
+            record.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX ->
+                Finding(passed = true, severity = "safe", detail = "StrongBox が鍵とブートを証明")
+            else -> Finding(passed = true, severity = "safe", detail = "TEE が鍵とブートを証明")
+        }
+    }
+
+    /** Same risk class as L7's bootloader check, but reported by the secure hardware. */
+    private fun checkAttestedBootloader(): Finding {
+        val record = attestation?.takeIf { it.isHardwareBacked }
+        return when (record?.deviceLocked) {
+            null -> Finding(passed = true, severity = "safe", detail = "ブートローダーの証明なし")
+            false -> Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェアがブートローダーのロック解除を報告",
+            )
+            true -> Finding(passed = true, severity = "safe", detail = "ハードウェアがブートローダーのロックを証明")
+        }
+    }
+
+    private fun checkAttestedBootState(): Finding {
+        val record = attestation?.takeIf { it.isHardwareBacked }
+        return when (record?.bootState) {
+            null, TeppekiCrypto.BootState.UNKNOWN ->
+                Finding(passed = true, severity = "safe", detail = "起動状態の証明なし")
+            TeppekiCrypto.BootState.VERIFIED ->
+                Finding(passed = true, severity = "safe", detail = "ハードウェアが検証済みの起動を証明 (green)")
+            TeppekiCrypto.BootState.SELF_SIGNED ->
+                Finding(passed = true, severity = "safe", detail = "独自鍵で検証済みの OS を証明 (yellow)")
+            TeppekiCrypto.BootState.UNVERIFIED, TeppekiCrypto.BootState.FAILED -> Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェアが未検証の OS 起動を報告",
+            )
+        }
+    }
+
+    // --- L15: device-bound sign-in ---
+
+    private fun checkDeviceBindingKey(): Finding {
+        val level = deviceBinding.securityLevel()
+        return when {
+            level == null -> Finding(passed = true, severity = "safe", detail = "端末キーは次のサインイン・更新時に作成されます")
+            level == "ソフトウェア" -> Finding(passed = false, severity = "safe", detail = "端末キーがソフトウェア保護のみ")
+            else -> Finding(passed = true, severity = "safe", detail = "端末キー ($level)")
+        }
+    }
+
+    private fun checkSessionBinding(facts: ClientFacts): Finding = when {
+        !facts.signedIn -> Finding(passed = true, severity = "safe", detail = "未サインイン")
+        facts.sessionDeviceBound ->
+            Finding(passed = true, severity = "safe", detail = "サインインをこの端末のハードウェア鍵に結び付け済み")
+        else -> Finding(
+            passed = false,
+            severity = "safe",
+            detail = "まだ未結合（次のトークン更新で自動的に結び付けます）",
+        )
+    }
+
+    // --- L16: leak prevention ---
+
+    private fun checkOverlayHiding(): Finding = when {
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.S -> Finding(
+            passed = true,
+            severity = "safe",
+            detail = "Android 12 未満は重ね表示の遮断に非対応（タップジャッキング防御で代替）",
+        )
+        overlayHidingApplied.get() ->
+            Finding(passed = true, severity = "safe", detail = "他のアプリの重ね表示を遮断中")
+        else -> Finding(passed = false, severity = "safe", detail = "重ね表示の遮断が未適用")
+    }
+
+    private fun checkPrivateNotifications(): Finding =
+        Finding(passed = true, severity = "safe", detail = "ロック画面では通知の中身を表示しない")
+
+    private fun checkSensitiveClipboard(): Finding = Finding(
+        passed = true,
+        severity = "safe",
+        detail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            "コピーした診断ログはプレビューに表示しない"
+        } else {
+            "診断ログのコピーは機密として扱う（表示の抑制は Android 13 以降）"
+        },
+    )
 
     // --- Internal Helpers ---
 

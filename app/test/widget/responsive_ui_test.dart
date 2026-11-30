@@ -90,10 +90,16 @@ class _ControlledSecurityChannel extends SecurityChannel {
   Stream<SecurityAuditProgressEvent> get progressEvents => progressController.stream;
 
   @override
-  Future<SecurityAuditReport> runQuickSilentAudit() async => _safeAuditReport;
+  Future<SecurityAuditReport> runQuickSilentAudit({
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async =>
+      _safeAuditReport;
 
   @override
-  Future<SecurityAuditReport> runFullAudit({int stepDelayMs = 45}) async {
+  Future<SecurityAuditReport> runFullAudit({
+    int stepDelayMs = 45,
+    AuditSessionFacts session = AuditSessionFacts.none,
+  }) async {
     pendingAudit = Completer<SecurityAuditReport>();
     return pendingAudit!.future;
   }
@@ -548,6 +554,7 @@ void main() {
       ProviderScope(
         overrides: [
           securityChannelProvider.overrideWithValue(secChannel),
+          sessionStoreProvider.overrideWithValue(MemorySessionStore()),
         ],
         child: MaterialApp(
           theme: DaytoolTheme.build(),
