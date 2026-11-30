@@ -245,4 +245,31 @@ void main() {
     expect(hevcDyn, contains('-bsf:v dump_extra'));
     expect(hevcDyn, contains('-tag:v hev1'));
   });
+
+  test('video chunks clone the last frame so a short stream still fills its planned frames', () {
+    final video = _sampleClip(isVideo: true, hasAudio: true);
+    final image = _sampleClip(isVideo: false, hasAudio: false);
+    const encoder = SelectedEncoder(
+      backend: EncoderBackend.swFfmpeg,
+      ffmpegEncoderName: 'libx264',
+      supportsCbr: true,
+    );
+    String graph(MediaClip clip) {
+      final plan = TimelineMath.buildPlan(clips: [clip], fps: 30);
+      final args = FfmpegCommandBuilder.buildMicroChunkCommand(
+        segment: plan.segments.first,
+        resolvedInputPath: '/tmp/in',
+        outputPath: '/tmp/chunk.mkv',
+        settings: const ExportSettings(),
+        dimensions: const OutputDimensions(1920, 1080),
+        encoder: encoder,
+      );
+      return args[args.indexOf('-filter_complex') + 1];
+    }
+
+    final videoGraph = graph(video);
+    expect(videoGraph, contains('fps=30,tpad=stop=-1:stop_mode=clone,trim=duration='));
+    // Stills loop forever already, so they need no padding
+    expect(graph(image), isNot(contains('tpad')));
+  });
 }

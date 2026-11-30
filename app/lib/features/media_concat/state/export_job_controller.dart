@@ -97,6 +97,10 @@ final ffmpegExecutorProvider = Provider<FfmpegExecutor>((ref) {
 
 class ExportJobController extends Notifier<ExportJobState> {
   BatchExportPipeline? _activePipeline;
+
+  /// Set by [cancelExport]; honoured even when cancel is pressed before the
+  /// pipeline exists (permission prompts, metadata probing), which used to be lost.
+  bool _cancelRequested = false;
   Timer? _elapsedTimer;
   StreamSubscription<ExportServiceEvent>? _serviceEventSub;
   DateTime? _lastNotifUpdate;
@@ -125,6 +129,7 @@ class ExportJobController extends Notifier<ExportJobState> {
     String? overrideFilenamePattern,
   }) async {
     if (state.running) return null;
+    _cancelRequested = false;
 
     final timelineCtrl = ref.read(timelineControllerProvider.notifier);
     final initialClips =
@@ -240,6 +245,9 @@ class ExportJobController extends Notifier<ExportJobState> {
         exportServiceChannel: exportService,
       );
       _activePipeline = pipeline;
+      if (_cancelRequested) {
+        await pipeline.cancel();
+      }
 
       await _serviceEventSub?.cancel();
       _serviceEventSub = exportService.events.listen((event) {
@@ -406,6 +414,7 @@ class ExportJobController extends Notifier<ExportJobState> {
 
   Future<void> cancelExport() async {
     if (!state.running || state.cancelling) return;
+    _cancelRequested = true;
     state = state.copyWith(cancelling: true, phaseLabel: '処理中');
     await _activePipeline?.cancel();
   }

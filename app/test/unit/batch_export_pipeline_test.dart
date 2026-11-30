@@ -631,4 +631,39 @@ void main() {
     expect(lastCmd, contains('-c:a aac -b:a 320000'));
     expect(lastCmd, isNot(contains('libmp3lame')));
   });
+
+  test('a cancel requested before execute() starts stops the run before any FFmpeg work', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_precancel_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+    });
+    final ffmpeg = _FakeFfmpegExecutor();
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: _FakeMediaPickerChannel(),
+      exportServiceChannel: _FakeExportServiceChannel(),
+      tempRootProvider: () async => tempRoot,
+    );
+
+    await pipeline.cancel(); // user pressed cancel while the job was still preparing
+    final result = await pipeline.execute(
+      clips: [_clip('c1', uri: 'content://img1')],
+      settings: const ExportSettings(preferHardwareEncoder: false),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: null,
+      onProgress: (_) {},
+    );
+    expect(result.status, 'cancelled');
+    expect(ffmpeg.recordedCalls, isEmpty);
+
+    // The flag is cleared afterwards, so the same instance can run again
+    final second = await pipeline.execute(
+      clips: [_clip('c1', uri: 'content://img1')],
+      settings: const ExportSettings(preferHardwareEncoder: false),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: null,
+      onProgress: (_) {},
+    );
+    expect(second.status, 'success');
+  });
 }
