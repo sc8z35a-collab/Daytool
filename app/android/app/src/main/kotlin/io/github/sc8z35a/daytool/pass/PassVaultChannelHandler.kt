@@ -181,6 +181,20 @@ class PassVaultChannelHandler(
     // dispatch
     // ---------------------------------------------------------------------------------
 
+    /**
+     * After a successful sign-in: start the idle timer and, right after the unlock result,
+     * delete unfinished imports whose cleanup period has passed (PQ6-B). Dart is told how
+     * many were removed (`resumePruned`).
+     */
+    private fun afterSignIn() {
+        onUserInteraction()
+        serial.execute {
+            try {
+                if (vault.unlocked) media.listResumable()
+            } catch (_: Throwable) {}
+        }
+    }
+
     private fun background(result: MethodChannel.Result, block: () -> Any?) {
         serial.execute {
             try {
@@ -259,10 +273,10 @@ class PassVaultChannelHandler(
                 vault.createVault(bytes(call, "password") ?: ByteArray(0), call.argument<Map<*, *>>("kdf"))
             }
             "unlock" -> background(result) {
-                vault.unlock(bytes(call, "password") ?: ByteArray(0), recovery = false).also { if (it["ok"] == true) onUserInteraction() }
+                vault.unlock(bytes(call, "password") ?: ByteArray(0), recovery = false).also { if (it["ok"] == true) afterSignIn() }
             }
             "unlockWithRecovery" -> background(result) {
-                vault.unlock(bytes(call, "code") ?: ByteArray(0), recovery = true).also { if (it["ok"] == true) onUserInteraction() }
+                vault.unlock(bytes(call, "code") ?: ByteArray(0), recovery = true).also { if (it["ok"] == true) afterSignIn() }
             }
             "rotateRecovery" -> background(result) {
                 requireUnlocked()

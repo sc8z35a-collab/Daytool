@@ -24,6 +24,7 @@ class PassState {
     this.pendingRecoveryCode,
     this.lockGeneration = 0,
     this.lastLockReason,
+    this.notice,
   });
 
   final PassPhase phase;
@@ -43,6 +44,9 @@ class PassState {
   final int lockGeneration;
   final String? lastLockReason;
 
+  /// One-off information for the PASS top screen (e.g. expired imports cleaned up).
+  final String? notice;
+
   String get protectionLevel => status?.protectionLevel ?? 'AndroidKeyStore';
 
   PassState copyWith({
@@ -58,6 +62,8 @@ class PassState {
     bool clearRecoveryCode = false,
     int? lockGeneration,
     String? lastLockReason,
+    String? notice,
+    bool clearNotice = false,
   }) {
     return PassState(
       phase: phase ?? this.phase,
@@ -70,6 +76,7 @@ class PassState {
       pendingRecoveryCode: clearRecoveryCode ? null : (pendingRecoveryCode ?? this.pendingRecoveryCode),
       lockGeneration: lockGeneration ?? this.lockGeneration,
       lastLockReason: lastLockReason ?? this.lastLockReason,
+      notice: clearNotice ? null : (notice ?? this.notice),
     );
   }
 }
@@ -109,9 +116,18 @@ class PassController extends Notifier<PassState> {
         lastLockReason: '${e['reason'] ?? 'lock'}',
         viaRecovery: false,
         clearRecoveryCode: true,
+        clearNotice: true,
       );
+    } else if (e['type'] == 'resumePruned') {
+      final count = (e['count'] as num?)?.toInt() ?? 0;
+      final bytes = (e['bytes'] as num?)?.toInt() ?? 0;
+      if (count > 0) {
+        state = state.copyWith(notice: '期限切れの未完了ジョブ $count 件（${formatBytes(bytes)}）を安全に削除しました');
+      }
     }
   }
+
+  void dismissNotice() => state = state.copyWith(clearNotice: true);
 
   void _wipeDart() {
     for (final w in _wipers.toList()) {
@@ -130,17 +146,19 @@ class PassController extends Notifier<PassState> {
     try {
       await _channel.enterPass();
     } catch (_) {}
-    await refresh();
+    if (ref.mounted) await refresh();
   }
 
   Future<void> refresh() async {
     try {
       final gate = await _channel.runGate();
+      if (!ref.mounted) return;
       if (!gate.allowed) {
         state = state.copyWith(phase: PassPhase.blocked, gate: gate);
         return;
       }
       final st = await _channel.getStatus();
+      if (!ref.mounted) return;
       state = state.copyWith(gate: gate, status: st, lockoutRemainingMs: st.lockoutRemainingMs);
       if (!st.nativeAvailable) {
         state = state.copyWith(phase: PassPhase.nativeMissing);
@@ -156,9 +174,9 @@ class PassController extends Notifier<PassState> {
         state = state.copyWith(phase: PassPhase.locked);
       }
     } on MissingPluginException {
-      state = state.copyWith(phase: PassPhase.nativeMissing, message: 'この環境では PASS を利用できません');
+      if (ref.mounted) state = state.copyWith(phase: PassPhase.nativeMissing, message: 'この環境では PASS を利用できません');
     } catch (e) {
-      state = state.copyWith(phase: PassPhase.blocked, gate: PassGateResult(allowed: false, reasons: [passErrorMessage(e)]));
+      if (ref.mounted) state = state.copyWith(phase: PassPhase.blocked, gate: PassGateResult(allowed: false, reasons: [passErrorMessage(e)]));
     }
   }
 
@@ -168,6 +186,10 @@ class PassController extends Notifier<PassState> {
     var ticks = 0;
     _lockoutTicker = Timer.periodic(const Duration(seconds: 1), (t) async {
       ticks++;
+      if (!ref.mounted) {
+        t.cancel();
+        return;
+      }
       final left = state.lockoutRemainingMs - 1000;
       if (left <= 0 || ticks % 30 == 0) {
         // Re-read the sealed monotonic state (also persists the remaining time).
@@ -185,10 +207,10 @@ class PassController extends Notifier<PassState> {
     state = state.copyWith(busy: true, clearMessage: true);
     try {
       final code = await _channel.createVault(password, kdf);
-      state = state.copyWith(busy: false);
+      if (ref.mounted) state = state.copyWith(busy: false);
       return code;
     } catch (e) {
-      state = state.copyWith(busy: false, message: passErrorMessage(e));
+      if (ref.mounted) state = state.copyWith(busy: false, message: passErrorMessage(e));
       rethrow;
     }
   }
@@ -197,7 +219,7 @@ class PassController extends Notifier<PassState> {
     try {
       await _channel.markBackPracticeDone();
     } catch (_) {}
-    state = state.copyWith(phase: PassPhase.unlocked);
+    if (ref.mounted) state = state.copyWith(phase: PassPhase.unlocked);
   }
 
   /// When set (back-press practice), Android back presses go here instead of the shell.
@@ -211,6 +233,7 @@ class PassController extends Notifier<PassState> {
     state = state.copyWith(busy: true, clearMessage: true);
     try {
       final r = await run();
+      if (!ref.mounted) return r;
       if (r.ok) {
         state = state.copyWith(
           busy: false,
@@ -228,7 +251,7 @@ class PassController extends Notifier<PassState> {
       }
       return r;
     } catch (e) {
-      state = state.copyWith(busy: false, message: passErrorMessage(e));
+      if (ref.mounted) state = state.copyWith(busy: false, message: passErrorMessage(e));
       rethrow;
     }
   }
@@ -253,7 +276,7 @@ class PassController extends Notifier<PassState> {
 
   Future<void> changePassword(Uint8List password, {Uint8List? current}) async {
     await _channel.changePassword(password, current: current);
-    state = state.copyWith(viaRecovery: false);
+    if (ref.mounted) state = state.copyWith(viaRecovery: false);
   }
 
   /// Manual / double-back lock while staying on the PASS screen.
@@ -266,7 +289,7 @@ class PassController extends Notifier<PassState> {
     try {
       await _channel.leavePass(reason: reason, keepSecure: keepSecure);
     } catch (_) {}
-    state = PassState(lockGeneration: state.lockGeneration + 1, lastLockReason: reason);
+    if (ref.mounted) state = PassState(lockGeneration: state.lockGeneration + 1, lastLockReason: reason);
   }
 
   /// App moved to the background: wipe Dart-side data at once (the native lock follows).

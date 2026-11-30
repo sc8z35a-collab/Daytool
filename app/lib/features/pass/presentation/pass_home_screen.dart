@@ -39,6 +39,20 @@ class PassHomeScreen extends ConsumerWidget {
             icon: Icons.verified_user_outlined,
             text: '厳格ゲート通過・鍵の保護: ${st.protectionLevel}${gate != null && gate.warnings.isNotEmpty ? '\n${gate.warnings.join(' / ')}' : ''}',
           ),
+          if (st.notice != null) ...[
+            const SizedBox(height: 8),
+            PassBanner(
+              key: const ValueKey('pass_home_notice'),
+              icon: Icons.cleaning_services_outlined,
+              text: st.notice!,
+              trailing: IconButton(
+                tooltip: '閉じる',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close_rounded, size: 16),
+                onPressed: () => ref.read(passControllerProvider.notifier).dismissNotice(),
+              ),
+            ),
+          ],
           const SizedBox(height: 14),
           _PassTile(
             key: const ValueKey('pass_tile_secrets'),

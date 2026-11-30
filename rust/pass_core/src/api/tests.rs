@@ -233,7 +233,11 @@ fn full_flow_through_dispatcher() {
         "invalid_input"
     );
     assert_eq!(
-        call_err("vaultChangePassword", &cp_args, &[other, &pepper, &seed, pw]),
+        call_err(
+            "vaultChangePassword",
+            &cp_args,
+            &[other, &pepper, &seed, pw]
+        ),
         "wrong_password"
     );
     assert_eq!(
@@ -241,7 +245,11 @@ fn full_flow_through_dispatcher() {
         "invalid_input"
     );
     assert_eq!(
-        call_err("vaultRotateRecovery", &rr_args, &[&pepper, &seed, &[], other]),
+        call_err(
+            "vaultRotateRecovery",
+            &rr_args,
+            &[&pepper, &seed, &[], other]
+        ),
         "wrong_password"
     );
     let rot2 = call_ok(

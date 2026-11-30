@@ -122,11 +122,12 @@ class _PassTextViewState extends ConsumerState<PassTextView> {
   Future<void> _save() async {
     try {
       await ref.read(passChannelProvider).mediaSaveText(widget.item.id, Uint8List.fromList(utf8.encode(_controller.text)));
+      if (!mounted) return;
       setState(() {
         _dirty = false;
         _editing = false;
       });
-      if (mounted) showPassSnack(context, '暗号化して保存しました');
+      showPassSnack(context, '暗号化して保存しました');
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     }
@@ -227,12 +228,13 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
   StreamSubscription<Map<Object?, Object?>>? _events;
   PassMediaItem? _sideNote;
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
+  late final PassChannel _channel = ref.read(passChannelProvider);
 
   @override
   void initState() {
     super.initState();
     _ctrl.registerWiper(_wipe);
-    _events = ref.read(passChannelProvider).events.listen(_onEvent, onError: (_) {});
+    _events = _channel.events.listen(_onEvent, onError: (_) {});
     unawaited(_open());
   }
 
@@ -303,7 +305,7 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
     _ticker?.cancel();
     _events?.cancel();
     final id = _textureId;
-    if (id != null) unawaited(ref.read(passChannelProvider).videoDispose(id).catchError((_) {}));
+    if (id != null) unawaited(_channel.videoDispose(id).catchError((_) {}));
     super.dispose();
   }
 
@@ -317,10 +319,10 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
         body: 'イヤホンがつながっていません。ミュートを解除すると、周りの人に音声が聞こえる可能性があります。',
         confirm: 'ミュート解除',
       );
-      if (!ok) return;
+      if (!ok || !mounted) return;
     }
     await ref.read(passChannelProvider).videoSetMuted(id, !_muted);
-    setState(() => _muted = !_muted);
+    if (mounted) setState(() => _muted = !_muted);
   }
 
   @override
@@ -381,7 +383,7 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
                           } else {
                             await ch.videoPlay(id);
                           }
-                          setState(() => _playing = !_playing);
+                          if (mounted) setState(() => _playing = !_playing);
                         },
                 ),
                 Expanded(

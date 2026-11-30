@@ -39,12 +39,14 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   String? _recoveryCode;
   String? _error;
   int _practiceStage = 0; // 0 = waiting, 1 = first press seen, 2 = done
-  DateTime? _practiceFirst;
   Timer? _practiceTimer;
+
+  late final PassController _ctrl;
 
   @override
   void initState() {
     super.initState();
+    _ctrl = ref.read(passControllerProvider.notifier);
     _watcher = PassJudgeWatcher(ref: ref, buffer: _password, onResult: (r) {
       if (mounted) setState(() => _judge = r);
     });
@@ -61,8 +63,7 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
     _confirm.dispose();
     _wordController.dispose();
     _practiceTimer?.cancel();
-    final ctrl = ref.read(passControllerProvider.notifier);
-    if (ctrl.backOverride == _practiceBack) ctrl.backOverride = null;
+    if (_ctrl.backOverride == _practiceBack) _ctrl.backOverride = null;
     super.dispose();
   }
 
@@ -73,9 +74,9 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
     });
     try {
       final k = await ref.read(passChannelProvider).calibrate();
-      setState(() => _kdf = k);
+      if (mounted) setState(() => _kdf = k);
     } catch (e) {
-      setState(() => _error = passErrorMessage(e));
+      if (mounted) setState(() => _error = passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _calibrating = false);
     }
@@ -90,12 +91,13 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
     }
     try {
       final n = await ref.read(passChannelProvider).setBlockWords([w]);
+      if (!mounted) return;
       setState(() {
         _blockHashes = n;
         _error = null;
       });
     } catch (e) {
-      setState(() => _error = passErrorMessage(e));
+      if (mounted) setState(() => _error = passErrorMessage(e));
     }
   }
 
@@ -108,11 +110,13 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
       final code = await ref.read(passControllerProvider.notifier).createVault(_password.takeCopy(), _kdf);
       _password.clear();
       _confirm.clear();
+      if (!mounted) return;
       setState(() {
         _recoveryCode = code;
         _step = _SetupStep.recoveryCode;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = passErrorMessage(e);
         _step = _SetupStep.password;
@@ -129,17 +133,15 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
     ref.read(passControllerProvider.notifier).backOverride = _practiceBack;
   }
 
+  /// Same rule as the PASS shell: a second press while the 1.0 s window is open.
   void _practiceBack() {
-    final now = DateTime.now();
-    if (_practiceFirst != null && now.difference(_practiceFirst!) <= const Duration(milliseconds: 1000)) {
+    if (_practiceTimer?.isActive ?? false) {
       _practiceTimer?.cancel();
       setState(() => _practiceStage = 2);
       ref.read(passControllerProvider.notifier).backOverride = null;
       return;
     }
-    _practiceFirst = now;
     setState(() => _practiceStage = 1);
-    _practiceTimer?.cancel();
     _practiceTimer = Timer(const Duration(milliseconds: 1000), () {
       if (mounted && _practiceStage == 1) setState(() => _practiceStage = 0);
     });

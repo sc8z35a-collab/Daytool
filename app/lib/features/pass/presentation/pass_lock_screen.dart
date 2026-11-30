@@ -332,7 +332,7 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
                     await runWithPassProgress(context, 'マスターパスワードを再設定中…', () => ref.read(passControllerProvider.notifier).changePassword(_buffer.takeCopy()));
                     _buffer.clear();
                   } catch (e) {
-                    setState(() => _error = passErrorMessage(e));
+                    if (mounted) setState(() => _error = passErrorMessage(e));
                   } finally {
                     if (mounted) setState(() => _saving = false);
                   }

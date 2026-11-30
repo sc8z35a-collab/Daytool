@@ -29,7 +29,7 @@ jobs:
   build_release:
     name: Build Signed Android Release
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
@@ -75,6 +75,29 @@ jobs:
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
 
+      # Bucket PASS 2026 crypto core: Rust -> libpass_core.so for every ABI, with
+      # 16 KB page alignment verified (Android 15+). Its tests (unit + RFC / NIST ACVP
+      # known-answer vectors) are part of the quality gate below.
+      - name: Rust toolchain (stable, Android targets) + cargo-ndk
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal \
+            -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android
+          rustup default stable
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: Refresh the Key Attestation revocation snapshot (bundled, PASS is offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep the committed snapshot if Google's endpoint is unreachable; it is still valid.
+          python3 scripts/update_attestation_snapshot.py || echo "::warning::attestation status download failed; using the committed snapshot"
+          python3 scripts/update_attestation_snapshot.py --check
+
+      - name: Build PASS core (libpass_core.so, 16 KB aligned)
+        run: scripts/build_pass_core.sh
+
       - name: Install Flutter dependencies & generate Drift code
         working-directory: app
         run: |
@@ -82,11 +105,12 @@ jobs:
           dart run build_runner build
 
       # Never sign and publish a build that does not analyze cleanly or fails its tests.
-      - name: Quality gate (flutter analyze + flutter test)
-        working-directory: app
+      - name: Quality gate (flutter analyze + flutter test + PASS core tests)
+        shell: bash
         run: |
-          flutter analyze
-          flutter test
+          set -euo pipefail
+          (cd app && flutter analyze && flutter test)
+          (cd rust/pass_core && cargo test --locked --release)
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
         id: keystore
@@ -293,6 +317,30 @@ jobs:
       - name: Kotlin unit tests
         working-directory: app/android
         run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Check the release contains PASS core for every ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build_pass_core.sh --verify-only
+          for f in app/build/app/outputs/flutter-apk/app-release.apk app/build/app/outputs/bundle/release/app-release.aab; do
+            [[ -f "${f}" ]] || continue
+            n="$(unzip -l "${f}" | grep -c 'libpass_core\.so$' || true)"
+            echo "${f}: ${n} libpass_core.so"
+            if [[ "${n}" -lt 3 ]]; then
+              echo "::error::${f} does not contain libpass_core.so for arm64-v8a, armeabi-v7a and x86_64"
+              exit 1
+            fi
+          done
+
+      # R8 mapping: needed to read obfuscated Kotlin stack traces of this exact build.
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@v4
+        with:
+          name: daytool-r8-mapping-${{ steps.git_meta.outputs.short_sha }}
+          path: app/build/app/outputs/mapping/release/mapping.txt
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: Upload Release APK Artifact
         if: inputs.build_format == 'apk' || inputs.build_format == 'both'

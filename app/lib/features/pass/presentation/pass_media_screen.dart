@@ -138,8 +138,9 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
         context: context,
         builder: (dlg) => _ImportConfirmDialog(estimate: est, count: paths.length, settings: settings),
       );
-      if (strip == null) return;
+      if (strip == null || !mounted) return;
       await ch.importStart(paths, strip: strip ? null : false);
+      if (!mounted) return;
       setState(() => _progress = _ImportProgress(name: '', done: 0, total: est.totalBytes, etaMs: est.etaMs, index: 0, count: paths.length));
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));

@@ -106,6 +106,7 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
     try {
       final v = await ref.read(passChannelProvider).secretReveal(s.id);
       _hideTimer?.cancel();
+      if (!mounted) return;
       setState(() {
         _revealedId = s.id;
         _revealed = v;
@@ -477,9 +478,9 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
     setState(() => _busy = true);
     try {
       final (imported, skipped) = await ref.read(passChannelProvider).secretsImport([for (final r in widget.preview.accepted) r.toInput()]);
-      setState(() => _result = '$imported 件を取り込みました${skipped > 0 ? '（$skipped 件はスキップ）' : ''}');
+      if (mounted) setState(() => _result = '$imported 件を取り込みました${skipped > 0 ? '（$skipped 件はスキップ）' : ''}');
     } catch (e) {
-      setState(() => _result = passErrorMessage(e));
+      if (mounted) setState(() => _result = passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -492,7 +493,7 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
       final stamp = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
       final bytes = Uint8List.fromList(utf8.encode(widget.preview.tooLongAsText()));
       await ref.read(passChannelProvider).mediaAddText('取り込み超過_$stamp.txt', bytes);
-      setState(() => _overflowSaved = true);
+      if (mounted) setState(() => _overflowSaved = true);
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {

@@ -33,9 +33,20 @@ class PassShellScreen extends ConsumerStatefulWidget {
 
 class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   final _nestedKey = GlobalKey<NavigatorState>();
-  late final AnimationController _ring = AnimationController(vsync: this, duration: const Duration(milliseconds: 1000));
-  DateTime? _firstBackAt;
+
+  /// The countdown ring *is* the double-back window: a second press while it runs leaves
+  /// PASS. `preserve` keeps the full 1.0 s even with the system "remove animations"
+  /// setting (which would otherwise shrink it to 50 ms).
+  late final AnimationController _ring = AnimationController(
+    vsync: this,
+    duration: doubleBackWindow,
+    animationBehavior: AnimationBehavior.preserve,
+  );
   bool _leaving = false;
+
+  /// Read once in initState: `ref` must not be used in dispose (Riverpod 3 throws), and the
+  /// lock in dispose is the one that must never be skipped.
+  late final PassController _ctrl;
 
   /// Window during which a second back press leaves PASS.
   static const doubleBackWindow = Duration(milliseconds: 1000);
@@ -43,9 +54,10 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
   @override
   void initState() {
     super.initState();
+    _ctrl = ref.read(passControllerProvider.notifier);
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(ref.read(passControllerProvider.notifier).enter());
+      if (mounted) unawaited(_ctrl.enter());
     });
   }
 
@@ -56,8 +68,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
     if (!_leaving) {
       // Route removed without going through _exitToHub (e.g. the app lockdown closed
       // every screen): still lock and wipe.
-      final ctrl = ref.read(passControllerProvider.notifier);
-      unawaited(ctrl.leave('closed'));
+      unawaited(_ctrl.leave('closed'));
     }
     super.dispose();
   }
@@ -91,15 +102,11 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
       unawaited(nested.maybePop());
       return;
     }
-    final now = DateTime.now();
-    final first = _firstBackAt;
-    if (first != null && now.difference(first) <= doubleBackWindow) {
-      _firstBackAt = null;
+    if (_ring.isAnimating) {
       _ring.stop();
       unawaited(_exitToHub('double_back'));
       return;
     }
-    _firstBackAt = now;
     _ring.forward(from: 0);
   }
 

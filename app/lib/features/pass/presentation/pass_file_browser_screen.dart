@@ -41,11 +41,13 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
   Future<void> _loadVolumes() async {
     try {
       final v = await ref.read(passChannelProvider).browserVolumes();
+      if (!mounted) return;
       setState(() {
         _volumes = v;
         _loading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = passErrorMessage(e);
         _loading = false;
@@ -60,11 +62,13 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
     });
     try {
       final l = await ref.read(passChannelProvider).browserList(path, kinds: widget.mode == PassBrowseMode.pickFolder ? {'none'} : widget.kinds);
+      if (!mounted) return;
       setState(() {
         _listing = l;
         _loading = false;
       });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _error = passErrorMessage(e);
         _loading = false;

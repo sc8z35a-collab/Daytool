@@ -28,6 +28,17 @@ This repository and its Android distribution incorporate or link against the fol
 ## AndroidX & Kotlin
 - **Kotlin Standard Library & Coroutines** — Apache License 2.0
 - **AndroidX Core / ExifInterface / DocumentFile** — Apache License 2.0
+- **AndroidX Media3 ExoPlayer** (Bucket PASS 2026 in-memory video playback) — Apache License 2.0
+
+## Bucket PASS 2026 native core (`rust/pass_core`, shipped as `libpass_core.so`)
+Statically linked Rust crates (exact versions in `rust/pass_core/Cargo.lock`), all GPL-3.0 compatible:
+- **RustCrypto** `aes-gcm`, `chacha20poly1305`, `argon2`, `ml-kem`, `ml-dsa`, `p256`, `hkdf`, `hmac`, `sha2`, `zeroize` and their dependencies — MIT OR Apache-2.0
+- **dalek-cryptography** `x25519-dalek`, `curve25519-dalek` — BSD-3-Clause; `subtle` — BSD-3-Clause; `fiat-crypto` — MIT OR Apache-2.0 OR BSD-1-Clause
+- **zxcvbn** (password strength estimation) — MIT; its dependencies `fancy-regex` — MIT, `aho-corasick` / `memchr` — Unlicense OR MIT
+- **serde / serde_json**, **getrandom**, **rand_core**, **libc**, **jni** — MIT OR Apache-2.0; `unicode-ident` — (MIT OR Apache-2.0) AND Unicode-3.0; `bytes`, `combine`, `slab`, `zmij` — MIT
+- **Test vectors** (tests only, not shipped): NIST ACVP-Server ML-KEM-1024 / ML-DSA-65 vectors (U.S. Government work, public domain); test vectors published in RFC 9106, RFC 8439 and RFC 7748 (IETF), used only to verify the implementation.
+- **Dictionaries** `rust/pass_core/dict/*.txt` (compiled into the library): word lists written for this project (GPL-3.0 with DAYTOOL).
+- **Key Attestation revocation snapshot** `app/android/app/src/main/assets/pass/attestation_revoked_serials.txt`: serial numbers from Google's public attestation status list (`https://android.googleapis.com/attestation/status`), refreshed at release build time.
 
 ## Cloudflare Workers Backend
 - **Cloudflare Workers Runtime / Wrangler** — Apache License 2.0 / MIT License

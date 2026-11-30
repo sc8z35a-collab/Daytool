@@ -31,8 +31,10 @@ class PassCapsuleSecrets {
   }
 }
 
+/// Master password and backup passphrase follow the same rule in the core's judge:
+/// 12-24 printable ASCII characters (no spaces), all four character kinds.
 const passMasterMaxChars = 24;
-const passPassphraseMaxChars = 64;
+const passPassphraseMaxChars = 24;
 
 /// Collects [PassCapsuleSecrets] on the PASS keypad (never the system keyboard).
 Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {String passphraseLabel = 'バックアップ用パスフレーズ'}) async {
@@ -51,7 +53,6 @@ Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {Str
       subtitle: subtitle,
       minChars: 12,
       maxChars: passphrase ? passPassphraseMaxChars : passMasterMaxChars,
-      allowSpace: passphrase,
       judge: judge,
     );
     if (v == null) return false;
@@ -62,7 +63,7 @@ Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {Str
   final ok = await ask('マスターパスワード', subtitle: 'この金庫のマスターパスワード') &&
       await ask(
         passphraseLabel,
-        subtitle: 'マスターパスワードとは別の、青「OK」以上のパスフレーズ（スペース可・64文字まで）。カプセルを開くには両方が必要です。',
+        subtitle: 'マスターパスワードとは別の、12〜24文字・青「OK」以上のパスフレーズ。カプセルを開くには両方が必要です。',
         passphrase: true,
         judge: true,
       ) &&
@@ -143,7 +144,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
     if (path == null || !mounted) return;
     final master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
     if (master == null || !mounted) return;
-    final pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars, allowSpace: true);
+    final pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars);
     if (pass == null || !mounted) {
       master.fillRange(0, master.length, 0);
       return;

@@ -669,7 +669,9 @@ fn require_current_password(sess: &Session, current: Option<&[u8]>, pepper: &[u8
         return Ok(());
     }
     match current {
-        Some(pw) if !pw.is_empty() => header::unlock_with_password(&sess.header, pw, pepper).map(drop),
+        Some(pw) if !pw.is_empty() => {
+            header::unlock_with_password(&sess.header, pw, pepper).map(drop)
+        }
         _ => Err(PassError::InvalidInput("current_password_required".into())),
     }
 }

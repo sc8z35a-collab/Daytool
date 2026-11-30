@@ -1,8 +1,10 @@
-name: CI (app tests + backend tests)
+name: CI (app tests + PASS core + backend tests)
 
 # Quality gate for every pull request and push to main: the Flutter app must analyze
-# cleanly and pass its tests, and the Cloudflare Worker must typecheck and pass its
-# Miniflare/D1 tests. No secrets are used.
+# cleanly and pass its tests, the Bucket PASS 2026 Rust core must be formatted, lint
+# clean, pass its unit and known-answer tests and cross-build for Android with 16 KB
+# page alignment, the Kotlin unit tests must pass, and the Cloudflare Worker must
+# typecheck and pass its Miniflare/D1 tests. No secrets are used.
 on:
   pull_request:
   push:
@@ -50,6 +52,90 @@ jobs:
       - name: Test
         working-directory: app
         run: flutter test
+
+  pass_core:
+    name: PASS core (Rust) lint, test & Android cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain (stable, Android targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt \
+            -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+            rust/pass_core/target
+          key: pass-core-${{ runner.os }}-${{ hashFiles('rust/pass_core/Cargo.lock') }}
+          restore-keys: pass-core-${{ runner.os }}-
+
+      - name: Format
+        working-directory: rust/pass_core
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rust/pass_core
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+
+      - name: Tests (unit + RFC / NIST ACVP known-answer tests)
+        working-directory: rust/pass_core
+        run: cargo test --locked --release
+
+      - name: Android cross-build + 16 KB page alignment check
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+          scripts/build_pass_core.sh
+
+      - name: Attestation revocation snapshot is well-formed
+        run: python3 scripts/update_attestation_snapshot.py --check
+
+  android_unit:
+    name: Kotlin unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Setup Flutter 3.50.1
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: 'stable'
+          cache: true
+
+      # Writes the Gradle wrapper and android/local.properties without building an APK.
+      - name: Generate Android build files
+        working-directory: app
+        run: |
+          flutter pub get
+          dart run build_runner build
+          flutter build apk --debug --config-only
+
+      - name: Kotlin unit tests (TEPPEKI + PASS policies)
+        working-directory: app/android
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
 
   backend:
     name: Worker typecheck & test

@@ -46,6 +46,14 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **起動プロンプト生成**: 対象（GitHub URL / パス）と種類（ゲーム・学習・ツールなど）を選ぶと、選んだ AI 向けのプロンプトを作ってコピーできます。
 - **オフライン説明書**: 機内モードでも完全説明書（`MANUAL_JA.md`）を閲覧できます。新しい外部パッケージは追加していません。
 
+### ツール 3 作目：「Bucket PASS 2026」（PASS）
+- **完全オフライン・ゼロ知識型の金庫**: パスワードとメディアを端末内だけで暗号化して保管します。PASS は通信せず、DAYTOOL のクラウド同期にも一切含まれません（ハブには本体同期の OFF トグルも追加）。
+- **耐量子ハイブリッド多重暗号**: StrongBox（なければ TEE）のハードウェアペッパー＋Argon2id → ML-KEM-1024 + X25519 鍵ラップ → 内層 AES-256-GCM ＋外層 RFC 8439 ChaCha20-Poly1305。暗号処理は Rust ネイティブコア `libpass_core.so`（16 KB ページアライン）に集約。
+- **4 段階パスワード判定**: 赤「危険」／オレンジ「ブロック対象」／青「OK」／緑「完全OK」をリアルタイム表示し、赤・オレンジは登録不可。入力は OS のキーボードを通らない独自キーパッド。
+- **3 機能**: パスワード格納（100 文字以内・30 秒で消えるコピー・TXT/JSON のドライラン取り込み）、メディア格納（JPEG/PNG/MP4/MOV/txt/md、位置情報などの無劣化除去、中断後の再開、メモリ内再生と音声保護）、改ざん不可の刻印ログ（SHA-512 連鎖＋ECDSA P-256 / ML-DSA-65 二重署名＋Merkle 検証）。
+- **即時ロック**: 画面を離れる・電源ボタン・通知・着信・10 分の無操作・戻る 2 回（1 秒以内）でロック。3 回の誤入力ごとに 20 → 40 → 80 → 160 分のロックアウト（時計の変更・再起動では短縮不可）。
+- 仕様・運用手順・残存リスク: [`docs/BUCKET_PASS_2026_SPEC_JA.md`](docs/BUCKET_PASS_2026_SPEC_JA.md)
+
 ---
 
 ## ディレクトリ構成
@@ -58,7 +66,9 @@ Daytool/
 ├── app/                     # Flutter Android App (io.github.sc8z35a.daytool) + Kotlin Channels
 │   └── assets/plugins/      # 生成物: android-play-forge の ZIP 4 種 + manifest.json + MANUAL_JA.md
 ├── plugins/android-play-forge/  # プラグインの単一ソース（MIT License）
+├── rust/pass_core/              # Bucket PASS 2026 の Rust 暗号コア（libpass_core.so）
 ├── scripts/package_plugin.py    # 決定的 ZIP 生成と --verify
+├── scripts/build_pass_core.sh   # pass_core を Android 用にビルドし 16 KB アラインを検査
 └── docs/android-play-forge/     # 実装計画 V2 の検証レポート（V2.1 修正点）
 ```
 
@@ -101,6 +111,12 @@ cp env.example.json env.json
 
 # Drift コード生成（DB スキーマ変更時）
 dart run build_runner build
+
+# Bucket PASS 2026 の暗号コア（APK に含める .so）。未ビルドだと PASS は起動しません
+# 必要: Rust（rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android）、
+#       cargo install cargo-ndk --version 4.1.2 --locked、Android NDK
+../scripts/build_pass_core.sh
+(cd ../rust/pass_core && cargo test --locked --release)
 
 # 静的解析 & ユニット/Widget テスト
 flutter analyze
