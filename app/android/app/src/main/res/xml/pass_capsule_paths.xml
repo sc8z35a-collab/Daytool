@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Bucket PASS 2026: only encrypted .bpass26 capsules are ever shared from here. -->
+<paths>
+    <cache-path name="pass_capsules" path="pass_capsules/" />
+</paths>

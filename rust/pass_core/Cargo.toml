@@ -1,0 +1,53 @@
+[package]
+name = "pass_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "Bucket PASS 2026 native core: offline zero-knowledge vault crypto (Argon2id, ML-KEM-1024 + X25519, AES-256-GCM + ChaCha20-Poly1305, ML-DSA-65), password judge, tamper-evident log, metadata stripping."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Every dependency is MIT and/or Apache-2.0 licensed (GPL-3.0 compatible, PQ5).
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "parallel"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize", "precomputed-tables"] }
+hkdf = "0.13"
+sha2 = "0.11"
+hmac = "0.13"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+zeroize = { version = "1.9", features = ["derive"] }
+subtle = "2.6"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+zxcvbn = { version = "3.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+jni = "0.21"
+
+[dev-dependencies]
+# Test-only decoders: prove that stripped images decode to the same pixels.
+jpeg-decoder = "0.3"
+png = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+# Unwinding is kept so that every JNI entry point can turn a panic into an error
+# result instead of aborting the app process.
+panic = "unwind"
+
+# Tests sign thousands of log entries: build the crypto dependencies optimized even in
+# debug / test builds.
+[profile.dev.package."*"]
+opt-level = 3

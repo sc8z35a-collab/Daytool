@@ -23,6 +23,7 @@ import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
+import io.github.sc8z35a.daytool.pass.PassVaultChannelHandler
 import io.github.sc8z35a.daytool.plugin.PluginPackageExporter
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
@@ -66,6 +67,9 @@ class MainActivity : FlutterActivity() {
     private lateinit var securityEngine: SecurityEngine
     private var videoPlayerManager: NativeVideoPlayerManager? = null
     private lateinit var pluginExporter: PluginPackageExporter
+
+    /** Bucket PASS 2026 vault channel (instant-lock hooks below). */
+    private var passHandler: PassVaultChannelHandler? = null
 
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
@@ -125,6 +129,10 @@ class MainActivity : FlutterActivity() {
         videoPlayerManager = NativeVideoPlayerManager(applicationContext, flutterEngine.renderer)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+
+        // 0. Bucket PASS 2026 (vault, strict gate, instant lock)
+        passHandler?.dispose()
+        passHandler = PassVaultChannelHandler(this, messenger, flutterEngine.renderer, securityEngine)
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->
@@ -880,12 +888,32 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        // PASS instant lock first: keys and plaintext are wiped before anything else runs.
+        passHandler?.forceLockNow("pause")
         isActivityResumed = false
         videoPlayerManager?.pauseAll()
         super.onPause()
     }
 
+    override fun onStop() {
+        passHandler?.forceLockNow("stop")
+        super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // Notification shade, system dialogs, call screens: any focus loss locks PASS.
+        if (!hasFocus) passHandler?.forceLockNow("focus_lost")
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        passHandler?.onUserInteraction()
+    }
+
     override fun onDestroy() {
+        passHandler?.dispose()
+        passHandler = null
         isActivityResumed = false
         resumeWaiter?.cancel()
         resumeWaiter = null

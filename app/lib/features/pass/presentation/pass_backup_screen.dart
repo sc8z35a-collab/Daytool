@@ -1,0 +1,274 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../core/motion/daytool_motion.dart';
+import '../../../core/theme/daytool_theme.dart';
+import '../data/pass_channel.dart';
+import '../data/pass_models.dart';
+import '../state/pass_controller.dart';
+import 'pass_file_browser_screen.dart';
+import 'pass_logs_screen.dart' show passFormatTime;
+import 'widgets/pass_ui.dart';
+
+/// Master password + capsule passphrase, each typed twice (dry run: a typo would make the
+/// capsule impossible to open, so the core re-derives with the second entry and deletes
+/// the capsule on mismatch).
+class PassCapsuleSecrets {
+  PassCapsuleSecrets(this.master, this.passphrase, this.masterConfirm, this.passphraseConfirm);
+
+  final Uint8List master;
+  final Uint8List passphrase;
+  final Uint8List masterConfirm;
+  final Uint8List passphraseConfirm;
+
+  void wipe() {
+    for (final b in [master, passphrase, masterConfirm, passphraseConfirm]) {
+      b.fillRange(0, b.length, 0);
+    }
+  }
+}
+
+const passMasterMaxChars = 24;
+const passPassphraseMaxChars = 64;
+
+/// Collects [PassCapsuleSecrets] on the PASS keypad (never the system keyboard).
+Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {String passphraseLabel = 'バックアップ用パスフレーズ'}) async {
+  final got = <Uint8List>[];
+  void wipeAll() {
+    for (final b in got) {
+      b.fillRange(0, b.length, 0);
+    }
+  }
+
+  Future<bool> ask(String title, {String? subtitle, bool passphrase = false, bool judge = false}) async {
+    if (!context.mounted) return false;
+    final v = await showPassKeypadPrompt(
+      context,
+      title: title,
+      subtitle: subtitle,
+      minChars: 12,
+      maxChars: passphrase ? passPassphraseMaxChars : passMasterMaxChars,
+      allowSpace: passphrase,
+      judge: judge,
+    );
+    if (v == null) return false;
+    got.add(v);
+    return true;
+  }
+
+  final ok = await ask('マスターパスワード', subtitle: 'この金庫のマスターパスワード') &&
+      await ask(
+        passphraseLabel,
+        subtitle: 'マスターパスワードとは別の、青「OK」以上のパスフレーズ（スペース可・64文字まで）。カプセルを開くには両方が必要です。',
+        passphrase: true,
+        judge: true,
+      ) &&
+      await ask('確認: マスターパスワードをもう一度', subtitle: '入力ミスがないか確認します') &&
+      await ask('確認: $passphraseLabelをもう一度', subtitle: '入力ミスがないか確認します', passphrase: true);
+  if (!ok || !context.mounted) {
+    wipeAll();
+    return null;
+  }
+  return PassCapsuleSecrets(got[0], got[1], got[2], got[3]);
+}
+
+/// Backup / restore of the whole vault as one `.bpass26` capsule: every password entry,
+/// every media item and the engraved log, encrypted with keys derived (Argon2id) from both
+/// the master password and a separate backup passphrase (double authentication).
+/// Restore merges into this vault (never overwrites or deletes) and keeps the imported
+/// log as a separate archive.
+class PassBackupScreen extends ConsumerStatefulWidget {
+  const PassBackupScreen({super.key});
+
+  @override
+  ConsumerState<PassBackupScreen> createState() => _PassBackupScreenState();
+}
+
+class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
+  Map<Object?, Object?>? _created;
+  PassMergeReport? _restored;
+  final List<bool> _checks = List.filled(4, false);
+  bool _busy = false;
+
+  static const _checklist = [
+    'この端末の外（USB メモリ・SD カード・パソコンなど）にコピーした',
+    '2か所以上に保管した',
+    'パスフレーズはカプセルと別の場所に、紙に書いて保管した',
+    'マスターパスワードとパスフレーズの両方がないと、誰にも（開発者にも）復元できないことを理解した',
+  ];
+
+  Future<void> _create() async {
+    final dir = await Navigator.of(context).push<String>(
+      DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFolder, title: 'バックアップの保存先')),
+    );
+    if (dir == null || !mounted) return;
+    final secrets = await collectPassCapsuleSecrets(context);
+    if (secrets == null || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      final r = await runWithPassProgress(
+        context,
+        'バックアップを暗号化中…（大きい金庫は数分かかります）',
+        () => ref.read(passChannelProvider).backupCreate(
+              destDir: dir,
+              masterPassword: secrets.master,
+              passphrase: secrets.passphrase,
+              masterPasswordConfirm: secrets.masterConfirm,
+              passphraseConfirm: secrets.passphraseConfirm,
+            ),
+      );
+      if (mounted) {
+        setState(() {
+          _created = r;
+          _checks.fillRange(0, _checks.length, false);
+        });
+      }
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      secrets.wipe();
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restore() async {
+    final path = await Navigator.of(context).push<String>(
+      DaytoolPageRoute(
+        builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'capsule'}, title: 'カプセル（.bpass26）を選択'),
+      ),
+    );
+    if (path == null || !mounted) return;
+    final master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
+    if (master == null || !mounted) return;
+    final pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars, allowSpace: true);
+    if (pass == null || !mounted) {
+      master.fillRange(0, master.length, 0);
+      return;
+    }
+    final ch = ref.read(passChannelProvider);
+    setState(() => _busy = true);
+    try {
+      // The channel wipes what it sends: verify with copies, restore with the originals.
+      final manifest = await runWithPassProgress(
+        context,
+        'カプセルを検証中…',
+        () => ch.backupVerify(path, Uint8List.fromList(master), Uint8List.fromList(pass)),
+      );
+      if (!mounted) return;
+      final kind = manifest['kind'] == 'share' ? '共有カプセル' : 'バックアップ';
+      final ok = await showPassConfirm(
+        context,
+        title: '$kindを復元',
+        body: '作成日時: ${passFormatTime((manifest['createdAtMs'] as num?)?.toInt() ?? 0)}\n'
+            'パスワード ${manifest['secrets'] ?? 0} 件・メディア ${manifest['media'] ?? 0} 件'
+            '${manifest['hasLog'] == true ? '・刻印ログ' : ''}\n\n'
+            'この金庫に追加します（上書き・削除はしません）。まったく同じ内容はスキップし、名前が重なるものは「（復元 日付）」を付けて追加します。'
+            '刻印ログはこの金庫の連鎖に混ぜず、アーカイブとして別に保管します。',
+        confirm: '復元する',
+      );
+      if (!ok || !mounted) return;
+      final report = await runWithPassProgress(context, '復元中…', () => ch.backupRestore(path, master, pass));
+      if (mounted) setState(() => _restored = report);
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      master.fillRange(0, master.length, 0);
+      pass.fillRange(0, pass.length, 0);
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Widget _section(String title, List<Widget> children) => Padding(
+        padding: const EdgeInsets.only(bottom: 18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            ...children,
+          ],
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final created = _created;
+    final restored = _restored;
+    return PassScaffold(
+      title: 'バックアップ・復元',
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          _section('バックアップを作成', [
+            const Text(
+              'パスワード・メディア・刻印ログをまとめて、1つの暗号化カプセル（.bpass26）にします。'
+              '開くにはマスターパスワードと、ここで決めるバックアップ用パスフレーズの両方が必要です。'
+              'PASS はオフライン専用のため、バックアップはクラウドに自動送信されません。',
+              style: TextStyle(fontSize: 12.5, height: 1.55),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              key: const ValueKey('pass_backup_create'),
+              onPressed: _busy ? null : _create,
+              icon: const Icon(Icons.backup_outlined, size: 18),
+              label: const Text('保存先を選んで作成'),
+            ),
+            if (created != null) ...[
+              const SizedBox(height: 10),
+              PassBanner(
+                key: const ValueKey('pass_backup_result'),
+                icon: Icons.check_circle_outline,
+                color: DaytoolColors.success,
+                text: '作成しました: ${created['path'] ?? ''}\n'
+                    '${formatBytes((created['bytes'] as num?)?.toInt() ?? 0)}・パスワード ${created['secrets'] ?? 0} 件・メディア ${created['media'] ?? 0} 件'
+                    '${created['hasLog'] == true ? '・刻印ログ' : ''}',
+              ),
+              const SizedBox(height: 10),
+              const Text('保管のチェックリスト', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+              for (var i = 0; i < _checklist.length; i++)
+                CheckboxListTile(
+                  key: ValueKey('pass_backup_check_$i'),
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: _checks[i],
+                  onChanged: (v) => setState(() => _checks[i] = v ?? false),
+                  title: Text(_checklist[i], style: const TextStyle(fontSize: 12.5)),
+                ),
+              if (_checks.every((c) => c))
+                const PassBanner(icon: Icons.verified_outlined, color: DaytoolColors.success, text: '保管の準備ができました'),
+            ],
+          ]),
+          _section('バックアップから復元', [
+            const Text(
+              '.bpass26 カプセル（バックアップ・共有カプセル）を検証してから、この金庫に追加します。'
+              '検証に失敗したカプセル（パスワード違い・破損・改ざん）は何も取り込みません。',
+              style: TextStyle(fontSize: 12.5, height: 1.55),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              key: const ValueKey('pass_backup_restore'),
+              onPressed: _busy ? null : _restore,
+              icon: const Icon(Icons.settings_backup_restore_rounded, size: 18),
+              label: const Text('カプセルを選んで復元'),
+            ),
+            if (restored != null) ...[
+              const SizedBox(height: 10),
+              PassBanner(
+                key: const ValueKey('pass_restore_result'),
+                icon: Icons.check_circle_outline,
+                color: DaytoolColors.success,
+                text: '復元しました\n'
+                    'パスワード: 追加 ${restored.secretsAdded} 件（名前を変えて追加 ${restored.secretsRenamed}・重複スキップ ${restored.secretsSkipped}）\n'
+                    'メディア: 追加 ${restored.mediaAdded} 件（名前を変えて追加 ${restored.mediaRenamed}・重複スキップ ${restored.mediaSkipped}）'
+                    '${restored.archive.isNotEmpty ? '\n刻印ログ: アーカイブ「${restored.archive['label'] ?? ''}」として保管' : ''}',
+              ),
+            ],
+          ]),
+        ],
+      ),
+    );
+  }
+}

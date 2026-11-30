@@ -21,6 +21,7 @@ import 'features/export_logs/export_logs_screen.dart';
 import 'features/hub/hub_screen.dart';
 import 'features/media_concat/presentation/media_concat_screen.dart';
 import 'features/media_concat/state/export_job_controller.dart';
+import 'features/pass/presentation/pass_shell_screen.dart';
 import 'features/security/security_lockdown_screen.dart';
 
 class DaytoolApp extends ConsumerStatefulWidget {
@@ -133,6 +134,16 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                           Navigator.of(navContext).push(
                             DaytoolPageRoute<void>(
                               builder: (_) => const AiPluginScreen(),
+                            ),
+                          );
+                        },
+                        onOpenPass: () {
+                          // PassShellScreen locks natively and wipes decoded images,
+                          // image caches and controllers whenever it closes.
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: PassShellScreen.routeName),
+                              builder: (_) => const PassShellScreen(),
                             ),
                           );
                         },

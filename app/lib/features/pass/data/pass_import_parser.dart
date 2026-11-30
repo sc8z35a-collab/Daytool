@@ -1,0 +1,136 @@
+import 'dart:convert';
+
+import 'pass_models.dart';
+
+/// Max characters of a protected value (Unicode scalar values, like the Rust check).
+const int kPassMaxSecretChars = 100;
+
+enum PassImportRowStatus { ok, tooLong, invalid }
+
+class PassImportRow {
+  const PassImportRow({
+    required this.lineNo,
+    required this.title,
+    required this.value,
+    required this.status,
+    this.username = '',
+    this.url = '',
+    this.notes = '',
+    this.reason = '',
+  });
+
+  final int lineNo;
+  final String title;
+  final String value;
+  final String username;
+  final String url;
+  final String notes;
+  final PassImportRowStatus status;
+  final String reason;
+
+  int get valueChars => value.runes.length;
+
+  PassSecretInput toInput() => PassSecretInput(title: title, value: value, username: username, url: url, notes: notes);
+}
+
+/// Result of the dry run shown before anything is imported (idea C).
+class PassImportPreview {
+  const PassImportPreview({required this.rows, required this.format});
+
+  final List<PassImportRow> rows;
+  final String format; // 'txt' | 'json'
+
+  List<PassImportRow> get accepted => rows.where((r) => r.status == PassImportRowStatus.ok).toList();
+  List<PassImportRow> get tooLong => rows.where((r) => r.status == PassImportRowStatus.tooLong).toList();
+  List<PassImportRow> get invalid => rows.where((r) => r.status == PassImportRowStatus.invalid).toList();
+
+  /// Over-long rows as one text file for the media vault (encrypted `.txt`), one-tap.
+  String tooLongAsText() => [
+        for (final r in tooLong) r.title.isEmpty ? r.value : '${r.title}\t${r.value}',
+      ].join('\n');
+}
+
+PassImportRowStatus _statusOf(String value) {
+  if (value.isEmpty || value.contains('\n') || value.contains('\r')) return PassImportRowStatus.invalid;
+  if (value.runes.length > kPassMaxSecretChars) return PassImportRowStatus.tooLong;
+  return PassImportRowStatus.ok;
+}
+
+String _reasonOf(PassImportRowStatus s, String value) => switch (s) {
+      PassImportRowStatus.ok => '',
+      PassImportRowStatus.tooLong => '${value.runes.length}文字（上限$kPassMaxSecretChars文字）',
+      PassImportRowStatus.invalid => value.isEmpty ? '保護する文字列が空です' : '改行を含む値は取り込めません',
+    };
+
+/// TXT: one entry per non-empty line. `title<TAB>value[<TAB>username[<TAB>url[<TAB>notes]]]`
+/// or just `value` (title = "取り込み N"). `#` lines are comments.
+PassImportPreview parsePassTxt(String text) {
+  final rows = <PassImportRow>[];
+  final lines = const LineSplitter().convert(text.replaceFirst('﻿', ''));
+  var n = 0;
+  for (var i = 0; i < lines.length; i++) {
+    final line = lines[i];
+    if (line.trim().isEmpty || line.trimLeft().startsWith('#')) continue;
+    n++;
+    final parts = line.split('\t');
+    final title = parts.length >= 2 ? parts[0].trim() : '取り込み $n';
+    final value = parts.length >= 2 ? parts[1] : line;
+    final status = _statusOf(value);
+    rows.add(PassImportRow(
+      lineNo: i + 1,
+      title: title.isEmpty ? '取り込み $n' : title,
+      value: value,
+      username: parts.length >= 3 ? parts[2].trim() : '',
+      url: parts.length >= 4 ? parts[3].trim() : '',
+      notes: parts.length >= 5 ? parts.sublist(4).join('\t').trim() : '',
+      status: status,
+      reason: _reasonOf(status, value),
+    ));
+  }
+  return PassImportPreview(rows: rows, format: 'txt');
+}
+
+String _pick(Map<String, Object?> m, List<String> keys) {
+  for (final k in keys) {
+    final v = m[k];
+    if (v is String) return v;
+    if (v is num) return '$v';
+  }
+  return '';
+}
+
+/// JSON: an array of objects (or `{"items": [...]}`) with `title|name`, `value|password|secret`,
+/// `username|login|user`, `url|uri`, `notes|note`.
+PassImportPreview parsePassJson(String text) {
+  final decoded = jsonDecode(text.replaceFirst('﻿', ''));
+  final List<Object?> items = switch (decoded) {
+    final List<Object?> l => l,
+    final Map<String, Object?> m when m['items'] is List => m['items']! as List<Object?>,
+    _ => throw const FormatException('JSON の配列（または items 配列）が必要です'),
+  };
+  final rows = <PassImportRow>[];
+  for (var i = 0; i < items.length; i++) {
+    final item = items[i];
+    if (item is! Map<String, Object?>) {
+      rows.add(PassImportRow(lineNo: i + 1, title: '#${i + 1}', value: '', status: PassImportRowStatus.invalid, reason: 'オブジェクトではありません'));
+      continue;
+    }
+    final value = _pick(item, const ['value', 'password', 'secret', 'pass']);
+    final status = _statusOf(value);
+    final title = _pick(item, const ['title', 'name', 'label']);
+    rows.add(PassImportRow(
+      lineNo: i + 1,
+      title: title.isEmpty ? '取り込み ${i + 1}' : title,
+      value: value,
+      username: _pick(item, const ['username', 'login', 'user', 'email']),
+      url: _pick(item, const ['url', 'uri', 'website']),
+      notes: _pick(item, const ['notes', 'note', 'memo']),
+      status: status,
+      reason: _reasonOf(status, value),
+    ));
+  }
+  return PassImportPreview(rows: rows, format: 'json');
+}
+
+PassImportPreview parsePassImport(String fileName, String text) =>
+    fileName.toLowerCase().endsWith('.json') ? parsePassJson(text) : parsePassTxt(text);

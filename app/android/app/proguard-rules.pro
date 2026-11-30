@@ -6,8 +6,20 @@
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,Exceptions,SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
-# 1. DAYTOOL Application, Kotlin Platform Channels, Diagnostics & Foreground Service
--keep class io.github.sc8z35a.daytool.** { *; }
+# 1. DAYTOOL entry points only. Everything else in io.github.sc8z35a.daytool (Secua Z1 /
+#    TEPPEKI SecurityEngine, Bucket PASS 2026 internals...) is shrunk and obfuscated by R8.
+#    Manifest components are also kept by the AAPT-generated rules; they are listed here so
+#    the intent is explicit.
+-keep class io.github.sc8z35a.daytool.DaytoolApplication { *; }
+-keep class io.github.sc8z35a.daytool.MainActivity { *; }
+-keep class io.github.sc8z35a.daytool.service.** { *; }
+-keep class io.github.sc8z35a.daytool.plugin.PluginFileProvider { *; }
+-keep class io.github.sc8z35a.daytool.pass.PassEncryptedCapsuleProvider { *; }
+# JNI boundary of libpass_core.so: the class and native method names are part of the
+# exported symbol names (Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_*).
+-keep class io.github.sc8z35a.daytool.pass.jni.PassNativeBridge {
+    native <methods>;
+}
 -keep class com.daytool.app.** { *; }
 -dontwarn com.daytool.app.**
 
@@ -71,7 +83,10 @@
 -keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
 -dontwarn kotlinx.coroutines.**
 
-# 8. Strip debug/verbose Log calls in release builds (OWASP MASVS-L2 anti-leakage)
+# 8. Jetpack Media3 (encrypted in-memory playback in PASS) ships its own consumer rules.
+-dontwarn androidx.media3.**
+
+# 9. Strip debug/verbose Log calls in release builds (OWASP MASVS-L2 anti-leakage)
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);

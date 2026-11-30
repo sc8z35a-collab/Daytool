@@ -7,12 +7,14 @@ import '../../core/platform/security_channel.dart';
 import '../../core/providers.dart';
 import '../../core/security/secua_z1.dart';
 import '../../core/security/security_controller.dart';
+import '../../core/settings/local_prefs.dart';
 import '../../core/theme/daytool_theme.dart';
 import '../ai_plugin/ai_plugin_screen.dart';
 import '../app_info/app_info_screen.dart';
 import '../auth/auth_controller.dart';
 import '../export_logs/export_logs_screen.dart';
 import '../media_concat/state/export_job_controller.dart';
+import '../pass/presentation/pass_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
 
 class HubScreen extends ConsumerWidget {
@@ -23,6 +25,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenExportLogs,
     this.onOpenAppInfo,
     this.onOpenAiPlugin,
+    this.onOpenPass,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -30,6 +33,9 @@ class HubScreen extends ConsumerWidget {
   final VoidCallback? onOpenExportLogs;
   final VoidCallback? onOpenAppInfo;
   final VoidCallback? onOpenAiPlugin;
+
+  /// Bucket PASS 2026 (PASS): the vault route, which runs its own strict gate.
+  final VoidCallback? onOpenPass;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -67,6 +73,16 @@ class HubScreen extends ConsumerWidget {
       } else {
         Navigator.of(context).push(
           DaytoolPageRoute<void>(builder: (_) => const AiPluginScreen()),
+        );
+      }
+    }
+
+    void openPass() {
+      if (onOpenPass != null) {
+        onOpenPass!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(builder: (_) => const PassShellScreen()),
         );
       }
     }
@@ -130,6 +146,27 @@ class HubScreen extends ConsumerWidget {
                   }
                 case 'sync':
                   await ref.read(syncServiceProvider).syncIfPossible(force: true);
+                case 'cloud_sync_toggle':
+                  final enabled = ref.read(cloudSyncEnabledProvider);
+                  await ref.read(cloudSyncEnabledProvider.notifier).setEnabled(!enabled);
+                  if (!enabled) {
+                    await ref.read(syncServiceProvider).syncIfPossible(force: true);
+                  } else {
+                    await ref.read(syncServiceProvider).syncIfPossible();
+                  }
+                  if (context.mounted) {
+                    final messenger = ScaffoldMessenger.maybeOf(context);
+                    messenger?.hideCurrentSnackBar();
+                    messenger?.showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          enabled
+                              ? 'クラウド同期をオフにしました（データは端末内にだけ保存されます）'
+                              : 'クラウド同期をオンにしました',
+                        ),
+                      ),
+                    );
+                  }
                 case 'reauth':
                   await ref.read(authControllerProvider.notifier).signInWithGoogle();
                 case 'logout':
@@ -220,6 +257,15 @@ class HubScreen extends ConsumerWidget {
               const PopupMenuItem<String>(
                 value: 'sync',
                 child: Text('今すぐ同期'),
+              ),
+              PopupMenuItem<String>(
+                key: const ValueKey('hub_cloud_sync_toggle'),
+                value: 'cloud_sync_toggle',
+                child: Text(
+                  ref.read(cloudSyncEnabledProvider)
+                      ? 'クラウド同期をオフにする'
+                      : 'クラウド同期をオンにする',
+                ),
               ),
               if (sync.needsReauth || auth.reauthRequired)
                 const PopupMenuItem<String>(
@@ -335,6 +381,16 @@ class HubScreen extends ConsumerWidget {
                                 onTap: openAiPlugin,
                               ),
                             ),
+                            StaggeredEntrance(
+                              index: 2,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_pass_card'),
+                                icon: Icons.lock_outline_rounded,
+                                title: 'Bucket PASS 2026（PASS）',
+                                subtitle: '完全オフラインの耐量子暗号金庫（パスワード・メディア・刻印ログ）',
+                                onTap: openPass,
+                              ),
+                            ),
                           ];
                           return SingleChildScrollView(
                             child: Wrap(
@@ -358,7 +414,7 @@ class HubScreen extends ConsumerWidget {
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 2,
+                      index: 3,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),
@@ -512,6 +568,12 @@ class _SyncStatusPill extends StatelessWidget {
       SyncPhase.error => (
           Icons.cloud_queue_rounded,
           sync.pendingCount > 0 ? '未同期 (${sync.pendingCount})' : '待機',
+          DaytoolColors.inkMuted,
+          onTapSync,
+        ),
+      SyncPhase.disabled => (
+          Icons.cloud_off_outlined,
+          '同期オフ',
           DaytoolColors.inkMuted,
           onTapSync,
         ),
