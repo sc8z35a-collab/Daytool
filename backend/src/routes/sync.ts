@@ -39,6 +39,9 @@ interface ExportLogRow {
   deleted_at: number | null;
 }
 
+/** Maximum rows returned per table in one delta page. */
+export const DELTA_PAGE_LIMIT = 500;
+
 export async function handleSync(request: Request, env: Env): Promise<Response> {
   const auth = await authenticateRequest(request, env);
   const body = validateSyncRequest(await parseJsonBody(request));
@@ -184,8 +187,8 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
        FROM user_settings
        WHERE user_id = ?1 AND updated_at > ?2
        ORDER BY updated_at ASC
-       LIMIT 500`,
-    ).bind(auth.userId, body.lastSyncedAt),
+       LIMIT ?3`,
+    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT),
     env.DB.prepare(
       `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
               item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
@@ -195,8 +198,8 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
        FROM export_logs
        WHERE user_id = ?1 AND updated_at > ?2
        ORDER BY updated_at ASC
-       LIMIT 500`,
-    ).bind(auth.userId, body.lastSyncedAt),
+       LIMIT ?3`,
+    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT),
   ]);
 
   const remoteSettings = ((settingsResult?.results ?? []) as unknown as SettingRow[]).map((r) => ({
@@ -244,8 +247,25 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
     if (l.updatedAt > nextSyncedAt) nextSyncedAt = l.updatedAt;
   }
 
+  // A full page means rows newer than the last returned one may remain. Jumping the
+  // cursor to "now" would skip them forever, so resume just before the earliest cut
+  // point instead (rows sharing that timestamp are re-sent; the client upserts them
+  // idempotently) and tell the client to pull again.
+  const cutPoints: number[] = [];
+  if (remoteSettings.length >= DELTA_PAGE_LIMIT) {
+    cutPoints.push(remoteSettings[remoteSettings.length - 1]!.updatedAt);
+  }
+  if (remoteLogs.length >= DELTA_PAGE_LIMIT) {
+    cutPoints.push(remoteLogs[remoteLogs.length - 1]!.updatedAt);
+  }
+  const hasMore = cutPoints.length > 0;
+  if (hasMore) {
+    nextSyncedAt = Math.max(body.lastSyncedAt, Math.min(...cutPoints) - 1);
+  }
+
   return jsonResponse({
     serverTimeMs: nextSyncedAt,
+    hasMore,
     deviceProfileUpdated,
     appliedSettingsCount: body.settings.length,
     appliedLogsCount: body.exportLogs.length,

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:http/http.dart' as http;
@@ -49,11 +51,11 @@ class SyncPayload {
   final List<Map<String, dynamic>> exportLogs;
 
   Map<String, dynamic> toJson() => {
-        'lastSyncedAt': lastSyncedAt,
-        'deviceProfile': ?deviceProfile,
-        'settings': settings,
-        'exportLogs': exportLogs,
-      };
+    'lastSyncedAt': lastSyncedAt,
+    'deviceProfile': ?deviceProfile,
+    'settings': settings,
+    'exportLogs': exportLogs,
+  };
 }
 
 class SyncResponseData {
@@ -62,6 +64,7 @@ class SyncResponseData {
     required this.deviceProfileUpdated,
     required this.settings,
     required this.exportLogs,
+    this.hasMore = false,
   });
 
   final int serverTimeMs;
@@ -69,10 +72,15 @@ class SyncResponseData {
   final List<Map<String, dynamic>> settings;
   final List<Map<String, dynamic>> exportLogs;
 
+  /// True when the server truncated the delta page; the cursor then points at the
+  /// last returned row and the client should pull again.
+  final bool hasMore;
+
   factory SyncResponseData.fromJson(Map<String, dynamic> json) {
     return SyncResponseData(
-      serverTimeMs: json['serverTimeMs'] as int,
+      serverTimeMs: (json['serverTimeMs'] as num).toInt(),
       deviceProfileUpdated: (json['deviceProfileUpdated'] as bool?) ?? false,
+      hasMore: (json['hasMore'] as bool?) ?? false,
       settings: (json['settings'] as List<dynamic>? ?? const [])
           .cast<Map<String, dynamic>>(),
       exportLogs: (json['exportLogs'] as List<dynamic>? ?? const [])
@@ -88,11 +96,13 @@ class ApiClient {
     Set<String>? tlsCertPins,
     bool Function()? isCloudBlockedBySecurity,
     String Function()? clientIntegrityHeader,
-  })  : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
-        _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
-        _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
-        _clientIntegrityHeader = clientIntegrityHeader,
-        _http = httpClient ?? _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
+  }) : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
+       _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
+       _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
+       _clientIntegrityHeader = clientIntegrityHeader,
+       _http =
+           httpClient ??
+           _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
 
   final String _baseUrl;
   final Set<String> _tlsCertPins;
@@ -101,14 +111,48 @@ class ApiClient {
   final http.Client _http;
   final Uuid _uuid = const Uuid();
 
+  /// Builds the HTTP client.
+  ///
+  /// Without pins the platform trust store is used as is (recommended for
+  /// Cloudflare-managed certificates, which rotate). With pins, the check runs on
+  /// the *same* TLS connection that carries the request (via `connectionFactory`)
+  /// before any header or token is written, instead of a separate probe socket.
   static http.Client _buildPinnedClient(Set<String> pins) {
-    final inner = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+    final inner = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 15)
+      ..idleTimeout = const Duration(seconds: 15);
     // Reject all invalid/self-signed/untrusted certificates unconditionally.
     inner.badCertificateCallback = (cert, host, port) => false;
+    if (pins.isNotEmpty) {
+      // A pinned connection must reach the server directly (no proxy tunnel).
+      inner.findProxy = (_) => 'DIRECT';
+      inner.connectionFactory = (uri, proxyHost, proxyPort) async {
+        final task = await SecureSocket.startConnect(
+          uri.host,
+          uri.port,
+          onBadCertificate: (_) => false,
+        );
+        final verified = task.socket.then((socket) {
+          if (!TlsPinVerifier.matches(socket.peerCertificate, pins)) {
+            socket.destroy();
+            throw const ApiException(
+              statusCode: 0,
+              code: 'TLS_PIN_MISMATCH',
+              message: 'TLS 証明書ピン不一致のため通信を遮断しました（MITM 防御）。',
+            );
+          }
+          return socket;
+        });
+        return ConnectionTask.fromSocket(verified, task.cancel);
+      };
+    }
     return IOClient(inner);
   }
 
   bool get isConfigured => _baseUrl.isNotEmpty;
+
+  /// True when TLS pins are configured (checked on every new connection).
+  bool get isTlsPinningEnabled => _tlsCertPins.isNotEmpty;
 
   Uri _uri(String path) {
     final normalized = _baseUrl.endsWith('/')
@@ -116,7 +160,8 @@ class ApiClient {
         : _baseUrl;
     final parsed = Uri.parse('$normalized$path');
     // Enterprise transport rule: strictly require HTTPS for non-localhost endpoints.
-    final isLocalhost = parsed.host == 'localhost' || parsed.host == '127.0.0.1';
+    final isLocalhost =
+        parsed.host == 'localhost' || parsed.host == '127.0.0.1';
     if (parsed.scheme != 'https' && !isLocalhost) {
       throw const ApiException(
         statusCode: 0,
@@ -125,44 +170,6 @@ class ApiClient {
       );
     }
     return parsed;
-  }
-
-  Future<void> _verifyTlsPinIfConfigured(Uri target) async {
-    if (_tlsCertPins.isEmpty || target.scheme != 'https') return;
-    SecureSocket? socket;
-    try {
-      socket = await SecureSocket.connect(
-        target.host,
-        target.hasPort ? target.port : 443,
-        timeout: const Duration(seconds: 10),
-      );
-      final peerCert = socket.peerCertificate;
-      if (peerCert == null) {
-        throw const ApiException(
-          statusCode: 0,
-          code: 'TLS_PIN_MISMATCH',
-          message: 'サーバ証明書を検証できませんでした。',
-        );
-      }
-      final sha256Hex = crypto.sha256.convert(peerCert.der).toString().toLowerCase();
-      if (!_tlsCertPins.contains(sha256Hex)) {
-        throw const ApiException(
-          statusCode: 0,
-          code: 'TLS_PIN_MISMATCH',
-          message: 'TLS 証明書ピン不一致のため通信を遮断しました（MITM 防御）。',
-        );
-      }
-    } on ApiException {
-      rethrow;
-    } catch (e) {
-      throw ApiException(
-        statusCode: 0,
-        code: 'TLS_VERIFY_FAILED',
-        message: 'TLS 証明書検証に失敗しました: $e',
-      );
-    } finally {
-      await socket?.close();
-    }
   }
 
   Future<AuthSession> exchangeGoogleIdToken({
@@ -211,10 +218,7 @@ class ApiClient {
     await _postJson(
       '/v1/auth/logout',
       accessToken: accessToken,
-      body: {
-        'deviceId': deviceId,
-        'refreshToken': ?refreshToken,
-      },
+      body: {'deviceId': deviceId, 'refreshToken': ?refreshToken},
     );
   }
 
@@ -252,7 +256,6 @@ class ApiClient {
     }
 
     final targetUri = _uri(path);
-    await _verifyTlsPinIfConfigured(targetUri);
 
     http.Response response;
     try {
@@ -262,19 +265,36 @@ class ApiClient {
             targetUri,
             headers: {
               'content-type': 'application/json; charset=utf-8',
-              'x-daytool-timestamp': DateTime.now().millisecondsSinceEpoch.toString(),
+              'x-daytool-timestamp': DateTime.now().millisecondsSinceEpoch
+                  .toString(),
               'x-daytool-nonce': _uuid.v4(),
               'x-daytool-client-integrity': ?integrity,
-              'authorization': ?accessToken == null ? null : 'Bearer $accessToken',
+              'authorization': ?accessToken == null
+                  ? null
+                  : 'Bearer $accessToken',
             },
             body: jsonEncode(body),
           )
           .timeout(const Duration(seconds: 20));
+    } on ApiException {
+      rethrow;
     } on SocketException catch (e) {
       throw ApiException(
         statusCode: 0,
         code: 'NETWORK_OFFLINE',
         message: 'ネットワーク未接続: ${e.message}',
+      );
+    } on TimeoutException {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'NETWORK_TIMEOUT',
+        message: 'サーバの応答がタイムアウトしました。',
+      );
+    } on TlsException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        code: 'TLS_ERROR',
+        message: 'TLS 接続に失敗しました: ${e.message}',
       );
     } on http.ClientException catch (e) {
       throw ApiException(
@@ -282,11 +302,19 @@ class ApiClient {
         code: 'NETWORK_ERROR',
         message: e.message,
       );
+    } on IOException catch (e) {
+      throw ApiException(
+        statusCode: 0,
+        code: 'NETWORK_ERROR',
+        message: e.toString(),
+      );
     }
 
     Map<String, dynamic> decoded;
     try {
-      decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      // Always decode as UTF-8 (http falls back to latin1 when charset is missing).
+      decoded =
+          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     } catch (_) {
       throw ApiException(
         statusCode: response.statusCode,
@@ -300,7 +328,8 @@ class ApiClient {
       throw ApiException(
         statusCode: response.statusCode,
         code: (err?['code'] as String?) ?? 'HTTP_${response.statusCode}',
-        message: (err?['message'] as String?) ?? 'サーバエラー (${response.statusCode})',
+        message:
+            (err?['message'] as String?) ?? 'サーバエラー (${response.statusCode})',
       );
     }
 
@@ -309,5 +338,83 @@ class ApiClient {
 
   void dispose() {
     _http.close();
+  }
+}
+
+/// Matches a peer certificate against configured pins. Each pin is the SHA-256 of
+/// either the certificate DER or its SubjectPublicKeyInfo (SPKI), written as hex
+/// (64 chars) or as `sha256/<base64>`. SPKI pins survive certificate renewals that
+/// keep the same key; DER pins break on every renewal.
+class TlsPinVerifier {
+  const TlsPinVerifier._();
+
+  static bool matches(X509Certificate? cert, Set<String> pins) {
+    if (cert == null) return false;
+    final der = cert.der;
+    final candidates = <String>{
+      ..._encodings(crypto.sha256.convert(der).bytes),
+    };
+    final spki = extractSpki(der);
+    if (spki != null) {
+      candidates.addAll(_encodings(crypto.sha256.convert(spki).bytes));
+    }
+    return pins.any((p) => candidates.contains(_normalize(p)));
+  }
+
+  static Set<String> _encodings(List<int> digest) {
+    final hex = digest.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return {hex, 'sha256/${base64.encode(digest)}'};
+  }
+
+  static String _normalize(String pin) {
+    final trimmed = pin.trim();
+    if (trimmed.startsWith('sha256/')) return trimmed;
+    return trimmed.toLowerCase().replaceAll(':', '');
+  }
+
+  /// Extracts the DER-encoded SubjectPublicKeyInfo from an X.509 certificate.
+  /// Returns null when the structure cannot be parsed.
+  static Uint8List? extractSpki(Uint8List der) {
+    try {
+      final cert = _readTlv(der, 0); // Certificate SEQUENCE
+      final tbs = _readTlv(der, cert.valueStart); // TBSCertificate SEQUENCE
+      var offset = tbs.valueStart;
+      var index = 0;
+      // Optional [0] EXPLICIT version
+      final first = _readTlv(der, offset);
+      if (der[offset] == 0xA0) {
+        offset = first.end;
+      }
+      // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
+      while (offset < tbs.end) {
+        final element = _readTlv(der, offset);
+        if (index == 5) {
+          return Uint8List.sublistView(der, offset, element.end);
+        }
+        offset = element.end;
+        index++;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static ({int valueStart, int end}) _readTlv(Uint8List der, int offset) {
+    var pos = offset + 1; // skip tag (single-byte tags only in X.509 headers)
+    var length = der[pos++];
+    if (length & 0x80 != 0) {
+      final numBytes = length & 0x7F;
+      if (numBytes == 0 || numBytes > 4) {
+        throw const FormatException('bad length');
+      }
+      length = 0;
+      for (var i = 0; i < numBytes; i++) {
+        length = (length << 8) | der[pos++];
+      }
+    }
+    final end = pos + length;
+    if (end > der.length) throw const FormatException('truncated');
+    return (valueStart: pos, end: end);
   }
 }
