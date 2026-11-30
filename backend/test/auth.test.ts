@@ -435,4 +435,93 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       'REFRESH_TOKEN_REVOKED',
     );
   });
+
+  it('treats two simultaneous first logins of one Google account as the same user', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idToken = await signGoogleIdToken(keyV1, {
+      iss: 'https://accounts.google.com',
+      aud: 'test-web-client.apps.googleusercontent.com',
+      sub: 'google-sub-concurrent',
+      email: 'concurrent@example.com',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const { fetcher } = createJwksFetcher(() => [keyV1.publicJwk]);
+    const login = (deviceId: string) =>
+      routeRequest(
+        new Request('https://api.daytool.test/v1/auth/google', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ idToken, deviceId }),
+        }),
+        env,
+        fetcher,
+      );
+
+    const [a, b] = await Promise.all([login('dev-c1'), login('dev-c2')]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const userA = ((await a.json()) as { user: { id: string } }).user.id;
+    const userB = ((await b.json()) as { user: { id: string } }).user.id;
+    expect(userA).toBe(userB);
+    const count = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM users WHERE google_sub = 'google-sub-concurrent'",
+    ).first<{ n: number }>();
+    expect(count?.n).toBe(1);
+  });
+
+  it('revokes the refresh token on logout even when the access token has expired', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const idToken = await signGoogleIdToken(keyV1, {
+      iss: 'https://accounts.google.com',
+      aud: 'test-web-client.apps.googleusercontent.com',
+      sub: 'google-sub-logout',
+      email: 'logout@example.com',
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const { fetcher } = createJwksFetcher(() => [keyV1.publicJwk]);
+    const loginRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken, deviceId: 'dev-logout' }),
+      }),
+      env,
+      fetcher,
+    );
+    const { refreshToken } = (await loginRes.json()) as { refreshToken: string };
+
+    // No (or an expired) access token: the refresh token itself authorises its revocation
+    const logoutRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer expired.jwt.value' },
+        body: JSON.stringify({ refreshToken, deviceId: 'dev-logout' }),
+      }),
+      env,
+    );
+    expect(logoutRes.status).toBe(200);
+
+    const refreshRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken, deviceId: 'dev-logout' }),
+      }),
+      env,
+    );
+    expect(refreshRes.status).toBe(401);
+
+    // Device-wide logout still requires a valid access token
+    const deviceWide = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'dev-logout' }),
+      }),
+      env,
+    );
+    expect(deviceWide.status).toBe(401);
+  });
 });
