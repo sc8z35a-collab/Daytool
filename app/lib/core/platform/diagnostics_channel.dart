@@ -74,10 +74,39 @@ class DiagnosticsReport {
   }
 }
 
+/// Installed app version as reported by Android (pubspec `version` -> versionName/Code).
+class AppVersionInfo {
+  const AppVersionInfo({required this.name, required this.buildNumber});
+
+  /// Compile-time fallback used off-device (tests) or if the platform call fails.
+  static const fallback = AppVersionInfo(
+    name: AppConfig.appVersion,
+    buildNumber: AppConfig.appBuildNumber,
+  );
+
+  final String name;
+  final int buildNumber;
+
+  String get label => 'Version $name (Build $buildNumber)';
+  String get shortLabel => '$name+$buildNumber';
+}
+
 class DiagnosticsChannel {
   const DiagnosticsChannel();
 
   static const _channel = MethodChannel('io.github.sc8z35a.daytool/diagnostics');
+
+  Future<AppVersionInfo> getAppVersion() async {
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getAppVersion');
+      final name = (raw?['versionName'] as String?)?.trim() ?? '';
+      final code = (raw?['versionCode'] as num?)?.toInt() ?? 0;
+      if (name.isEmpty || code <= 0) return AppVersionInfo.fallback;
+      return AppVersionInfo(name: name, buildNumber: code);
+    } catch (_) {
+      return AppVersionInfo.fallback;
+    }
+  }
 
   Future<DiagnosticsReport> getDiagnostics() async {
     try {

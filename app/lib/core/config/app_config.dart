@@ -2,8 +2,10 @@
 class AppConfig {
   const AppConfig._();
 
-  static const String appVersion = '1.0.0';
-  static const int appBuildNumber = 1;
+  /// Fallbacks only: the UI reads the installed versionName/versionCode from Android
+  /// (`DiagnosticsChannel.getAppVersion`), which always follows pubspec `version`.
+  static const String appVersion = '1.1.0';
+  static const int appBuildNumber = 2;
   static const String packageId = 'io.github.sc8z35a.daytool';
 
   static const String apiBaseUrl = String.fromEnvironment(
@@ -21,16 +23,25 @@ class AppConfig {
     defaultValue: 'dev',
   );
 
-  /// Optional comma-separated SHA-256 hex certificate pins for production TLS pinning.
+  /// Optional comma-separated TLS pins: SHA-256 of the leaf certificate DER or of its
+  /// SPKI, as 64 hex chars or `sha256/<base64>`. Leave empty for Cloudflare-managed
+  /// certificates (they rotate; a stale pin blocks all sync).
   static const String tlsCertPinsRaw = String.fromEnvironment(
     'DAYTOOL_TLS_CERT_PINS',
     defaultValue: '',
   );
 
-  static Set<String> get tlsCertPins => tlsCertPinsRaw
+  static Set<String> get tlsCertPins => parseTlsPins(tlsCertPinsRaw);
+
+  static Set<String> parseTlsPins(String raw) => raw
       .split(',')
-      .map((s) => s.replaceAll(':', '').replaceAll(' ', '').trim().toLowerCase())
-      .where((s) => s.length == 64)
+      .map((s) => s.trim())
+      .map(
+        (s) => s.startsWith('sha256/')
+            ? s
+            : s.replaceAll(':', '').replaceAll(' ', '').toLowerCase(),
+      )
+      .where((s) => s.length == 64 || (s.startsWith('sha256/') && s.length == 51))
       .toSet();
 
   /// Normalized base URL without trailing slash.

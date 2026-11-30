@@ -89,7 +89,9 @@ android {
     defaultConfig {
         applicationId = "io.github.sc8z35a.daytool"
         minSdk = 24
-        targetSdk = 35
+        // Google Play requires targetSdk 36 (Android 16) for new apps and updates
+        // since 2026-08-31.
+        targetSdk = 36
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 

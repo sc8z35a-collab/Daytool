@@ -197,15 +197,34 @@ export async function handleRefreshAuth(
   const nextRefreshHash = await sha256Hex(nextRefreshToken);
   const nextRefreshExpiresAt = nowMs + refreshTtl * 1000;
 
-  await env.DB.batch([
+  // Compare-and-swap rotation in one transaction: the successor is only inserted when
+  // this request is the one that revoked the presented token (`changes() = 1`). Two
+  // concurrent refreshes with the same token can therefore no longer both succeed and
+  // leave two live refresh tokens behind.
+  const [, insertResult] = await env.DB.batch([
     env.DB.prepare(
-      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2',
+      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL',
     ).bind(nowMs, tokenHash),
     env.DB.prepare(
       `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
-       VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
+       SELECT ?1, ?2, ?3, ?4, NULL, ?5 WHERE changes() = 1`,
     ).bind(nextRefreshHash, user.id, body.deviceId, nextRefreshExpiresAt, nowMs),
   ]);
+  if ((insertResult?.meta.changes ?? 0) !== 1) {
+    // Lost a rotation race: indistinguishable from a replay, so apply reuse detection.
+    await env.DB.prepare(
+      `UPDATE refresh_tokens
+       SET revoked_at = ?1
+       WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+    )
+      .bind(nowMs, row.user_id, row.device_id)
+      .run();
+    throw new HttpError(
+      401,
+      'REFRESH_TOKEN_REVOKED',
+      'Refresh token was already used (all active device sessions invalidated for security).',
+    );
+  }
 
   return jsonResponse({
     accessToken,

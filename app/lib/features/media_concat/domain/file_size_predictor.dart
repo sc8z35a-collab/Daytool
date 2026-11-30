@@ -22,10 +22,7 @@ class ContainerOverhead {
 /// Empirical on-device EWMA calibration factor learned from past successful exports
 /// matching the same `(encoderBackend, videoCodec, container)`.
 class SizeCalibrationProfile {
-  const SizeCalibrationProfile({
-    this.factor = 1.0,
-    this.sampleCount = 0,
-  });
+  const SizeCalibrationProfile({this.factor = 1.0, this.sampleCount = 0});
 
   final double factor;
   final int sampleCount;
@@ -33,11 +30,17 @@ class SizeCalibrationProfile {
   static const uncalibrated = SizeCalibrationProfile();
 
   /// Computes a bounded Bayesian-shrunk EWMA ratio from historical export logs.
+  ///
+  /// When [audioCodecId] is given, only logs made with the same audio codec are used
+  /// (PCM vs AAC changes the size a lot). Logs written before the audio codec was
+  /// recorded count as the container default ([defaultAudioCodecId]).
   factory SizeCalibrationProfile.fromLogs({
     required List<ExportLogsTableData> logs,
     required String encoderBackend,
     required String videoCodec,
     required String container,
+    String? audioCodecId,
+    String? defaultAudioCodecId,
   }) {
     final matching = logs
         .where(
@@ -49,7 +52,9 @@ class SizeCalibrationProfile {
               l.predictedSizeBytes > 0 &&
               l.encoderBackend == encoderBackend &&
               l.videoCodec == videoCodec &&
-              l.container == container,
+              l.container == container &&
+              (audioCodecId == null ||
+                  (l.audioCodec ?? defaultAudioCodecId) == audioCodecId),
         )
         .take(15)
         .toList();
@@ -61,18 +66,20 @@ class SizeCalibrationProfile {
     const alpha = 0.35;
     for (var i = matching.length - 1; i >= 0; i--) {
       final log = matching[i];
-      final ratio = (log.actualSizeBytes! / log.predictedSizeBytes).clamp(0.45, 1.55);
-      ewma = i == matching.length - 1 ? ratio : (alpha * ratio + (1 - alpha) * ewma);
+      final ratio = (log.actualSizeBytes! / log.predictedSizeBytes).clamp(
+        0.45,
+        1.55,
+      );
+      ewma = i == matching.length - 1
+          ? ratio
+          : (alpha * ratio + (1 - alpha) * ewma);
     }
 
     // Bayesian shrinkage toward 1.0 when sample count is small (prevents overfitting to 1 atypical clip)
     final weight = matching.length / (matching.length + 2.5);
     final shrunk = (1.0 + (ewma - 1.0) * weight).clamp(0.55, 1.35);
 
-    return SizeCalibrationProfile(
-      factor: shrunk,
-      sampleCount: matching.length,
-    );
+    return SizeCalibrationProfile(factor: shrunk, sampleCount: matching.length);
   }
 }
 
@@ -89,8 +96,8 @@ class PredictedFileSize {
     this.calibrationFactor = 1.0,
     this.calibrationSamples = 0,
     this.confidenceLabel = '高精度CBR',
-  })  : minRangeBytes = minRangeBytes ?? totalBytes,
-        maxRangeBytes = maxRangeBytes ?? totalBytes;
+  }) : minRangeBytes = minRangeBytes ?? totalBytes,
+       maxRangeBytes = maxRangeBytes ?? totalBytes;
 
   final int totalBytes;
   final int videoPayloadBytes;
@@ -155,13 +162,15 @@ class FileSizePredictor {
 
     final videoBps = settings.effectiveVideoBitrateBps(dimensions);
     final audioBps = settings.effectiveAudioBitrateBps(dimensions);
-    final overhead = _overheads[settings.format.container] ?? _overheads['mp4']!;
+    final overhead =
+        _overheads[settings.format.container] ?? _overheads['mp4']!;
 
     final videoBytes = ((videoBps * totalDurationSec) / 8.0).floor();
     final audioBytes = ((audioBps * totalDurationSec) / 8.0).floor();
     final rawPayloadBytes = ((videoBps + audioBps) * totalDurationSec) / 8.0;
     final scaledPayload = (rawPayloadBytes * overhead.muxFactor).floor();
-    final indexBytes = overhead.fixedHeaderBytes + totalFrames * overhead.bytesPerFrameIndex;
+    final indexBytes =
+        overhead.fixedHeaderBytes + totalFrames * overhead.bytesPerFrameIndex;
     final totalBytes = scaledPayload + indexBytes;
     final overheadBytes = totalBytes - videoBytes - audioBytes;
 
@@ -178,7 +187,7 @@ class FileSizePredictor {
   /// Tier-2 precision predictor accounting for:
   /// 1. Active encoder mode (SW strict CBR vs HW MediaCodec CBR/VBR vs ProRes)
   /// 2. Clip composition (still image duration vs motion video duration, BPP saturation)
-  /// 3. Audio activity vs synthetic silence (AAC/Opus silence compression vs strict PCM)
+  /// 3. Audio activity vs synthetic silence (VBR silence compression vs CBR / PCM, or no audio track)
   /// 4. Per-clip IDR keyframe + SPS/PPS overhead + audio packet container index (`moov`)
   /// 5. On-device EWMA calibration factor learned from historical `ExportLogsTable` results
   static PredictedFileSize predictDetailed({
@@ -205,7 +214,8 @@ class FileSizePredictor {
 
     final targetVideoBps = settings.effectiveVideoBitrateBps(dimensions);
     final targetAudioBps = settings.effectiveAudioBitrateBps(dimensions);
-    final overhead = _overheads[settings.format.container] ?? _overheads['mp4']!;
+    final overhead =
+        _overheads[settings.format.container] ?? _overheads['mp4']!;
 
     // 1. Analyze clip composition (still vs video, active audio vs silence)
     var stillSec = 0.0;
@@ -231,7 +241,8 @@ class FileSizePredictor {
     final silentRatio = 1.0 - audibleRatio;
 
     // 2. Encoder-aware video efficiency factor
-    final isStrictSwCbr = encoder != null &&
+    final isStrictSwCbr =
+        encoder != null &&
         !encoder.isHardware &&
         !settings.format.isProRes &&
         (encoder.ffmpegEncoderName == 'libx264' ||
@@ -253,7 +264,10 @@ class FileSizePredictor {
     } else if (isHw) {
       // Android MediaCodec allocates fewer bits on static slides even when CBR is requested,
       // and saturates on high BPP targets.
-      final pixelsPerSec = math.max(1.0, dimensions.width * dimensions.height * settings.fps.toDouble());
+      final pixelsPerSec = math.max(
+        1.0,
+        dimensions.width * dimensions.height * settings.fps.toDouble(),
+      );
       final bpp = targetVideoBps / pixelsPerSec;
       // High-BPP saturation damper (> 0.25 bpp on H.264/HEVC rarely uses 100% of requested ceiling)
       final bppSaturation = bpp > 0.28
@@ -261,7 +275,9 @@ class FileSizePredictor {
           : 1.0;
       final stillFactor = hwSupportsCbr ? 0.68 : 0.42;
       final motionFactor = hwSupportsCbr ? 0.97 : 0.88;
-      videoRateFactor = (videoRatio * motionFactor + stillRatio * stillFactor) * bppSaturation;
+      videoRateFactor =
+          (videoRatio * motionFactor + stillRatio * stillFactor) *
+          bppSaturation;
       uncertaintyPct = hwSupportsCbr ? 0.06 : 0.14;
     } else {
       // SW VP9/AV1/MPEG4 ABR
@@ -269,49 +285,63 @@ class FileSizePredictor {
       uncertaintyPct = 0.09;
     }
 
-    // 3. Audio effective bitrate (AAC/Opus compress digital silence heavily; PCM does not)
-    final double silentAudioBps = switch (settings.format.audioCodec) {
-      TargetAudioCodec.pcmS16le => targetAudioBps.toDouble(),
-      TargetAudioCodec.aac => math.min(targetAudioBps.toDouble(), 32000.0),
-      TargetAudioCodec.opus => math.min(targetAudioBps.toDouble(), 10000.0),
-    };
+    // 3. Audio effective bitrate (VBR codecs compress digital silence heavily; CBR/PCM do not)
+    final audioCodec = settings.effectiveAudioCodec;
+    final silenceCap = audioCodec.silenceCapBps;
+    final double silentAudioBps = silenceCap == null
+        ? targetAudioBps.toDouble()
+        : math.min(targetAudioBps.toDouble(), silenceCap.toDouble());
     final effectiveAudioBps =
         (audibleRatio * targetAudioBps + silentRatio * silentAudioBps).round();
 
     // 4. Payload + Clip-boundary IDR overhead + Video/Audio frame container index
-    final rawVideoBytes = (targetVideoBps * videoRateFactor * totalDurationSec) / 8.0;
+    final rawVideoBytes =
+        (targetVideoBps * videoRateFactor * totalDurationSec) / 8.0;
     final rawAudioBytes = (effectiveAudioBps * totalDurationSec) / 8.0;
 
     // Each Stage-1a micro-chunk begins with an IDR keyframe + SPS/PPS parameter sets
     final idrHeaderPerClip = settings.format.isProRes ? 0 : 1850;
     final clipBoundaryBytes = clips.length * idrHeaderPerClip;
 
-    // Audio packet count per second: AAC=48000/1024 (~46.875 pkt/s), Opus=50 pkt/s, PCM=50 chunks/s
-    final audioPacketsPerSec = switch (settings.format.audioCodec) {
-      TargetAudioCodec.aac => 46.875,
-      TargetAudioCodec.opus => 50.0,
-      TargetAudioCodec.pcmS16le => 50.0,
-    };
+    // Audio packet count per second (AAC 48000/1024, MP3 48000/1152, Opus 50, FLAC 48000/4608, none 0)
+    final audioPacketsPerSec = audioCodec.packetsPerSec;
     final totalAudioPackets = (totalDurationSec * audioPacketsPerSec).ceil();
 
-    final scaledPayload = ((rawVideoBytes + rawAudioBytes) * overhead.muxFactor).floor();
-    final indexBytes = overhead.fixedHeaderBytes +
+    final scaledPayload = ((rawVideoBytes + rawAudioBytes) * overhead.muxFactor)
+        .floor();
+    final indexBytes =
+        overhead.fixedHeaderBytes +
         totalFrames * overhead.bytesPerFrameIndex +
         totalAudioPackets * overhead.bytesPerAudioPacketIndex +
         clipBoundaryBytes;
 
     final uncalibratedTotal = math.max(1, scaledPayload + indexBytes);
-    final calibratedTotal = math.max(1, (uncalibratedTotal * calibration.factor).round());
+    final calibratedTotal = math.max(
+      1,
+      (uncalibratedTotal * calibration.factor).round(),
+    );
 
-    final videoBytes = math.max(0, (rawVideoBytes * calibration.factor).floor());
+    final videoBytes = math.max(
+      0,
+      (rawVideoBytes * calibration.factor).floor(),
+    );
     final audioBytes = math.max(0, rawAudioBytes.floor());
-    final overheadBytes = math.max(0, calibratedTotal - videoBytes - audioBytes);
+    final overheadBytes = math.max(
+      0,
+      calibratedTotal - videoBytes - audioBytes,
+    );
 
     // Narrow uncertainty band as device-specific calibration samples grow
     final tunedUncertainty = calibration.sampleCount > 0
-        ? (uncertaintyPct * (1.0 - (calibration.sampleCount / (calibration.sampleCount + 6.0)) * 0.45))
+        ? (uncertaintyPct *
+              (1.0 -
+                  (calibration.sampleCount / (calibration.sampleCount + 6.0)) *
+                      0.45))
         : uncertaintyPct;
-    final minRange = (calibratedTotal * (1.0 - tunedUncertainty)).round().clamp(1, calibratedTotal);
+    final minRange = (calibratedTotal * (1.0 - tunedUncertainty)).round().clamp(
+      1,
+      calibratedTotal,
+    );
     final maxRange = (calibratedTotal * (1.0 + tunedUncertainty)).round();
 
     final confidenceLabel = calibration.sampleCount > 0
@@ -323,7 +353,9 @@ class FileSizePredictor {
       videoPayloadBytes: videoBytes,
       audioPayloadBytes: audioBytes,
       containerOverheadBytes: overheadBytes,
-      effectiveVideoBitrateBps: (targetVideoBps * videoRateFactor).round().clamp(1, targetVideoBps),
+      effectiveVideoBitrateBps: (targetVideoBps * videoRateFactor)
+          .round()
+          .clamp(1, targetVideoBps),
       effectiveAudioBitrateBps: effectiveAudioBps,
       minRangeBytes: minRange,
       maxRangeBytes: maxRange,

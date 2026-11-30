@@ -52,6 +52,18 @@ class ExportServiceChannel {
     }
   }
 
+  /// Android 7-9 (API 24-28) only: asks for WRITE_EXTERNAL_STORAGE before an export
+  /// starts, so a denial is known before minutes of encoding instead of after.
+  /// Returns true when saving is possible (always on API 29+ and off-device).
+  Future<bool> ensureLegacyWritePermission() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('ensureLegacyWritePermission') ?? true;
+    } catch (_) {
+      // Unknown platform state: let the save-time check decide.
+      return true;
+    }
+  }
+
   /// Returns true when the Foreground Service started, or false when safely falling
   /// back to foreground-only execution due to Android 14/15 / OEM restrictions.
   Future<bool> startForegroundExport({

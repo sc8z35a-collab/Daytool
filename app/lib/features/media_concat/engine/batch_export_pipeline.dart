@@ -54,7 +54,8 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
   /// Binary-verified capabilities bundled in `com.antonkarpenko:ffmpeg-kit-full-gpl:2.3.0` (FFmpeg 8.1.3).
   /// Returning the known compiled-in set avoids spawning two extra in-process `ffmpeg -encoders`/`-filters`
   /// early-exit sessions before export, while DeviceSpecProber + runtime HW->SW fallback handle per-device limits.
-  static const FfmpegCapabilities _bundledFullGplCapabilities = FfmpegCapabilities(
+  static const FfmpegCapabilities
+  _bundledFullGplCapabilities = FfmpegCapabilities(
     encoders: {
       'h264_mediacodec',
       'hevc_mediacodec',
@@ -68,7 +69,10 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
       'mpeg4',
       'prores_ks',
       'aac',
+      'libmp3lame',
       'libopus',
+      'libvorbis',
+      'flac',
       'pcm_s16le',
     },
     // Prefer `scale+colorspace` over `zscale` by default because smartphone HDR clips
@@ -175,6 +179,9 @@ class ExportExecutionResult {
     required this.elapsedMs,
     this.savedVideo,
     this.errorMessage,
+    this.audioCodec,
+    this.audioBitrateBps,
+    this.videoBitrateBps,
   });
 
   final String status; // 'success' | 'cancelled' | 'failed'
@@ -187,6 +194,11 @@ class ExportExecutionResult {
   final int elapsedMs;
   final SavedVideoResult? savedVideo;
   final String? errorMessage;
+
+  /// Audio codec / bitrates actually used (after any encoder availability fallback).
+  final TargetAudioCodec? audioCodec;
+  final int? audioBitrateBps;
+  final int? videoBitrateBps;
 }
 
 class BatchExportPipeline {
@@ -196,11 +208,11 @@ class BatchExportPipeline {
     required ExportServiceChannel exportServiceChannel,
     Future<Directory> Function()? tempRootProvider,
     int? overrideBatchSize,
-  })  : _ffmpeg = ffmpegExecutor,
-        _mediaPicker = mediaPickerChannel,
-        _exportService = exportServiceChannel,
-        _tempRootProvider = tempRootProvider,
-        _overrideBatchSize = overrideBatchSize;
+  }) : _ffmpeg = ffmpegExecutor,
+       _mediaPicker = mediaPickerChannel,
+       _exportService = exportServiceChannel,
+       _tempRootProvider = tempRootProvider,
+       _overrideBatchSize = overrideBatchSize;
 
   final FfmpegExecutor _ffmpeg;
   final MediaPickerChannel _mediaPicker;
@@ -220,7 +232,8 @@ class BatchExportPipeline {
       final root = await (tempRootProvider ?? getTemporaryDirectory)();
       if (!await root.exists()) return;
       await for (final entity in root.list()) {
-        if (entity is Directory && p.basename(entity.path).startsWith(_tempDirPrefix)) {
+        if (entity is Directory &&
+            p.basename(entity.path).startsWith(_tempDirPrefix)) {
           try {
             await entity.delete(recursive: true);
           } catch (_) {}
@@ -268,9 +281,27 @@ class BatchExportPipeline {
     await logStage(
       'ffmpeg_probe',
       'format=${settings.format.id}, dims=${dimensions.width}x${dimensions.height}, '
-      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
+          'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
     );
     final caps = await _ffmpeg.probeCapabilities();
+
+    // The chosen audio encoder must exist in the bundled FFmpeg; otherwise fall back
+    // to the container's recommended codec instead of failing at the very last stage.
+    final requestedAudio = settings.effectiveAudioCodec;
+    if (requestedAudio.hasAudioTrack &&
+        caps.encoders.isNotEmpty &&
+        !caps.encoders.contains(requestedAudio.ffmpegEncoder)) {
+      final fallbackAudio = settings.format.defaultAudioCodec;
+      settings = settings.copyWith(audioCodecPreference: fallbackAudio);
+      await logStage(
+        'audio_fallback',
+        '${requestedAudio.ffmpegEncoder} unavailable -> ${fallbackAudio.ffmpegEncoder}',
+      );
+    }
+    final runAudioCodec = settings.effectiveAudioCodec;
+    final runAudioBps = settings.effectiveAudioBitrateBps(dimensions);
+    final runVideoBps = settings.effectiveVideoBitrateBps(dimensions);
+
     var activeEncoder = CodecSelector.select(
       format: settings.format,
       dimensions: dimensions,
@@ -283,7 +314,7 @@ class BatchExportPipeline {
     await logStage(
       'encoder_selected',
       '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} '
-      '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
+          '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
     );
 
     final predicted = FileSizePredictor.predictDetailed(
@@ -295,14 +326,19 @@ class BatchExportPipeline {
       encoder: activeEncoder,
       calibration: calibration,
     );
-    final baselineTotalBytes = predicted.totalBytes > 0 ? predicted.totalBytes : 1;
-    final totalSecSafe = plan.totalExactDurationSec > 0 ? plan.totalExactDurationSec : 1.0;
+    final baselineTotalBytes = predicted.totalBytes > 0
+        ? predicted.totalBytes
+        : 1;
+    final totalSecSafe = plan.totalExactDurationSec > 0
+        ? plan.totalExactDurationSec
+        : 1.0;
 
     // Hybrid Auto Aspect Ratio resolution:
     // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
     // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
     final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
-    final useDynamicAspect = settings.aspectRatioPreset == AspectRatioPreset.auto &&
+    final useDynamicAspect =
+        settings.aspectRatioPreset == AspectRatioPreset.auto &&
         settings.autoDynamicAspectSwitch &&
         settings.format.supportsDynamicAspectSwitch &&
         mixedAspect;
@@ -317,22 +353,32 @@ class BatchExportPipeline {
     // Per-clip predicted byte budgets so byte progress stays smooth & proportional
     final clipPredictedBytes = List<int>.generate(plan.segments.length, (idx) {
       final seg = plan.segments[idx];
-      return ((baselineTotalBytes * (seg.exactDurationSec / totalSecSafe)).round())
+      return ((baselineTotalBytes * (seg.exactDurationSec / totalSecSafe))
+              .round())
           .clamp(1, baselineTotalBytes);
     });
     // Reserve ~4% of total byte budget for Stage 2 final mux + audio encode & Stage 3 save
-    final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(1, baselineTotalBytes);
+    final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(
+      1,
+      baselineTotalBytes,
+    );
 
     final tempRoot = await (_tempRootProvider ?? getTemporaryDirectory)();
     final workDir = Directory(
-      p.join(tempRoot.path, '$_tempDirPrefix${DateTime.now().millisecondsSinceEpoch}'),
+      p.join(
+        tempRoot.path,
+        '$_tempDirPrefix${DateTime.now().millisecondsSinceEpoch}',
+      ),
     );
     await workDir.create(recursive: true);
 
     final batchSize = _overrideBatchSize ?? computeBatchSize(deviceSpec);
     final interExt = settings.format.intermediateExt;
     final totalClips = plan.segments.length;
-    final totalDurationMs = (plan.totalExactDurationSec * 1000).round().clamp(1, 1 << 30);
+    final totalDurationMs = (plan.totalExactDurationSec * 1000).round().clamp(
+      1,
+      1 << 30,
+    );
 
     // Real-time byte progress & EWMA throughput estimator for accurate ETA ("あと約○分")
     var completedEquivalentBytes = 0;
@@ -364,7 +410,10 @@ class BatchExportPipeline {
           ? (0.65 * smoothedBytesPerSec + 0.35 * overallBps)
           : overallBps;
       if (effectiveBps <= 1.0) return null;
-      return ((totalBytes - processedBytes) / effectiveBps).ceil().clamp(1, 36000);
+      return ((totalBytes - processedBytes) / effectiveBps).ceil().clamp(
+        1,
+        36000,
+      );
     }
 
     void emitByteProgress({
@@ -400,6 +449,7 @@ class BatchExportPipeline {
         if (_cancelled) {
           await logStage('cancelled', 'before clip ${i + 1}/$totalClips');
           return _cancelledResult(
+            audio: (runAudioCodec, runAudioBps, runVideoBps),
             activeEncoder,
             predicted.totalBytes,
             dimensions,
@@ -416,12 +466,16 @@ class BatchExportPipeline {
           'chunk_${i.toString().padLeft(5, '0')}.$interExt',
         );
 
-        final segDurationMs = (segment.exactDurationSec * 1000.0).clamp(1.0, 1e9);
+        final segDurationMs = (segment.exactDurationSec * 1000.0).clamp(
+          1.0,
+          1e9,
+        );
         final clipDims = useDynamicAspect
             ? settings.resolveClipDimensions(clip, alignment: codecAlign)
             : dimensions;
         // Under Auto + compatible mixed-aspect mode, protect submitted clip aspect ratio from cropping
-        final FitMode? autoFitOverride = (settings.aspectRatioPreset == AspectRatioPreset.auto &&
+        final FitMode? autoFitOverride =
+            (settings.aspectRatioPreset == AspectRatioPreset.auto &&
                 !useDynamicAspect &&
                 mixedAspect &&
                 settings.fitMode == FitMode.fill)
@@ -437,6 +491,7 @@ class BatchExportPipeline {
         String? predecodedTempPath;
         String? stagedInputTempPath;
         late FfmpegRunResult result;
+        var restartWithSoftware = false;
 
         try {
           String inputPath;
@@ -478,12 +533,17 @@ class BatchExportPipeline {
           }
 
           void emitChunkProgress(int innerTimeMs) {
-            final clampedInner = innerTimeMs.toDouble().clamp(0.0, segDurationMs);
+            final clampedInner = innerTimeMs.toDouble().clamp(
+              0.0,
+              segDurationMs,
+            );
             final clipFrac = (clampedInner / segDurationMs).clamp(0.0, 1.0);
             final inFlightBytes = (clipPredictedBytes[i] * clipFrac).round();
             final currentProcessed = completedEquivalentBytes + inFlightBytes;
             final dynamicTotal =
-                completedEquivalentBytes + clipPredictedBytes[i] + remainingAfterThis;
+                completedEquivalentBytes +
+                clipPredictedBytes[i] +
+                remainingAfterThis;
             emitByteProgress(
               processedBytes: currentProcessed,
               totalBytes: dynamicTotal,
@@ -554,7 +614,10 @@ class BatchExportPipeline {
           }
 
           // Fallback 2: HW MediaCodec HAL runtime error -> automatic Full GPL SW fallback
-          if (!result.success && !result.cancelled && !_cancelled && activeEncoder.isHardware) {
+          if (!result.success &&
+              !result.cancelled &&
+              !_cancelled &&
+              activeEncoder.isHardware) {
             activeEncoder = CodecSelector.softwareFallbackFor(
               settings.format,
               reason:
@@ -564,11 +627,19 @@ class BatchExportPipeline {
               'hw_fallback_sw',
               'clip ${i + 1}/$totalClips mode=$resolveMode -> ${activeEncoder.ffmpegEncoderName}',
             );
-            emitChunkProgress(0);
-            result = await runChunk(
-              pathToUse: inputPath,
-              encoderToUse: activeEncoder,
-            );
+            if (currentBatchChunks.isNotEmpty ||
+                completedBatchFiles.isNotEmpty) {
+              // Earlier chunks were HW-encoded. Their SPS/PPS differ from the SW encoder's,
+              // and Stage 2 stream-copies every chunk, so mixing encoders would corrupt
+              // playback after the switch point: re-encode everything with SW instead.
+              restartWithSoftware = true;
+            } else {
+              emitChunkProgress(0);
+              result = await runChunk(
+                pathToUse: inputPath,
+                encoderToUse: activeEncoder,
+              );
+            }
           }
         } finally {
           // Immediately delete per-clip temp files (never touch direct-read original files)
@@ -580,9 +651,32 @@ class BatchExportPipeline {
           }
         }
 
+        if (restartWithSoftware && !_cancelled) {
+          await logStage(
+            'hw_fallback_restart',
+            'clip ${i + 1}/$totalClips: re-encoding all clips with ${activeEncoder.ffmpegEncoderName}',
+          );
+          for (final stale in [
+            ...currentBatchChunks,
+            ...completedBatchFiles,
+            chunkPath,
+          ]) {
+            await _safeDeleteFile(stale);
+          }
+          currentBatchChunks.clear();
+          completedBatchFiles.clear();
+          batchIndex = 0;
+          completedEquivalentBytes = 0;
+          lastSpeedSampleBytes = 0;
+          lastSpeedSampleMs = stopwatch.elapsedMilliseconds;
+          i = -1; // the for-loop increment restarts Stage 1a at clip 0
+          continue;
+        }
+
         if (_cancelled || result.cancelled) {
           await logStage('cancelled', 'during clip ${i + 1}/$totalClips');
           return _cancelledResult(
+            audio: (runAudioCodec, runAudioBps, runVideoBps),
             activeEncoder,
             predicted.totalBytes,
             dimensions,
@@ -596,6 +690,9 @@ class BatchExportPipeline {
           final errMsg = _compactError(result.outputLog, clip.displayName);
           await logStage('failed', errMsg);
           return ExportExecutionResult(
+            audioCodec: runAudioCodec,
+            audioBitrateBps: runAudioBps,
+            videoBitrateBps: runVideoBps,
             status: 'failed',
             encoder: activeEncoder,
             predictedSizeBytes: predicted.totalBytes,
@@ -616,10 +713,16 @@ class BatchExportPipeline {
             final rawChunkLen = await chunkFile.length();
             final intermediatePcmBytes = segment.exactAudioSamples * 4;
             final targetAudioBytes =
-                ((segment.exactDurationSec * predicted.effectiveAudioBitrateBps) / 8.0).round();
+                ((segment.exactDurationSec *
+                            predicted.effectiveAudioBitrateBps) /
+                        8.0)
+                    .round();
             final videoPayloadEst = rawChunkLen - intermediatePcmBytes;
             if (videoPayloadEst > 0) {
-              actualClipEquivBytes = (videoPayloadEst + targetAudioBytes).clamp(1, 1 << 40);
+              actualClipEquivBytes = (videoPayloadEst + targetAudioBytes).clamp(
+                1,
+                1 << 40,
+              );
             }
           }
         } catch (_) {}
@@ -636,7 +739,8 @@ class BatchExportPipeline {
         );
 
         // Stage 1b: Compact 50-100 micro-chunks into a lossless batch file & delete consumed chunks
-        final shouldCompact = currentBatchChunks.length >= batchSize ||
+        final shouldCompact =
+            currentBatchChunks.length >= batchSize ||
             (i == totalClips - 1 && completedBatchFiles.isNotEmpty);
         if (shouldCompact) {
           await logStage(
@@ -672,6 +776,7 @@ class BatchExportPipeline {
           if (_cancelled || compactRes.cancelled) {
             await logStage('cancelled', 'during batch_compact');
             return _cancelledResult(
+              audio: (runAudioCodec, runAudioBps, runVideoBps),
               activeEncoder,
               predicted.totalBytes,
               dimensions,
@@ -684,6 +789,9 @@ class BatchExportPipeline {
             final errMsg = _compactError(compactRes.outputLog, 'バッチ結合');
             await logStage('failed', errMsg);
             return ExportExecutionResult(
+              audioCodec: runAudioCodec,
+              audioBitrateBps: runAudioBps,
+              videoBitrateBps: runVideoBps,
               status: 'failed',
               encoder: activeEncoder,
               predictedSizeBytes: predicted.totalBytes,
@@ -707,8 +815,9 @@ class BatchExportPipeline {
       }
 
       // Stage 2: Final lossless video stitch (-c:v copy) + single-pass target audio encode
-      final finalInputs =
-          completedBatchFiles.isNotEmpty ? completedBatchFiles : currentBatchChunks;
+      final finalInputs = completedBatchFiles.isNotEmpty
+          ? completedBatchFiles
+          : currentBatchChunks;
       final finalListPath = p.join(workDir.path, 'final_concat_list.txt');
       await _writeConcatList(finalListPath, finalInputs);
 
@@ -722,7 +831,8 @@ class BatchExportPipeline {
 
       await logStage(
         'final_concat',
-        'inputs=${finalInputs.length}, out=$displayName, dynamic=$useDynamicAspect, audio=${settings.format.audioCodec.ffmpegEncoder}',
+        'inputs=${finalInputs.length}, out=$displayName, dynamic=$useDynamicAspect, '
+            'audio=${runAudioCodec.id}@${runAudioBps}bps',
       );
       final stage2Total = completedEquivalentBytes + muxReserveBytes;
       emitByteProgress(
@@ -757,6 +867,7 @@ class BatchExportPipeline {
       if (_cancelled || finalRes.cancelled) {
         await logStage('cancelled', 'during final_concat');
         return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
           activeEncoder,
           predicted.totalBytes,
           dimensions,
@@ -770,6 +881,9 @@ class BatchExportPipeline {
         final errMsg = _compactError(finalRes.outputLog, '最終結合');
         await logStage('failed', errMsg);
         return ExportExecutionResult(
+          audioCodec: runAudioCodec,
+          audioBitrateBps: runAudioBps,
+          videoBitrateBps: runVideoBps,
           status: 'failed',
           encoder: activeEncoder,
           predictedSizeBytes: predicted.totalBytes,
@@ -801,7 +915,10 @@ class BatchExportPipeline {
         mimeType: settings.format.mimeType,
       );
 
-      await logStage('completed', '${saved.relativePath} (${saved.sizeBytes} bytes)');
+      await logStage(
+        'completed',
+        '${saved.relativePath} (${saved.sizeBytes} bytes)',
+      );
       onProgress(
         ExportProgressSnapshot(
           progress: 1.0,
@@ -815,6 +932,9 @@ class BatchExportPipeline {
       );
 
       return ExportExecutionResult(
+        audioCodec: runAudioCodec,
+        audioBitrateBps: runAudioBps,
+        videoBitrateBps: runVideoBps,
         status: 'success',
         encoder: activeEncoder,
         predictedSizeBytes: predicted.totalBytes,
@@ -828,6 +948,9 @@ class BatchExportPipeline {
     } catch (e) {
       await logStage(_cancelled ? 'cancelled' : 'failed', e.toString());
       return ExportExecutionResult(
+        audioCodec: runAudioCodec,
+        audioBitrateBps: runAudioBps,
+        videoBitrateBps: runVideoBps,
         status: _cancelled ? 'cancelled' : 'failed',
         encoder: activeEncoder,
         predictedSizeBytes: predicted.totalBytes,
@@ -854,7 +977,10 @@ class BatchExportPipeline {
     return (longest * 2).clamp(1920, 7680);
   }
 
-  static Future<void> _writeConcatList(String listPath, List<String> paths) async {
+  static Future<void> _writeConcatList(
+    String listPath,
+    List<String> paths,
+  ) async {
     final buf = StringBuffer();
     for (final filePath in paths) {
       final escaped = filePath.replaceAll("'", r"'\''");
@@ -878,8 +1004,9 @@ class BatchExportPipeline {
     OutputDimensions dimensions,
     int totalDurationMs,
     int itemCount,
-    int elapsedMs,
-  ) {
+    int elapsedMs, {
+    required (TargetAudioCodec, int, int) audio,
+  }) {
     return ExportExecutionResult(
       status: 'cancelled',
       encoder: encoder,
@@ -889,6 +1016,9 @@ class BatchExportPipeline {
       totalDurationMs: totalDurationMs,
       itemCount: itemCount,
       elapsedMs: elapsedMs,
+      audioCodec: audio.$1,
+      audioBitrateBps: audio.$2,
+      videoBitrateBps: audio.$3,
     );
   }
 

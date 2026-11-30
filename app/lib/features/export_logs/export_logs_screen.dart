@@ -5,6 +5,7 @@ import 'package:intl/intl.dart';
 import '../../core/db/app_database.dart';
 import '../../core/providers.dart';
 import '../../core/theme/daytool_theme.dart';
+import '../media_concat/domain/export_preset.dart';
 
 final exportLogsStreamProvider = StreamProvider<List<ExportLogsTableData>>((ref) {
   return ref.watch(appDatabaseProvider).watchExportLogs();
@@ -17,6 +18,15 @@ String formatBytesCompact(int bytes) {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
   return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+}
+
+/// "AAC 192k" / "FLAC" / "音声なし" for a logged audio codec id (null for pre-v2 logs).
+String? formatLoggedAudio(String? codecId, int audioBitrateBps) {
+  final codec = TargetAudioCodec.fromId(codecId);
+  if (codec == null) return null;
+  if (!codec.hasAudioTrack) return '音声なし';
+  if (codec.isLossless) return codec.label;
+  return '${codec.label} ${(audioBitrateBps / 1000).round()}k';
 }
 
 String formatDurationMs(int ms) {
@@ -161,6 +171,8 @@ class _ExportLogTile extends ConsumerWidget {
               _MetricChip('${log.itemCount}件'),
               _MetricChip(formatDurationMs(log.totalDurationMs)),
               _MetricChip(log.encoderBackend == 'hw_mediacodec' ? 'HW' : 'SW'),
+              if (formatLoggedAudio(log.audioCodec, log.audioBitrateBps) case final audio?)
+                _MetricChip(audio),
               _MetricChip('${(log.elapsedMs / 1000).toStringAsFixed(1)}s処理'),
             ],
           ),

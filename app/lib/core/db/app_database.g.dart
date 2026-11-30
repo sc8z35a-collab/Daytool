@@ -587,6 +587,17 @@ class $ExportLogsTableTable extends ExportLogsTable
     type: DriftSqlType.int,
     requiredDuringInsert: true,
   );
+  static const VerificationMeta _audioCodecMeta = const VerificationMeta(
+    'audioCodec',
+  );
+  @override
+  late final GeneratedColumn<String> audioCodec = GeneratedColumn<String>(
+    'audio_codec',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _predictedSizeBytesMeta =
       const VerificationMeta('predictedSizeBytes');
   @override
@@ -706,6 +717,7 @@ class $ExportLogsTableTable extends ExportLogsTable
     encoderName,
     videoBitrateBps,
     audioBitrateBps,
+    audioCodec,
     predictedSizeBytes,
     actualSizeBytes,
     status,
@@ -893,6 +905,12 @@ class $ExportLogsTableTable extends ExportLogsTable
     } else if (isInserting) {
       context.missing(_audioBitrateBpsMeta);
     }
+    if (data.containsKey('audio_codec')) {
+      context.handle(
+        _audioCodecMeta,
+        audioCodec.isAcceptableOrUnknown(data['audio_codec']!, _audioCodecMeta),
+      );
+    }
     if (data.containsKey('predicted_size_bytes')) {
       context.handle(
         _predictedSizeBytesMeta,
@@ -1052,6 +1070,10 @@ class $ExportLogsTableTable extends ExportLogsTable
         DriftSqlType.int,
         data['${effectivePrefix}audio_bitrate_bps'],
       )!,
+      audioCodec: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}audio_codec'],
+      ),
       predictedSizeBytes: attachedDatabase.typeMapping.read(
         DriftSqlType.int,
         data['${effectivePrefix}predicted_size_bytes'],
@@ -1118,6 +1140,10 @@ class ExportLogsTableData extends DataClass
   final String encoderName;
   final int videoBitrateBps;
   final int audioBitrateBps;
+
+  /// Stage 2 audio codec id (`aac`, `opus`, `none`, ...). Added in schema v2;
+  /// null for logs written before v2 or pulled from a server that lacks the field.
+  final String? audioCodec;
   final int predictedSizeBytes;
   final int? actualSizeBytes;
   final String status;
@@ -1147,6 +1173,7 @@ class ExportLogsTableData extends DataClass
     required this.encoderName,
     required this.videoBitrateBps,
     required this.audioBitrateBps,
+    this.audioCodec,
     required this.predictedSizeBytes,
     this.actualSizeBytes,
     required this.status,
@@ -1179,6 +1206,9 @@ class ExportLogsTableData extends DataClass
     map['encoder_name'] = Variable<String>(encoderName);
     map['video_bitrate_bps'] = Variable<int>(videoBitrateBps);
     map['audio_bitrate_bps'] = Variable<int>(audioBitrateBps);
+    if (!nullToAbsent || audioCodec != null) {
+      map['audio_codec'] = Variable<String>(audioCodec);
+    }
     map['predicted_size_bytes'] = Variable<int>(predictedSizeBytes);
     if (!nullToAbsent || actualSizeBytes != null) {
       map['actual_size_bytes'] = Variable<int>(actualSizeBytes);
@@ -1220,6 +1250,9 @@ class ExportLogsTableData extends DataClass
       encoderName: Value(encoderName),
       videoBitrateBps: Value(videoBitrateBps),
       audioBitrateBps: Value(audioBitrateBps),
+      audioCodec: audioCodec == null && nullToAbsent
+          ? const Value.absent()
+          : Value(audioCodec),
       predictedSizeBytes: Value(predictedSizeBytes),
       actualSizeBytes: actualSizeBytes == null && nullToAbsent
           ? const Value.absent()
@@ -1265,6 +1298,7 @@ class ExportLogsTableData extends DataClass
       encoderName: serializer.fromJson<String>(json['encoderName']),
       videoBitrateBps: serializer.fromJson<int>(json['videoBitrateBps']),
       audioBitrateBps: serializer.fromJson<int>(json['audioBitrateBps']),
+      audioCodec: serializer.fromJson<String?>(json['audioCodec']),
       predictedSizeBytes: serializer.fromJson<int>(json['predictedSizeBytes']),
       actualSizeBytes: serializer.fromJson<int?>(json['actualSizeBytes']),
       status: serializer.fromJson<String>(json['status']),
@@ -1301,6 +1335,7 @@ class ExportLogsTableData extends DataClass
       'encoderName': serializer.toJson<String>(encoderName),
       'videoBitrateBps': serializer.toJson<int>(videoBitrateBps),
       'audioBitrateBps': serializer.toJson<int>(audioBitrateBps),
+      'audioCodec': serializer.toJson<String?>(audioCodec),
       'predictedSizeBytes': serializer.toJson<int>(predictedSizeBytes),
       'actualSizeBytes': serializer.toJson<int?>(actualSizeBytes),
       'status': serializer.toJson<String>(status),
@@ -1333,6 +1368,7 @@ class ExportLogsTableData extends DataClass
     String? encoderName,
     int? videoBitrateBps,
     int? audioBitrateBps,
+    Value<String?> audioCodec = const Value.absent(),
     int? predictedSizeBytes,
     Value<int?> actualSizeBytes = const Value.absent(),
     String? status,
@@ -1362,6 +1398,7 @@ class ExportLogsTableData extends DataClass
     encoderName: encoderName ?? this.encoderName,
     videoBitrateBps: videoBitrateBps ?? this.videoBitrateBps,
     audioBitrateBps: audioBitrateBps ?? this.audioBitrateBps,
+    audioCodec: audioCodec.present ? audioCodec.value : this.audioCodec,
     predictedSizeBytes: predictedSizeBytes ?? this.predictedSizeBytes,
     actualSizeBytes: actualSizeBytes.present
         ? actualSizeBytes.value
@@ -1413,6 +1450,9 @@ class ExportLogsTableData extends DataClass
       audioBitrateBps: data.audioBitrateBps.present
           ? data.audioBitrateBps.value
           : this.audioBitrateBps,
+      audioCodec: data.audioCodec.present
+          ? data.audioCodec.value
+          : this.audioCodec,
       predictedSizeBytes: data.predictedSizeBytes.present
           ? data.predictedSizeBytes.value
           : this.predictedSizeBytes,
@@ -1457,6 +1497,7 @@ class ExportLogsTableData extends DataClass
           ..write('encoderName: $encoderName, ')
           ..write('videoBitrateBps: $videoBitrateBps, ')
           ..write('audioBitrateBps: $audioBitrateBps, ')
+          ..write('audioCodec: $audioCodec, ')
           ..write('predictedSizeBytes: $predictedSizeBytes, ')
           ..write('actualSizeBytes: $actualSizeBytes, ')
           ..write('status: $status, ')
@@ -1491,6 +1532,7 @@ class ExportLogsTableData extends DataClass
     encoderName,
     videoBitrateBps,
     audioBitrateBps,
+    audioCodec,
     predictedSizeBytes,
     actualSizeBytes,
     status,
@@ -1524,6 +1566,7 @@ class ExportLogsTableData extends DataClass
           other.encoderName == this.encoderName &&
           other.videoBitrateBps == this.videoBitrateBps &&
           other.audioBitrateBps == this.audioBitrateBps &&
+          other.audioCodec == this.audioCodec &&
           other.predictedSizeBytes == this.predictedSizeBytes &&
           other.actualSizeBytes == this.actualSizeBytes &&
           other.status == this.status &&
@@ -1555,6 +1598,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
   final Value<String> encoderName;
   final Value<int> videoBitrateBps;
   final Value<int> audioBitrateBps;
+  final Value<String?> audioCodec;
   final Value<int> predictedSizeBytes;
   final Value<int?> actualSizeBytes;
   final Value<String> status;
@@ -1585,6 +1629,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
     this.encoderName = const Value.absent(),
     this.videoBitrateBps = const Value.absent(),
     this.audioBitrateBps = const Value.absent(),
+    this.audioCodec = const Value.absent(),
     this.predictedSizeBytes = const Value.absent(),
     this.actualSizeBytes = const Value.absent(),
     this.status = const Value.absent(),
@@ -1616,6 +1661,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
     required String encoderName,
     required int videoBitrateBps,
     required int audioBitrateBps,
+    this.audioCodec = const Value.absent(),
     required int predictedSizeBytes,
     this.actualSizeBytes = const Value.absent(),
     required String status,
@@ -1668,6 +1714,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
     Expression<String>? encoderName,
     Expression<int>? videoBitrateBps,
     Expression<int>? audioBitrateBps,
+    Expression<String>? audioCodec,
     Expression<int>? predictedSizeBytes,
     Expression<int>? actualSizeBytes,
     Expression<String>? status,
@@ -1699,6 +1746,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
       if (encoderName != null) 'encoder_name': encoderName,
       if (videoBitrateBps != null) 'video_bitrate_bps': videoBitrateBps,
       if (audioBitrateBps != null) 'audio_bitrate_bps': audioBitrateBps,
+      if (audioCodec != null) 'audio_codec': audioCodec,
       if (predictedSizeBytes != null)
         'predicted_size_bytes': predictedSizeBytes,
       if (actualSizeBytes != null) 'actual_size_bytes': actualSizeBytes,
@@ -1733,6 +1781,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
     Value<String>? encoderName,
     Value<int>? videoBitrateBps,
     Value<int>? audioBitrateBps,
+    Value<String?>? audioCodec,
     Value<int>? predictedSizeBytes,
     Value<int?>? actualSizeBytes,
     Value<String>? status,
@@ -1764,6 +1813,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
       encoderName: encoderName ?? this.encoderName,
       videoBitrateBps: videoBitrateBps ?? this.videoBitrateBps,
       audioBitrateBps: audioBitrateBps ?? this.audioBitrateBps,
+      audioCodec: audioCodec ?? this.audioCodec,
       predictedSizeBytes: predictedSizeBytes ?? this.predictedSizeBytes,
       actualSizeBytes: actualSizeBytes ?? this.actualSizeBytes,
       status: status ?? this.status,
@@ -1837,6 +1887,9 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
     if (audioBitrateBps.present) {
       map['audio_bitrate_bps'] = Variable<int>(audioBitrateBps.value);
     }
+    if (audioCodec.present) {
+      map['audio_codec'] = Variable<String>(audioCodec.value);
+    }
     if (predictedSizeBytes.present) {
       map['predicted_size_bytes'] = Variable<int>(predictedSizeBytes.value);
     }
@@ -1892,6 +1945,7 @@ class ExportLogsTableCompanion extends UpdateCompanion<ExportLogsTableData> {
           ..write('encoderName: $encoderName, ')
           ..write('videoBitrateBps: $videoBitrateBps, ')
           ..write('audioBitrateBps: $audioBitrateBps, ')
+          ..write('audioCodec: $audioCodec, ')
           ..write('predictedSizeBytes: $predictedSizeBytes, ')
           ..write('actualSizeBytes: $actualSizeBytes, ')
           ..write('status: $status, ')
@@ -2529,7 +2583,7 @@ class $TimelineDraftItemsTableTable extends TimelineDraftItemsTable
   }
 
   @override
-  Set<GeneratedColumn> get $primaryKey => {id};
+  Set<GeneratedColumn> get $primaryKey => {draftId, id};
   @override
   TimelineDraftItemsTableData map(
     Map<String, dynamic> data, {
@@ -3028,6 +3082,7 @@ typedef $$ExportLogsTableTableCreateCompanionBuilder =
       required String encoderName,
       required int videoBitrateBps,
       required int audioBitrateBps,
+      Value<String?> audioCodec,
       required int predictedSizeBytes,
       Value<int?> actualSizeBytes,
       required String status,
@@ -3060,6 +3115,7 @@ typedef $$ExportLogsTableTableUpdateCompanionBuilder =
       Value<String> encoderName,
       Value<int> videoBitrateBps,
       Value<int> audioBitrateBps,
+      Value<String?> audioCodec,
       Value<int> predictedSizeBytes,
       Value<int?> actualSizeBytes,
       Value<String> status,
@@ -3173,6 +3229,11 @@ class $$ExportLogsTableTableFilterComposer
 
   ColumnFilters<int> get audioBitrateBps => $composableBuilder(
     column: $table.audioBitrateBps,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get audioCodec => $composableBuilder(
+    column: $table.audioCodec,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -3326,6 +3387,11 @@ class $$ExportLogsTableTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<String> get audioCodec => $composableBuilder(
+    column: $table.audioCodec,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get predictedSizeBytes => $composableBuilder(
     column: $table.predictedSizeBytes,
     builder: (column) => ColumnOrderings(column),
@@ -3454,6 +3520,11 @@ class $$ExportLogsTableTableAnnotationComposer
     builder: (column) => column,
   );
 
+  GeneratedColumn<String> get audioCodec => $composableBuilder(
+    column: $table.audioCodec,
+    builder: (column) => column,
+  );
+
   GeneratedColumn<int> get predictedSizeBytes => $composableBuilder(
     column: $table.predictedSizeBytes,
     builder: (column) => column,
@@ -3548,6 +3619,7 @@ class $$ExportLogsTableTableTableManager
                 Value<String> encoderName = const Value.absent(),
                 Value<int> videoBitrateBps = const Value.absent(),
                 Value<int> audioBitrateBps = const Value.absent(),
+                Value<String?> audioCodec = const Value.absent(),
                 Value<int> predictedSizeBytes = const Value.absent(),
                 Value<int?> actualSizeBytes = const Value.absent(),
                 Value<String> status = const Value.absent(),
@@ -3578,6 +3650,7 @@ class $$ExportLogsTableTableTableManager
                 encoderName: encoderName,
                 videoBitrateBps: videoBitrateBps,
                 audioBitrateBps: audioBitrateBps,
+                audioCodec: audioCodec,
                 predictedSizeBytes: predictedSizeBytes,
                 actualSizeBytes: actualSizeBytes,
                 status: status,
@@ -3610,6 +3683,7 @@ class $$ExportLogsTableTableTableManager
                 required String encoderName,
                 required int videoBitrateBps,
                 required int audioBitrateBps,
+                Value<String?> audioCodec = const Value.absent(),
                 required int predictedSizeBytes,
                 Value<int?> actualSizeBytes = const Value.absent(),
                 required String status,
@@ -3640,6 +3714,7 @@ class $$ExportLogsTableTableTableManager
                 encoderName: encoderName,
                 videoBitrateBps: videoBitrateBps,
                 audioBitrateBps: audioBitrateBps,
+                audioCodec: audioCodec,
                 predictedSizeBytes: predictedSizeBytes,
                 actualSizeBytes: actualSizeBytes,
                 status: status,

@@ -116,7 +116,34 @@ class HubScreen extends ConsumerWidget {
                 case 'reauth':
                   await ref.read(authControllerProvider.notifier).signInWithGoogle();
                 case 'logout':
-                  await ref.read(authControllerProvider.notifier).signOut();
+                  final confirmed = await showDialog<bool>(
+                    context: context,
+                    builder: (dlgCtx) => AlertDialog(
+                      title: const Text(
+                        'ログアウトしますか？',
+                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                      ),
+                      content: const Text(
+                        '端末内の書き出し履歴と設定はそのまま残ります。'
+                        '別のアカウントでログインした場合、未同期の変更はこの端末内だけに残ります。',
+                        style: TextStyle(fontSize: 12.5, height: 1.5),
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.of(dlgCtx).pop(false),
+                          child: const Text('キャンセル'),
+                        ),
+                        FilledButton(
+                          key: const ValueKey('confirm_logout_btn'),
+                          onPressed: () => Navigator.of(dlgCtx).pop(true),
+                          child: const Text('ログアウト'),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (confirmed == true) {
+                    await ref.read(authControllerProvider.notifier).signOut();
+                  }
               }
             },
             itemBuilder: (context) => [

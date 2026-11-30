@@ -16,6 +16,9 @@ import java.io.FileOutputStream
  */
 class MediaStoreExporter(private val context: Context) {
 
+    /** API 24-28 writes the public Movies directory directly and needs WRITE_EXTERNAL_STORAGE. */
+    fun requiresLegacyWritePermission(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
     fun saveVideoToGallery(
         sourceFilePath: String,
         displayName: String,
@@ -53,10 +56,23 @@ class MediaStoreExporter(private val context: Context) {
                 }
                 resolver.update(itemUri, publish, null, null)
 
+                // MediaStore renames duplicates ("name (1).mp4"): report the real name.
+                val finalName = try {
+                    resolver.query(
+                        itemUri,
+                        arrayOf(MediaStore.Video.Media.DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                } catch (_: Exception) {
+                    null
+                } ?: displayName
+
                 return mapOf(
                     "uri" to itemUri.toString(),
-                    "displayName" to displayName,
-                    "relativePath" to "Movies/DAYTOOL/$displayName",
+                    "displayName" to finalName,
+                    "relativePath" to "Movies/DAYTOOL/$finalName",
                     "sizeBytes" to sizeBytes,
                 )
             } catch (e: Exception) {
@@ -69,12 +85,19 @@ class MediaStoreExporter(private val context: Context) {
             @Suppress("DEPRECATION")
             val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
             val targetDir = File(moviesDir, "DAYTOOL").apply { mkdirs() }
-            val destFile = File(targetDir, displayName)
+            // Never overwrite an earlier export that has the same name (custom patterns
+            // without {time} repeat): add " (n)" like MediaStore does on API 29+.
+            val destFile = uniqueFile(targetDir, displayName)
 
-            FileInputStream(sourceFile).use { input ->
-                FileOutputStream(destFile).use { out ->
-                    input.copyTo(out, bufferSize = 256 * 1024)
+            try {
+                FileInputStream(sourceFile).use { input ->
+                    FileOutputStream(destFile).use { out ->
+                        input.copyTo(out, bufferSize = 256 * 1024)
+                    }
                 }
+            } catch (e: Exception) {
+                destFile.delete()
+                throw e
             }
 
             MediaScannerConnection.scanFile(
@@ -86,10 +109,24 @@ class MediaStoreExporter(private val context: Context) {
 
             return mapOf(
                 "uri" to destFile.toURI().toString(),
-                "displayName" to displayName,
-                "relativePath" to destFile.absolutePath,
+                "displayName" to destFile.name,
+                "relativePath" to "Movies/DAYTOOL/${destFile.name}",
                 "sizeBytes" to destFile.length(),
             )
         }
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var n = 1
+        while (candidate.exists() && n < 10000) {
+            candidate = File(dir, "$base ($n)$ext")
+            n++
+        }
+        return candidate
     }
 }

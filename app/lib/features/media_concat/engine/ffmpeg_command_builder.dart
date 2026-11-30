@@ -83,8 +83,8 @@ class FfmpegCommandBuilder {
     final audioGraph = needsSyntheticSilence
         ? '[1:a]atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]'
         : '[0:a]aresample=$kAudioSampleRate:async=1,'
-            'aformat=sample_rates=$kAudioSampleRate:channel_layouts=stereo,'
-            'apad,atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]';
+              'aformat=sample_rates=$kAudioSampleRate:channel_layouts=stereo,'
+              'apad,atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]';
 
     args.addAll([
       '-filter_complex',
@@ -127,14 +127,7 @@ class FfmpegCommandBuilder {
     );
 
     // Uncompressed 48kHz stereo PCM intermediate audio (eliminates AAC priming glitches!)
-    args.addAll([
-      '-c:a',
-      'pcm_s16le',
-      '-ar',
-      '$kAudioSampleRate',
-      '-ac',
-      '2',
-    ]);
+    args.addAll(['-c:a', 'pcm_s16le', '-ar', '$kAudioSampleRate', '-ac', '2']);
 
     args.add(outputPath);
     return args;
@@ -164,11 +157,8 @@ class FfmpegCommandBuilder {
 
   /// Stage 2: Lossless video stitch (`-c:v copy`) + single-pass target container audio encoding.
   ///
-  /// Strict container-to-audio-codec mapping:
-  /// - MP4 / MOV (H.264/HEVC/AV1/MPEG-4) -> AAC
-  /// - WebM (VP9) -> libopus
-  /// - MKV (AV1) -> libopus
-  /// - MOV (ProRes) -> pcm_s16le
+  /// The audio codec is `settings.effectiveAudioCodec`, which is always one the
+  /// container can carry (see `ExportFormat.supportedAudioCodecs`).
   static List<String> buildFinalConcatCommand({
     required String concatListPath,
     required String finalOutputPath,
@@ -210,40 +200,8 @@ class FfmpegCommandBuilder {
       args.addAll(['-tag:v', 'hvc1']);
     }
 
-    // Strict container audio codec encoding in a single continuous pass
-    switch (format.audioCodec) {
-      case TargetAudioCodec.aac:
-        args.addAll([
-          '-c:a',
-          'aac',
-          '-b:a',
-          '$audioBps',
-          '-ar',
-          '$kAudioSampleRate',
-          '-ac',
-          '2',
-        ]);
-      case TargetAudioCodec.opus:
-        args.addAll([
-          '-c:a',
-          'libopus',
-          '-b:a',
-          '$audioBps',
-          '-ar',
-          '$kAudioSampleRate',
-          '-ac',
-          '2',
-        ]);
-      case TargetAudioCodec.pcmS16le:
-        args.addAll([
-          '-c:a',
-          'pcm_s16le',
-          '-ar',
-          '$kAudioSampleRate',
-          '-ac',
-          '2',
-        ]);
-    }
+    // Container-compatible target audio codec, encoded in a single continuous pass
+    args.addAll(buildAudioEncoderArgs(settings.effectiveAudioCodec, audioBps));
 
     if (format.container == 'mp4' || format.container == 'mov') {
       args.addAll(['-movflags', '+faststart']);
@@ -251,6 +209,26 @@ class FfmpegCommandBuilder {
 
     args.add(finalOutputPath);
     return args;
+  }
+
+  /// Stage 2 audio arguments for [codec] at [audioBps] (48 kHz stereo).
+  static List<String> buildAudioEncoderArgs(
+    TargetAudioCodec codec,
+    int audioBps,
+  ) {
+    const common = ['-ar', '$kAudioSampleRate', '-ac', '2'];
+    switch (codec) {
+      case TargetAudioCodec.none:
+        return const ['-an'];
+      case TargetAudioCodec.pcmS16le:
+      case TargetAudioCodec.flac:
+        return ['-c:a', codec.ffmpegEncoder, ...common];
+      case TargetAudioCodec.aac:
+      case TargetAudioCodec.mp3:
+      case TargetAudioCodec.opus:
+      case TargetAudioCodec.vorbis:
+        return ['-c:a', codec.ffmpegEncoder, '-b:a', '$audioBps', ...common];
+    }
   }
 
   static String _buildVideoFilterGraph({

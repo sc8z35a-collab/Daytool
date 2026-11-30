@@ -120,7 +120,13 @@ export async function verifyAccessToken(
   }
 
   const key = await importHmacKey(secret, ['verify']);
-  const signature = base64UrlToUint8Array(signatureB64);
+  let signature: Uint8Array;
+  try {
+    signature = base64UrlToUint8Array(signatureB64);
+  } catch {
+    // atob() throws on non-base64url input: a malformed token is a 401, not a 500.
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token signature.');
+  }
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
 
   // crypto.subtle.verify performs constant-time MAC verification

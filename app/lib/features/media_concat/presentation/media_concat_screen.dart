@@ -10,6 +10,7 @@ import '../../../core/platform/media_picker_channel.dart';
 import '../../../core/theme/daytool_theme.dart';
 import '../../device_info/device_info_screen.dart';
 import '../../export_logs/export_logs_screen.dart';
+import '../domain/export_preset.dart';
 import '../domain/media_clip.dart';
 import '../domain/timeline_math.dart';
 import '../state/export_job_controller.dart';
@@ -248,49 +249,18 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
     final defaultPattern = subsetClips.length == 1
         ? '{first}_{date}_{time}'
         : settings.outputFilenamePattern;
-    final nameCtrl = TextEditingController(text: defaultPattern);
-
+    // The dialog owns its controller: disposing it right after `await showDialog` broke
+    // the TextField that is still on screen during the dialog's exit animation.
     final confirmedPattern = await showDialog<String>(
       context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: Text(
-          subsetClips.length == 1
-              ? 'この動画のみ書き出し'
-              : '選択した ${subsetClips.length} 件のみ書き出し',
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              '書き出しファイル名を指定できます（空欄で自動命名）',
-              style: TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: nameCtrl,
-              style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
-              decoration: InputDecoration(
-                labelText: 'ファイル名',
-                suffixText: '.${settings.format.container}',
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(),
-            child: const Text('キャンセル'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(nameCtrl.text.trim()),
-            child: const Text('書き出し開始'),
-          ),
-        ],
+      builder: (_) => _ExportNameDialog(
+        title: subsetClips.length == 1
+            ? 'この動画のみ書き出し'
+            : '選択した ${subsetClips.length} 件のみ書き出し',
+        initialPattern: defaultPattern,
+        container: settings.format.container,
       ),
     );
-    nameCtrl.dispose();
 
     if (confirmedPattern == null || !mounted) return;
     await _triggerExport(
@@ -1017,6 +987,74 @@ class _CompactSummaryBar extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ExportNameDialog extends StatefulWidget {
+  const _ExportNameDialog({
+    required this.title,
+    required this.initialPattern,
+    required this.container,
+  });
+
+  final String title;
+  final String initialPattern;
+  final String container;
+
+  @override
+  State<_ExportNameDialog> createState() => _ExportNameDialogState();
+}
+
+class _ExportNameDialogState extends State<_ExportNameDialog> {
+  late final TextEditingController _nameCtrl =
+      TextEditingController(text: widget.initialPattern);
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(
+        widget.title,
+        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '書き出しファイル名を指定できます（空欄で自動命名）',
+            style: TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _nameCtrl,
+            style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
+            inputFormatters: [
+              LengthLimitingTextInputFormatter(ExportSettings.maxFilenamePatternLength),
+            ],
+            decoration: InputDecoration(
+              labelText: 'ファイル名',
+              suffixText: '.${widget.container}',
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('キャンセル'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_nameCtrl.text.trim()),
+          child: const Text('書き出し開始'),
+        ),
+      ],
     );
   }
 }

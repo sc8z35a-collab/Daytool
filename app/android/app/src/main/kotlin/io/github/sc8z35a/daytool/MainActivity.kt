@@ -61,9 +61,39 @@ class MainActivity : FlutterActivity() {
     private var videoPlayerManager: NativeVideoPlayerManager? = null
     private lateinit var pluginExporter: PluginPackageExporter
 
-    /** A plugin ZIP save waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
-    private class PendingLegacySave(val run: () -> Unit, val result: MethodChannel.Result)
-    private var pendingLegacySave: PendingLegacySave? = null
+    /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
+    private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
+    private var pendingLegacyPermission: PendingLegacyPermission? = null
+
+    private fun hasLegacyWritePermission(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Runs [onGranted] once WRITE_EXTERNAL_STORAGE is available on API 24-28 (immediately on
+     * API 29+ or when already granted). Returns false when another request is still pending.
+     */
+    private fun withLegacyWritePermission(onGranted: () -> Unit, onDenied: () -> Unit): Boolean {
+        if (hasLegacyWritePermission()) {
+            onGranted()
+            return true
+        }
+        if (pendingLegacyPermission != null) return false
+        pendingLegacyPermission = PendingLegacyPermission(onGranted, onDenied)
+        try {
+            ActivityCompat.requestPermissions(
+                this,
+                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQ_LEGACY_WRITE_PERMISSION,
+            )
+        } catch (t: Throwable) {
+            pendingLegacyPermission = null
+            CrashRecorder.recordNonFatal(applicationContext, "legacy_write_permission_request_error", t)
+            onDenied()
+        }
+        return true
+    }
 
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
@@ -322,19 +352,43 @@ class MainActivity : FlutterActivity() {
                     finish()
                     result.success(true)
                 }
+                "ensureLegacyWritePermission" -> {
+                    // Asked before an export starts so a denial never wastes the encode.
+                    val started = withLegacyWritePermission(
+                        onGranted = { result.success(true) },
+                        onDenied = { result.success(false) },
+                    )
+                    if (!started) result.success(false)
+                }
                 "saveVideoToMediaStore" -> {
                     val sourcePath = call.argument<String>("sourcePath") ?: ""
                     val displayName = call.argument<String>("displayName") ?: "DAYTOOL_export.mp4"
                     val mimeType = call.argument<String>("mimeType") ?: "video/mp4"
-                    scope.launch {
-                        try {
-                            val saved = withContext(Dispatchers.IO) {
-                                mediaStoreExporter.saveVideoToGallery(sourcePath, displayName, mimeType)
+                    val save = {
+                        scope.launch {
+                            try {
+                                val saved = withContext(Dispatchers.IO) {
+                                    mediaStoreExporter.saveVideoToGallery(sourcePath, displayName, mimeType)
+                                }
+                                result.success(saved)
+                            } catch (e: Exception) {
+                                result.error("MEDIASTORE_SAVE_FAILED", e.message, null)
                             }
-                            result.success(saved)
-                        } catch (e: Exception) {
-                            result.error("MEDIASTORE_SAVE_FAILED", e.message, null)
                         }
+                        Unit
+                    }
+                    val started = withLegacyWritePermission(
+                        onGranted = { save() },
+                        onDenied = {
+                            result.error(
+                                "PERMISSION_DENIED",
+                                "ムービーへの保存が許可されていません（設定 → アプリ → DAYTOOL → 権限 → ストレージ）",
+                                null,
+                            )
+                        },
+                    )
+                    if (!started) {
+                        result.error("PERMISSION_BUSY", "保存の許可を確認中です", null)
                     }
                 }
                 else -> result.notImplemented()
@@ -365,6 +419,25 @@ class MainActivity : FlutterActivity() {
         // 5. Crash Diagnostics & Export Stage Trace Channel
         MethodChannel(messenger, CH_DIAGNOSTICS).setMethodCallHandler { call, result ->
             when (call.method) {
+                "getAppVersion" -> {
+                    try {
+                        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            packageManager.getPackageInfo(packageName, 0)
+                        }
+                        val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            info.longVersionCode
+                        } else {
+                            @Suppress("DEPRECATION")
+                            info.versionCode.toLong()
+                        }
+                        result.success(mapOf("versionName" to (info.versionName ?: ""), "versionCode" to code))
+                    } catch (e: Exception) {
+                        result.error("VERSION_UNAVAILABLE", e.message, null)
+                    }
+                }
                 "getDiagnostics" -> {
                     scope.launch {
                         val data = withContext(Dispatchers.IO) {
@@ -534,25 +607,23 @@ class MainActivity : FlutterActivity() {
                         }
                         Unit
                     }
-                    val needsPermission = pluginExporter.requiresLegacyWritePermission() &&
-                        ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
-                        PackageManager.PERMISSION_GRANTED
-                    if (!needsPermission) {
+                    val started = if (!pluginExporter.requiresLegacyWritePermission()) {
                         save()
-                    } else if (pendingLegacySave != null) {
-                        result.error("PERMISSION_BUSY", "保存の許可を確認中です", null)
+                        true
                     } else {
-                        pendingLegacySave = PendingLegacySave(save, result)
-                        try {
-                            ActivityCompat.requestPermissions(
-                                this,
-                                arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),
-                                REQ_LEGACY_WRITE_PERMISSION,
-                            )
-                        } catch (t: Throwable) {
-                            pendingLegacySave = null
-                            result.error("PERMISSION_REQUEST_FAILED", t.message, null)
-                        }
+                        withLegacyWritePermission(
+                            onGranted = { save() },
+                            onDenied = {
+                                result.error(
+                                    "PERMISSION_DENIED",
+                                    "保存の許可が得られませんでした。「共有」から送るか、設定でストレージの許可をオンにしてください",
+                                    null,
+                                )
+                            },
+                        )
+                    }
+                    if (!started) {
+                        result.error("PERMISSION_BUSY", "保存の許可を確認中です", null)
                     }
                 }
                 "sharePluginZip" -> {
@@ -739,19 +810,11 @@ class MainActivity : FlutterActivity() {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             cb?.success(granted)
         } else if (requestCode == REQ_LEGACY_WRITE_PERMISSION) {
-            val pending = pendingLegacySave
-            pendingLegacySave = null
+            val pending = pendingLegacyPermission
+            pendingLegacyPermission = null
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (pending != null) {
-                if (granted) {
-                    pending.run()
-                } else {
-                    pending.result.error(
-                        "PERMISSION_DENIED",
-                        "保存の許可が得られませんでした。「共有」から送るか、設定でストレージの許可をオンにしてください",
-                        null,
-                    )
-                }
+                if (granted) pending.onGranted() else pending.onDenied()
             }
         }
     }

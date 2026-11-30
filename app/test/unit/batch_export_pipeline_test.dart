@@ -16,9 +16,15 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
     this.failStagedHeicBeforePredecode = false,
     this.cancelOnCallIndex,
     this.onBeforeRun,
+    this.failHwWhenArgContains,
+    this.encoders = const {'h264_mediacodec', 'libx264', 'aac', 'libopus'},
   });
 
   final bool failOnceOnHw;
+
+  /// Fails every HW (`*_mediacodec`) run whose arguments contain this text.
+  final String? failHwWhenArgContains;
+  final Set<String> encoders;
   final bool failStagedHeicBeforePredecode;
   final int? cancelOnCallIndex;
   final void Function(List<String> arguments)? onBeforeRun;
@@ -29,8 +35,8 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
   int resolveInputPathCalls = 0;
 
   @override
-  Future<FfmpegCapabilities> probeCapabilities() async => const FfmpegCapabilities(
-        encoders: {'h264_mediacodec', 'libx264', 'aac', 'libopus'},
+  Future<FfmpegCapabilities> probeCapabilities() async => FfmpegCapabilities(
+        encoders: encoders,
         hasZscaleTonemap: false,
       );
 
@@ -59,6 +65,16 @@ class _FakeFfmpegExecutor implements FfmpegExecutor {
         success: false,
         cancelled: false,
         outputLog: 'Unsupported HEIC format',
+      );
+    }
+
+    if (failHwWhenArgContains != null &&
+        joined.contains('h264_mediacodec') &&
+        joined.contains(failHwWhenArgContains!)) {
+      return const FfmpegRunResult(
+        success: false,
+        cancelled: false,
+        outputLog: 'MediaCodec HAL error on this clip',
       );
     }
 
@@ -527,5 +543,92 @@ void main() {
     expect(ffmpeg.recordedCalls[1].join(' '), contains('1080:1920'));
     expect(ffmpeg.recordedCalls.last.join(' '), contains('-bsf:v dump_extra'));
     expect(ffmpeg.recordedCalls.last.join(' '), contains('-tag:v avc3'));
+  });
+
+  test('a HW failure on a later clip re-encodes every clip with SW so Stage 2 never mixes encoders', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_hw_restart_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+    });
+
+    final ffmpeg = _FakeFfmpegExecutor(failHwWhenArgContains: 'in_00002');
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: _FakeMediaPickerChannel(),
+      exportServiceChannel: _FakeExportServiceChannel(),
+      tempRootProvider: () async => tempRoot,
+      overrideBatchSize: 2,
+    );
+
+    final stages = <String>[];
+    final result = await pipeline.execute(
+      // Videos: the image-decoder fallback must not mask the HW failure
+      clips: [
+        _clip('c1', uri: 'content://v1', isVideo: true),
+        _clip('c2', uri: 'content://v2', isVideo: true),
+        _clip('c3', uri: 'content://v3', isVideo: true),
+        _clip('c4', uri: 'content://v4', isVideo: true),
+      ],
+      settings: const ExportSettings(format: ExportFormat.h264Mp4),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: _hwCapableSpec(),
+      onProgress: (_) {},
+      onStage: (stage, _) async => stages.add(stage),
+    );
+
+    expect(result.status, 'success');
+    expect(result.encoder.ffmpegEncoderName, 'libx264');
+    expect(stages, containsAllInOrder(['hw_fallback_sw', 'hw_fallback_restart', 'final_concat']));
+
+    final chunkCalls = ffmpeg.recordedCalls
+        .where((c) => c.last.contains('chunk_'))
+        .map((c) => c.join(' '))
+        .toList();
+    final restartAt = chunkCalls.indexWhere((c) => c.contains('in_00002') && c.contains('h264_mediacodec'));
+    expect(restartAt, 2); // clips 0 and 1 were HW-encoded before the failure
+    final afterRestart = chunkCalls.sublist(restartAt + 1);
+    expect(afterRestart, hasLength(4)); // all four clips encoded again
+    for (final call in afterRestart) {
+      expect(call, contains('libx264'));
+      expect(call, isNot(contains('h264_mediacodec')));
+    }
+    expect(await tempRoot.list().toList(), isEmpty);
+  });
+
+  test('a missing audio encoder falls back to the container default instead of failing at Stage 2', () async {
+    final tempRoot = await Directory.systemTemp.createTemp('daytool_audio_fb_');
+    addTearDown(() async {
+      if (await tempRoot.exists()) await tempRoot.delete(recursive: true);
+    });
+
+    final ffmpeg = _FakeFfmpegExecutor(encoders: const {'libx264', 'aac'});
+    final pipeline = BatchExportPipeline(
+      ffmpegExecutor: ffmpeg,
+      mediaPickerChannel: _FakeMediaPickerChannel(),
+      exportServiceChannel: _FakeExportServiceChannel(),
+      tempRootProvider: () async => tempRoot,
+    );
+    final stages = <String>[];
+    final result = await pipeline.execute(
+      clips: [_clip('c1', uri: 'content://img1')],
+      settings: const ExportSettings(
+        format: ExportFormat.h264Mp4,
+        preferHardwareEncoder: false,
+        audioCodecPreference: TargetAudioCodec.mp3,
+        audioBitrateKbps: 320,
+      ),
+      dimensions: const OutputDimensions(1920, 1080),
+      deviceSpec: null,
+      onProgress: (_) {},
+      onStage: (stage, _) async => stages.add(stage),
+    );
+
+    expect(result.status, 'success');
+    expect(stages, contains('audio_fallback'));
+    expect(result.audioCodec, TargetAudioCodec.aac);
+    expect(result.audioBitrateBps, 320000);
+    final lastCmd = ffmpeg.recordedCalls.last.join(' ');
+    expect(lastCmd, contains('-c:a aac -b:a 320000'));
+    expect(lastCmd, isNot(contains('libmp3lame')));
   });
 }

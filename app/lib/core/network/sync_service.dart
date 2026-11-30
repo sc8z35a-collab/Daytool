@@ -7,14 +7,7 @@ import '../../features/auth/session_store.dart';
 import '../db/app_database.dart';
 import 'api_client.dart';
 
-enum SyncPhase {
-  idle,
-  syncing,
-  offline,
-  synced,
-  reauthRequired,
-  error,
-}
+enum SyncPhase { idle, syncing, offline, synced, reauthRequired, error }
 
 class SyncStatusState {
   const SyncStatusState({
@@ -70,13 +63,13 @@ class SyncService {
     DeviceProfileProvider? deviceProfileProvider,
     bool Function()? isSyncBlockedBySecurity,
     Duration minSyncCooldown = const Duration(seconds: 15),
-  })  : _db = database,
-        _sessionStore = sessionStore,
-        _apiClient = apiClient,
-        _connectivity = connectivity,
-        _deviceProfileProvider = deviceProfileProvider,
-        _isSyncBlockedBySecurity = isSyncBlockedBySecurity,
-        _minSyncCooldown = minSyncCooldown;
+  }) : _db = database,
+       _sessionStore = sessionStore,
+       _apiClient = apiClient,
+       _connectivity = connectivity,
+       _deviceProfileProvider = deviceProfileProvider,
+       _isSyncBlockedBySecurity = isSyncBlockedBySecurity,
+       _minSyncCooldown = minSyncCooldown;
 
   final AppDatabase _db;
   final SessionStore _sessionStore;
@@ -86,12 +79,17 @@ class SyncService {
   final bool Function()? _isSyncBlockedBySecurity;
   final Duration _minSyncCooldown;
 
+  /// Upper bound of request rounds per sync call (each round uploads at most
+  /// [AppDatabase.syncBatchLimit] rows per table and pulls one delta page).
+  static const int maxRoundsPerSync = 10;
+
   final _controller = StreamController<SyncStatusState>.broadcast();
   StreamSubscription<List<ConnectivityResult>>? _connSub;
 
   SyncStatusState _state = const SyncStatusState(phase: SyncPhase.idle);
   bool _syncInFlight = false;
   DateTime? _lastAttemptAt;
+  Timer? _trailingSyncTimer;
 
   SyncStatusState get state => _state;
   Stream<SyncStatusState> get stream => _controller.stream;
@@ -127,7 +125,9 @@ class SyncService {
             isOnline: nowOnline,
             phase: nowOnline
                 ? (_state.needsReauth ? SyncPhase.reauthRequired : _state.phase)
-                : (_state.needsReauth ? SyncPhase.reauthRequired : SyncPhase.offline),
+                : (_state.needsReauth
+                      ? SyncPhase.reauthRequired
+                      : SyncPhase.offline),
           ),
         );
         if (nowOnline && wasOffline) {
@@ -161,7 +161,9 @@ class SyncService {
   }
 
   Future<void> onReauthenticated(AuthSession freshSession) async {
-    await _sessionStore.writeSession(freshSession.copyWith(reauthRequired: false));
+    await _sessionStore.writeSession(
+      freshSession.copyWith(reauthRequired: false),
+    );
     _emit(
       _state.copyWith(
         phase: _state.isOnline ? SyncPhase.idle : SyncPhase.offline,
@@ -190,6 +192,9 @@ class SyncService {
     if (!force &&
         _lastAttemptAt != null &&
         now.difference(_lastAttemptAt!) < _minSyncCooldown) {
+      // Trailing edge: a change made during the cooldown is still uploaded once it ends
+      // instead of waiting for an unrelated future trigger.
+      _scheduleTrailingSync(_minSyncCooldown - now.difference(_lastAttemptAt!));
       return false;
     }
 
@@ -250,52 +255,65 @@ class SyncService {
         }
       }
 
-      final payload = await _buildSyncPayload();
-      SyncResponseData response;
-      try {
-        response = await _apiClient.sync(
-          accessToken: session.accessToken,
-          payload: payload,
-        );
-      } on ApiException catch (e) {
-        if (e.isAccessTokenExpired) {
-          session = await _refreshAndPersist(session);
-          if (session == null) {
-            return false;
-          }
+      var lastServerTimeMs = await _db.getLastSyncedAt();
+      for (var round = 0; round < maxRoundsPerSync; round++) {
+        final payload = await _buildSyncPayload();
+        SyncResponseData response;
+        try {
           response = await _apiClient.sync(
-            accessToken: session.accessToken,
+            accessToken: session!.accessToken,
             payload: payload,
           );
-        } else {
-          rethrow;
+        } on ApiException catch (e) {
+          if (e.isAccessTokenExpired) {
+            session = await _refreshAndPersist(session!);
+            if (session == null) {
+              return false;
+            }
+            response = await _apiClient.sync(
+              accessToken: session.accessToken,
+              payload: payload,
+            );
+          } else {
+            rethrow;
+          }
         }
+
+        // Mark uploaded rows as synced (compare-and-set: rows edited while the
+        // request was in flight stay pending) and apply server deltas.
+        await _db.markSettingsSynced({
+          for (final s in payload.settings)
+            s['settingKey'] as String: s['updatedAt'] as int,
+        });
+        await _db.markExportLogsSynced({
+          for (final l in payload.exportLogs)
+            l['id'] as String: l['updatedAt'] as int,
+        });
+
+        if (response.settings.isNotEmpty) {
+          await _db.applyRemoteSettings(response.settings);
+        }
+        if (response.exportLogs.isNotEmpty) {
+          await _db.applyRemoteExportLogs(response.exportLogs);
+        }
+        if (payload.deviceProfile != null &&
+            payload.deviceProfile!['specHash'] is String) {
+          await _db.setMeta(
+            'last_device_spec_hash',
+            payload.deviceProfile!['specHash'] as String,
+          );
+        }
+        await _db.setLastSyncedAt(response.serverTimeMs);
+        final cursorAdvanced = response.serverTimeMs > lastServerTimeMs;
+        lastServerTimeMs = response.serverTimeMs;
+
+        final uploadFull =
+            payload.settings.length >= AppDatabase.syncBatchLimit ||
+            payload.exportLogs.length >= AppDatabase.syncBatchLimit;
+        final moreToPull = response.hasMore && cursorAdvanced;
+        if (!uploadFull && !moreToPull) break;
       }
 
-      // Mark uploaded rows as synced and apply server deltas
-      final sentSettingKeys =
-          payload.settings.map((s) => s['settingKey'] as String).toList();
-      final sentLogIds =
-          payload.exportLogs.map((l) => l['id'] as String).toList();
-
-      await _db.markSettingsSynced(sentSettingKeys);
-      await _db.markExportLogsSynced(sentLogIds);
-
-      if (response.settings.isNotEmpty) {
-        await _db.applyRemoteSettings(response.settings);
-      }
-      if (response.exportLogs.isNotEmpty) {
-        await _db.applyRemoteExportLogs(response.exportLogs);
-      }
-      if (payload.deviceProfile != null &&
-          payload.deviceProfile!['specHash'] is String) {
-        await _db.setMeta(
-          'last_device_spec_hash',
-          payload.deviceProfile!['specHash'] as String,
-        );
-      }
-
-      await _db.setLastSyncedAt(response.serverTimeMs);
       final remainingPending = await _db.countPendingSyncItems();
 
       _emit(
@@ -303,13 +321,15 @@ class SyncService {
           phase: SyncPhase.synced,
           isOnline: true,
           pendingCount: remainingPending,
-          lastSyncedAtMs: response.serverTimeMs,
+          lastSyncedAtMs: lastServerTimeMs,
         ),
       );
       return true;
     } on ApiException catch (e) {
       final pending = await _db.countPendingSyncItems();
-      if (e.code == 'NETWORK_OFFLINE' || e.code == 'NETWORK_ERROR') {
+      if (e.code == 'NETWORK_OFFLINE' ||
+          e.code == 'NETWORK_ERROR' ||
+          e.code == 'NETWORK_TIMEOUT') {
         _emit(
           _state.copyWith(
             phase: SyncPhase.offline,
@@ -375,8 +395,13 @@ class SyncService {
 
   Future<SyncPayload> _buildSyncPayload() async {
     final lastSyncedAt = await _db.getLastSyncedAt();
-    final dirtySettings = await _db.getPendingSettings();
-    final dirtyLogs = await _db.getPendingExportLogs();
+    // The Worker accepts at most 200 rows per table per request.
+    final dirtySettings = await _db.getPendingSettings(
+      limit: AppDatabase.syncBatchLimit,
+    );
+    final dirtyLogs = await _db.getPendingExportLogs(
+      limit: AppDatabase.syncBatchLimit,
+    );
 
     Map<String, dynamic>? deviceProfileToSend;
     if (_deviceProfileProvider != null) {
@@ -424,6 +449,7 @@ class SyncService {
               'encoderName': l.encoderName,
               'videoBitrateBps': l.videoBitrateBps,
               'audioBitrateBps': l.audioBitrateBps,
+              'audioCodec': ?l.audioCodec,
               'predictedSizeBytes': l.predictedSizeBytes,
               'actualSizeBytes': l.actualSizeBytes,
               'status': l.status,
@@ -438,11 +464,20 @@ class SyncService {
     );
   }
 
+  void _scheduleTrailingSync(Duration delay) {
+    if (_trailingSyncTimer?.isActive ?? false) return;
+    final wait = delay.isNegative ? Duration.zero : delay;
+    _trailingSyncTimer = Timer(wait + const Duration(milliseconds: 50), () {
+      unawaited(syncIfPossible(force: false));
+    });
+  }
+
   static bool _hasNetwork(List<ConnectivityResult> results) {
     return results.any((r) => r != ConnectivityResult.none);
   }
 
   Future<void> dispose() async {
+    _trailingSyncTimer?.cancel();
     await _connSub?.cancel();
     await _controller.close();
   }

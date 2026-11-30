@@ -103,15 +103,15 @@ void main() {
     expect(pred.totalBytes, 62202976);
   });
 
-  test('Strict container audio codec mapping holds for all 8 export formats', () {
-    expect(ExportFormat.h264Mp4.audioCodec, TargetAudioCodec.aac);
-    expect(ExportFormat.hevcMp4.audioCodec, TargetAudioCodec.aac);
-    expect(ExportFormat.hevcMov.audioCodec, TargetAudioCodec.aac);
-    expect(ExportFormat.av1Mp4.audioCodec, TargetAudioCodec.aac);
-    expect(ExportFormat.mpeg4Mp4.audioCodec, TargetAudioCodec.aac);
-    expect(ExportFormat.vp9Webm.audioCodec, TargetAudioCodec.opus);
-    expect(ExportFormat.av1Mkv.audioCodec, TargetAudioCodec.opus);
-    expect(ExportFormat.proresMov.audioCodec, TargetAudioCodec.pcmS16le);
+  test('Recommended (default) container audio codec holds for all 8 export formats', () {
+    expect(ExportFormat.h264Mp4.defaultAudioCodec, TargetAudioCodec.aac);
+    expect(ExportFormat.hevcMp4.defaultAudioCodec, TargetAudioCodec.aac);
+    expect(ExportFormat.hevcMov.defaultAudioCodec, TargetAudioCodec.aac);
+    expect(ExportFormat.av1Mp4.defaultAudioCodec, TargetAudioCodec.aac);
+    expect(ExportFormat.mpeg4Mp4.defaultAudioCodec, TargetAudioCodec.aac);
+    expect(ExportFormat.vp9Webm.defaultAudioCodec, TargetAudioCodec.opus);
+    expect(ExportFormat.av1Mkv.defaultAudioCodec, TargetAudioCodec.opus);
+    expect(ExportFormat.proresMov.defaultAudioCodec, TargetAudioCodec.pcmS16le);
   });
 
   test('ProRes MOV uses 1536 kbps uncompressed PCM audio and scales across 4 profiles', () {

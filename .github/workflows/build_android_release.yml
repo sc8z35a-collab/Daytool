@@ -59,10 +59,10 @@ jobs:
           java-version: '21'
           cache: 'gradle'
 
-      - name: Setup Flutter 3.50.0
+      - name: Setup Flutter 3.50.1
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.50.0'
+          flutter-version: '3.50.1'
           channel: 'stable'
           cache: true
 
@@ -79,7 +79,14 @@ jobs:
         working-directory: app
         run: |
           flutter pub get
-          dart run build_runner build --delete-conflicting-outputs
+          dart run build_runner build
+
+      # Never sign and publish a build that does not analyze cleanly or fails its tests.
+      - name: Quality gate (flutter analyze + flutter test)
+        working-directory: app
+        run: |
+          flutter analyze
+          flutter test
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
         id: keystore
@@ -254,10 +261,18 @@ jobs:
           GOOGLE_SERVER_CLIENT_ID: ${{ secrets.GOOGLE_SERVER_CLIENT_ID }}
           DAYTOOL_BUILD_SHA: ${{ steps.git_meta.outputs.short_sha }}
           DAYTOOL_EXPECTED_SIGNING_SHA256: ${{ steps.cert_meta.outputs.signing_pins }}
+          GOOGLE_PLAY_APP_SIGNING_SHA256: ${{ secrets.GOOGLE_PLAY_APP_SIGNING_SHA256 }}
           PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
+          # Google Play re-signs the AAB with the Play App Signing key. Pinning only the
+          # upload key would flag every Play install as re-signed, so without the Play
+          # key's SHA-256 the signature pin check is left out of this AAB.
+          if [[ -z "${GOOGLE_PLAY_APP_SIGNING_SHA256}" ]]; then
+            echo "::warning title=GOOGLE_PLAY_APP_SIGNING_SHA256 未設定::Play Console → アプリの完全性 → アプリ署名鍵の SHA-256 を Secrets に登録すると、AAB にも署名ピン検証が入ります。今回の AAB はピン検証なしでビルドします。"
+            export DAYTOOL_EXPECTED_SIGNING_SHA256=""
+          fi
           flutter build appbundle --release \
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
