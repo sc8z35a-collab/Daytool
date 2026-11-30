@@ -4,13 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../platform/security_channel.dart';
 import '../providers.dart';
+import 'secua_z1.dart';
 
 class SecurityState {
   const SecurityState({
     this.level = SecurityThreatLevel.safe,
     this.auditing = false,
     this.currentStepIndex = 0,
-    this.totalSteps = 16,
+    this.totalSteps = SecuaZ1.layerCount,
     this.currentStepLabel = '',
     this.lastReport,
     this.lockedDown = false,
@@ -64,10 +65,11 @@ class SecurityState {
   }
 }
 
-/// Tiered active intrusion defense coordinator (OWASP MASVS-L2):
+/// Secua Z1 active defense: reacts to the TEPPEKI 13-layer audit (see SecuaZ1):
 /// - `safe`: normal operation; forced audit displays ONLY "安全".
-/// - `warning` (Root / permissive SELinux / unverified signature): blocks cloud sync & token
-///   transmission, keeps offline local media tools functional (no FLAG_SECURE).
+/// - `warning` (root / unlocked bootloader / permissive SELinux / unverified signature):
+///   blocks cloud sync & token transmission, keeps offline local media tools functional
+///   (no FLAG_SECURE).
 /// - `critical` (Frida / Xposed / TracerPid / tampered release APK / broken HMAC):
 ///   immediately quarantines session credentials, enables FLAG_SECURE, blocks all cloud traffic,
 ///   and engages the Security Lockdown screen.
@@ -89,8 +91,8 @@ class SecurityController extends Notifier<SecurityState> {
   static SecurityAuditReport _noopSafeReport() => const SecurityAuditReport(
         overallStatus: SecurityThreatLevel.safe,
         isDebugBuild: true,
-        totalChecks: 16,
-        passedChecks: 16,
+        totalChecks: SecuaZ1.layerCount,
+        passedChecks: SecuaZ1.layerCount,
         elapsedMs: 0,
         checkedAtMs: 0,
         distributionChannel: 'owner_direct',
@@ -102,8 +104,22 @@ class SecurityController extends Notifier<SecurityState> {
         steps: [],
       );
 
+  /// A silent check already running: callers share it. Resume events come in bursts
+  /// (permission dialogs, the file picker), and each one started another full audit.
+  Future<SecurityAuditReport>? _silentInFlight;
+
   /// Fast zero-delay silent audit invoked at startup and on foreground resume.
-  Future<SecurityAuditReport> runSilentCheck() async {
+  Future<SecurityAuditReport> runSilentCheck() {
+    final running = _silentInFlight;
+    if (running != null) return running;
+    final next = _runSilentCheck();
+    _silentInFlight = next;
+    return next.whenComplete(() {
+      if (identical(_silentInFlight, next)) _silentInFlight = null;
+    });
+  }
+
+  Future<SecurityAuditReport> _runSilentCheck() async {
     if (_disposed || state.auditing) return state.lastReport ?? _noopSafeReport();
     final channel = ref.read(securityChannelProvider);
     final report = await channel.runQuickSilentAudit();
@@ -123,8 +139,8 @@ class SecurityController extends Notifier<SecurityState> {
     state = state.copyWith(
       auditing: true,
       currentStepIndex: 0,
-      totalSteps: 16,
-      currentStepLabel: 'セキュリティ監査を初期化中...',
+      totalSteps: SecuaZ1.layerCount,
+      currentStepLabel: '${SecuaZ1.systemName} を起動中...',
     );
 
     unawaited(_progressSub?.cancel());
@@ -133,7 +149,7 @@ class SecurityController extends Notifier<SecurityState> {
         if (_disposed || !state.auditing) return;
         state = state.copyWith(
           currentStepIndex: event.index,
-          totalSteps: event.total > 0 ? event.total : 16,
+          totalSteps: event.total > 0 ? event.total : SecuaZ1.layerCount,
           currentStepLabel: event.labelJa,
         );
       },

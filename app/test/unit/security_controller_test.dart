@@ -247,4 +247,39 @@ void main() {
     // Session tokens MUST be wiped immediately
     expect(await store.readSession(), isNull);
   });
+
+  test('overlapping silent checks (bursts of resume events) share one audit', () async {
+    final channel = _CountingSecurityChannel();
+    addTearDown(channel.dispose);
+    final container = ProviderContainer(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(MemorySessionStore()),
+        securityChannelProvider.overrideWithValue(channel),
+      ],
+    );
+    addTearDown(container.dispose);
+    final ctrl = container.read(securityControllerProvider.notifier);
+    await Future<void>.delayed(const Duration(milliseconds: 30)); // let the startup check finish
+    final before = channel.silentCalls;
+
+    final results = await Future.wait([ctrl.runSilentCheck(), ctrl.runSilentCheck(), ctrl.runSilentCheck()]);
+    expect(channel.silentCalls - before, 1);
+    expect(results.toSet(), hasLength(1));
+
+    await ctrl.runSilentCheck(); // a later resume runs a new check
+    expect(channel.silentCalls - before, 2);
+  });
+}
+
+class _CountingSecurityChannel extends _FakeSecurityChannel {
+  _CountingSecurityChannel() : super(silentReport: _safeReport, fullReport: _safeReport);
+
+  int silentCalls = 0;
+
+  @override
+  Future<SecurityAuditReport> runQuickSilentAudit() async {
+    silentCalls++;
+    await Future<void>.delayed(const Duration(milliseconds: 5));
+    return silentReport;
+  }
 }

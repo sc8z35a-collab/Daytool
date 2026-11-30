@@ -112,6 +112,8 @@ android {
             "PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER",
             "\"$playIntegrityProject\"",
         )
+        // Reported by TEPPEKI L13 (anti-analysis); true only in the minified release build
+        buildConfigField("boolean", "R8_MINIFIED", "false")
     }
 
     signingConfigs {
@@ -131,6 +133,7 @@ android {
             signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
+            buildConfigField("boolean", "R8_MINIFIED", "true")
             ndk {
                 // Google Play Console native crash symbolication requirement
                 debugSymbolLevel = "SYMBOL_TABLE"

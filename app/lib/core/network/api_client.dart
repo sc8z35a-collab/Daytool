@@ -310,6 +310,16 @@ class ApiClient {
       );
     }
 
+    // The server limits sign-in attempts per IP (Secua Z1); Cloudflare itself can also
+    // answer 429 without a JSON body. Either way: a temporary, explained refusal.
+    if (response.statusCode == 429) {
+      throw const ApiException(
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        message: '短時間にアクセスが集中したため、一時的に制限しています。1 分ほど待ってからもう一度お試しください。',
+      );
+    }
+
     Map<String, dynamic> decoded;
     try {
       // Always decode as UTF-8 (http falls back to latin1 when charset is missing).

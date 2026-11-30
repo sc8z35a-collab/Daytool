@@ -4,8 +4,8 @@ class AppConfig {
 
   /// Fallbacks only: the UI reads the installed versionName/versionCode from Android
   /// (`DiagnosticsChannel.getAppVersion`), which always follows pubspec `version`.
-  static const String appVersion = '1.1.1';
-  static const int appBuildNumber = 3;
+  static const String appVersion = '1.2.0';
+  static const int appBuildNumber = 4;
   static const String packageId = 'io.github.sc8z35a.daytool';
 
   static const String apiBaseUrl = String.fromEnvironment(
@@ -32,6 +32,9 @@ class AppConfig {
   );
 
   static Set<String> get tlsCertPins => parseTlsPins(tlsCertPinsRaw);
+
+  /// Set by the release workflow, which builds with `--obfuscate` (TEPPEKI L13).
+  static const bool dartObfuscated = bool.fromEnvironment('DAYTOOL_OBFUSCATED');
 
   static Set<String> parseTlsPins(String raw) => raw
       .split(',')

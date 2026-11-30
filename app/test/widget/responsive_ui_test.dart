@@ -324,7 +324,7 @@ void main() {
     expect(find.text('書き出しログ'), findsOneWidget);
     expect(find.text('端末スペック'), findsOneWidget);
     expect(find.text('DAYTOOL バージョンと情報'), findsOneWidget);
-    expect(find.text('強制 Security チェック'), findsOneWidget);
+    expect(find.text('Secua Z1 チェック'), findsOneWidget);
 
     await tester.tap(find.text('書き出しログ'));
     await tester.pumpAndSettle();

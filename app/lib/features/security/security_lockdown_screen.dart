@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/motion/daytool_motion.dart';
+import '../../core/security/secua_z1.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
 
@@ -68,8 +69,8 @@ class _SecurityLockdownScreenState extends ConsumerState<SecurityLockdownScreen>
                   ),
                   const SizedBox(height: 10),
                   const Text(
-                    'アプリの改ざんまたはランタイム内部侵入の兆候を検知したため、'
-                    '認証情報とプライバシーを保護する目的で操作を自動停止しました。',
+                    '${SecuaZ1.systemName}（${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層）が、アプリの改ざん'
+                    'または実行中の侵入の兆候を検知したため、認証情報とプライバシーを守るために操作を自動で止めました。',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       fontSize: 12.5,

@@ -36,6 +36,33 @@ function withSecurityAndCors(response: Response): Response {
   });
 }
 
+/**
+ * Secua Z1 (server side): limits sign-in attempts per client IP, so a single source
+ * cannot hammer token exchange / refresh. Cloudflare always sets CF-Connecting-IP in
+ * production; without it (local tools, tests) there is nothing to key on.
+ */
+async function enforceAuthRateLimit(request: Request, env: Env, route: string): Promise<void> {
+  const ip = request.headers.get('cf-connecting-ip');
+  const limiter = env.AUTH_RATE_LIMITER;
+  if (!ip || !limiter) return;
+  let allowed: boolean;
+  try {
+    allowed = (await limiter.limit({ key: `${route}:${ip}` })).success;
+  } catch (err) {
+    // A limiter outage must not lock every user out of signing in.
+    console.error('Rate limiter unavailable:', err);
+    return;
+  }
+  if (!allowed) {
+    throw new HttpError(
+      429,
+      'RATE_LIMITED',
+      'Too many sign-in attempts. Please wait a minute and try again.',
+      { 'retry-after': '60' },
+    );
+  }
+}
+
 export async function routeRequest(
   request: Request,
   env: Env,
@@ -53,12 +80,15 @@ export async function routeRequest(
       return withSecurityAndCors(handleHealth());
     }
     if (request.method === 'POST' && path === '/v1/auth/google') {
+      await enforceAuthRateLimit(request, env, 'google');
       return withSecurityAndCors(await handleGoogleAuth(request, env, fetcher));
     }
     if (request.method === 'POST' && path === '/v1/auth/refresh') {
+      await enforceAuthRateLimit(request, env, 'refresh');
       return withSecurityAndCors(await handleRefreshAuth(request, env));
     }
     if (request.method === 'POST' && path === '/v1/auth/logout') {
+      await enforceAuthRateLimit(request, env, 'logout');
       return withSecurityAndCors(await handleLogout(request, env));
     }
     if (request.method === 'POST' && path === '/v1/sync') {
@@ -77,6 +107,7 @@ export async function routeRequest(
             },
           },
           err.status,
+          err.headers,
         ),
       );
     }

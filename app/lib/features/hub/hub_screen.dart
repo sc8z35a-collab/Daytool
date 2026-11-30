@@ -5,6 +5,7 @@ import '../../core/motion/daytool_motion.dart';
 import '../../core/network/sync_service.dart';
 import '../../core/platform/security_channel.dart';
 import '../../core/providers.dart';
+import '../../core/security/secua_z1.dart';
 import '../../core/security/security_controller.dart';
 import '../../core/theme/daytool_theme.dart';
 import '../ai_plugin/ai_plugin_screen.dart';
@@ -200,7 +201,7 @@ class HubScreen extends ConsumerWidget {
                   children: [
                     Icon(Icons.shield_outlined, size: 17),
                     SizedBox(width: 10),
-                    Flexible(child: Text('強制 Security チェック')),
+                    Flexible(child: Text('${SecuaZ1.systemName} チェック')),
                   ],
                 ),
               ),
@@ -391,7 +392,7 @@ class HubScreen extends ConsumerWidget {
                                 Flexible(
                                   child: Text(
                                     sec.level == SecurityThreatLevel.safe
-                                        ? 'OWASP MASVS-L2 多層保護稼働中'
+                                        ? '${SecuaZ1.tagline} 稼働中'
                                         : 'セキュリティ警告あり（タップして検査）',
                                     textAlign: TextAlign.center,
                                     style: TextStyle(

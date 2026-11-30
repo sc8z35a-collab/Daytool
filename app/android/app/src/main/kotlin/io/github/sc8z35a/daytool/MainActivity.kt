@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
@@ -489,10 +490,11 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "runFullAudit" -> {
                     val stepDelayMs = (call.argument<Number>("stepDelayMs")?.toLong() ?: 45L).coerceIn(0L, 120L)
+                    val facts = clientFactsOf(call)
                     scope.launch {
                         try {
                             val report = withContext(Dispatchers.IO) {
-                                securityEngine.runAudit(stepDelayMs = stepDelayMs) { event ->
+                                securityEngine.runAudit(stepDelayMs = stepDelayMs, clientFacts = facts) { event ->
                                     runOnUiThread {
                                         try {
                                             securityEventSink?.success(event)
@@ -507,10 +509,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "runQuickSilentAudit" -> {
+                    val facts = clientFactsOf(call)
                     scope.launch {
                         try {
                             val report = withContext(Dispatchers.IO) {
-                                securityEngine.runAudit(stepDelayMs = 0L, onStepProgress = null)
+                                securityEngine.runAudit(stepDelayMs = 0L, clientFacts = facts, onStepProgress = null)
                             }
                             result.success(report)
                         } catch (e: Exception) {
@@ -844,4 +847,11 @@ class MainActivity : FlutterActivity() {
         scope.cancel()
         super.onDestroy()
     }
+
+    /** Build facts only the Dart side knows (obfuscation, TLS pinning) for the audit. */
+    private fun clientFactsOf(call: MethodCall): SecurityEngine.ClientFacts =
+        SecurityEngine.ClientFacts(
+            dartObfuscated = call.argument<Boolean>("dartObfuscated") ?: false,
+            tlsPinningEnabled = call.argument<Boolean>("tlsPinning") ?: false,
+        )
 }

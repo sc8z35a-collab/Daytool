@@ -1,5 +1,8 @@
 import 'package:flutter/services.dart';
 
+import '../config/app_config.dart';
+import '../security/secua_z1.dart';
+
 enum SecurityThreatLevel {
   safe('safe', '安全'),
   warning('warning', '警告'),
@@ -37,7 +40,7 @@ class SecurityCheckStep {
   factory SecurityCheckStep.fromMap(Map<Object?, Object?> raw) {
     return SecurityCheckStep(
       index: (raw['index'] as num?)?.toInt() ?? 0,
-      total: (raw['total'] as num?)?.toInt() ?? 16,
+      total: (raw['total'] as num?)?.toInt() ?? SecuaZ1.layerCount,
       id: (raw['id'] as String?) ?? '',
       layer: (raw['layer'] as String?) ?? '',
       labelJa: (raw['labelJa'] as String?) ?? '',
@@ -71,7 +74,7 @@ class SecurityAuditProgressEvent {
     return SecurityAuditProgressEvent(
       type: (raw['type'] as String?) ?? 'step_started',
       index: (raw['index'] as num?)?.toInt() ?? 0,
-      total: (raw['total'] as num?)?.toInt() ?? 16,
+      total: (raw['total'] as num?)?.toInt() ?? SecuaZ1.layerCount,
       id: (raw['id'] as String?) ?? '',
       labelJa: (raw['labelJa'] as String?) ?? '',
       passed: raw['passed'] as bool?,
@@ -159,6 +162,9 @@ class SecurityPostureSummary {
     required this.playIntegrityConfigured,
     required this.masvsLevel,
     required this.totalCheckpoints,
+    this.systemName = SecuaZ1.systemName,
+    this.defenseName = SecuaZ1.defenseName,
+    this.totalLayers = SecuaZ1.layerCount,
   });
 
   final bool isDebugBuild;
@@ -174,6 +180,9 @@ class SecurityPostureSummary {
   final bool playIntegrityConfigured;
   final String masvsLevel;
   final int totalCheckpoints;
+  final String systemName;
+  final String defenseName;
+  final int totalLayers;
 
   String get distributionLabelJa => switch (distributionChannel) {
         'google_play' => 'Google Play 正規配信',
@@ -194,7 +203,7 @@ class SecurityPostureSummary {
     deviceLockSecured: false,
     playIntegrityConfigured: false,
     masvsLevel: 'OWASP MASVS-L2',
-    totalCheckpoints: 16,
+    totalCheckpoints: SecuaZ1.checkpointCount,
   );
 
   factory SecurityPostureSummary.fromMap(Map<Object?, Object?> raw) {
@@ -211,7 +220,11 @@ class SecurityPostureSummary {
       deviceLockSecured: (raw['deviceLockSecured'] as bool?) ?? false,
       playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
       masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS-L2',
-      totalCheckpoints: (raw['totalCheckpoints'] as num?)?.toInt() ?? 16,
+      totalCheckpoints:
+          (raw['totalCheckpoints'] as num?)?.toInt() ?? SecuaZ1.checkpointCount,
+      systemName: (raw['systemName'] as String?) ?? SecuaZ1.systemName,
+      defenseName: (raw['defenseName'] as String?) ?? SecuaZ1.defenseName,
+      totalLayers: (raw['totalLayers'] as num?)?.toInt() ?? SecuaZ1.layerCount,
     );
   }
 }
@@ -232,7 +245,7 @@ class SecurityChannel {
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
         'runFullAudit',
-        {'stepDelayMs': stepDelayMs},
+        {'stepDelayMs': stepDelayMs, ..._clientFacts},
       );
       if (raw == null) return _fallbackSafeReport();
       return SecurityAuditReport.fromMap(raw);
@@ -247,6 +260,7 @@ class SecurityChannel {
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
         'runQuickSilentAudit',
+        _clientFacts,
       );
       if (raw == null) return _fallbackSafeReport();
       return SecurityAuditReport.fromMap(raw);
@@ -301,12 +315,18 @@ class SecurityChannel {
     }
   }
 
+  /// What only the Dart side knows, reported by TEPPEKI L9 (pinning) and L13 (obfuscation).
+  static Map<String, Object> get _clientFacts => {
+        'dartObfuscated': AppConfig.dartObfuscated,
+        'tlsPinning': AppConfig.tlsCertPins.isNotEmpty,
+      };
+
   static SecurityAuditReport _fallbackSafeReport() {
     return SecurityAuditReport(
       overallStatus: SecurityThreatLevel.safe,
       isDebugBuild: true,
-      totalChecks: 16,
-      passedChecks: 16,
+      totalChecks: SecuaZ1.layerCount,
+      passedChecks: SecuaZ1.layerCount,
       elapsedMs: 1,
       checkedAtMs: DateTime.now().millisecondsSinceEpoch,
       distributionChannel: 'owner_direct',
