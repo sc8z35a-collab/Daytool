@@ -7,7 +7,7 @@ import '../../features/auth/session_store.dart';
 import '../db/app_database.dart';
 import 'api_client.dart';
 
-enum SyncPhase { idle, syncing, offline, synced, reauthRequired, error }
+enum SyncPhase { idle, syncing, offline, synced, reauthRequired, error, disabled }
 
 class SyncStatusState {
   const SyncStatusState({
@@ -62,8 +62,10 @@ class SyncService {
     Connectivity? connectivity,
     DeviceProfileProvider? deviceProfileProvider,
     bool Function()? isSyncBlockedBySecurity,
+    bool Function()? isSyncDisabledByUser,
     Duration minSyncCooldown = const Duration(seconds: 15),
   }) : _db = database,
+       _isSyncDisabledByUser = isSyncDisabledByUser,
        _sessionStore = sessionStore,
        _apiClient = apiClient,
        _connectivity = connectivity,
@@ -77,6 +79,9 @@ class SyncService {
   final Connectivity? _connectivity;
   final DeviceProfileProvider? _deviceProfileProvider;
   final bool Function()? _isSyncBlockedBySecurity;
+
+  /// Local "cloud sync off" switch (CloudSyncPreference): nothing is sent while it is on.
+  final bool Function()? _isSyncDisabledByUser;
   final Duration _minSyncCooldown;
 
   /// Upper bound of request rounds per sync call (each round uploads at most
@@ -212,6 +217,17 @@ class SyncService {
 
   Future<bool> _syncOnce({required bool force}) async {
     if (!_apiClient.isConfigured) return false;
+    if (_isSyncDisabledByUser?.call() == true) {
+      final pending = await _db.countPendingSyncItems();
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.disabled,
+          pendingCount: pending,
+          message: 'クラウド同期はオフです（端末内にだけ保存しています）',
+        ),
+      );
+      return false;
+    }
     if (_isSyncBlockedBySecurity?.call() == true) {
       final pending = await _db.countPendingSyncItems();
       _emit(

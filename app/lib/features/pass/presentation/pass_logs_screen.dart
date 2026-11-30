@@ -1,0 +1,385 @@
+import 'dart:async';
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../../core/motion/daytool_motion.dart';
+import '../../../core/theme/daytool_theme.dart';
+import '../data/pass_channel.dart';
+import '../data/pass_models.dart';
+import '../state/pass_controller.dart';
+import 'widgets/pass_secure_text_field.dart';
+import 'widgets/pass_ui.dart';
+
+String passFormatTime(int ms) {
+  if (ms <= 0) return '—';
+  final t = DateTime.fromMillisecondsSinceEpoch(ms);
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+}
+
+/// Engraved log viewer (read-only: no delete, no edit, no export — the log leaves the
+/// device only inside an encrypted backup). Newest first, filter by type, search.
+/// A quick chain check runs on open, then the full check (every signature, every Merkle
+/// checkpoint) continues in the background.
+class PassLogsScreen extends ConsumerStatefulWidget {
+  const PassLogsScreen({super.key, this.archive});
+
+  /// When set, shows the log imported from a restored backup (kept separately).
+  final PassArchive? archive;
+
+  @override
+  ConsumerState<PassLogsScreen> createState() => _PassLogsScreenState();
+}
+
+class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
+  static const _page = 100;
+
+  final _query = TextEditingController();
+  final Set<PassLogType> _types = {};
+  final List<PassLogEntry> _entries = [];
+  int _total = 0;
+  bool _loading = true;
+  bool _loadingMore = false;
+  String? _error;
+  Timer? _debounce;
+
+  PassLogVerify? _quick;
+  PassLogVerify? _full;
+  bool _fullRunning = false;
+  String? _verifyError;
+
+  List<PassArchive>? _archives;
+  bool _showArchives = false;
+
+  late final PassController _ctrl = ref.read(passControllerProvider.notifier);
+
+  bool get _isArchive => widget.archive != null;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.registerWiper(_wipe);
+    unawaited(_reload());
+    unawaited(_verify());
+  }
+
+  void _wipe() {
+    _debounce?.cancel();
+    _query.clear();
+    _entries.clear();
+    _archives = null;
+  }
+
+  @override
+  void dispose() {
+    _ctrl.unregisterWiper(_wipe);
+    _debounce?.cancel();
+    _query.dispose();
+    super.dispose();
+  }
+
+  Future<void> _reload() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final page = await ref.read(passChannelProvider).logsList(
+            limit: _page,
+            query: _query.text,
+            types: _types.toList(),
+            archiveId: widget.archive?.id,
+          );
+      if (!mounted) return;
+      setState(() {
+        _entries
+          ..clear()
+          ..addAll(page.entries);
+        _total = page.total;
+        _loading = false;
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = passErrorMessage(e);
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore || _entries.length >= _total) return;
+    setState(() => _loadingMore = true);
+    try {
+      final page = await ref.read(passChannelProvider).logsList(
+            offset: _entries.length,
+            limit: _page,
+            query: _query.text,
+            types: _types.toList(),
+            archiveId: widget.archive?.id,
+          );
+      if (mounted) setState(() => _entries.addAll(page.entries));
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  Future<void> _verify() async {
+    final ch = ref.read(passChannelProvider);
+    setState(() {
+      _verifyError = null;
+      _fullRunning = true;
+    });
+    try {
+      if (_isArchive) {
+        final r = await ch.archiveVerify(widget.archive!.id);
+        if (mounted) setState(() => _full = r);
+      } else {
+        final quick = await ch.logsVerify();
+        if (!mounted) return;
+        setState(() => _quick = quick);
+        final full = await ch.logsVerify(full: true);
+        if (mounted) setState(() => _full = full);
+      }
+    } catch (e) {
+      if (mounted) setState(() => _verifyError = passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _fullRunning = false);
+    }
+  }
+
+  Future<void> _loadArchives() async {
+    try {
+      final a = await ref.read(passChannelProvider).archivesList();
+      if (mounted) setState(() => _archives = a);
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    }
+  }
+
+  void _onQueryChanged(String _) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 300), () => unawaited(_reload()));
+  }
+
+  Widget _verifyBadge() {
+    final full = _full;
+    final quick = _quick;
+    if (_verifyError != null) {
+      return PassBanner(key: const ValueKey('pass_log_verify'), icon: Icons.error_outline, text: '検証できません: $_verifyError', color: DaytoolColors.danger);
+    }
+    final r = full ?? quick;
+    if (r == null) {
+      return const PassBanner(key: ValueKey('pass_log_verify'), icon: Icons.hourglass_top_rounded, text: '刻印ログを検証中…');
+    }
+    if (!r.ok) {
+      return PassBanner(
+        key: const ValueKey('pass_log_verify'),
+        icon: Icons.gpp_bad_outlined,
+        color: DaytoolColors.danger,
+        text: '改ざんの疑い: 連鎖・署名の検証に失敗しました\n${r.breaks.take(5).join('\n')}',
+      );
+    }
+    final scope = full != null
+        ? '完全検証済み（全 ${r.entries} 件の ECDSA + ML-DSA-65 署名・Merkle チェックポイント ${r.checkpoints} 個）'
+        : '連鎖を確認済み（${r.entries} 件）';
+    return PassBanner(
+      key: const ValueKey('pass_log_verify'),
+      icon: Icons.verified_outlined,
+      color: DaytoolColors.success,
+      text: scope,
+      trailing: _fullRunning
+          ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.6, color: DaytoolColors.inkMuted))
+          : null,
+    );
+  }
+
+  void _showEntry(PassLogEntry e) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheet) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('#${e.seqNo}  ${e.type.labelJa}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+              const SizedBox(height: 10),
+              _kv('結果', e.result),
+              _kv('対象', e.vaultName),
+              _kv('アイテム', e.itemId),
+              _kv('時刻（端末の時計）', passFormatTime(e.wallTimeMs)),
+              _kv('単調時計', '${e.monotonicMs} ms（起動 ${e.bootCount} 回目）'),
+              const SizedBox(height: 10),
+              const Text(
+                '端末の時計は変更できるため、順序の証明には連番・単調時計・前のエントリの SHA-512 ハッシュを使います。'
+                'このログは削除・編集・書き出しできません。',
+                style: TextStyle(fontSize: 11, height: 1.5, color: DaytoolColors.inkMuted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _kv(String k, String v) => Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(width: 120, child: Text(k, style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary))),
+            Expanded(child: Text(v, style: const TextStyle(fontSize: 12.5))),
+          ],
+        ),
+      );
+
+  Widget _entryTile(PassLogEntry e) {
+    final denied = e.result.startsWith('DENIED') || e.result.startsWith('FAIL');
+    final audit = e.type.isAudit;
+    final color = audit || denied ? DaytoolColors.danger : DaytoolColors.ink;
+    return ListTile(
+      key: ValueKey('pass_log_${e.seqNo}'),
+      dense: true,
+      leading: Icon(
+        audit
+            ? Icons.gpp_maybe_outlined
+            : e.type == PassLogType.authDenied
+                ? Icons.block_rounded
+                : e.type == PassLogType.mediaAccess
+                    ? Icons.perm_media_outlined
+                    : Icons.password_rounded,
+        size: 20,
+        color: color,
+      ),
+      title: Text(e.result, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: color)),
+      subtitle: Text('${e.type.labelJa} · ${e.vaultName} · ${passFormatTime(e.wallTimeMs)}', style: const TextStyle(fontSize: 11)),
+      trailing: Text('#${e.seqNo}', style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: DaytoolColors.inkMuted)),
+      onTap: () => _showEntry(e),
+    );
+  }
+
+  Widget _logList() {
+    return NotificationListener<ScrollNotification>(
+      onNotification: (n) {
+        if (n.metrics.pixels > n.metrics.maxScrollExtent - 300) unawaited(_loadMore());
+        return false;
+      },
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 24),
+        children: [
+          Padding(padding: const EdgeInsets.fromLTRB(12, 10, 12, 6), child: _verifyBadge()),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: PassSecureTextField(
+              controller: _query,
+              hint: '結果・対象で検索',
+              fieldKey: const ValueKey('pass_log_search'),
+              prefixIcon: const Icon(Icons.search_rounded, size: 18),
+              showImeHeader: false,
+              onChanged: _onQueryChanged,
+            ),
+          ),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: [
+                for (final t in PassLogType.values)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: FilterChip(
+                      key: ValueKey('pass_log_filter_${t.id}'),
+                      label: Text(t.labelJa, style: const TextStyle(fontSize: 11.5)),
+                      selected: _types.contains(t),
+                      onSelected: (v) {
+                        setState(() => v ? _types.add(t) : _types.remove(t));
+                        unawaited(_reload());
+                      },
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (_loading)
+            const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)))
+          else if (_error != null)
+            Padding(padding: const EdgeInsets.all(12), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger))
+          else if (_entries.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(28),
+              child: Text('記録はまだありません', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted)),
+            )
+          else ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+              child: Text('$_total 件（新しい順）', style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted)),
+            ),
+            for (final e in _entries) _entryTile(e),
+            if (_loadingMore) const Padding(padding: EdgeInsets.all(12), child: Center(child: CircularProgressIndicator(strokeWidth: 2))),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _archiveList() {
+    final archives = _archives;
+    if (archives == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink));
+    return ListView(
+      padding: const EdgeInsets.all(12),
+      children: [
+        const Text(
+          'バックアップから復元したログは、この金庫の連鎖に混ぜずに別のアーカイブとして保管します（元の署名のまま検証できます）。',
+          style: TextStyle(fontSize: 12, height: 1.5, color: DaytoolColors.inkSecondary),
+        ),
+        const SizedBox(height: 8),
+        if (archives.isEmpty)
+          const Padding(
+            padding: EdgeInsets.all(24),
+            child: Text('アーカイブはありません', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted)),
+          ),
+        for (final a in archives)
+          ListTile(
+            key: ValueKey('pass_archive_${a.id}'),
+            leading: Icon(a.verified ? Icons.verified_outlined : Icons.gpp_maybe_outlined, color: a.verified ? DaytoolColors.success : DaytoolColors.danger),
+            title: Text(a.label, style: const TextStyle(fontSize: 13)),
+            subtitle: Text('${a.entries} 件 · 取り込み ${passFormatTime(a.importedAtMs)}${a.summary.isEmpty ? '' : '\n${a.summary}'}', style: const TextStyle(fontSize: 11)),
+            onTap: () => Navigator.of(context).push(DaytoolPageRoute<void>(builder: (_) => PassLogsScreen(archive: a))),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = _isArchive ? 'アーカイブ: ${widget.archive!.label}' : '刻印ログ';
+    return PassScaffold(
+      title: title,
+      actions: [
+        if (!_isArchive)
+          IconButton(
+            key: const ValueKey('pass_log_archives'),
+            tooltip: _showArchives ? 'この金庫のログ' : '復元したログ（アーカイブ）',
+            icon: Icon(_showArchives ? Icons.receipt_long_outlined : Icons.inventory_2_outlined, size: 20),
+            onPressed: () {
+              setState(() => _showArchives = !_showArchives);
+              if (_showArchives && _archives == null) unawaited(_loadArchives());
+            },
+          ),
+        IconButton(
+          key: const ValueKey('pass_log_reverify'),
+          tooltip: '再検証',
+          icon: const Icon(Icons.fact_check_outlined, size: 20),
+          onPressed: _fullRunning ? null : () => unawaited(_verify()),
+        ),
+      ],
+      body: _showArchives ? _archiveList() : _logList(),
+    );
+  }
+}

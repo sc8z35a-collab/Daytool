@@ -13,6 +13,7 @@ import 'platform/plugin_exporter_channel.dart';
 import 'platform/security_channel.dart';
 import 'platform/video_player_channel.dart';
 import 'security/security_controller.dart';
+import 'settings/local_prefs.dart';
 
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
   final db = AppDatabase();
@@ -102,6 +103,7 @@ final syncServiceProvider = Provider<SyncService>((ref) {
     deviceProfileProvider: ref.watch(deviceProfileProviderCallback),
     isSyncBlockedBySecurity: () =>
         ref.read(securityControllerProvider).cloudSyncBlocked,
+    isSyncDisabledByUser: () => !ref.read(cloudSyncEnabledProvider),
   );
   ref.onDispose(service.dispose);
   return service;

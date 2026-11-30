@@ -12,6 +12,7 @@ import android.security.NetworkSecurityPolicy
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
+import android.view.View
 import android.view.WindowManager
 import io.github.sc8z35a.daytool.BuildConfig
 import java.io.ByteArrayInputStream
@@ -35,7 +36,7 @@ import javax.crypto.SecretKeyFactory
  * Secua Z1: DAYTOOL's security system.
  *
  * Its defense is TEPPEKI (テッペキ), 16 layers that are each backed by real checks
- * (42 in total). A layer reports the worst result of its checks:
+ * (43 in total). A layer reports the worst result of its checks:
  * - `critical` (re-signed APK, debugger, Frida / Xposed injection...) quarantines the
  *   session, blocks cloud traffic and locks the app down (handled on the Dart side);
  * - `warning` (root, unlocked bootloader, permissive SELinux...) blocks cloud sync only;
@@ -69,6 +70,8 @@ class SecurityEngine(private val context: Context) {
         val record: TeppekiCrypto.AttestationRecord?,
         /** null when there is no attestation chain (the key only has a self-signed certificate). */
         val chain: TeppekiCrypto.ChainStatus?,
+        /** Serial numbers of the chain certificates (lowercase hex), for the revocation list. */
+        val serials: List<String> = emptyList(),
     )
 
     private val attestationProbe: AttestationProbe by lazy { probeAttestation() }
@@ -197,6 +200,20 @@ class SecurityEngine(private val context: Context) {
                 } else {
                     activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 }
+            } catch (_: Throwable) {}
+        }
+
+        /**
+         * Android 14+: marks the whole window as sensitive for accessibility services, so
+         * only services that declare themselves accessibility tools (screen readers) can
+         * read it (used while Bucket PASS 2026 is open).
+         */
+        fun applyAccessibilityPrivacy(activity: Activity, enabled: Boolean) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+            try {
+                activity.window?.decorView?.setAccessibilityDataSensitive(
+                    if (enabled) View.ACCESSIBILITY_DATA_SENSITIVE_YES else View.ACCESSIBILITY_DATA_SENSITIVE_AUTO,
+                )
             } catch (_: Throwable) {}
         }
 
@@ -414,6 +431,128 @@ class SecurityEngine(private val context: Context) {
             "systemName" to SYSTEM_NAME,
             "defenseName" to DEFENSE_NAME,
             "steps" to stepMaps,
+        )
+    }
+
+    /**
+     * Structured facts of the TEPPEKI layers for the Bucket PASS 2026 strict gate, which
+     * escalates several findings that only *warn* in DAYTOOL (root, unlocked bootloader,
+     * missing screen lock...) into a PASS block.
+     */
+    data class DetailedSecuritySnapshot(
+        val isDebugBuild: Boolean,
+        /** L1-L3: failed signature pin / package / APK structure checks (critical in DAYTOOL). */
+        val apkTampered: Boolean,
+        val apkTamperDetail: String,
+        /** L4 */
+        val debuggerAttached: Boolean,
+        val tracerPid: Int,
+        val usbDebugging: Boolean,
+        val wirelessDebugging: Boolean,
+        /** L5 */
+        val hookDetected: Boolean,
+        val hookDetail: String,
+        /** L6 */
+        val rootDetected: Boolean,
+        val rootDetail: String,
+        /** L7 */
+        val selinuxPermissive: Boolean,
+        val bootloaderUnlocked: Boolean,
+        val emulator: Boolean,
+        /** L8 */
+        val deviceSecure: Boolean,
+        /** L14 hardware attestation (null fields when unavailable). */
+        val attestationAvailable: Boolean,
+        val attestationHardwareBacked: Boolean,
+        val attestationStrongBox: Boolean,
+        val attestedDeviceLocked: Boolean?,
+        val attestedBootState: String,
+        val attestationChain: String,
+        /** SHA-256 of the attested RootOfTrust facts, 32 zero bytes when unavailable. */
+        val rootOfTrustHash: ByteArray,
+        /** Attestation chain certificate serials (checked against the revocation snapshot). */
+        val attestationSerials: List<String>,
+    )
+
+    /** Runs the checks the PASS gate needs (same probes as [runAudit], no UI events). */
+    fun inspectDetailedSnapshot(): DetailedSecuritySnapshot {
+        val isDebugBuild = BuildConfig.DEBUG
+        val signing = inspectSigningCertificates()
+        val installer = resolveInstallerChannel()
+        val maps = scanProcessMaps()
+        fun failed(list: List<Finding>, minSeverity: String) =
+            list.filter { !it.passed && severityRank(it.severity) >= severityRank(minSeverity) }
+
+        val apk = failed(
+            listOf(
+                checkApkSignature(signing, isDebugBuild),
+                checkPackageAndDistribution(installer, signing, isDebugBuild),
+                checkApkDexIntegrity(),
+            ),
+            "warning",
+        )
+        val hooks = failed(
+            listOf(
+                checkInjectedFrameworks(maps.first),
+                checkFridaSockets(),
+                checkRuntimeHookStack(),
+                checkEnvPreload(),
+                checkInstrumentationThreads(),
+                checkInjectorDescriptors(),
+            ),
+            "warning",
+        )
+        val roots = failed(
+            listOf(
+                checkRootBinaries(),
+                checkSuOnPath(),
+                checkRootManagerApps(),
+                checkRootTraces(maps.second),
+                checkRootMounts(),
+            ),
+            "warning",
+        )
+        var tracerPid = 0
+        try {
+            File("/proc/self/status").useLines { lines ->
+                tracerPid = lines.firstOrNull { it.startsWith("TracerPid:") }
+                    ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
+            }
+        } catch (_: Throwable) {}
+        val record = attestation
+        val hw = record?.takeIf { it.isHardwareBacked }
+        val bootUnlocked = !checkVerifiedBoot().passed || hw?.deviceLocked == false
+        val rotHash = if (hw != null) {
+            MessageDigest.getInstance("SHA-256").digest(
+                "BPASS26-ROT-v1|locked=${hw.deviceLocked}|boot=${hw.bootState}".toByteArray(Charsets.UTF_8),
+            )
+        } else {
+            ByteArray(32)
+        }
+        return DetailedSecuritySnapshot(
+            isDebugBuild = isDebugBuild,
+            apkTampered = apk.isNotEmpty(),
+            apkTamperDetail = apk.joinToString(" / ") { it.detail },
+            debuggerAttached = Debug.isDebuggerConnected() || Debug.waitingForDebugger(),
+            tracerPid = tracerPid,
+            usbDebugging = readGlobalSetting(Settings.Global.ADB_ENABLED) == 1,
+            wirelessDebugging = readGlobalSetting("adb_wifi_enabled") == 1,
+            hookDetected = hooks.isNotEmpty(),
+            hookDetail = hooks.joinToString(" / ") { it.detail },
+            rootDetected = roots.isNotEmpty(),
+            rootDetail = roots.joinToString(" / ") { it.detail },
+            selinuxPermissive = !checkSelinux().passed,
+            bootloaderUnlocked = bootUnlocked,
+            emulator = checkEmulator().detail.contains("エミュレータ"),
+            deviceSecure = isDeviceLockSecured(),
+            attestationAvailable = record != null,
+            attestationHardwareBacked = record?.isHardwareBacked == true,
+            attestationStrongBox = record?.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX,
+            attestedDeviceLocked = hw?.deviceLocked,
+            attestedBootState = hw?.bootState?.name ?: "UNKNOWN",
+            attestationChain = attestationProbe.chain?.name ?: "NONE",
+            rootOfTrustHash = rotHash,
+            attestationSerials = attestationProbe.serials,
         )
     }
 
@@ -1230,6 +1369,7 @@ class SecurityEngine(private val context: Context) {
             AttestationProbe(
                 record = extension?.let { TeppekiCrypto.parseAttestation(it) },
                 chain = if (chain.size > 1) TeppekiCrypto.verifyAttestationChain(chain) else null,
+                serials = chain.map { it.serialNumber.toString(16).lowercase() },
             )
         } catch (_: Throwable) {
             AttestationProbe(record = null, chain = null)

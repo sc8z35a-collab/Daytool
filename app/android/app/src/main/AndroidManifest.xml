@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <!-- Network for first-time Google Sign-In & delta sync when online -->
     <!-- TEPPEKI L16: hide other apps' overlay windows while DAYTOOL is in front (Android 12+) -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
@@ -20,9 +21,16 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!-- Bucket PASS 2026: Android 10 (legacy external storage) needs WRITE for the
+         in-app file browser's decrypted export; Android 11+ uses MANAGE_EXTERNAL_STORAGE. -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+        android:maxSdkVersion="29" />
+    <!-- Bucket PASS 2026: in-app file browser (no SAF picker) for import / decrypted export
+         (PQ6: kept deliberately; the user grants "All files access" in system settings). -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <application
         android:label="DAYTOOL"
@@ -32,6 +40,7 @@
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:networkSecurityConfig="@xml/network_security_config"
+        android:allowAudioPlaybackCapture="false"
         android:requestLegacyExternalStorage="true">
         <activity
             android:name=".MainActivity"
@@ -70,6 +79,18 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/daytool_file_paths" />
+        </provider>
+
+        <!-- Bucket PASS 2026: shares only double-authenticated encrypted .bpass26 capsules
+             (cache/pass_capsules/). There is no provider for plaintext media. -->
+        <provider
+            android:name=".pass.PassEncryptedCapsuleProvider"
+            android:authorities="${applicationId}.passcapsule"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/pass_capsule_paths" />
         </provider>
 
         <meta-data

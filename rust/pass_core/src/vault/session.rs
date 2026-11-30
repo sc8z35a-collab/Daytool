@@ -1,0 +1,841 @@
+//! Unlocked vault state: the Root DEK and the decrypted index (password entries, media
+//! records, archived log chains, settings). Everything here is wiped on lock.
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use super::header::VaultHeader;
+use crate::crypto::container::{self, ContainerReader, ContainerWriter, CHUNK};
+use crate::error::{PassError, Result};
+use crate::password_judge::BlockList;
+use crate::secure::SecureBuf;
+use crate::util::{atomic_write, check_id, hex, new_id, now_ms};
+
+pub const HEADER_FILE: &str = "vault_header.bin";
+pub const INDEX_FILE: &str = "secrets.vdb";
+pub const BLOBS_DIR: &str = "blobs";
+pub const ARCHIVES_DIR: &str = "archives";
+pub const MAX_SECRET_CHARS: usize = 100;
+/// Largest item decrypted into one buffer for viewing (images, text). Bigger items are
+/// exported or streamed.
+pub const MAX_INLINE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretRecord {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub value: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// What the list screen gets: everything except the protected value.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretSummary {
+    pub id: String,
+    pub title: String,
+    pub username: String,
+    pub url: String,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub value_length: usize,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub category: String,
+    pub mime: String,
+    pub size: u64,
+    pub content_hash: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub has_thumb: bool,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub stripped: bool,
+    #[serde(default)]
+    pub removed: Vec<String>,
+    #[serde(default)]
+    pub orientation: u16,
+}
+
+impl MediaRecord {
+    /// A record with every optional field empty.
+    pub fn basic(
+        id: String,
+        name: String,
+        kind: crate::media_sanitize::MediaKind,
+        size: u64,
+        content_hash: String,
+        now: i64,
+    ) -> Self {
+        MediaRecord {
+            id,
+            name,
+            kind: format!("{kind:?}").to_lowercase(),
+            category: kind.category().into(),
+            mime: kind.mime().into(),
+            size,
+            content_hash,
+            created_at_ms: now,
+            updated_at_ms: now,
+            has_thumb: false,
+            width: 0,
+            height: 0,
+            duration_ms: 0,
+            stripped: false,
+            removed: Vec::new(),
+            orientation: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ArchiveRecord {
+    pub id: String,
+    pub label: String,
+    pub imported_at_ms: i64,
+    pub entries: u64,
+    pub verified: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultSettings {
+    /// "24h" | "7d" | "manual"
+    pub resume_ttl: String,
+    pub auto_mute: bool,
+    pub software_decode: bool,
+    pub strip_jpeg: bool,
+    pub strip_png: bool,
+    pub strip_video: bool,
+    pub keep_orientation: bool,
+    pub clipboard_warned: bool,
+}
+
+impl Default for VaultSettings {
+    fn default() -> Self {
+        VaultSettings {
+            resume_ttl: "7d".into(),
+            auto_mute: true,
+            software_decode: false,
+            strip_jpeg: true,
+            strip_png: true,
+            strip_video: true,
+            keep_orientation: true,
+            clipboard_warned: false,
+        }
+    }
+}
+
+impl VaultSettings {
+    pub fn resume_ttl_ms(&self) -> Option<i64> {
+        match self.resume_ttl.as_str() {
+            "24h" => Some(24 * 3600 * 1000),
+            "manual" => None,
+            _ => Some(7 * 24 * 3600 * 1000),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VaultIndex {
+    pub version: u32,
+    pub secrets: Vec<SecretRecord>,
+    pub media: Vec<MediaRecord>,
+    pub archives: Vec<ArchiveRecord>,
+    pub settings: VaultSettings,
+    pub block_salt: String,
+    pub block_hashes: Vec<String>,
+}
+
+/// Chained content hash over 256 KiB chunks:
+/// `H0 = SHA-256(label)`, `Hi = SHA-256(Hi-1 || SHA-256(chunk i))`, result
+/// `SHA-256(Hn || u64 length)`. Resumable at chunk boundaries (only `Hi` is stored).
+#[derive(Clone)]
+pub struct ContentHasher {
+    chain: [u8; 32],
+    cur: Sha256,
+    cur_len: usize,
+    total: u64,
+}
+
+impl Default for ContentHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContentHasher {
+    pub fn new() -> Self {
+        ContentHasher {
+            chain: Sha256::digest(b"BPASS26/content/v1").into(),
+            cur: Sha256::new(),
+            cur_len: 0,
+            total: 0,
+        }
+    }
+
+    pub fn resume(chain: [u8; 32], total: u64) -> Self {
+        ContentHasher {
+            chain,
+            cur: Sha256::new(),
+            cur_len: 0,
+            total,
+        }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let take = (CHUNK - self.cur_len).min(data.len());
+            self.cur.update(&data[..take]);
+            self.cur_len += take;
+            self.total += take as u64;
+            data = &data[take..];
+            if self.cur_len == CHUNK {
+                self.fold();
+            }
+        }
+    }
+
+    fn fold(&mut self) {
+        let digest = std::mem::take(&mut self.cur).finalize();
+        let mut h = Sha256::new();
+        h.update(self.chain);
+        h.update(digest);
+        self.chain = h.finalize().into();
+        self.cur_len = 0;
+    }
+
+    /// State at the last chunk boundary (valid when `total % CHUNK == 0`).
+    pub fn boundary_state(&self) -> ([u8; 32], u64) {
+        (self.chain, self.total - self.cur_len as u64)
+    }
+
+    pub fn finish(mut self) -> String {
+        if self.cur_len > 0 {
+            self.fold();
+        }
+        let mut h = Sha256::new();
+        h.update(self.chain);
+        h.update(self.total.to_be_bytes());
+        hex(&h.finalize())
+    }
+
+    pub fn of(data: &[u8]) -> String {
+        let mut h = ContentHasher::new();
+        h.update(data);
+        h.finish()
+    }
+}
+
+/// Title without a restore suffix「（復元 …）」, so a restored copy still matches its source.
+fn base_title(title: &str) -> &str {
+    match title.rfind("（復元") {
+        Some(i) if title.ends_with('）') => &title[..i],
+        _ => title,
+    }
+}
+
+pub fn secret_content_hash(s: &SecretRecord) -> String {
+    let mut h = Sha256::new();
+    let title = base_title(&s.title).to_string();
+    for part in [&title, &s.username, &s.url, &s.notes, &s.value] {
+        h.update((part.len() as u64).to_be_bytes());
+        h.update(part.as_bytes());
+    }
+    for t in &s.tags {
+        h.update((t.len() as u64).to_be_bytes());
+        h.update(t.as_bytes());
+    }
+    hex(&h.finalize())
+}
+
+pub fn validate_secret_value(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(PassError::InvalidInput("保護する文字列が空です".into()));
+    }
+    if value.chars().count() > MAX_SECRET_CHARS {
+        return Err(PassError::InvalidInput(format!(
+            "保護する文字列は{MAX_SECRET_CHARS}文字以内です"
+        )));
+    }
+    if value.contains('\n') || value.contains('\r') {
+        return Err(PassError::InvalidInput(
+            "保護する文字列に改行は使えません".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub struct Session {
+    pub dir: PathBuf,
+    pub header: VaultHeader,
+    root_dek: SecureBuf,
+    pub index: VaultIndex,
+    pub unlocked_via_recovery: bool,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Records zeroize themselves; clear the vectors explicitly so nothing lingers.
+        self.index.secrets.clear();
+        self.index.media.clear();
+        self.index.block_hashes.zeroize();
+        self.index.block_salt.zeroize();
+    }
+}
+
+impl Session {
+    /// Opens the index of an unlocked vault.
+    pub fn open(
+        dir: &Path,
+        header: VaultHeader,
+        root_dek: SecureBuf,
+        via_recovery: bool,
+    ) -> Result<Session> {
+        let path = dir.join(INDEX_FILE);
+        let bytes =
+            fs::read(&path).map_err(|_| PassError::Tampered("secrets.vdb is missing".into()))?;
+        let plain = container::open_bytes(root_dek.as_slice(), &bytes, Some(header.vault_id))?;
+        let index: VaultIndex = serde_json::from_slice(&plain)
+            .map_err(|_| PassError::Tampered("secrets.vdb content".into()))?;
+        Ok(Session {
+            dir: dir.to_path_buf(),
+            header,
+            root_dek,
+            index,
+            unlocked_via_recovery: via_recovery,
+        })
+    }
+
+    /// Fresh vault: empty index written immediately.
+    pub fn create(
+        dir: &Path,
+        header: VaultHeader,
+        root_dek: SecureBuf,
+        block: Option<&BlockList>,
+    ) -> Result<Session> {
+        fs::create_dir_all(dir.join(BLOBS_DIR))?;
+        let mut index = VaultIndex {
+            version: 1,
+            ..Default::default()
+        };
+        match block {
+            Some(b) => {
+                index.block_salt = hex(&b.salt);
+                index.block_hashes = b.hex_hashes();
+            }
+            None => {
+                let salt: [u8; 32] = crate::secure::random_array()?;
+                index.block_salt = hex(&salt);
+            }
+        }
+        let s = Session {
+            dir: dir.to_path_buf(),
+            header,
+            root_dek,
+            index,
+            unlocked_via_recovery: false,
+        };
+        s.save_index()?;
+        Ok(s)
+    }
+
+    pub fn root_dek(&self) -> &SecureBuf {
+        &self.root_dek
+    }
+
+    pub fn vault_id(&self) -> [u8; 16] {
+        self.header.vault_id
+    }
+
+    pub fn save_index(&self) -> Result<()> {
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&self.index).map_err(|_| PassError::Crypto("index serialize"))?,
+        );
+        let sealed = container::seal_bytes(self.root_dek.as_slice(), self.header.vault_id, &plain)?;
+        atomic_write(&self.dir.join(INDEX_FILE), &sealed)
+    }
+
+    pub fn block_list(&self) -> Option<BlockList> {
+        BlockList::from_hex(&self.index.block_salt, &self.index.block_hashes).ok()
+    }
+
+    pub fn set_block_list(&mut self, list: &BlockList) -> Result<()> {
+        self.index.block_salt = hex(&list.salt);
+        self.index.block_hashes = list.hex_hashes();
+        self.save_index()
+    }
+
+    // --- paths ------------------------------------------------------------------------
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.dir.join(BLOBS_DIR)
+    }
+
+    pub fn blob_path(&self, id: &str) -> Result<PathBuf> {
+        check_id(id)?;
+        Ok(self.blobs_dir().join(format!("{id}.vp26")))
+    }
+
+    pub fn thumb_path(&self, id: &str) -> Result<PathBuf> {
+        check_id(id)?;
+        Ok(self.blobs_dir().join(format!("{id}.thumb.vp26")))
+    }
+
+    pub fn resume_path(&self, id: &str) -> Result<PathBuf> {
+        check_id(id)?;
+        Ok(self.blobs_dir().join(format!("{id}.vp26.resume")))
+    }
+
+    // --- password entries -------------------------------------------------------------
+
+    pub fn list_secrets(&self) -> Vec<SecretSummary> {
+        self.index
+            .secrets
+            .iter()
+            .map(|s| SecretSummary {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                username: s.username.clone(),
+                url: s.url.clone(),
+                notes: s.notes.clone(),
+                tags: s.tags.clone(),
+                value_length: s.value.chars().count(),
+                created_at_ms: s.created_at_ms,
+                updated_at_ms: s.updated_at_ms,
+            })
+            .collect()
+    }
+
+    pub fn reveal_secret(&self, id: &str) -> Result<Zeroizing<String>> {
+        self.index
+            .secrets
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| Zeroizing::new(s.value.clone()))
+            .ok_or_else(|| PassError::NotFound("secret".into()))
+    }
+
+    pub fn upsert_secret(&mut self, input: &SecretInput) -> Result<String> {
+        validate_secret_value(&input.value)?;
+        let now = now_ms();
+        let title = if input.title.trim().is_empty() {
+            "無題".to_string()
+        } else {
+            input.title.clone()
+        };
+        let id = match &input.id {
+            Some(id) if !id.is_empty() => {
+                check_id(id)?;
+                let rec = self
+                    .index
+                    .secrets
+                    .iter_mut()
+                    .find(|s| &s.id == id)
+                    .ok_or_else(|| PassError::NotFound("secret".into()))?;
+                rec.title = title;
+                rec.username = input.username.clone();
+                rec.url = input.url.clone();
+                rec.notes = input.notes.clone();
+                rec.tags = input.tags.clone();
+                rec.value.zeroize();
+                rec.value = input.value.clone();
+                rec.updated_at_ms = now;
+                id.clone()
+            }
+            _ => {
+                let id = new_id()?;
+                self.index.secrets.push(SecretRecord {
+                    id: id.clone(),
+                    title,
+                    username: input.username.clone(),
+                    url: input.url.clone(),
+                    notes: input.notes.clone(),
+                    tags: input.tags.clone(),
+                    value: input.value.clone(),
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                });
+                id
+            }
+        };
+        self.save_index()?;
+        Ok(id)
+    }
+
+    pub fn delete_secret(&mut self, id: &str) -> Result<()> {
+        let before = self.index.secrets.len();
+        self.index.secrets.retain(|s| s.id != id);
+        if self.index.secrets.len() == before {
+            return Err(PassError::NotFound("secret".into()));
+        }
+        self.save_index()
+    }
+
+    /// Bulk import (TXT / JSON dry run already reviewed by the user). Invalid rows are
+    /// counted and skipped. Returns (imported, skipped).
+    pub fn import_secrets(&mut self, inputs: &[SecretInput]) -> Result<(usize, usize)> {
+        let now = now_ms();
+        let mut ok = 0;
+        let mut skipped = 0;
+        for input in inputs {
+            if validate_secret_value(&input.value).is_err() {
+                skipped += 1;
+                continue;
+            }
+            self.index.secrets.push(SecretRecord {
+                id: new_id()?,
+                title: if input.title.trim().is_empty() {
+                    "取り込み".into()
+                } else {
+                    input.title.clone()
+                },
+                username: input.username.clone(),
+                url: input.url.clone(),
+                notes: input.notes.clone(),
+                tags: input.tags.clone(),
+                value: input.value.clone(),
+                created_at_ms: now,
+                updated_at_ms: now,
+            });
+            ok += 1;
+        }
+        self.save_index()?;
+        Ok((ok, skipped))
+    }
+
+    // --- media ------------------------------------------------------------------------
+
+    pub fn media(&self, id: &str) -> Result<&MediaRecord> {
+        self.index
+            .media
+            .iter()
+            .find(|m| m.id == id)
+            .ok_or_else(|| PassError::NotFound("media".into()))
+    }
+
+    pub fn open_blob(&self, id: &str) -> Result<ContainerReader<fs::File>> {
+        let rec = self.media(id)?;
+        let f = fs::File::open(self.blob_path(&rec.id)?)?;
+        let reader = ContainerReader::open(f, self.root_dek.as_slice())?;
+        let expected = check_id(id)?;
+        if reader.header().item_uuid != expected {
+            return Err(PassError::Tampered("blob belongs to another item".into()));
+        }
+        Ok(reader)
+    }
+
+    /// Whole plaintext of a (small) item, for the image viewer and the text editor.
+    pub fn read_media(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let mut reader = self.open_blob(id)?;
+        if reader.plaintext_len() > MAX_INLINE_BYTES {
+            return Err(PassError::InvalidInput(
+                "大きすぎるため画面に表示できません（書き出しを使ってください）".into(),
+            ));
+        }
+        let mut out = Zeroizing::new(Vec::with_capacity(reader.plaintext_len() as usize));
+        reader.for_each_chunk(|c| {
+            out.extend_from_slice(c);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    pub fn read_thumb(&self, id: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let rec = self.media(id)?;
+        if !rec.has_thumb {
+            return Err(PassError::NotFound("thumbnail".into()));
+        }
+        let bytes = fs::read(self.thumb_path(id)?)?;
+        let thumb_uuid = thumb_uuid(&check_id(id)?);
+        container::open_bytes(self.root_dek.as_slice(), &bytes, Some(thumb_uuid))
+    }
+
+    pub fn write_thumb(&self, id: &str, jpeg: &[u8]) -> Result<()> {
+        let sealed =
+            container::seal_bytes(self.root_dek.as_slice(), thumb_uuid(&check_id(id)?), jpeg)?;
+        atomic_write(&self.thumb_path(id)?, &sealed)
+    }
+
+    /// Encrypts in-memory content as a new item (text notes, over-long import lines).
+    pub fn add_inline_item(
+        &mut self,
+        name: &str,
+        kind: crate::media_sanitize::MediaKind,
+        data: &[u8],
+    ) -> Result<String> {
+        if kind == crate::media_sanitize::MediaKind::Text {
+            std::str::from_utf8(data)
+                .map_err(|_| PassError::InvalidInput("UTF-8 ではありません".into()))?;
+        }
+        let id = new_id()?;
+        let raw_id = check_id(&id)?;
+        let path = self.blob_path(&id)?;
+        let sealed = container::seal_bytes(self.root_dek.as_slice(), raw_id, data)?;
+        atomic_write(&path, &sealed)?;
+        let now = now_ms();
+        self.index.media.push(MediaRecord::basic(
+            id.clone(),
+            sanitize_name(name),
+            kind,
+            data.len() as u64,
+            ContentHasher::of(data),
+            now,
+        ));
+        self.save_index()?;
+        Ok(id)
+    }
+
+    /// Re-encrypts edited text in place (fresh file salt: no key / nonce reuse).
+    pub fn save_text(&mut self, id: &str, text: &[u8]) -> Result<()> {
+        std::str::from_utf8(text)
+            .map_err(|_| PassError::InvalidInput("UTF-8 ではありません".into()))?;
+        let rec = self.media(id)?;
+        if rec.category != "text" {
+            return Err(PassError::InvalidInput(
+                "テキスト以外は編集できません".into(),
+            ));
+        }
+        let sealed = container::seal_bytes(self.root_dek.as_slice(), check_id(id)?, text)?;
+        atomic_write(&self.blob_path(id)?, &sealed)?;
+        let hash = ContentHasher::of(text);
+        if let Some(r) = self.index.media.iter_mut().find(|m| m.id == id) {
+            r.size = text.len() as u64;
+            r.content_hash = hash;
+            r.updated_at_ms = now_ms();
+        }
+        self.save_index()
+    }
+
+    pub fn rename_media(&mut self, id: &str, name: &str) -> Result<()> {
+        let rec = self
+            .index
+            .media
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or_else(|| PassError::NotFound("media".into()))?;
+        rec.name = sanitize_name(name);
+        rec.updated_at_ms = now_ms();
+        self.save_index()
+    }
+
+    pub fn delete_media(&mut self, id: &str) -> Result<()> {
+        let before = self.index.media.len();
+        self.index.media.retain(|m| m.id != id);
+        if before == self.index.media.len() {
+            return Err(PassError::NotFound("media".into()));
+        }
+        let _ = fs::remove_file(self.blob_path(id)?);
+        let _ = fs::remove_file(self.thumb_path(id)?);
+        self.save_index()
+    }
+
+    /// Decrypted export into a folder chosen in the PASS file browser. Never overwrites:
+    /// `name (1).ext`, `name (2).ext`... are tried with `create_new`.
+    pub fn export_media(&self, id: &str, dest_dir: &Path) -> Result<PathBuf> {
+        let rec = self.media(id)?;
+        let mut reader = self.open_blob(id)?;
+        let (stem, ext) = split_name(&rec.name);
+        fs::create_dir_all(dest_dir)?;
+        let mut n = 0u32;
+        let (mut file, path) = loop {
+            let candidate = if n == 0 {
+                format!("{stem}{ext}")
+            } else {
+                format!("{stem} ({n}){ext}")
+            };
+            let path = dest_dir.join(&candidate);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => break (f, path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let res = reader.for_each_chunk(|c| {
+            use std::io::Write;
+            file.write_all(c)?;
+            Ok(())
+        });
+        match res.and_then(|_| file.sync_all().map_err(PassError::from)) {
+            Ok(()) => Ok(path),
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn settings_mut(&mut self) -> &mut VaultSettings {
+        &mut self.index.settings
+    }
+}
+
+pub fn thumb_uuid(item: &[u8; 16]) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update(b"BPASS26/thumb/v1");
+    h.update(item);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// Display name without path separators or control characters.
+pub fn sanitize_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let cleaned = cleaned.trim_start_matches('.').to_string();
+    if cleaned.is_empty() {
+        "untitled".into()
+    } else {
+        cleaned.chars().take(200).collect()
+    }
+}
+
+pub fn split_name(name: &str) -> (String, String) {
+    let n = sanitize_name(name);
+    match n.rfind('.') {
+        Some(i) if i > 0 && n.len() - i <= 10 => (n[..i].to_string(), n[i..].to_string()),
+        _ => (n, String::new()),
+    }
+}
+
+/// Reads `len` bytes at `offset` of a plain file and hashes them (resume fingerprints).
+pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
+    let mut f = fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut h = Sha256::new();
+    let mut left = len;
+    let mut buf = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    buf.zeroize();
+    Ok(h.finalize().into())
+}
+
+/// Convenience for tests and inline items: seals `data` as a blob for `id`.
+pub fn write_blob(root_dek: &[u8], path: &Path, id: [u8; 16], data: &[u8]) -> Result<()> {
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    let mut w = ContainerWriter::create(f, root_dek, id)?;
+    w.write(data)?;
+    let (f, _) = w.finish()?;
+    f.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_hasher_chunking_and_resume() {
+        let data: Vec<u8> = (0..(3 * CHUNK + 1234)).map(|i| (i % 251) as u8).collect();
+        let whole = ContentHasher::of(&data);
+        let mut a = ContentHasher::new();
+        a.update(&data[..CHUNK + 10]);
+        a.update(&data[CHUNK + 10..]);
+        assert_eq!(a.finish(), whole);
+        // Resume at a chunk boundary from the stored chain value.
+        let mut b = ContentHasher::new();
+        b.update(&data[..2 * CHUNK]);
+        let (chain, total) = b.boundary_state();
+        assert_eq!(total, 2 * CHUNK as u64);
+        let mut c = ContentHasher::resume(chain, total);
+        c.update(&data[2 * CHUNK..]);
+        assert_eq!(c.finish(), whole);
+        assert_ne!(ContentHasher::of(b"a"), ContentHasher::of(b"b"));
+    }
+
+    #[test]
+    fn secret_value_rules() {
+        assert!(validate_secret_value("p@ss 日本語 OK").is_ok());
+        assert!(validate_secret_value(&"あ".repeat(100)).is_ok());
+        assert!(validate_secret_value(&"あ".repeat(101)).is_err());
+        assert!(validate_secret_value("line1\nline2").is_err());
+        assert!(validate_secret_value("").is_err());
+    }
+
+    #[test]
+    fn names_are_sanitized() {
+        assert_eq!(sanitize_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_name("..hidden"), "hidden");
+        assert_eq!(
+            split_name("photo.final.JPG"),
+            ("photo.final".into(), ".JPG".into())
+        );
+        assert_eq!(split_name("README"), ("README".into(), "".into()));
+        assert_eq!(sanitize_name("a\u{0}b"), "ab");
+    }
+}

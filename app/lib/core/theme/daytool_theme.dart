@@ -17,6 +17,11 @@ class DaytoolColors {
   static const Color danger = Color(0xFFB3261E);
   static const Color warning = Color(0xFF8A5A00);
   static const Color success = Color(0xFF1B5E20);
+
+  /// Bucket PASS 2026 password judge: blue「OK」 and orange「ブロック対象」. Red「危険」 is
+  /// [danger] and green「完全OK」 is [success].
+  static const Color passStrengthOk = Color(0xFF1565C0);
+  static const Color passStrengthBlocked = Color(0xFFE65100);
 }
 
 class DaytoolTheme {
