@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.view.Surface
 import io.flutter.view.TextureRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -28,12 +30,43 @@ class NativeVideoPlayerManager(
 
     private val players = ConcurrentHashMap<Long, PlayerEntry>()
 
-    fun open(uriString: String): Map<String, Any> {
-        val textureEntry = textureRegistry.createSurfaceTexture()
-        val surfaceTexture = textureEntry.surfaceTexture()
-        val surface = Surface(surfaceTexture)
-        val player = MediaPlayer()
+    /** A decoder that is ready to play but not yet attached to a Flutter texture. */
+    private class Prepared(
+        val player: MediaPlayer,
+        val width: Int,
+        val height: Int,
+        val durationMs: Int,
+    ) {
+        /** Set on the main thread once a [PlayerEntry] owns [player]. */
+        var owned = false
+    }
 
+    /** Set by [disposeAll]: a preview still opening must not register a texture after it. */
+    @Volatile
+    private var closed = false
+
+    /**
+     * Opens [uriString] for preview.
+     *
+     * Reading the file and setting up the decoder are slow, so they run on an I/O thread.
+     * The Flutter texture is created on the main thread: FlutterJNI.registerTexture only
+     * accepts the main thread, and creating it on the I/O thread made every preview fail
+     * with "Methods marked with @UiThread must be executed on the main thread".
+     */
+    suspend fun open(uriString: String): Map<String, Any> {
+        val prepared = withContext(Dispatchers.IO) { prepare(uriString) }
+        try {
+            return withContext(Dispatchers.Main) { attach(prepared) }
+        } catch (t: Throwable) {
+            // Not handed to an entry (failure, or the activity went away): release it here
+            if (!prepared.owned) releaseQuietly(prepared.player)
+            throw t
+        }
+    }
+
+    /** I/O thread: data source, decoder and display size (rotation applied). */
+    private fun prepare(uriString: String): Prepared {
+        val player = MediaPlayer()
         try {
             val uri = Uri.parse(uriString)
             if (uri.scheme.equals("content", ignoreCase = true)) {
@@ -41,47 +74,58 @@ class NativeVideoPlayerManager(
             } else {
                 player.setDataSource(uri.path ?: uriString)
             }
-            player.setSurface(surface)
             player.prepare()
 
             var width = player.videoWidth
             var height = player.videoHeight
             val durationMs = player.duration.coerceAtLeast(0)
 
-            // Adjust aspect ratio for video rotation metadata when MediaPlayer reports raw coded size
+            // MediaPlayer reports the coded size; a portrait clip stored rotated needs
+            // its display size swapped for Flutter's AspectRatio (the SurfaceTexture
+            // transform rotates the picture itself).
             val rotation = probeVideoRotation(uriString)
             if ((rotation == 90 || rotation == 270) && width > 0 && height > 0) {
-                // Only swap if MediaPlayer returned raw landscape dimensions for a portrait-rotated clip
-                // Note: SurfaceTexture applies transform matrix visually, so Flutter AspectRatio needs display W/H
                 val tmp = width
                 width = height
                 height = tmp
             }
+            return Prepared(player, width, height, durationMs)
+        } catch (t: Throwable) {
+            releaseQuietly(player)
+            throw t
+        }
+    }
 
-            if (width > 0 && height > 0) {
-                surfaceTexture.setDefaultBufferSize(width, height)
+    /** Main thread: Flutter texture + Surface, attached to the prepared decoder. */
+    private fun attach(prepared: Prepared): Map<String, Any> {
+        check(!closed) { "video player closed" }
+        val textureEntry = textureRegistry.createSurfaceTexture()
+        val surfaceTexture = textureEntry.surfaceTexture()
+        val surface = Surface(surfaceTexture)
+        try {
+            if (prepared.width > 0 && prepared.height > 0) {
+                surfaceTexture.setDefaultBufferSize(prepared.width, prepared.height)
             }
+            prepared.player.setSurface(surface)
 
             val id = textureEntry.id()
             players[id] = PlayerEntry(
                 textureEntry = textureEntry,
                 surface = surface,
-                player = player,
-                width = width,
-                height = height,
-                durationMs = durationMs,
+                player = prepared.player,
+                width = prepared.width,
+                height = prepared.height,
+                durationMs = prepared.durationMs,
             )
+            prepared.owned = true
 
             return mapOf(
                 "textureId" to id,
-                "width" to width,
-                "height" to height,
-                "durationMs" to durationMs,
+                "width" to prepared.width,
+                "height" to prepared.height,
+                "durationMs" to prepared.durationMs,
             )
         } catch (t: Throwable) {
-            try {
-                player.release()
-            } catch (_: Throwable) {}
             try {
                 surface.release()
             } catch (_: Throwable) {}
@@ -90,6 +134,12 @@ class NativeVideoPlayerManager(
             } catch (_: Throwable) {}
             throw t
         }
+    }
+
+    private fun releaseQuietly(player: MediaPlayer) {
+        try {
+            player.release()
+        } catch (_: Throwable) {}
     }
 
     fun play(textureId: Long) {
@@ -155,6 +205,7 @@ class NativeVideoPlayerManager(
     }
 
     fun disposeAll() {
+        closed = true
         val all = players.values.toList()
         players.clear()
         for (entry in all) {

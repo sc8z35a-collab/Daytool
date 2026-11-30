@@ -236,6 +236,8 @@ class ApiClient {
     final publicKeyOf = _deviceBindingPublicKey;
     final sign = _signDeviceProof;
     if (publicKeyOf == null || sign == null || !isConfigured) return null;
+    // The request will be refused anyway: do not touch the key store for it
+    if (_isCloudBlockedBySecurity?.call() == true) return null;
     try {
       final publicKey = await publicKeyOf().timeout(const Duration(seconds: 10));
       if (publicKey == null || publicKey.isEmpty) return null;

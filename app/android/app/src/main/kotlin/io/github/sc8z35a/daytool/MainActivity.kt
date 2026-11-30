@@ -710,7 +710,8 @@ class MainActivity : FlutterActivity() {
                     val uri = call.argument<String>("uri") ?: ""
                     scope.launch {
                         try {
-                            val info = withContext(Dispatchers.IO) { manager.open(uri) }
+                            // Decoder setup on an I/O thread, the Flutter texture on main
+                            val info = manager.open(uri)
                             result.success(info)
                         } catch (e: Exception) {
                             result.error("VIDEO_OPEN_FAILED", e.message, null)

@@ -4,8 +4,8 @@ class AppConfig {
 
   /// Fallbacks only: the UI reads the installed versionName/versionCode from Android
   /// (`DiagnosticsChannel.getAppVersion`), which always follows pubspec `version`.
-  static const String appVersion = '1.2.0';
-  static const int appBuildNumber = 4;
+  static const String appVersion = '1.3.0';
+  static const int appBuildNumber = 5;
   static const String packageId = 'io.github.sc8z35a.daytool';
 
   static const String apiBaseUrl = String.fromEnvironment(
