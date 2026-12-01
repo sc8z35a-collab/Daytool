@@ -32,7 +32,14 @@ class DaytoolApplication : Application() {
                 // Safe no-op in zero-privilege isolatedProcess workers.
             }
         }
-        CrashRecorder.pruneExpiredDiagnostics(this)
-        CrashRecorder.captureHistoricalExitIfNeeded(this)
+        val isMainProcess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Application.getProcessName() == packageName
+        } else {
+            true
+        }
+        if (isMainProcess) {
+            CrashRecorder.pruneExpiredDiagnostics(this)
+            CrashRecorder.captureHistoricalExitIfNeeded(this)
+        }
     }
 }

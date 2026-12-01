@@ -1,0 +1,68 @@
+name: Radio Nightly 24h Autonomous Quality Audit (Idea C)
+
+on:
+  schedule:
+    - cron: '0 19 * * *' # Daily 04:00 JST
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Simulated broadcast horizon (hours)'
+        required: false
+        default: '24'
+      audio_minutes:
+        description: 'Full 48kHz DSP + FLAC render window (minutes)'
+        required: false
+        default: '10'
+
+permissions:
+  contents: read
+
+jobs:
+  nightly_24h_audit:
+    name: 24-Hour Symbolic + DSP + 24-bit FLAC Chapter Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build & FLAC verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build flac libflac-dev
+
+      - name: Build Release radio_headless_auditor
+        run: |
+          cmake -S cpp/radio_core -B cpp/radio_core/build_nightly -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp/radio_core/build_nightly --target radio_headless_auditor --parallel
+
+      - name: Run 24-hour Standard & Ultra multi-station audits
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOURS="${{ github.event.inputs.hours || '24' }}"
+          AUDIO_MIN="${{ github.event.inputs.audio_minutes || '10' }}"
+          mkdir -p "${RUNNER_TEMP}/radio_nightly"
+
+          for tier in standard ultra; do
+            echo "=== Running ${HOURS}h ${tier} audit ==="
+            cpp/radio_core/build_nightly/radio_headless_auditor \
+              --hours "${HOURS}" \
+              --audio-minutes "${AUDIO_MIN}" \
+              --quality "${tier}" \
+              --verify-flac "${RUNNER_TEMP}/radio_nightly/aircheck_${tier}.flac" \
+              --verify-chapters \
+              --json-out "${RUNNER_TEMP}/radio_nightly/report_${tier}.json"
+            flac -t "${RUNNER_TEMP}/radio_nightly/aircheck_${tier}.flac"
+            metaflac --list "${RUNNER_TEMP}/radio_nightly/aircheck_${tier}.flac" \
+              > "${RUNNER_TEMP}/radio_nightly/meta_${tier}.txt"
+            grep -q "CHAPTER001=" "${RUNNER_TEMP}/radio_nightly/meta_${tier}.txt"
+          done
+
+      - name: Upload Nightly Audit Reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: radio-nightly-audit-reports
+          path: |
+            ${{ runner.temp }}/radio_nightly/report_*.json
+            ${{ runner.temp }}/radio_nightly/meta_*.txt
+          retention-days: 14

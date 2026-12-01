@@ -270,6 +270,8 @@ object CrashRecorder {
             ApplicationExitInfo.REASON_LOW_MEMORY,
             ApplicationExitInfo.REASON_SIGNALED,
             -> info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+            ApplicationExitInfo.REASON_OTHER,
+            -> info.description?.contains("MemoryLimiter:AnonSwap", ignoreCase = true) == true
             else -> false
         }
     }
@@ -282,6 +284,7 @@ object CrashRecorder {
             ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
             ApplicationExitInfo.REASON_SIGNALED -> "REASON_SIGNALED"
             ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "REASON_EXCESSIVE_RESOURCE_USAGE"
+            ApplicationExitInfo.REASON_OTHER -> "REASON_OTHER"
             else -> "REASON_$reason"
         }
     }

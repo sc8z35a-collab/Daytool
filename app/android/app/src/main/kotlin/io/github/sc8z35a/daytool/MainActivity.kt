@@ -28,6 +28,7 @@ import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
 import io.github.sc8z35a.daytool.pass.PassVaultChannelHandler
 import io.github.sc8z35a.daytool.plugin.PluginPackageExporter
+import io.github.sc8z35a.daytool.radio.RadioChannelHandler
 import io.github.sc8z35a.daytool.rocintime.RocinTimeChannelHandler
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
@@ -81,6 +82,9 @@ class MainActivity : FlutterActivity() {
 
     /** Rocin'Time v1.0 10-year fixed digital time capsule channel (API 36+/64-bit runtime gate). */
     private var rocinTimeHandler: RocinTimeChannelHandler? = null
+
+    /** DAYTOOL Radio (:radio_engine isolated ephemeral broadcast channel, API 36+/64-bit gate). */
+    private var radioHandler: RadioChannelHandler? = null
 
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
@@ -155,6 +159,10 @@ class MainActivity : FlutterActivity() {
         // 0b. Rocin'Time v1.0 (10-year fixed digital time capsule)
         rocinTimeHandler?.dispose()
         rocinTimeHandler = RocinTimeChannelHandler(this, messenger, securityEngine)
+
+        // 0c. DAYTOOL Radio (isolated :radio_engine ephemeral broadcast service)
+        radioHandler?.dispose()
+        radioHandler = RadioChannelHandler(this, messenger)
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->
@@ -1022,6 +1030,8 @@ class MainActivity : FlutterActivity() {
         unregisterScreenCaptureDetection()
         rocinTimeHandler?.dispose()
         rocinTimeHandler = null
+        radioHandler?.dispose()
+        radioHandler = null
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false

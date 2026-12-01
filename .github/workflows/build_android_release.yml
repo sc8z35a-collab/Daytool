@@ -122,6 +122,9 @@ jobs:
               app/android/app/src/main/assets/rocintime/decryptor.wasm.pqc.sig.json
           fi
 
+      - name: Build Radio core (libradio_core.so 64-bit, Oboe 1.11.2 + libFLAC 1.5.0, 16 KB aligned)
+        run: scripts/build_radio_core.sh
+
       - name: Install Flutter dependencies & generate Drift code
         working-directory: app
         run: |
@@ -387,6 +390,23 @@ jobs:
                 echo "::error::${f} missing assets/rocintime/decryptor.wasm.pqc.sig.json"
                 exit 1
               fi
+            fi
+          done
+
+      - name: Check the release contains Radio core (64-bit 16 KB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/build_radio_core.sh --verify-only
+          for f in app/build/app/outputs/flutter-apk/app-release.apk app/build/app/outputs/bundle/release/app-release.aab; do
+            [[ -f "${f}" ]] || continue
+            listing="$(unzip -l "${f}")"
+            arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/libradio_core\.so$' || true)"
+            x64="$(printf '%s\n' "${listing}" | grep -c 'x86_64/libradio_core\.so$' || true)"
+            echo "${f}: radio arm64=${arm64} x86_64=${x64}"
+            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 ]]; then
+              echo "::error::${f} does not contain 64-bit libradio_core.so for arm64-v8a and x86_64"
+              exit 1
             fi
           done
 

@@ -22,6 +22,8 @@ import 'features/hub/hub_screen.dart';
 import 'features/media_concat/presentation/media_concat_screen.dart';
 import 'features/media_concat/state/export_job_controller.dart';
 import 'features/pass/presentation/pass_shell_screen.dart';
+import 'features/radio/presentation/radio_shell_screen.dart';
+import 'features/radio/state/radio_controller.dart';
 import 'features/rocintime/presentation/rocintime_shell_screen.dart';
 import 'features/security/security_lockdown_screen.dart';
 
@@ -156,6 +158,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                             ),
                           );
                         },
+                        onOpenRadio: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: RadioShellScreen.routeName),
+                              builder: (_) => const RadioShellScreen(),
+                            ),
+                          );
+                        },
                       ),
                     ),
                 },
@@ -166,8 +176,8 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
 }
 
 /// Requires pressing the Android Back button TWICE within 2 seconds on root screens to exit.
-/// CRITICAL: If a media export is running, exiting moves the task to background (`moveTaskToBack`)
-/// so the Foreground Service and FFmpeg export pipeline ALWAYS continue to 100% completion.
+/// CRITICAL: If a media export or live Radio broadcast/recording is running, exiting moves the
+/// task to background (`moveTaskToBack`) so the Foreground Service continues uninterrupted.
 class _DoubleBackExitGuard extends ConsumerStatefulWidget {
   const _DoubleBackExitGuard({required this.child});
 
@@ -184,6 +194,8 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
   Future<void> _handleRootBack() async {
     final now = DateTime.now();
     final isExporting = ref.read(exportJobControllerProvider).running;
+    final isRadioActive = ref.read(radioControllerProvider).isActiveBackgroundSession;
+    final keepInBackground = isExporting || isRadioActive;
 
     if (_lastBackPressAt == null ||
         now.difference(_lastBackPressAt!) > const Duration(seconds: 2)) {
@@ -198,7 +210,9 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
           content: Text(
             isExporting
                 ? 'もう一度戻るを押すとバックグラウンドへ移行します（書き出しは続行されます）'
-                : 'もう一度戻るを押すとアプリを終了します',
+                : isRadioActive
+                    ? 'もう一度戻るを押すとバックグラウンドへ移行します（Radio 再生は続行されます）'
+                    : 'もう一度戻るを押すとアプリを終了します',
           ),
         ),
       );
@@ -207,8 +221,8 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
 
     _lastBackPressAt = null;
     final exportService = ref.read(exportServiceChannelProvider);
-    if (isExporting) {
-      // Keep Activity + FlutterEngine + ExportForegroundService alive in background
+    if (keepInBackground) {
+      // Keep Activity + Foreground Services alive in background
       await exportService.moveTaskToBack();
     } else {
       await exportService.finishActivity();

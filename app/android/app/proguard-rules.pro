@@ -25,6 +25,16 @@
 -keep class io.github.sc8z35a.daytool.rocintime.jni.RocinTimeNativeBridge {
     native <methods>;
 }
+# DAYTOOL Radio (:radio_engine MediaSessionService, UIDT JobService, AIDL & libradio_core.so JNI)
+-keep class io.github.sc8z35a.daytool.radio.RadioMediaService { *; }
+-keep class io.github.sc8z35a.daytool.radio.RadioPackTransferService { *; }
+-keep class io.github.sc8z35a.daytool.radio.IRadioEngineService { *; }
+-keep class io.github.sc8z35a.daytool.radio.IRadioEngineService$** { *; }
+-keep class io.github.sc8z35a.daytool.radio.IRadioEngineCallback { *; }
+-keep class io.github.sc8z35a.daytool.radio.IRadioEngineCallback$** { *; }
+-keep class io.github.sc8z35a.daytool.radio.jni.RadioNativeBridge {
+    native <methods>;
+}
 -keep class com.daytool.app.** { *; }
 -dontwarn com.daytool.app.**
 

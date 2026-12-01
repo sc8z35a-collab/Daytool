@@ -62,3 +62,4 @@ rust/rocintime_core/target/
 # Native .so libraries & generated decryptor.wasm assets are built by CI scripts and never committed
 app/android/app/src/main/jniLibs/
 app/android/app/src/main/assets/rocintime/
+cpp/radio_core/build*/
