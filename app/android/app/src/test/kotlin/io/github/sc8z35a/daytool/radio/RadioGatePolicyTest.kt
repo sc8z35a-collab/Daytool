@@ -123,9 +123,16 @@ class RadioGatePolicyTest {
         assertFalse(RadioGatePolicy.isSafePackFileName("dir/station0.rdpk"))
         assertFalse(RadioGatePolicy.isSafePackFileName("script.sh"))
 
-        assertTrue(RadioGatePolicy.isAllowedPackUrl("https://cdn.example.com/packs/s0.rdpk"))
+        assertTrue(RadioGatePolicy.isAllowedPackUrl("https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/pack.rdpk"))
+        assertFalse(RadioGatePolicy.isAllowedPackUrl("https://user@github.com/pack.rdpk"))
         assertFalse(RadioGatePolicy.isAllowedPackUrl("http://cdn.example.com/packs/s0.rdpk"))
         assertFalse(RadioGatePolicy.isAllowedPackUrl("file:///etc/passwd"))
+
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("github.com"))
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("objects.githubusercontent.com"))
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("release-assets.githubusercontent.com"))
+        assertFalse(RadioGatePolicy.isAllowedRedirectHost("evil.example.com"))
+        assertFalse(RadioGatePolicy.isAllowedRedirectHost("github.com.evil.test"))
 
         assertTrue(RadioGatePolicy.isValidSha256Hex("a".repeat(64)))
         assertFalse(RadioGatePolicy.isValidSha256Hex("a".repeat(63)))

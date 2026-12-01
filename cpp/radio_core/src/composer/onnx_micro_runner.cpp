@@ -14,6 +14,7 @@ namespace daytool::radio {
 
 struct OnnxMicroRunner::Impl {
     bool onnx_loaded{false};
+    bool has_multi_heads{false};
     std::string loaded_path;
 #if defined(RADIO_ENABLE_ONNXRUNTIME)
     const OrtApi* api{nullptr};
@@ -37,6 +38,7 @@ struct OnnxMicroRunner::Impl {
         env = nullptr;
 #endif
         onnx_loaded = false;
+        has_multi_heads = false;
         loaded_path.clear();
     }
 
@@ -78,15 +80,29 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
         return false;
     }
 
-    const std::filesystem::path candidate = root / (ultra_tier ? "radio_ultra_int4.onnx"
-                                                               : "radio_standard_int4.onnx");
-    const std::filesystem::path fallback = root / "radio_symbolic.onnx";
+    const std::array<const char*, 5> candidates = ultra_tier
+        ? std::array<const char*, 5>{
+              "radio_ultra_int8.onnx",
+              "radio_ultra_int4.onnx",
+              "radio_standard_int8.onnx",
+              "radio_standard_int4.onnx",
+              "radio_symbolic.onnx"}
+        : std::array<const char*, 5>{
+              "radio_standard_int8.onnx",
+              "radio_standard_int4.onnx",
+              "radio_ultra_int8.onnx",
+              "radio_ultra_int4.onnx",
+              "radio_symbolic.onnx"};
+
     std::filesystem::path chosen;
-    if (std::filesystem::is_regular_file(candidate, ec) && !std::filesystem::is_symlink(candidate, ec)) {
-        chosen = candidate;
-    } else if (std::filesystem::is_regular_file(fallback, ec) && !std::filesystem::is_symlink(fallback, ec)) {
-        chosen = fallback;
-    } else {
+    for (const char* name : candidates) {
+        const std::filesystem::path p = root / name;
+        if (std::filesystem::is_regular_file(p, ec) && !std::filesystem::is_symlink(p, ec)) {
+            chosen = p;
+            break;
+        }
+    }
+    if (chosen.empty()) {
         return false;
     }
 
@@ -107,10 +123,17 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
         return false;
     }
     // Bounded thread count for POCO F7 big/medium cores without starving RT audio.
-    impl_->api->SetIntraOpNumThreads(impl_->opts, ultra_tier ? 4 : 2);
-    impl_->api->SetInterOpNumThreads(impl_->opts, 1);
-    impl_->api->SetSessionGraphOptimizationLevel(impl_->opts, ORT_ENABLE_ALL);
-    impl_->api->SetSessionExecutionMode(impl_->opts, ORT_SEQUENTIAL);
+    auto checkOrtOpt = [&](OrtStatus* s) -> bool {
+        if (s != nullptr) {
+            impl_->api->ReleaseStatus(s);
+            return false;
+        }
+        return true;
+    };
+    (void)checkOrtOpt(impl_->api->SetIntraOpNumThreads(impl_->opts, ultra_tier ? 4 : 2));
+    (void)checkOrtOpt(impl_->api->SetInterOpNumThreads(impl_->opts, 1));
+    (void)checkOrtOpt(impl_->api->SetSessionGraphOptimizationLevel(impl_->opts, ORT_ENABLE_ALL));
+    (void)checkOrtOpt(impl_->api->SetSessionExecutionMode(impl_->opts, ORT_SEQUENTIAL));
 
     st = impl_->api->CreateSession(impl_->env, chosen.c_str(), impl_->opts, &impl_->session);
     if (st != nullptr) {
@@ -124,6 +147,16 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
         impl_->release();
         return false;
     }
+
+    // Detect whether the loaded model exports all 3 symbolic heads (pitch, duration, velocity).
+    size_t out_count = 0;
+    OrtStatus* st_cnt = impl_->api->SessionGetOutputCount(impl_->session, &out_count);
+    if (st_cnt == nullptr) {
+        impl_->has_multi_heads = (out_count >= 3);
+    } else {
+        impl_->api->ReleaseStatus(st_cnt);
+    }
+
     impl_->onnx_loaded = true;
     impl_->loaded_path = chosen.string();
     return true;
@@ -240,9 +273,9 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
     }
 
 #if defined(RADIO_ENABLE_ONNXRUNTIME)
-    // Optional real ONNX Runtime residual logit modulation when a compatible `.onnx` is loaded.
+    // Real ONNX Runtime INT8 neural residual logit modulation when a compatible `.onnx` is loaded.
+    // Runs strictly on the non-RT Composer thread; output is clamped and masked downstream by Idea #2 Pit.
     if (impl_ != nullptr && impl_->onnx_loaded && impl_->session != nullptr && impl_->api != nullptr) {
-        // Lightweight feature vector: [station, section, energy, step, chord_root, prev_pc]
         float features[8] = {
             static_cast<float>(bar.station_id) / 5.0f,
             static_cast<float>(bar.section) / 4.0f,
@@ -260,23 +293,53 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
             ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_tensor);
         if (st_in == nullptr && in_tensor != nullptr) {
             const char* in_names[1] = {"features"};
-            const char* out_names[1] = {"pitch_logits"};
-            OrtValue* out_tensor = nullptr;
+            const char* out_names_3[3] = {"pitch_logits", "duration_logits", "velocity_logits"};
+            const size_t n_outs = impl_->has_multi_heads ? 3U : 1U;
+            OrtValue* out_tensors[3] = {nullptr, nullptr, nullptr};
+
             OrtStatus* st_run = impl_->api->Run(
-                impl_->session, nullptr, in_names, &in_tensor, 1, out_names, 1, &out_tensor);
-            if (st_run == nullptr && out_tensor != nullptr) {
-                float* out_data = nullptr;
-                if (impl_->api->GetTensorMutableData(out_tensor, reinterpret_cast<void**>(&out_data)) == nullptr &&
-                    out_data != nullptr) {
-                    for (int pc = 0; pc < 12; ++pc) {
-                        if (std::isfinite(out_data[pc])) {
-                            out_logits.pitch_class_logits[pc] += std::clamp(out_data[pc], -3.0f, 3.0f);
+                impl_->session, nullptr, in_names, &in_tensor, 1, out_names_3, n_outs, out_tensors);
+            if (st_run == nullptr) {
+                if (out_tensors[0] != nullptr) {
+                    float* p_data = nullptr;
+                    if (impl_->api->GetTensorMutableData(out_tensors[0], reinterpret_cast<void**>(&p_data)) == nullptr &&
+                        p_data != nullptr) {
+                        for (int pc = 0; pc < 12; ++pc) {
+                            if (std::isfinite(p_data[pc])) {
+                                out_logits.pitch_class_logits[pc] += 0.65f * std::clamp(p_data[pc], -2.5f, 2.5f);
+                            }
                         }
                     }
                 }
-                impl_->api->ReleaseValue(out_tensor);
-            } else if (st_run != nullptr) {
+                if (n_outs >= 3U && out_tensors[1] != nullptr) {
+                    float* d_data = nullptr;
+                    if (impl_->api->GetTensorMutableData(out_tensors[1], reinterpret_cast<void**>(&d_data)) == nullptr &&
+                        d_data != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            if (std::isfinite(d_data[k])) {
+                                out_logits.duration_logits[k] += 0.50f * std::clamp(d_data[k], -2.0f, 2.0f);
+                            }
+                        }
+                    }
+                }
+                if (n_outs >= 3U && out_tensors[2] != nullptr) {
+                    float* v_data = nullptr;
+                    if (impl_->api->GetTensorMutableData(out_tensors[2], reinterpret_cast<void**>(&v_data)) == nullptr &&
+                        v_data != nullptr) {
+                        for (int k = 0; k < 4; ++k) {
+                            if (std::isfinite(v_data[k])) {
+                                out_logits.velocity_logits[k] += 0.50f * std::clamp(v_data[k], -2.0f, 2.0f);
+                            }
+                        }
+                    }
+                }
+            } else {
                 impl_->api->ReleaseStatus(st_run);
+            }
+            for (size_t i = 0; i < n_outs; ++i) {
+                if (out_tensors[i] != nullptr) {
+                    impl_->api->ReleaseValue(out_tensors[i]);
+                }
             }
             impl_->api->ReleaseValue(in_tensor);
         } else if (st_in != nullptr) {

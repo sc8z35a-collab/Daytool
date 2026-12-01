@@ -90,6 +90,39 @@ class RadioChannel {
         .toList(growable: false);
   }
 
+  Future<List<InstalledRadioPack>> listPacks() async {
+    final raw = await _method.invokeMethod<List<Object?>>('listPacks');
+    if (raw == null) return const [];
+    return raw
+        .whereType<Map<Object?, Object?>>()
+        .map(InstalledRadioPack.fromMap)
+        .toList(growable: false);
+  }
+
+  Future<bool> schedulePackDownload({
+    required String url,
+    required String fileName,
+    required String sha256,
+    required int estimatedBytes,
+  }) async {
+    final ok = await _method.invokeMethod<bool>('schedulePackDownload', {
+      'url': url,
+      'fileName': fileName,
+      'sha256': sha256,
+      'estimatedBytes': estimatedBytes,
+    });
+    return ok ?? false;
+  }
+
+  Future<RadioPackManifest> loadPackManifest() async {
+    try {
+      final raw = await rootBundle.loadString('assets/radio/pack_manifest.json');
+      return RadioPackManifest.fromJsonString(raw);
+    } catch (_) {
+      return const RadioPackManifest();
+    }
+  }
+
   Future<bool> openBatterySettings() async {
     final ok = await _method.invokeMethod<bool>('openBatterySettings');
     return ok ?? false;

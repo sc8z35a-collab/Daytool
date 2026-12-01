@@ -15,6 +15,7 @@ object RadioNativeBridge {
 
     init {
         try {
+            runCatching { System.loadLibrary("onnxruntime") }
             System.loadLibrary("radio_core")
             isAvailable = true
         } catch (t: Throwable) {

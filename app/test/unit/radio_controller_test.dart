@@ -76,6 +76,21 @@ class _FakeRadioChannel extends RadioChannel {
           dateAddedSec: 1796112000,
         ),
       ];
+
+  @override
+  Future<List<InstalledRadioPack>> listPacks() async => const [];
+
+  @override
+  Future<RadioPackManifest> loadPackManifest() async => const RadioPackManifest();
+
+  @override
+  Future<bool> schedulePackDownload({
+    required String url,
+    required String fileName,
+    required String sha256,
+    required int estimatedBytes,
+  }) async =>
+      true;
 }
 
 void main() {

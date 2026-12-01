@@ -292,7 +292,7 @@ class RadioMediaService : MediaSessionService() {
 
         val totalRamMb = queryDeviceTotalRamMb()
         val budget = RadioGatePolicy.memoryBudgetFor(qualityTier, totalRamMb)
-        val packDir = RadioPackTransferService.packDirectory(applicationContext).absolutePath
+        val packDir = RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext).absolutePath
 
         val created = RadioNativeBridge.nativeCreate(
             packRootDir = packDir,

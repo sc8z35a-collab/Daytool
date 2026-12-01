@@ -1,0 +1,132 @@
+name: Publish DAYTOOL Radio Studio Packs (GitHub Release radio-packs-v1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Target GitHub Release tag'
+        required: true
+        default: 'radio-packs-v1'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: radio-packs-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_and_publish_packs:
+    name: Build, Audit & Publish 40-Instrument CC0/CC-BY .rdpk Packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install native audio, FLAC & C++20 build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build flac libflac-dev libsndfile1 ffmpeg sox
+
+      - name: Install pinned Python audio/ML versions (deterministic .rdpk build)
+        run: |
+          python3 -m pip install --quiet \
+            numpy==2.5.5 scipy==1.18.1 soundfile==0.14.0 onnx==1.23.2 onnxruntime==1.32.0
+
+      - name: Fetch pinned SHA-256 verified ONNX Runtime 1.32.0 SDK & build headless auditor
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORT_DIR="$(scripts/fetch_onnxruntime.sh --print-dir)"
+          cmake -S cpp/radio_core -B cpp/radio_core/build_rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRADIO_ONNXRUNTIME_DIR="${ORT_DIR}"
+          cmake --build cpp/radio_core/build_rel --target radio_headless_auditor --parallel
+
+      - name: Build 40-instrument Starter (16-bit), Standard (16-bit) & Ultra (24-bit) studio .rdpk packs
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/radio_release_packs"
+          mkdir -p "${OUT}"
+          TAG="${{ github.event.inputs.release_tag || 'radio-packs-v1' }}"
+          python3 tools/rdpk_builder/build_studio_packs.py \
+            --cache-dir "${RUNNER_TEMP}/sample_cache" \
+            --out-dir "${OUT}" \
+            --starter-out "${OUT}/daytool_radio_starter_40inst_16bit.rdpk" \
+            --manifest-out "${OUT}/pack_manifest.json" \
+            --release-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
+            --tiers starter standard ultra
+          cp -f app/android/app/src/main/assets/radio/radio_standard_int8.onnx "${OUT}/"
+          cp -f app/android/app/src/main/assets/radio/radio_ultra_int8.onnx "${OUT}/"
+          ls -lh "${OUT}"
+
+      - name: Audit Standard (16-bit) & Ultra (24-bit) studio packs with ORT 1.32.0 + FLAC check
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/radio_release_packs"
+          AUD="cpp/radio_core/build_rel/radio_headless_auditor"
+
+          mkdir -p "${RUNNER_TEMP}/audit_std" "${RUNNER_TEMP}/audit_ultra"
+          ln "${OUT}/daytool_radio_standard_40inst_16bit.rdpk" "${RUNNER_TEMP}/audit_std/"
+          cp "${OUT}/radio_standard_int8.onnx" "${RUNNER_TEMP}/audit_std/"
+          "${AUD}" --hours 1 --audio-minutes 1.5 --quality standard \
+            --pack-dir "${RUNNER_TEMP}/audit_std" \
+            --verify-flac "${RUNNER_TEMP}/std.flac" --verify-chapters
+          flac -t "${RUNNER_TEMP}/std.flac"
+
+          ln "${OUT}/daytool_radio_ultra_40inst_24bit.rdpk" "${RUNNER_TEMP}/audit_ultra/"
+          cp "${OUT}/radio_ultra_int8.onnx" "${RUNNER_TEMP}/audit_ultra/"
+          "${AUD}" --hours 1 --audio-minutes 1.5 --quality ultra \
+            --pack-dir "${RUNNER_TEMP}/audit_ultra" \
+            --verify-flac "${RUNNER_TEMP}/ultra.flac" --verify-chapters
+          flac -t "${RUNNER_TEMP}/ultra.flac"
+          metaflac --list "${RUNNER_TEMP}/ultra.flac" | grep -q "CHAPTER001="
+
+      - name: Publish verified .rdpk studio packs & INT8 ONNX models to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/radio_release_packs"
+          TAG="${{ github.event.inputs.release_tag || 'radio-packs-v1' }}"
+          NOTES="${RUNNER_TEMP}/release_notes.md"
+          cat <<'EOF' > "${NOTES}"
+          ## DAYTOOL Radio Studio Instrument Packs (40 Real Studio Instruments + INT8 ONNX)
+
+          Pre-normalized, 16 KB page-aligned `.rdpk` v1 studio instrument banks built strictly from pinned-commit **CC0 1.0** and **CC-BY 3.0** recordings (see `THIRD_PARTY_NOTICES.md`), audited via C++20 `radio_headless_auditor` + ONNX Runtime `1.32.0` + `flac -t`.
+
+          - `daytool_radio_ultra_40inst_24bit.rdpk` — 48 kHz / 24-bit Stereo, 40/40 real studio instruments (765 regions)
+          - `daytool_radio_standard_40inst_16bit.rdpk` — 48 kHz / 16-bit Stereo, 40/40 real studio instruments (502 regions)
+          - `daytool_radio_starter_40inst_16bit.rdpk` — Compact 40/40 real studio starter pack (bundled in APK)
+          - `radio_standard_int8.onnx` & `radio_ultra_int8.onnx` — Quantized INT8 multi-head symbolic composer models
+          - `pack_manifest.json` — SHA-256 integrity manifest & provenance
+
+          ### CC-BY 3.0 Attributions
+          - **Salamander Grand Piano V3 (Yamaha C5)** — Alexander Holm (`CC-BY-3.0`)
+          - **Greg Sullivan E-Pianos (Wurlitzer EP200)** — Greg Sullivan (`CC-BY-3.0`)
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --clobber \
+              "${OUT}/daytool_radio_ultra_40inst_24bit.rdpk" \
+              "${OUT}/daytool_radio_standard_40inst_16bit.rdpk" \
+              "${OUT}/daytool_radio_starter_40inst_16bit.rdpk" \
+              "${OUT}/radio_standard_int8.onnx" \
+              "${OUT}/radio_ultra_int8.onnx" \
+              "${OUT}/pack_manifest.json"
+          else
+            gh release create "${TAG}" \
+              --target main \
+              --title "DAYTOOL Radio Studio Packs v1 (40 Real Instruments + INT8 ONNX)" \
+              --notes-file "${NOTES}" \
+              "${OUT}/daytool_radio_ultra_40inst_24bit.rdpk" \
+              "${OUT}/daytool_radio_standard_40inst_16bit.rdpk" \
+              "${OUT}/daytool_radio_starter_40inst_16bit.rdpk" \
+              "${OUT}/radio_standard_int8.onnx" \
+              "${OUT}/radio_ultra_int8.onnx" \
+              "${OUT}/pack_manifest.json"
+          fi
