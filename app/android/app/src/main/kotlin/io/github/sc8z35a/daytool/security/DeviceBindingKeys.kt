@@ -5,19 +5,24 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import org.json.JSONObject
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.Signature
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.util.UUID
 
 /**
- * TEPPEKI L15: a P-256 key that never leaves this phone's secure hardware.
+ * Secua Z2 / TEPPEKI L17 & L18: a P-256 key that never leaves this phone's secure hardware.
  *
- * Its public key is registered with the server at sign-in; every session refresh then
- * carries a signature made with the private key. A refresh token copied to another
- * device is useless there, because that device cannot produce the signature.
+ * - Signs device-binding proofs (`daytool-bind-v1` / `daytool-refresh-v1`).
+ * - Signs per-request RFC 9449 DPoP proofs (`typ: dpop+jwt`, `alg: ES256`) bound to
+ *   `(htm, htu, jti, iat, optional ath)`.
+ * - At sign-in, generates/rotates an attested key bound to the server's one-time challenge
+ *   and exports its X.509 attestation certificate chain for server-side verification (L18).
  */
 class DeviceBindingKeys {
 
@@ -28,31 +33,62 @@ class DeviceBindingKeys {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
+    private fun buildSpec(
+        strongBox: Boolean,
+        attestationChallenge: ByteArray? = null,
+        requireUnlocked: Boolean = false,
+    ): KeyGenParameterSpec {
+        val builder = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
+            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            .setDigests(KeyProperties.DIGEST_SHA256)
+        if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setIsStrongBoxBacked(true)
+        }
+        if (requireUnlocked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setUnlockedDeviceRequired(true)
+        }
+        if (attestationChallenge != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            builder.setAttestationChallenge(attestationChallenge)
+        }
+        return builder.build()
+    }
+
+    @Synchronized
+    private fun generateKeyInternal(attestationChallenge: ByteArray?): Boolean {
+        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+        val attempts = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                add(Triple(true, true, attestationChallenge))
+                add(Triple(true, false, attestationChallenge))
+                add(Triple(false, true, attestationChallenge))
+            }
+            add(Triple(false, false, attestationChallenge))
+        }
+        for ((strongBox, requireUnlocked, challenge) in attempts) {
+            try {
+                generator.initialize(
+                    buildSpec(
+                        strongBox = strongBox,
+                        attestationChallenge = challenge,
+                        requireUnlocked = requireUnlocked,
+                    ),
+                )
+                generator.generateKeyPair()
+                return true
+            } catch (_: Throwable) {
+                // Fall back through hardware / unlocked-device tiers.
+            }
+        }
+        return false
+    }
+
     @Synchronized
     private fun ensureKey() {
         val ks = keyStore()
         if (ks.containsAlias(ALIAS)) return
-        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-        fun spec(strongBox: Boolean): KeyGenParameterSpec {
-            val builder = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
-                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-                .setDigests(KeyProperties.DIGEST_SHA256)
-            if (strongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                builder.setIsStrongBoxBacked(true)
-            }
-            return builder.build()
+        if (!generateKeyInternal(attestationChallenge = null)) {
+            error("unable to generate device binding key")
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                generator.initialize(spec(strongBox = true))
-                generator.generateKeyPair()
-                return
-            } catch (_: Throwable) {
-                // No StrongBox: fall back to the TEE
-            }
-        }
-        generator.initialize(spec(strongBox = false))
-        generator.generateKeyPair()
     }
 
     /** Base64 (standard, no wrap) X.509 SubjectPublicKeyInfo of the device key; null on failure. */
@@ -65,11 +101,28 @@ class DeviceBindingKeys {
     }
 
     /**
+     * Secua Z2 L18: generates an attested device-binding key bound to [challenge] and returns
+     * its leaf-first DER certificate chain as standard Base64 strings.
+     *
+     * Because the leaf certificate's public key IS the device-binding / DPoP public key, the
+     * server can cryptographically verify that the exact key signing `deviceProof` and `DPoP`
+     * was minted inside verified Android hardware for this app.
+     */
+    @Synchronized
+    fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? = try {
+        require(challenge.size in 8..128) { "invalid attestation challenge length" }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        if (!generateKeyInternal(attestationChallenge = challenge)) return null
+        val chain = keyStore().getCertificateChain(ALIAS) ?: return null
+        if (chain.size < 2) return null
+        chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
      * ECDSA P-256 / SHA-256 signature as base64url (no padding) of raw r||s; null on failure
      * or when [message] is not one of the two proof messages (the key signs nothing else).
-     *
-     * A lost key is recreated: the server then rejects the proof and asks for a new sign-in,
-     * which registers the new key, instead of the app failing to refresh forever.
      */
     fun signProof(message: String): String? = try {
         require(TeppekiCrypto.isProofMessage(message)) { "not a proof message" }
@@ -82,7 +135,58 @@ class DeviceBindingKeys {
             sign()
         }
         val raw = TeppekiCrypto.derSignatureToP1363(der)
-        Base64.encodeToString(raw, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
+        TeppekiCrypto.base64UrlNoPad(raw)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Secua Z2 L17: signs an RFC 9449 DPoP proof JWT (`typ: dpop+jwt`, `alg: ES256`) using the
+     * hardware-held device-binding key. Validates `(htm, htu, ath)` before signing so arbitrary
+     * data cannot be signed through the method channel.
+     */
+    fun signDpopProof(
+        htm: String,
+        htu: String,
+        ath: String? = null,
+        allowInsecureLocalhost: Boolean = false,
+    ): String? = try {
+        require(TeppekiCrypto.isValidDpopRequest(htm, htu, ath, allowInsecureLocalhost)) {
+            "invalid DPoP request parameters"
+        }
+        ensureKey()
+        val ks = keyStore()
+        val key = ks.getKey(ALIAS, null) as? PrivateKey ?: error("no device key")
+        val pub = ks.getCertificate(ALIAS)?.publicKey as? ECPublicKey ?: error("no EC public key")
+        val jwkMap = TeppekiCrypto.ecPublicKeyToJwk(pub)
+        val jwkJson = JSONObject().apply {
+            jwkMap.forEach { (k, v) -> put(k, v) }
+        }
+        val header = JSONObject().apply {
+            put("typ", "dpop+jwt")
+            put("alg", "ES256")
+            put("jwk", jwkJson)
+        }
+        val payload = JSONObject().apply {
+            put("jti", UUID.randomUUID().toString())
+            put("htm", htm.trim().uppercase())
+            put("htu", htu.trim())
+            put("iat", System.currentTimeMillis() / 1000L)
+            if (!ath.isNullOrEmpty()) {
+                put("ath", ath)
+            }
+        }
+        val headerB64 = TeppekiCrypto.base64UrlNoPad(header.toString().toByteArray(Charsets.UTF_8))
+        val payloadB64 = TeppekiCrypto.base64UrlNoPad(payload.toString().toByteArray(Charsets.UTF_8))
+        val signingInput = "$headerB64.$payloadB64"
+        val der = Signature.getInstance("SHA256withECDSA").run {
+            initSign(key)
+            update(signingInput.toByteArray(Charsets.UTF_8))
+            sign()
+        }
+        val raw = TeppekiCrypto.derSignatureToP1363(der)
+        val sigB64 = TeppekiCrypto.base64UrlNoPad(raw)
+        "$signingInput.$sigB64"
     } catch (_: Throwable) {
         null
     }

@@ -1,6 +1,7 @@
 package io.github.sc8z35a.daytool
 
 import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
@@ -9,6 +10,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PersistableBundle
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -54,9 +57,13 @@ class MainActivity : FlutterActivity() {
         private const val REQ_MEDIA_PERMISSIONS = 43001
         private const val REQ_NOTIFICATION_PERMISSION = 43002
         private const val REQ_LEGACY_WRITE_PERMISSION = 43003
+        private const val CLIPBOARD_AUTO_CLEAR_MS = 30_000L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingClipboardClear: Runnable? = null
+    private var screenCaptureCallback: Any? = null
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val thumbDispatcher = Dispatchers.IO.limitedParallelism(3)
@@ -124,6 +131,7 @@ class MainActivity : FlutterActivity() {
         CrashRecorder.installUncaughtExceptionHandler(applicationContext)
         SecurityEngine.applyTapjackingDefense(this)
         SecurityEngine.applyOverlayHiding(this)
+        SecurityEngine.refreshActivityWindowState(this)
 
         deviceSpecProber = DeviceSpecProber(applicationContext)
         mediaPickerHandler = MediaPickerHandler(applicationContext)
@@ -137,6 +145,12 @@ class MainActivity : FlutterActivity() {
         // 0. Bucket PASS 2026 (vault, strict gate, instant lock)
         passHandler?.dispose()
         passHandler = PassVaultChannelHandler(this, messenger, flutterEngine.renderer, securityEngine)
+        securityEngine.onCriticalDetected = { reason ->
+            runOnUiThread {
+                SecurityEngine.setScreenProtection(this, true)
+                passHandler?.forceLockNow("security_lockdown:$reason")
+            }
+        }
 
         // 0b. Rocin'Time v1.0 (10-year fixed digital time capsule)
         rocinTimeHandler?.dispose()
@@ -578,8 +592,8 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "copySensitiveText" -> {
-                    // TEPPEKI L16: diagnostics copied to the clipboard are flagged sensitive,
-                    // so Android 13+ hides them from the clipboard preview overlay.
+                    // Secua Z2 L16: diagnostics copied to the clipboard are flagged sensitive
+                    // (hidden from Android 13+ preview overlay) and auto-cleared after 30s.
                     val text = call.argument<String>("text") ?: ""
                     val label = call.argument<String>("label") ?: "DAYTOOL"
                     try {
@@ -596,6 +610,8 @@ class MainActivity : FlutterActivity() {
                             )
                         }
                         clipboard.setPrimaryClip(clip)
+                        SecurityEngine.sensitiveClipboardGuardActive.set(true)
+                        scheduleSensitiveClipboardClear(clipboard, text)
                         result.success(true)
                     } catch (e: Exception) {
                         result.error("CLIPBOARD_FAILED", e.message, null)
@@ -626,6 +642,77 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             result.error("HMAC_VERIFY_FAILED", e.message, null)
                         }
+                    }
+                }
+                "signDpopProof" -> {
+                    val htm = call.argument<String>("htm") ?: ""
+                    val htu = call.argument<String>("htu") ?: ""
+                    val ath = call.argument<String>("ath")
+                    scope.launch {
+                        val proof = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.signDpopProof(
+                                htm = htm,
+                                htu = htu,
+                                ath = ath,
+                                allowInsecureLocalhost = BuildConfig.DEBUG,
+                            )
+                        }
+                        result.success(proof)
+                    }
+                }
+                "exportAttestationChain" -> {
+                    val challenge = call.argument<String>("challenge") ?: ""
+                    scope.launch {
+                        val chain = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.generateAttestedKeyAndExportChain(
+                                challenge.toByteArray(Charsets.UTF_8),
+                            )
+                        }
+                        result.success(chain)
+                    }
+                }
+                "requestPlayIntegrityToken" -> {
+                    val requestHash = call.argument<String>("requestHash") ?: ""
+                    scope.launch {
+                        val token = withContext(Dispatchers.IO) {
+                            securityEngine.playIntegrity.requestToken(requestHash)
+                        }
+                        result.success(token)
+                    }
+                }
+                "derivePersistentSubkey" -> {
+                    val ikmHex = call.argument<String>("ikmHex") ?: ""
+                    val domain = call.argument<String>("domain") ?: ""
+                    scope.launch {
+                        val derived = withContext(Dispatchers.IO) {
+                            securityEngine.derivePersistentSubkey(ikmHex, domain)
+                        }
+                        result.success(derived)
+                    }
+                }
+                "appendSecuaAuditEvent" -> {
+                    val eventCode = call.argument<String>("eventCode") ?: ""
+                    val severity = call.argument<String>("severity") ?: "safe"
+                    val layer = call.argument<String>("layer") ?: "L22"
+                    val detail = call.argument<String>("detail") ?: ""
+                    scope.launch {
+                        val entry = withContext(Dispatchers.IO) {
+                            securityEngine.appendSecuaAuditEvent(
+                                eventCode = eventCode,
+                                severity = severity,
+                                layer = layer,
+                                detail = detail,
+                            )
+                        }
+                        result.success(entry)
+                    }
+                }
+                "verifySecuaAuditChain" -> {
+                    scope.launch {
+                        val report = withContext(Dispatchers.IO) {
+                            securityEngine.verifySecuaAuditChain()
+                        }
+                        result.success(report)
                     }
                 }
                 else -> result.notImplemented()
@@ -889,11 +976,17 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        registerScreenCaptureDetection()
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
         SecurityEngine.applyTapjackingDefense(this)
         SecurityEngine.applyOverlayHiding(this)
+        SecurityEngine.refreshActivityWindowState(this)
         resumeWaiter?.complete(Unit)
         resumeWaiter = null
     }
@@ -907,6 +1000,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onStop() {
+        unregisterScreenCaptureDetection()
         passHandler?.forceLockNow("stop")
         super.onStop()
     }
@@ -923,6 +1017,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
+        pendingClipboardClear = null
+        unregisterScreenCaptureDetection()
         rocinTimeHandler?.dispose()
         rocinTimeHandler = null
         passHandler?.dispose()
@@ -938,12 +1035,75 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
-    /** Build facts only the Dart side knows (obfuscation, TLS pinning) for the audit. */
+    /** Secua Z2 L16: schedules an automatic 30-second wipe of sensitive clipboard entries. */
+    private fun scheduleSensitiveClipboardClear(clipboard: ClipboardManager, expectedText: String) {
+        pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
+        val clearTask = Runnable {
+            try {
+                val current = clipboard.primaryClip
+                val matches = current != null &&
+                    current.itemCount > 0 &&
+                    current.getItemAt(0)?.text?.toString() == expectedText
+                if (matches) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        clipboard.clearPrimaryClip()
+                    } else {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                }
+            } catch (_: Throwable) {}
+            pendingClipboardClear = null
+        }
+        pendingClipboardClear = clearTask
+        mainHandler.postDelayed(clearTask, CLIPBOARD_AUTO_CLEAR_MS)
+    }
+
+    /** Secua Z2 L16: registers Android 14+ ScreenCaptureCallback for zero-PII capture auditing. */
+    private fun registerScreenCaptureDetection() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        if (screenCaptureCallback != null) return
+        try {
+            val cb = Activity.ScreenCaptureCallback {
+                passHandler?.forceLockNow("screen_capture_detected")
+                if (::securityEngine.isInitialized) {
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            securityEngine.appendSecuaAuditEvent(
+                                eventCode = "SCREEN_CAPTURE_DETECTED",
+                                severity = "warning",
+                                layer = "L16",
+                                detail = "android_screen_capture_callback",
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                }
+            }
+            registerScreenCaptureCallback(mainExecutor, cb)
+            screenCaptureCallback = cb
+            SecurityEngine.screenCaptureCallbackRegistered.set(true)
+        } catch (_: Throwable) {
+            SecurityEngine.screenCaptureCallbackRegistered.set(false)
+        }
+    }
+
+    private fun unregisterScreenCaptureDetection() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val cb = screenCaptureCallback as? Activity.ScreenCaptureCallback ?: return
+        screenCaptureCallback = null
+        try {
+            unregisterScreenCaptureCallback(cb)
+        } catch (_: Throwable) {}
+        SecurityEngine.screenCaptureCallbackRegistered.set(false)
+    }
+
+    /** Build facts only the Dart side knows (obfuscation, encrypted DB, manifest pin, TLS pinning) for the audit. */
     private fun clientFactsOf(call: MethodCall): SecurityEngine.ClientFacts =
         SecurityEngine.ClientFacts(
             dartObfuscated = call.argument<Boolean>("dartObfuscated") ?: false,
             tlsPinningEnabled = call.argument<Boolean>("tlsPinning") ?: false,
             signedIn = call.argument<Boolean>("signedIn") ?: false,
             sessionDeviceBound = call.argument<Boolean>("sessionDeviceBound") ?: false,
+            encryptedDbActive = call.argument<Boolean>("encryptedDbActive") ?: true,
+            pluginManifestPinned = call.argument<Boolean>("pluginManifestPinned") ?: true,
         )
 }

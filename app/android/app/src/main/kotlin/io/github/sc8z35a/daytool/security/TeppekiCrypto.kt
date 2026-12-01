@@ -2,12 +2,14 @@ package io.github.sc8z35a.daytool.security
 
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
+import java.util.Date
 
 /**
- * Pure-Kotlin helpers for TEPPEKI L14 / L15 (no Android dependencies, so they run in
- * JVM unit tests): a minimal DER reader, the Android Key Attestation record parser, the
- * attestation chain check and the ECDSA signature format conversion used for
- * device-bound sign-in.
+ * Pure-Kotlin helpers for Secua Z2 / TEPPEKI L8 & L17 (no Android dependencies, so they
+ * run in JVM unit tests): a minimal DER reader, the full Android Key Attestation record
+ * parser (challenge, application ID, RootOfTrust, patch levels), X.509 attestation chain
+ * verification (including RKP validity dates and CA constraints), revocation matching,
+ * and ECDSA signature format conversion.
  */
 object TeppekiCrypto {
 
@@ -29,12 +31,25 @@ object TeppekiCrypto {
     private const val TAG_OCTET_STRING = 4
     private const val TAG_ENUMERATED = 10
     private const val TAG_SEQUENCE = 16
+    private const val TAG_SET = 17
 
-    /** AuthorizationList tag of RootOfTrust (KeyMint / Keymaster attestation schema). */
+    /** AuthorizationList tags (KeyMint / Keymaster attestation schema). */
     private const val TAG_ROOT_OF_TRUST = 704
+    private const val TAG_OS_VERSION = 705
+    private const val TAG_OS_PATCH_LEVEL = 706
+    private const val TAG_ATTESTATION_APPLICATION_ID = 709
+    private const val TAG_BOOT_PATCH_LEVEL = 719
 
     /** Key Description extension of an attestation certificate. */
     const val KEY_ATTESTATION_OID = "1.3.6.1.4.1.11129.2.1.17"
+
+    /** RSA 4096 factory root key SPKI SHA-256 (subject serialNumber=f92009e853b6b045). */
+    const val GOOGLE_FACTORY_RSA_ROOT_SPKI_SHA256 =
+        "feb2ea7551ee316ed4bb443c8293b884dbfdea40b603ee3e4f4a897e4580fbae"
+
+    /** ECDSA P-384 RKP root key SPKI SHA-256 ("Key Attestation CA1", 2025-). */
+    const val GOOGLE_RKP_EC_ROOT_SPKI_SHA256 =
+        "3ee44512a1af2beb39c889490c60ea3f82e43f5d5a5532f5ab9419f676cd07ec"
 
     /**
      * SHA-256 (hex) of the SubjectPublicKeyInfo of Google's hardware attestation roots,
@@ -42,35 +57,79 @@ object TeppekiCrypto {
      * Pinning the key, not the certificate, also accepts re-issued root certificates.
      */
     val GOOGLE_ATTESTATION_ROOTS: Set<String> = setOf(
-        // RSA 4096, subject serialNumber=f92009e853b6b045 (the long-standing root key)
-        "feb2ea7551ee316ed4bb443c8293b884dbfdea40b603ee3e4f4a897e4580fbae",
-        // ECDSA P-384, "Key Attestation CA1" (2025-, remotely provisioned keys)
-        "3ee44512a1af2beb39c889490c60ea3f82e43f5d5a5532f5ab9419f676cd07ec",
+        GOOGLE_FACTORY_RSA_ROOT_SPKI_SHA256,
+        GOOGLE_RKP_EC_ROOT_SPKI_SHA256,
     )
 
-    /** GOOGLE_ROOT: every signature checks out up to a Google root key. */
+    /** Roots whose chains are remotely provisioned (RKP) and MUST pass validity date checks. */
+    val GOOGLE_RKP_ATTESTATION_ROOTS: Set<String> = setOf(
+        GOOGLE_RKP_EC_ROOT_SPKI_SHA256,
+    )
+
+    /** GOOGLE_ROOT: every signature, CA constraint and applicable validity date checks out up to a Google root key. */
     enum class ChainStatus { GOOGLE_ROOT, OTHER_ROOT, INVALID }
 
     /**
-     * Checks that each certificate of [chain] (leaf first) is signed by the next one and
-     * that the last one is a self-signed root whose key is one of [trustedRoots].
-     * Validity dates are not checked: attestation leaves carry placeholder dates, and an
-     * old intermediate must not turn a real device into a failure.
+     * Checks that each certificate of [chain] (leaf first) is signed by the next one,
+     * that every issuer certificate carries CA BasicConstraints (and keyCertSign when
+     * KeyUsage is present), and that the last certificate is a self-signed CA root whose
+     * key is one of [trustedRoots].
+     *
+     * Validity date policy (Google Android Key Attestation spec, 2026-11):
+     * - Chains terminating in an RKP root ([rkpRoots]) MUST satisfy `checkValidity(now)` on
+     *   every certificate in the chain.
+     * - Legacy factory-provisioned chains may carry placeholder or expired dates, so date
+     *   checks are skipped for factory roots to avoid locking out older unpatched Keymaster
+     *   hardware.
      */
     fun verifyAttestationChain(
         chain: List<X509Certificate>,
         trustedRoots: Set<String> = GOOGLE_ATTESTATION_ROOTS,
+        now: Date = Date(),
+        rkpRoots: Set<String> = GOOGLE_RKP_ATTESTATION_ROOTS,
     ): ChainStatus {
         if (chain.isEmpty()) return ChainStatus.INVALID
         return try {
-            for (i in 0 until chain.size - 1) chain[i].verify(chain[i + 1].publicKey)
+            for (i in 0 until chain.size - 1) {
+                val issuer = chain[i + 1]
+                if (!isValidCaCertificate(issuer)) return ChainStatus.INVALID
+                chain[i].verify(issuer.publicKey)
+            }
             val root = chain.last()
+            if (!isValidCaCertificate(root)) return ChainStatus.INVALID
             root.verify(root.publicKey)
-            if (sha256Hex(root.publicKey.encoded) in trustedRoots) ChainStatus.GOOGLE_ROOT else ChainStatus.OTHER_ROOT
+            val rootPin = sha256Hex(root.publicKey.encoded)
+            if (rootPin in rkpRoots) {
+                for (cert in chain) {
+                    cert.checkValidity(now)
+                }
+            }
+            if (rootPin in trustedRoots) ChainStatus.GOOGLE_ROOT else ChainStatus.OTHER_ROOT
         } catch (_: Exception) {
             ChainStatus.INVALID
         }
     }
+
+    private fun isValidCaCertificate(cert: X509Certificate): Boolean {
+        // BasicConstraints cA=true returns pathLen (>= 0); non-CA returns -1.
+        if (cert.basicConstraints < 0) return false
+        val keyUsage = cert.keyUsage
+        // keyUsage[5] is keyCertSign per RFC 5280 §4.2.1.3.
+        if (keyUsage != null && (keyUsage.size <= 5 || !keyUsage[5])) return false
+        return true
+    }
+
+    /** Parses Google's bundled attestation revocation serial list (lowercase hex, no leading zeros). */
+    fun parseRevocationSnapshot(text: String): Set<String> =
+        text.lineSequence()
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { it.trimStart('0').ifEmpty { "0" } }
+            .toHashSet()
+
+    /** Returns true if any certificate serial in [serials] appears in [revoked]. */
+    fun isCertificateRevoked(serials: List<String>, revoked: Set<String>): Boolean =
+        serials.any { s -> s.lowercase().trimStart('0').ifEmpty { "0" } in revoked }
 
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -131,7 +190,51 @@ object TeppekiCrypto {
         return v
     }
 
-    // --- L14: Android Key Attestation ---
+    private fun readTaggedInt(der: ByteArray, authList: List<Tlv>, tagNum: Int): Int? {
+        val entry = authList.firstOrNull { it.tagClass == CLASS_CONTEXT && it.tagNumber == tagNum }
+            ?: return null
+        val inner = readTlv(der, entry.valueStart, entry.valueEnd)
+        require(inner.tagClass == CLASS_UNIVERSAL && inner.tagNumber == TAG_INTEGER)
+        return smallInt(der, inner)
+    }
+
+    private fun parseApplicationId(
+        der: ByteArray,
+        softwareList: List<Tlv>,
+    ): Pair<List<String>, List<String>> {
+        val entry = softwareList.firstOrNull {
+            it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ATTESTATION_APPLICATION_ID
+        } ?: return emptyList<String>() to emptyList()
+        val octets = readTlv(der, entry.valueStart, entry.valueEnd)
+        require(octets.tagClass == CLASS_UNIVERSAL && octets.tagNumber == TAG_OCTET_STRING)
+        val appIdSeq = readTlv(der, octets.valueStart, octets.valueEnd)
+        require(appIdSeq.constructed && appIdSeq.tagNumber == TAG_SEQUENCE)
+        val parts = children(der, appIdSeq)
+        require(parts.size >= 2)
+        val packages = ArrayList<String>()
+        if (parts[0].constructed && (parts[0].tagNumber == TAG_SET || parts[0].tagNumber == TAG_SEQUENCE)) {
+            for (pkgInfo in children(der, parts[0])) {
+                if (!pkgInfo.constructed || pkgInfo.tagNumber != TAG_SEQUENCE) continue
+                val pkgFields = children(der, pkgInfo)
+                if (pkgFields.isNotEmpty() && pkgFields[0].tagNumber == TAG_OCTET_STRING) {
+                    val nameBytes = der.copyOfRange(pkgFields[0].valueStart, pkgFields[0].valueEnd)
+                    packages.add(String(nameBytes, Charsets.UTF_8))
+                }
+            }
+        }
+        val digests = ArrayList<String>()
+        if (parts[1].constructed && (parts[1].tagNumber == TAG_SET || parts[1].tagNumber == TAG_SEQUENCE)) {
+            for (digestTlv in children(der, parts[1])) {
+                if (digestTlv.tagNumber == TAG_OCTET_STRING) {
+                    val dBytes = der.copyOfRange(digestTlv.valueStart, digestTlv.valueEnd)
+                    digests.add(dBytes.joinToString("") { "%02x".format(it) })
+                }
+            }
+        }
+        return packages to digests
+    }
+
+    // --- L8 (formerly L14): Android Key Attestation ---
 
     /** Security level of the attestation (KeyDescription.attestationSecurityLevel). */
     enum class SecurityLevel { SOFTWARE, TRUSTED_ENVIRONMENT, STRONG_BOX, UNKNOWN }
@@ -145,10 +248,126 @@ object TeppekiCrypto {
         /** Null when the hardware list carries no RootOfTrust. */
         val deviceLocked: Boolean?,
         val bootState: BootState,
+        val attestationChallenge: ByteArray = ByteArray(0),
+        val verifiedBootKey: ByteArray? = null,
+        val verifiedBootHash: ByteArray? = null,
+        val osVersion: Int? = null,
+        val osPatchLevel: Int? = null,
+        val bootPatchLevel: Int? = null,
+        val applicationPackages: List<String> = emptyList(),
+        val applicationSignatureDigests: List<String> = emptyList(),
     ) {
         val isHardwareBacked: Boolean
             get() = securityLevel == SecurityLevel.TRUSTED_ENVIRONMENT ||
                 securityLevel == SecurityLevel.STRONG_BOX
+    }
+
+    /** Constant-time check that [record] carries the freshly generated [expectedChallenge]. */
+    fun matchesChallenge(record: AttestationRecord, expectedChallenge: ByteArray): Boolean =
+        expectedChallenge.isNotEmpty() &&
+            MessageDigest.isEqual(record.attestationChallenge, expectedChallenge)
+
+    /**
+     * Checks that Tag 709 (`attestationApplicationId`) binds the certificate to
+     * [expectedPackage] (and to [expectedSigningSha256] when known).
+     * When a legacy Keymaster implementation omits Tag 709 completely, callers can decide
+     * via [requirePresent] whether absence is tolerated or rejected.
+     */
+    fun matchesApplicationId(
+        record: AttestationRecord,
+        expectedPackage: String,
+        expectedSigningSha256: String = "",
+        requirePresent: Boolean = false,
+    ): Boolean {
+        if (record.applicationPackages.isEmpty() && record.applicationSignatureDigests.isEmpty()) {
+            return !requirePresent
+        }
+        if (expectedPackage !in record.applicationPackages) return false
+        val normalizedSig = expectedSigningSha256.replace(":", "").trim().lowercase()
+        if (normalizedSig.length == 64 && record.applicationSignatureDigests.isNotEmpty()) {
+            return normalizedSig in record.applicationSignatureDigests
+        }
+        return true
+    }
+
+    /** Outcome of evaluating a full hardware attestation probe (unit-testable on the JVM). */
+    data class AttestationTrustVerdict(
+        val chainTrusted: Boolean,
+        val hardwareTrusted: Boolean,
+        val severity: String, // "safe" | "warning" | "critical"
+        val detail: String,
+    )
+
+    /**
+     * Pure-Kotlin trust gate for L8 Key Attestation: RootOfTrust claims are ONLY trusted
+     * when the chain terminates in a pinned Google root, the challenge matches, no serial
+     * is revoked, and Tag 709 matches this application (when present).
+     */
+    fun evaluateAttestationTrust(
+        record: AttestationRecord?,
+        chain: ChainStatus?,
+        challengeMatched: Boolean,
+        appIdMatched: Boolean,
+        revoked: Boolean,
+    ): AttestationTrustVerdict {
+        if (record == null || chain == null) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "safe",
+                detail = "証明書チェーンなし（ハードウェア証明に非対応）",
+            )
+        }
+        if (chain == ChainStatus.INVALID) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "critical",
+                detail = "証明書チェーンの署名・CA制約またはRKP有効期限が不正です（偽装の可能性）",
+            )
+        }
+        if (revoked) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "critical",
+                detail = "ハードウェア証明チェーンの証明書が Google により失効済みです",
+            )
+        }
+        if (!challengeMatched) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "critical",
+                detail = "Attestation チャレンジが一致しません（証明書リプレイ・改ざんの可能性）",
+            )
+        }
+        if (!appIdMatched) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "critical",
+                detail = "Attestation アプリケーション ID (Tag 709) が一致しません（他アプリ証明書の流用）",
+            )
+        }
+        if (chain == ChainStatus.OTHER_ROOT) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "warning",
+                detail = "Google 以外のルートの証明書（メーカー独自、または偽装）のため RootOfTrust を信頼しません",
+            )
+        }
+        return AttestationTrustVerdict(
+            chainTrusted = true,
+            hardwareTrusted = record.isHardwareBacked,
+            severity = if (record.isHardwareBacked) "safe" else "warning",
+            detail = if (record.isHardwareBacked) {
+                "証明書の署名・チャレンジ・アプリID・失効状態を Google ルートまで検証済み"
+            } else {
+                "Google ルート確認済みですがハードウェア裏付けなし（ソフトウェア証明）"
+            },
+        )
     }
 
     /**
@@ -164,6 +383,7 @@ object TeppekiCrypto {
         val fields = children(extensionValue, description)
         require(fields.size >= 8)
         require(fields[0].tagNumber == TAG_INTEGER && fields[1].tagNumber == TAG_ENUMERATED)
+        require(fields[4].tagNumber == TAG_OCTET_STRING)
         val version = smallInt(extensionValue, fields[0])
         val level = when (smallInt(extensionValue, fields[1])) {
             0 -> SecurityLevel.SOFTWARE
@@ -171,21 +391,33 @@ object TeppekiCrypto {
             2 -> SecurityLevel.STRONG_BOX
             else -> SecurityLevel.UNKNOWN
         }
+        val challenge = extensionValue.copyOfRange(fields[4].valueStart, fields[4].valueEnd)
+
         // fields[6] = softwareEnforced, fields[7] = hardwareEnforced (teeEnforced)
+        val softwareListTlv = fields[6]
+        require(softwareListTlv.constructed && softwareListTlv.tagNumber == TAG_SEQUENCE)
+        val softwareAuths = children(extensionValue, softwareListTlv)
+        val (appPackages, appSigDigests) = parseApplicationId(extensionValue, softwareAuths)
+
         val hardwareList = fields[7]
         require(hardwareList.constructed && hardwareList.tagNumber == TAG_SEQUENCE)
-        val rootOfTrust = children(extensionValue, hardwareList).firstOrNull {
+        val hwAuths = children(extensionValue, hardwareList)
+        val rootOfTrust = hwAuths.firstOrNull {
             it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ROOT_OF_TRUST
         }
         var locked: Boolean? = null
         var boot = BootState.UNKNOWN
+        var bootKey: ByteArray? = null
+        var bootHash: ByteArray? = null
         if (rootOfTrust != null) {
             // EXPLICIT tagging: the tagged element contains the RootOfTrust SEQUENCE
             val sequence = readTlv(extensionValue, rootOfTrust.valueStart, rootOfTrust.valueEnd)
             require(sequence.constructed && sequence.tagNumber == TAG_SEQUENCE)
             val parts = children(extensionValue, sequence)
             require(parts.size >= 3)
+            require(parts[0].tagNumber == TAG_OCTET_STRING)
             require(parts[1].tagNumber == TAG_BOOLEAN && parts[2].tagNumber == TAG_ENUMERATED)
+            bootKey = extensionValue.copyOfRange(parts[0].valueStart, parts[0].valueEnd)
             locked = extensionValue[parts[1].valueStart].toInt() != 0
             boot = when (smallInt(extensionValue, parts[2])) {
                 0 -> BootState.VERIFIED
@@ -194,8 +426,28 @@ object TeppekiCrypto {
                 3 -> BootState.FAILED
                 else -> BootState.UNKNOWN
             }
+            if (parts.size >= 4 && parts[3].tagNumber == TAG_OCTET_STRING) {
+                bootHash = extensionValue.copyOfRange(parts[3].valueStart, parts[3].valueEnd)
+            }
         }
-        AttestationRecord(version, level, locked, boot)
+        val osVersion = readTaggedInt(extensionValue, hwAuths, TAG_OS_VERSION)
+        val osPatchLevel = readTaggedInt(extensionValue, hwAuths, TAG_OS_PATCH_LEVEL)
+        val bootPatchLevel = readTaggedInt(extensionValue, hwAuths, TAG_BOOT_PATCH_LEVEL)
+
+        AttestationRecord(
+            attestationVersion = version,
+            securityLevel = level,
+            deviceLocked = locked,
+            bootState = boot,
+            attestationChallenge = challenge,
+            verifiedBootKey = bootKey,
+            verifiedBootHash = bootHash,
+            osVersion = osVersion,
+            osPatchLevel = osPatchLevel,
+            bootPatchLevel = bootPatchLevel,
+            applicationPackages = appPackages,
+            applicationSignatureDigests = appSigDigests,
+        )
     } catch (_: IllegalArgumentException) {
         null
     } catch (_: IndexOutOfBoundsException) {
@@ -246,5 +498,102 @@ object TeppekiCrypto {
         return (prefix == REFRESH_PREFIX || prefix == SIGN_IN_PREFIX) &&
             deviceId.isNotEmpty() && deviceId.length <= 128 &&
             HEX_64.matches(digest)
+    }
+
+    // --- L17: RFC 9449 DPoP proof helpers ---
+
+    private val BASE64URL_SHA256 = Regex("[A-Za-z0-9_-]{43}")
+
+    /**
+     * Restricts DPoP signing to safe HTTP methods (`GET`/`POST`) and canonical `https://` URLs
+     * without query or fragment components (or localhost in debug mode).
+     */
+    fun isValidDpopRequest(
+        htm: String,
+        htu: String,
+        ath: String? = null,
+        allowInsecureLocalhost: Boolean = false,
+    ): Boolean {
+        val method = htm.trim().uppercase()
+        if (method != "GET" && method != "POST") return false
+        val trimmedUrl = htu.trim()
+        if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
+        if (trimmedUrl.contains('?') || trimmedUrl.contains('#') || trimmedUrl.any { it.isWhitespace() }) {
+            return false
+        }
+        val schemeOk = trimmedUrl.startsWith("https://") ||
+            (allowInsecureLocalhost &&
+                (trimmedUrl.startsWith("http://localhost:") ||
+                    trimmedUrl.startsWith("http://127.0.0.1:") ||
+                    trimmedUrl == "http://localhost" ||
+                    trimmedUrl == "http://127.0.0.1"))
+        if (!schemeOk) return false
+        if (ath != null && !BASE64URL_SHA256.matches(ath)) return false
+        return true
+    }
+
+    /** Encodes bytes as RFC 4648 base64url without padding (pure JVM/Kotlin, no android.util.Base64). */
+    fun base64UrlNoPad(bytes: ByteArray): String =
+        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+    /**
+     * Converts a NIST P-256 [java.security.interfaces.ECPublicKey] into an RFC 7517 public JWK map
+     * (`kty`, `crv`, `x`, `y`) with fixed 32-byte big-endian unsigned coordinates.
+     */
+    fun ecPublicKeyToJwk(publicKey: java.security.interfaces.ECPublicKey): Map<String, String> {
+        val w = publicKey.w
+        val x = bigIntToFixedUnsigned(w.affineX, 32)
+        val y = bigIntToFixedUnsigned(w.affineY, 32)
+        return linkedMapOf(
+            "crv" to "P-256",
+            "kty" to "EC",
+            "x" to base64UrlNoPad(x),
+            "y" to base64UrlNoPad(y),
+        )
+    }
+
+    private fun bigIntToFixedUnsigned(value: java.math.BigInteger, size: Int): ByteArray {
+        val raw = value.toByteArray()
+        val out = ByteArray(size)
+        var srcStart = 0
+        while (srcStart < raw.size && raw[srcStart].toInt() == 0) srcStart++
+        val len = raw.size - srcStart
+        require(len <= size) { "EC coordinate exceeds $size bytes" }
+        System.arraycopy(raw, srcStart, out, size - len, len)
+        return out
+    }
+
+    // --- Novel Idea #1: Tier-1 Persistent Integrity-Coupled KDF (matches Rust integrity_kdf.rs) ---
+
+    /**
+     * Pure-Kotlin RFC 5869 HKDF-SHA256 matching `rust/pass_core/src/integrity_kdf.rs`
+     * (`derive_persistent_key`) byte-for-byte so key derivation works identically even when
+     * `libpass_core.so` is absent on an unsupported ABI.
+     */
+    fun derivePersistentKey(
+        ikm: ByteArray,
+        signingPinHex: String,
+        deviceLocked: Boolean,
+        bootState: String,
+        domain: String,
+    ): ByteArray {
+        require(ikm.size >= 16) { "ikm too short" }
+        require(domain.isNotEmpty() && domain.length <= 128) { "invalid domain" }
+        val contextString =
+            "SECUA-Z2-PERSIST-v1|pin=${signingPinHex.trim().lowercase()}" +
+                "|locked=${if (deviceLocked) "1" else "0"}" +
+                "|boot=${bootState.trim().uppercase()}"
+        val salt = MessageDigest.getInstance("SHA-256")
+            .digest(contextString.toByteArray(Charsets.UTF_8))
+
+        val extractMac = javax.crypto.Mac.getInstance("HmacSHA256")
+        extractMac.init(javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"))
+        val prk = extractMac.doFinal(ikm)
+
+        val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
+        expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
+        expandMac.update(domain.toByteArray(Charsets.UTF_8))
+        expandMac.update(0x01.toByte())
+        return expandMac.doFinal()
     }
 }

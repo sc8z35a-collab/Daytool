@@ -10,7 +10,10 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
   - Android Credential Manager（`google_sign_in ^7.2.0`）→ Cloudflare Workers での実 Google 公開鍵（JWKS / RS256）署名検証 → 独自 HS256 JWT + ローテーション Refresh Token を `flutter_secure_storage` へ保存。
   - 認証済みセッションがあれば、機内モード・オフライン・長期オフライン後の Refresh Token 失効時でも **ローカルでのツール実行・書き出し・ログ閲覧を一切ブロックしません**（失効時のみ同期ステータスに非侵襲な再認証案内を表示）。
 - **最小コスト差分同期（Cloudflare D1 無料枠最適化）**:
-  - すべての設定・書き出しログをローカル Drift (SQLite) へ即時保存し、オンライン復帰時のみ `POST /v1/sync` 1リクエスト・`D1.batch()` で差分同期（動画本体・サムネイルは一切アップロードしません）。
+  - すべての設定・書き出しログをローカルの暗号化 Drift (SQLite3MultipleCiphers) へ即時保存し、オンライン復帰時のみ `POST /v1/sync` 1リクエスト・`D1.batch()` で差分同期（動画本体・サムネイルは一切アップロードしません）。
+- **Secua Z2 / テッペキ 24 層セキュリティ基盤（6 ドメイン・64 実検査項目）**:
+  - サプライチェーン検証・Rust 直接 syscall 改ざん検知・Google ルート検証付き Key Attestation・SQLite 全 DB 暗号化・2 段メディア処理プロセス隔離（`isolatedProcess` + `:media_worker`）・RFC 9449 DPoP・クロスアンカー改ざん不可監査ログを統合（Fail-Close・信頼ティア Tier-A〜D）。
+  - 詳細仕様: [`docs/SECUA_Z2_TEPPEKI_24_JA.md`](docs/SECUA_Z2_TEPPEKI_24_JA.md)
 - **実測端末スペック＆`MediaCodecList`プローブ**:
   - Kotlin Platform Channel でメーカー・モデル・SoC・RAM・ABI・コーデック別 HW エンコーダ実測上限（最大解像度・FPS・ビットレート・CBR 対応可否）を実測表示。
 

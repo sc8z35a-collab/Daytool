@@ -26,18 +26,25 @@ pub struct AntiTamperReport {
     pub tracer_pid: i64,
     pub hook_hits: Vec<String>,
     pub root_hits: Vec<String>,
+    pub mount_hits: Vec<String>,
+    pub memory_anomalies: Vec<String>,
     pub suspicious_threads: Vec<String>,
     pub dumpable_disabled: bool,
     pub direct_syscalls: bool,
     pub apk_fingerprint: Option<String>,
     pub dex_files: usize,
+    pub native_libs: usize,
+    pub manifest_sha256: Option<String>,
     pub errors: Vec<String>,
 }
 
 impl AntiTamperReport {
-    /// Findings that must block PASS (root traces are reported separately).
+    /// Findings that must block PASS and trigger Secua Z2 critical lockdown.
     pub fn compromised(&self) -> bool {
-        self.tracer_pid != 0 || !self.hook_hits.is_empty() || !self.suspicious_threads.is_empty()
+        self.tracer_pid != 0
+            || !self.hook_hits.is_empty()
+            || !self.suspicious_threads.is_empty()
+            || !self.memory_anomalies.is_empty()
     }
 }
 
@@ -198,8 +205,24 @@ const HOOK_SIGNATURES: &[&str] = &[
     "libsubstrate",
     "cycript",
     "libriru_edxp",
+    "lsplant",
+    "dobby",
+    "sandhook",
+    "libwhale",
+    "libpine",
 ];
-const ROOT_SIGNATURES: &[&str] = &["zygisk", "magisk", "libriru", "kernelsu"];
+const ROOT_SIGNATURES: &[&str] = &[
+    "zygisk",
+    "zygisknext",
+    "rezygisk",
+    "magisk",
+    "libriru",
+    "kernelsu",
+    "apatch",
+    "shamiko",
+    "trickystore",
+    "sukisu",
+];
 
 pub fn tracer_pid() -> Option<i64> {
     let status = raw_read_file("/proc/self/status", 64 * 1024)?;
@@ -235,13 +258,122 @@ pub fn scan_maps() -> (Vec<String>, Vec<String>) {
     (hooks, roots)
 }
 
+/// Pure parser for `/proc/self/mountinfo` detecting overlayfs / root-module bind mounts.
+pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
+    const SYSTEM_TARGETS: &[&str] = &["/system", "/vendor", "/product", "/apex", "/odm"];
+    const SUSPICIOUS_TOKENS: &[&str] = &[
+        "magisk",
+        "/data/adb",
+        "kernelsu",
+        "ksu",
+        "apatch",
+        "shamiko",
+        "zygisk",
+        "trickystore",
+    ];
+    let mut hits = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let Some((left, right)) = lower.split_once(" - ") else {
+            continue;
+        };
+        let left_fields: Vec<&str> = left.split_whitespace().collect();
+        let right_fields: Vec<&str> = right.split_whitespace().collect();
+        if left_fields.len() < 5 || right_fields.len() < 2 {
+            continue;
+        }
+        let mount_point = left_fields[4];
+        let fs_type = right_fields[0];
+        let mount_source = right_fields[1];
+        let super_opts = right_fields.get(2).copied().unwrap_or("");
+
+        let mut marker: Option<String> = None;
+        if let Some(tok) = SUSPICIOUS_TOKENS.iter().find(|t| {
+            mount_source.contains(**t) || super_opts.contains(**t) || mount_point.contains(**t)
+        }) {
+            marker = Some(format!("mount:{tok}@{mount_point}"));
+        } else if fs_type == "overlay"
+            && SYSTEM_TARGETS
+                .iter()
+                .any(|p| mount_point == *p || mount_point.starts_with(&format!("{p}/")))
+        {
+            marker = Some(format!("overlay:{mount_point}"));
+        }
+        if let Some(m) = marker {
+            if !hits.iter().any(|h| h == &m) {
+                hits.push(m);
+            }
+        }
+    }
+    hits
+}
+
+pub fn scan_mountinfo() -> Vec<String> {
+    raw_read_file("/proc/self/mountinfo", 4 * 1024 * 1024)
+        .map(|b| parse_mountinfo_anomalies(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
+/// Pure parser for `/proc/self/maps` detecting anonymous `rwxp` shellcode mappings and executable `memfd:` regions.
+pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let _addr = parts.next().unwrap_or("");
+        let perms = parts.next().unwrap_or("");
+        let _off = parts.next().unwrap_or("");
+        let _dev = parts.next().unwrap_or("");
+        let _inode = parts.next().unwrap_or("");
+        let path = parts.collect::<Vec<_>>().join(" ");
+        let lower_path = path.to_ascii_lowercase();
+
+        if perms.contains('x') && lower_path.contains("memfd:") {
+            let tag = format!("exec_memfd:{perms}");
+            if !hits.iter().any(|h| h == &tag) {
+                hits.push(tag);
+            }
+            continue;
+        }
+        if perms == "rwxp" {
+            // Allowlist standard ART / Dalvik JIT cache mappings.
+            let is_benign_jit = lower_path.contains("jit-cache")
+                || lower_path.contains("dalvik-jit")
+                || lower_path.contains("zygote");
+            if !is_benign_jit
+                && (lower_path.is_empty()
+                    || lower_path.starts_with("[anon")
+                    || lower_path.contains("frida"))
+            {
+                let tag = if lower_path.is_empty() {
+                    "anon_rwxp".to_string()
+                } else {
+                    format!("rwxp:{lower_path}")
+                };
+                if !hits.iter().any(|h| h == &tag) {
+                    hits.push(tag);
+                }
+            }
+        }
+    }
+    hits
+}
+
+pub fn scan_memory_anomalies() -> Vec<String> {
+    raw_read_file("/proc/self/maps", 32 * 1024 * 1024)
+        .map(|b| parse_memory_anomalies(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default()
+}
+
 pub fn scan_threads() -> Vec<String> {
     let mut hits = Vec::new();
     for tid in raw_list_dir("/proc/self/task") {
         if let Some(comm) = raw_read_file(&format!("/proc/self/task/{tid}/comm"), 256) {
             let name = String::from_utf8_lossy(&comm).trim().to_string();
             let lower = name.to_lowercase();
-            if lower.contains("gum-js-loop") || lower.contains("frida") {
+            if lower.contains("gum-js-loop")
+                || lower.contains("frida")
+                || lower.contains("gmain") && lower.contains("frida")
+            {
                 hits.push(name);
             }
         }
@@ -258,8 +390,17 @@ pub fn set_non_dumpable() -> bool {
     }
 }
 
-/// SHA-256 over every `classes*.dex` entry (raw stored bytes) and the APK Signing Block.
-pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApkFingerprint {
+    pub digest_hex: String,
+    pub dex_files: usize,
+    pub native_libs: usize,
+    pub manifest_sha256: Option<String>,
+}
+
+/// SHA-256 over every `classes*.dex`, `lib/*/lib*.so`, optional plugin `manifest.json`,
+/// and the APK Signing Block of `base.apk`.
+pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     let mut f = File::open(apk)?;
     let len = f.seek(SeekFrom::End(0))?;
     let tail_len = len.min(65_557);
@@ -289,6 +430,8 @@ pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
     let mut cd = vec![0u8; cd_size as usize];
     f.read_exact(&mut cd)?;
     let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    let mut dex_files = 0usize;
+    let mut native_libs = 0usize;
     let mut p = 0usize;
     while p + 46 <= cd.len() && cd[p..p + 4] == [0x50, 0x4b, 0x01, 0x02] {
         let csize = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]) as u64;
@@ -298,14 +441,24 @@ pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
         let loff = u32::from_le_bytes([cd[p + 42], cd[p + 43], cd[p + 44], cd[p + 45]]) as u64;
         let name = String::from_utf8_lossy(&cd[p + 46..(p + 46 + nlen).min(cd.len())]).into_owned();
         let is_dex = name.starts_with("classes") && name.ends_with(".dex") && !name.contains('/');
+        let is_so = name.starts_with("lib/") && name.ends_with(".so");
+        let is_plugin_manifest = name == "assets/flutter_assets/assets/plugins/manifest.json"
+            || name == "assets/plugins/manifest.json";
         if is_dex {
+            dex_files += 1;
+            entries.push((name, loff, csize));
+        } else if is_so {
+            native_libs += 1;
+            entries.push((name, loff, csize));
+        } else if is_plugin_manifest {
             entries.push((name, loff, csize));
         }
         p += 46 + nlen + xlen + clen;
     }
     entries.sort();
     let mut fp = Sha256::new();
-    fp.update(b"BPASS26/apk-fingerprint/v1");
+    fp.update(b"BPASS26/apk-fingerprint/v2");
+    let mut manifest_sha256: Option<String> = None;
     for (name, loff, csize) in &entries {
         let mut lh = [0u8; 30];
         f.seek(SeekFrom::Start(*loff))?;
@@ -328,8 +481,12 @@ pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
             h.update(&buf[..n]);
             left -= n as u64;
         }
+        let digest = h.finalize();
+        if name.ends_with("assets/plugins/manifest.json") {
+            manifest_sha256 = Some(hex(&digest));
+        }
         fp.update(name.as_bytes());
-        fp.update(h.finalize());
+        fp.update(digest);
     }
     // APK Signing Block (v2/v3 signatures) sits right before the central directory.
     if cd_off >= 32 {
@@ -355,7 +512,18 @@ pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
             }
         }
     }
-    Ok((hex(&fp.finalize()), entries.len()))
+    Ok(ApkFingerprint {
+        digest_hex: hex(&fp.finalize()),
+        dex_files,
+        native_libs,
+        manifest_sha256,
+    })
+}
+
+/// Convenience wrapper preserving the `(digest_hex, dex_count)` tuple signature.
+pub fn apk_fingerprint(apk: &Path) -> std::io::Result<(String, usize)> {
+    let detailed = apk_fingerprint_detailed(apk)?;
+    Ok((detailed.digest_hex, detailed.dex_files))
 }
 
 /// Runs every native check. `harden` (release builds) also makes the process
@@ -372,15 +540,19 @@ pub fn run(apk: Option<&Path>, harden: bool) -> AntiTamperReport {
     let (hooks, roots) = scan_maps();
     r.hook_hits = hooks;
     r.root_hits = roots;
+    r.mount_hits = scan_mountinfo();
+    r.memory_anomalies = scan_memory_anomalies();
     r.suspicious_threads = scan_threads();
     if harden {
         r.dumpable_disabled = set_non_dumpable();
     }
     if let Some(apk) = apk {
-        match apk_fingerprint(apk) {
-            Ok((fp, n)) => {
-                r.apk_fingerprint = Some(fp);
-                r.dex_files = n;
+        match apk_fingerprint_detailed(apk) {
+            Ok(fp) => {
+                r.apk_fingerprint = Some(fp.digest_hex);
+                r.dex_files = fp.dex_files;
+                r.native_libs = fp.native_libs;
+                r.manifest_sha256 = fp.manifest_sha256;
             }
             Err(e) => r.errors.push(format!("apk: {e}")),
         }
@@ -407,10 +579,49 @@ mod tests {
         let r = run(None, false);
         assert!(r.hook_hits.is_empty(), "{:?}", r.hook_hits);
         assert!(r.suspicious_threads.is_empty());
+        assert!(r.memory_anomalies.is_empty(), "{:?}", r.memory_anomalies);
         assert_eq!(
             r.direct_syscalls,
             cfg!(any(target_arch = "aarch64", target_arch = "x86_64"))
         );
+    }
+
+    #[test]
+    fn mountinfo_parser_flags_system_overlay_and_root_modules() {
+        let sample = "\
+22 1 253:0 / / ro,relatime - ext4 /dev/block/dm-0 ro
+45 22 0:31 / /system/bin ro,relatime - overlay KSU lowerdir=/data/adb/modules/foo:/system/bin
+46 22 0:32 / /vendor/lib64 ro,relatime - overlay overlay lowerdir=/vendor/lib64
+47 22 0:33 / /data/local/tmp rw,relatime - tmpfs tmpfs rw
+";
+        let hits = parse_mountinfo_anomalies(sample);
+        assert!(
+            hits.iter()
+                .any(|h| h.contains("ksu") || h.contains("/data/adb")),
+            "{hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h == "overlay:/vendor/lib64"),
+            "{hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.contains("/data/local/tmp")),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn memory_anomaly_parser_flags_anon_rwx_and_exec_memfd_but_allows_jit() {
+        let sample = "\
+70000000-70010000 r-xp 00000000 00:00 0 /system/lib64/libc.so
+70020000-70030000 rwxp 00000000 00:00 0 [anon:dalvik-jit-code-cache]
+70040000-70050000 rwxp 00000000 00:00 0
+70060000-70070000 r-xp 00000000 00:00 123 /memfd:jit-payload (deleted)
+";
+        let hits = parse_memory_anomalies(sample);
+        assert!(hits.contains(&"anon_rwxp".to_string()), "{hits:?}");
+        assert!(hits.contains(&"exec_memfd:r-xp".to_string()), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.contains("dalvik-jit")), "{hits:?}");
     }
 
     fn zip_with(entries: &[(&str, &[u8])], sig_block: Option<&[u8]>) -> Vec<u8> {
@@ -454,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn apk_fingerprint_tracks_dex_and_signature() {
+    fn apk_fingerprint_tracks_dex_so_manifest_and_signature() {
         let dir = std::env::temp_dir();
         let write = |name: &str, bytes: Vec<u8>| {
             let p = dir.join(format!("{name}_{}.apk", crate::util::new_id().unwrap()));
@@ -467,6 +678,8 @@ mod tests {
                 &[
                     ("classes.dex", b"dex-one"),
                     ("classes2.dex", b"dex-two"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-v1"),
+                    ("assets/plugins/manifest.json", b"{\"v\":1}"),
                     ("res/a.png", b"png"),
                 ],
                 Some(b"signer-A"),
@@ -478,6 +691,8 @@ mod tests {
                 &[
                     ("classes.dex", b"dex-one"),
                     ("classes2.dex", b"dex-TWO"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-v1"),
+                    ("assets/plugins/manifest.json", b"{\"v\":1}"),
                     ("res/a.png", b"png"),
                 ],
                 Some(b"signer-A"),
@@ -489,6 +704,34 @@ mod tests {
                 &[
                     ("classes.dex", b"dex-one"),
                     ("classes2.dex", b"dex-two"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-PATCHED"),
+                    ("assets/plugins/manifest.json", b"{\"v\":1}"),
+                    ("res/a.png", b"png"),
+                ],
+                Some(b"signer-A"),
+            ),
+        );
+        let d = write(
+            "d",
+            zip_with(
+                &[
+                    ("classes.dex", b"dex-one"),
+                    ("classes2.dex", b"dex-two"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-v1"),
+                    ("assets/plugins/manifest.json", b"{\"v\":2}"),
+                    ("res/a.png", b"png"),
+                ],
+                Some(b"signer-A"),
+            ),
+        );
+        let e = write(
+            "e",
+            zip_with(
+                &[
+                    ("classes.dex", b"dex-one"),
+                    ("classes2.dex", b"dex-two"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-v1"),
+                    ("assets/plugins/manifest.json", b"{\"v\":1}"),
                     ("res/a.png", b"png"),
                 ],
                 Some(b"signer-B"),
@@ -500,21 +743,31 @@ mod tests {
                 &[
                     ("classes.dex", b"dex-one"),
                     ("classes2.dex", b"dex-two"),
+                    ("lib/arm64-v8a/libpass_core.so", b"elf-v1"),
+                    ("assets/plugins/manifest.json", b"{\"v\":1}"),
                     ("res/a.png", b"PNG"),
                 ],
                 Some(b"signer-A"),
             ),
         );
-        let (fa, n) = apk_fingerprint(&a).unwrap();
-        assert_eq!(n, 2);
-        assert_ne!(fa, apk_fingerprint(&b).unwrap().0, "dex change");
-        assert_ne!(fa, apk_fingerprint(&c).unwrap().0, "re-signed");
-        assert_eq!(
-            fa,
-            apk_fingerprint(&a2).unwrap().0,
-            "non-dex resource change is not part of it"
+        let fa = apk_fingerprint_detailed(&a).unwrap();
+        assert_eq!(fa.dex_files, 2);
+        assert_eq!(fa.native_libs, 1);
+        assert!(fa.manifest_sha256.is_some());
+        assert_ne!(fa.digest_hex, apk_fingerprint(&b).unwrap().0, "dex change");
+        assert_ne!(fa.digest_hex, apk_fingerprint(&c).unwrap().0, ".so change");
+        assert_ne!(
+            fa.digest_hex,
+            apk_fingerprint(&d).unwrap().0,
+            "manifest change"
         );
-        for p in [a, b, c, a2] {
+        assert_ne!(fa.digest_hex, apk_fingerprint(&e).unwrap().0, "re-signed");
+        assert_eq!(
+            fa.digest_hex,
+            apk_fingerprint(&a2).unwrap().0,
+            "non-code resource change is not part of it"
+        );
+        for p in [a, b, c, d, e, a2] {
             std::fs::remove_file(p).ok();
         }
     }

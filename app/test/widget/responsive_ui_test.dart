@@ -31,8 +31,8 @@ import 'package:material_ui/material_ui.dart';
 const _safeAuditReport = SecurityAuditReport(
   overallStatus: SecurityThreatLevel.safe,
   isDebugBuild: false,
-  totalChecks: 16,
-  passedChecks: 16,
+  totalChecks: 24,
+  passedChecks: 24,
   elapsedMs: 10,
   checkedAtMs: 1700000000000,
   distributionChannel: 'owner_direct',
@@ -330,7 +330,7 @@ void main() {
     expect(find.text('書き出しログ'), findsOneWidget);
     expect(find.text('端末スペック'), findsOneWidget);
     expect(find.text('DAYTOOL バージョンと情報'), findsOneWidget);
-    expect(find.text('Secua Z1 チェック'), findsOneWidget);
+    expect(find.text('Secua Z2 チェック'), findsOneWidget);
 
     await tester.tap(find.text('書き出しログ'));
     await tester.pumpAndSettle();
@@ -386,6 +386,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           apiClientProvider.overrideWithValue(api),
           syncServiceProvider.overrideWithValue(sync),
+          securityChannelProvider.overrideWithValue(_ControlledSecurityChannel()),
           diagnosticsChannelProvider.overrideWithValue(fakeDiag),
           deviceSpecProvider.overrideWith((_) async => _fakeSpec()),
         ],
@@ -803,6 +804,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           apiClientProvider.overrideWithValue(api),
           syncServiceProvider.overrideWithValue(sync),
+          securityChannelProvider.overrideWithValue(_ControlledSecurityChannel()),
           exportServiceChannelProvider.overrideWithValue(fakeExportService),
         ],
         child: const DaytoolApp(),
@@ -829,6 +831,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           apiClientProvider.overrideWithValue(api),
           syncServiceProvider.overrideWithValue(sync),
+          securityChannelProvider.overrideWithValue(_ControlledSecurityChannel()),
           exportServiceChannelProvider.overrideWithValue(fakeExportService),
           exportJobControllerProvider.overrideWith(_RunningExportJobController.new),
         ],

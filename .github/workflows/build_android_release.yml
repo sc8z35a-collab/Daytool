@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve Build Commit Metadata
         id: git_meta
@@ -53,14 +53,14 @@ jobs:
           echo "Building commit ${SHORT_SHA} (${FULL_SHA}): ${COMMIT_SUBJECT}"
 
       - name: Setup Java 21 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: 'temurin'
           java-version: '21'
           cache: 'gradle'
 
       - name: Setup Flutter 3.50.1
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: '3.50.1'
           channel: 'stable'
@@ -75,17 +75,17 @@ jobs:
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
 
-      # Bucket PASS 2026 crypto core: Rust -> libpass_core.so for every ABI, with
-      # 16 KB page alignment verified (Android 15+). Its tests (unit + RFC / NIST ACVP
-      # known-answer vectors) are part of the quality gate below.
-      - name: Rust toolchain (stable, Android & WASI targets) + cargo-ndk
+      # Bucket PASS 2026 / Secua Z2 / Rocin'Time crypto & anti-tamper cores: Rust -> .so for
+      # Android ABIs (16 KB page aligned) + wasm32-wasip2 decryptor, with cargo-deny SCA.
+      - name: Rust toolchain (pinned, Android & WASI targets) + cargo-ndk + cargo-deny
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install stable --profile minimal \
+          rustup toolchain install 1.100.0 --profile minimal \
             -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android -t wasm32-wasip2
-          rustup default stable
+          rustup default 1.100.0
           cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install cargo-deny --locked
 
       - name: Refresh the Key Attestation revocation snapshot (bundled, PASS is offline)
         shell: bash
@@ -128,14 +128,14 @@ jobs:
           flutter pub get
           dart run build_runner build
 
-      # Never sign and publish a build that does not analyze cleanly or fails its tests.
-      - name: Quality gate (flutter analyze + flutter test + PASS & Rocin'Time core tests)
+      # Never sign and publish a build that does not analyze cleanly, has known Rust advisories, or fails tests.
+      - name: Quality & SCA gate (flutter analyze + flutter test + PASS & Rocin'Time core tests + cargo-deny)
         shell: bash
         run: |
           set -euo pipefail
           (cd app && flutter analyze && flutter test)
           (cd rust/daytool_crypto_common && cargo test --release)
-          (cd rust/pass_core && cargo test --locked --release)
+          (cd rust/pass_core && cargo deny check advisories bans licenses sources && cargo test --locked --release)
           (cd rust/rocintime_core && cargo test --release)
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
@@ -272,7 +272,7 @@ jobs:
 
       - name: Upload Generated Keystore Base64 Artifact (First-Time Only, 1-day retention)
         if: steps.keystore.outputs.keystore_generated == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daytool-release-keystore-base64
           path: ${{ steps.keystore.outputs.keystore_b64_path }}
@@ -294,7 +294,7 @@ jobs:
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
-          # Secua Z1 / TEPPEKI L13: obfuscate Dart code; the symbol files (needed to read
+          # Secua Z2 / TEPPEKI L4: obfuscate Dart code; the symbol files (needed to read
           # obfuscated crash stacks with `flutter symbolize`) are kept as an artifact.
           flutter build apk --release \
             --obfuscate \
@@ -321,12 +321,12 @@ jobs:
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
         run: |
           set -euo pipefail
-          # Google Play re-signs the AAB with the Play App Signing key. Pinning only the
-          # upload key would flag every Play install as re-signed, so without the Play
-          # key's SHA-256 the signature pin check is left out of this AAB.
+          # Secua Z2 L2 (Fail-Close): Google Play re-signs AABs with the Play App Signing key.
+          # Never publish an AAB with an empty signature pin; fail the release build until
+          # GOOGLE_PLAY_APP_SIGNING_SHA256 is configured in GitHub Secrets.
           if [[ -z "${GOOGLE_PLAY_APP_SIGNING_SHA256}" ]]; then
-            echo "::warning title=GOOGLE_PLAY_APP_SIGNING_SHA256 未設定::Play Console → アプリの完全性 → アプリ署名鍵の SHA-256 を Secrets に登録すると、AAB にも署名ピン検証が入ります。今回の AAB はピン検証なしでビルドします。"
-            export DAYTOOL_EXPECTED_SIGNING_SHA256=""
+            echo "::error title=GOOGLE_PLAY_APP_SIGNING_SHA256 未設定::AAB ビルドには Play Console → アプリの完全性 → アプリ署名鍵の SHA-256 を GitHub Secret 'GOOGLE_PLAY_APP_SIGNING_SHA256' に登録する必要があります（空ピンビルド禁止）。"
+            exit 1
           fi
           flutter build appbundle --release \
             --obfuscate \
@@ -392,7 +392,7 @@ jobs:
 
       # R8 mapping: needed to read obfuscated Kotlin stack traces of this exact build.
       - name: Upload R8 mapping
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daytool-r8-mapping-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/app/outputs/mapping/release/mapping.txt
@@ -401,7 +401,7 @@ jobs:
 
       - name: Upload Release APK Artifact
         if: inputs.build_format == 'apk' || inputs.build_format == 'both'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daytool-android-release-apk-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/app/outputs/flutter-apk/app-release.apk
@@ -410,7 +410,7 @@ jobs:
 
       - name: Upload Release AAB Artifact
         if: inputs.build_format == 'aab' || inputs.build_format == 'both'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daytool-android-release-aab-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/app/outputs/bundle/release/app-release.aab
@@ -418,7 +418,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Dart symbol files (for reading obfuscated crash stacks)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: daytool-dart-symbols-${{ steps.git_meta.outputs.short_sha }}
           path: app/build/debug-info/

@@ -267,6 +267,7 @@ class PassVaultChannelHandler(
                 String(out, Charsets.UTF_8).also { out.fill(0) }
             }
             "setBlockWords" -> background(result) {
+                if (vault.vaultExists()) requireUnlocked()
                 nativeJson("setBlockWords", JSONObject().put("words", JSONArray(call.argument<List<String>>("words") ?: emptyList<String>())).put("append", call.argument<Boolean>("append") ?: true))
             }
             "createVault" -> background(result) {
@@ -477,9 +478,11 @@ class PassVaultChannelHandler(
 
             // --- engraved log --------------------------------------------------------
             "logEvent" -> background(result) {
+                requireUnlocked()
                 vault.engrave(call.argument<String>("eventType") ?: "", call.argument<String>("vaultName") ?: "", call.argument<String>("result") ?: "SUCCESS")
             }
             "logsList" -> background(result) {
+                requireUnlocked()
                 val args = JSONObject()
                     .put("offset", call.argument<Int>("offset") ?: 0)
                     .put("limit", call.argument<Int>("limit") ?: 100)
@@ -491,6 +494,7 @@ class PassVaultChannelHandler(
             "logsVerify" -> {
                 val full = call.argument<Boolean>("full") ?: false
                 background(result) {
+                    requireUnlocked()
                     val out = nativeJson("logVerify", JSONObject().put("full", full).put("threads", 4))
                     if (full) emit(mapOf("type" to "logVerified", "report" to out))
                     out
@@ -532,6 +536,7 @@ class PassVaultChannelHandler(
                 rep
             }
             "backupVerify" -> background(result) {
+                requireUnlocked()
                 val f = browser.resolve(call.argument<String>("path") ?: "")
                 nativeJson("backupVerify", JSONObject().put("path", f.path), bytes(call, "masterPassword"), bytes(call, "passphrase"))
             }

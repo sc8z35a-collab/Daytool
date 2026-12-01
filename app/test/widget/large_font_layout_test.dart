@@ -26,6 +26,8 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../support/pass_fakes.dart';
+
 // Every screen, sheet and dialog below used to overflow (content cut off, buttons pushed
 // off screen) on 360dp phones, in landscape, or with Android's large font sizes, several
 // of them already at the default font size. Any overflow fails these tests.
@@ -164,7 +166,7 @@ final Map<String, _Case> _cases = {
     expect: 'DAYTOOL バージョンと情報',
   ),
   'login': (home: () => const LoginScreen(), open: null, expect: 'Google でサインイン'),
-  'app info': (home: () => const AppInfoScreen(), open: null, expect: 'SECUA Z1 SECURITY'),
+  'app info': (home: () => const AppInfoScreen(), open: null, expect: 'SECUA Z2 SECURITY'),
   'device info': (home: () => const DeviceInfoScreen(), open: null, expect: '診断ログ（クラッシュ・書き出しステージ）'),
   'timeline': (home: () => const MediaConcatScreen(startFreshOnOpen: false), open: _addClips, expect: '書き出し'),
   'clip menu': (home: () => const MediaConcatScreen(startFreshOnOpen: false), open: _openClipMenu, expect: '動画の長さ'),
@@ -260,6 +262,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           apiClientProvider.overrideWithValue(api),
           syncServiceProvider.overrideWithValue(sync),
+          securityChannelProvider.overrideWithValue(SafeSecurityChannel()),
           mediaPickerChannelProvider.overrideWithValue(_Picker()),
           deviceSpecProvider.overrideWith((_) async => _spec()),
           syncStatusProvider.overrideWith(

@@ -161,4 +161,105 @@ class TeppekiCryptoTest {
         }
         assertArrayEquals(expected, raw)
     }
+
+    private fun intBytes(v: Int): ByteArray {
+        val bytes = mutableListOf<Byte>()
+        var rem = v
+        do {
+            bytes.add(0, (rem and 0xFF).toByte())
+            rem = rem ushr 8
+        } while (rem != 0)
+        if ((bytes[0].toInt() and 0x80) != 0) bytes.add(0, 0)
+        return tlv(tag(0x02), bytes.toByteArray())
+    }
+
+    /** [709] EXPLICIT OCTET STRING containing AttestationApplicationId SEQUENCE. */
+    private fun appIdTag709(pkg: String, sigDigest: ByteArray): ByteArray {
+        val pkgInfo = seq(tlv(tag(0x04), pkg.toByteArray(Charsets.UTF_8)), int(5))
+        val pkgSet = tlv(tag(0x31), pkgInfo)
+        val sigSet = tlv(tag(0x31), tlv(tag(0x04), sigDigest))
+        val appIdDer = seq(pkgSet, sigSet)
+        return tlv(tag(0xBF, 0x85, 0x45), tlv(tag(0x04), appIdDer))
+    }
+
+    @Test
+    fun parsesChallengeAppIdPatchLevelsAndRejectsReplayOrForeignApp() {
+        val challenge = ByteArray(32) { (0xA0 + it).toByte() }
+        val sigBytes = ByteArray(32) { (it + 1).toByte() }
+        val sigHex = sigBytes.joinToString("") { "%02x".format(it) }
+        val sw = seq(appIdTag709("io.github.sc8z35a.daytool", sigBytes))
+        val hw = seq(
+            rootOfTrust(locked = true, bootState = 0),
+            tlv(tag(0xBF, 0x85, 0x41), intBytes(150000)), // [705] osVersion
+            tlv(tag(0xBF, 0x85, 0x42), intBytes(202611)), // [706] osPatchLevel
+            tlv(tag(0xBF, 0x85, 0x4F), intBytes(20261105)), // [719] bootPatchLevel
+        )
+        val ext = tlv(
+            tag(0x04),
+            seq(
+                int(4),
+                enum(2), // StrongBox
+                int(300),
+                enum(2),
+                tlv(tag(0x04), challenge),
+                octets(0),
+                sw,
+                hw,
+            ),
+        )
+        val rec = TeppekiCrypto.parseAttestation(ext)!!
+        assertArrayEquals(challenge, rec.attestationChallenge)
+        assertEquals(32, rec.verifiedBootHash?.size)
+        assertEquals(150000, rec.osVersion)
+        assertEquals(202611, rec.osPatchLevel)
+        assertEquals(20261105, rec.bootPatchLevel)
+        assertEquals(listOf("io.github.sc8z35a.daytool"), rec.applicationPackages)
+        assertEquals(listOf(sigHex), rec.applicationSignatureDigests)
+
+        assertTrue(TeppekiCrypto.matchesChallenge(rec, challenge))
+        assertFalse(TeppekiCrypto.matchesChallenge(rec, ByteArray(32)))
+        assertTrue(TeppekiCrypto.matchesApplicationId(rec, "io.github.sc8z35a.daytool", sigHex, requirePresent = true))
+        assertFalse(TeppekiCrypto.matchesApplicationId(rec, "com.evil.clone", sigHex, requirePresent = true))
+        assertFalse(TeppekiCrypto.matchesApplicationId(rec, "io.github.sc8z35a.daytool", "00".repeat(32), requirePresent = true))
+
+        // Trust gate: RootOfTrust is NEVER trusted when chain/challenge/appId/revocation fails
+        val good = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.GOOGLE_ROOT, challengeMatched = true, appIdMatched = true, revoked = false,
+        )
+        assertTrue(good.chainTrusted)
+        assertTrue(good.hardwareTrusted)
+        assertEquals("safe", good.severity)
+
+        val badChain = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.INVALID, challengeMatched = true, appIdMatched = true, revoked = false,
+        )
+        assertFalse(badChain.chainTrusted)
+        assertFalse(badChain.hardwareTrusted)
+        assertEquals("critical", badChain.severity)
+
+        val otherRoot = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.OTHER_ROOT, challengeMatched = true, appIdMatched = true, revoked = false,
+        )
+        assertFalse(otherRoot.chainTrusted)
+        assertFalse(otherRoot.hardwareTrusted)
+        assertEquals("warning", otherRoot.severity)
+
+        val replay = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.GOOGLE_ROOT, challengeMatched = false, appIdMatched = true, revoked = false,
+        )
+        assertFalse(replay.hardwareTrusted)
+        assertEquals("critical", replay.severity)
+
+        val foreignApp = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.GOOGLE_ROOT, challengeMatched = true, appIdMatched = false, revoked = false,
+        )
+        assertFalse(foreignApp.hardwareTrusted)
+        assertEquals("critical", foreignApp.severity)
+
+        val revokedVerdict = TeppekiCrypto.evaluateAttestationTrust(
+            rec, TeppekiCrypto.ChainStatus.GOOGLE_ROOT, challengeMatched = true, appIdMatched = true, revoked = true,
+        )
+        assertFalse(revokedVerdict.hardwareTrusted)
+        assertEquals("critical", revokedVerdict.severity)
+    }
 }

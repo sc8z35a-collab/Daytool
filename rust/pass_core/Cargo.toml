@@ -12,7 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 # Every dependency is MIT and/or Apache-2.0 licensed (GPL-3.0 compatible, PQ5).
 [dependencies]
-daytool_crypto_common = { path = "../daytool_crypto_common" }
+daytool_crypto_common = { version = "0.1.0", path = "../daytool_crypto_common" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "parallel"] }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }

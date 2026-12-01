@@ -13,6 +13,7 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -430,7 +431,7 @@ class MediaPickerHandler(private val context: Context) {
                 }
             } catch (_: Exception) {}
         } else {
-            val file = File(uri.path ?: uriString)
+            val file = requireSafeLocalInputFile(uri.path ?: uriString)
             if (file.exists()) {
                 displayName = file.name
                 sizeBytes = file.length()
@@ -448,6 +449,22 @@ class MediaPickerHandler(private val context: Context) {
             probeImageMetadata(uri, isContentUri, displayName, mimeType, sizeBytes)
         }
     }
+
+    private fun approvedStagingRoots(): List<File> =
+        listOfNotNull(context.cacheDir, context.externalCacheDir)
+
+    private fun requireSafeLocalInputFile(rawPath: String): File =
+        MediaPathPolicy.requireSafeLocalInput(
+            candidate = File(rawPath),
+            appPrivateDataRoot = File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = approvedStagingRoots(),
+        )
+
+    private fun requireSafeStagingTarget(rawPath: String): File =
+        MediaPathPolicy.requireContainedWithin(
+            target = File(rawPath),
+            allowedRoots = approvedStagingRoots(),
+        )
 
     /**
      * Resolves a media URI into a real local POSIX file path readable by FFmpeg
@@ -482,7 +499,7 @@ class MediaPickerHandler(private val context: Context) {
             } else {
                 uriString
             }
-            val localFile = File(rawPath)
+            val localFile = requireSafeLocalInputFile(rawPath)
             if (canOpenFileDirectly(localFile) && (isVideo || !localFile.absolutePath.contains('%'))) {
                 return mapOf(
                     "path" to localFile.absolutePath,
@@ -538,7 +555,7 @@ class MediaPickerHandler(private val context: Context) {
                 }
             } catch (_: Exception) {}
         } else {
-            val localFile = File(uri.path ?: uriString)
+            val localFile = requireSafeLocalInputFile(uri.path ?: uriString)
             if (localFile.exists()) {
                 if (displayName.isNullOrBlank()) displayName = localFile.name
                 expectedSize = localFile.length().coerceAtLeast(0L)
@@ -553,7 +570,7 @@ class MediaPickerHandler(private val context: Context) {
             mimeType = guessMimeFromName(resolvedDisplayName)
         }
 
-        val targetDir = File(targetDirPath)
+        val targetDir = requireSafeStagingTarget(targetDirPath)
         targetDir.mkdirs()
 
         // Verify sufficient free disk space (expectedSize + 64MB safety margin)
@@ -573,7 +590,10 @@ class MediaPickerHandler(private val context: Context) {
 
         val safeBase = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "in_clip" }
         val safeExt = resolveSafeExtension(resolvedDisplayName, mimeType, isVideo)
-        val outFile = File(targetDir, "$safeBase.$safeExt")
+        val outFile = MediaPathPolicy.requireContainedWithin(
+            target = File(targetDir, "$safeBase.$safeExt"),
+            allowedRoots = approvedStagingRoots(),
+        )
 
         var copiedBytes = 0L
         try {
@@ -691,14 +711,43 @@ class MediaPickerHandler(private val context: Context) {
     fun predecodeImageToFile(uriString: String, targetPath: String, maxDimension: Int?): Map<String, Any> {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
-        val outFile = File(targetPath)
+        val outFile = requireSafeStagingTarget(targetPath)
         outFile.parentFile?.mkdirs()
+
+        // Secua Z2 L13 (Tier-1): attempt zero-privilege isolatedProcess pre-decode over read-only/write-only FDs first.
+        try {
+            openReadOnlyPfd(uri, isContentUri)?.use { inPfd ->
+                ParcelFileDescriptor.open(
+                    outFile,
+                    ParcelFileDescriptor.MODE_CREATE or
+                        ParcelFileDescriptor.MODE_TRUNCATE or
+                        ParcelFileDescriptor.MODE_WRITE_ONLY,
+                ).use { outPfd ->
+                    val isolated = MediaIsolationCoordinator.runIsolatedJob(
+                        context = context,
+                        what = MediaIsolatedWorkerService.MSG_PREDECODE_IMAGE,
+                        inputFd = inPfd,
+                        outputFd = outPfd,
+                        maxDimension = maxDimension,
+                    )
+                    if (isolated != null && outFile.exists() && outFile.length() > 0L) {
+                        return mapOf(
+                            "path" to outFile.absolutePath,
+                            "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
+                            "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to in-process software ImageDecoder/BitmapFactory if OS blocks isolated bind.
+        }
 
         val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = if (isContentUri) {
                 ImageDecoder.createSource(context.contentResolver, uri)
             } else {
-                ImageDecoder.createSource(File(uri.path ?: uriString))
+                ImageDecoder.createSource(requireSafeLocalInputFile(uri.path ?: uriString))
             }
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -771,6 +820,21 @@ class MediaPickerHandler(private val context: Context) {
         }
     }
 
+    private fun openReadOnlyPfd(uri: Uri, isContentUri: Boolean): ParcelFileDescriptor? = try {
+        if (isContentUri) {
+            context.contentResolver.openFileDescriptor(uri, "r")
+        } else {
+            val safeFile = requireSafeLocalInputFile(uri.path ?: uri.toString())
+            if (safeFile.exists()) {
+                ParcelFileDescriptor.open(safeFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            } else {
+                null
+            }
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     private fun probeUriLightweight(uri: Uri): Map<String, Any?>? {
         val mime = context.contentResolver.getType(uri) ?: ""
         var name = uri.lastPathSegment ?: "media"
@@ -819,6 +883,37 @@ class MediaPickerHandler(private val context: Context) {
         mimeType: String,
         sizeBytes: Long,
     ): Map<String, Any?> {
+        // Secua Z2 L13 (Tier-1): probe untrusted container metadata in zero-privilege isolatedProcess first.
+        try {
+            openReadOnlyPfd(uri, isContentUri)?.use { inPfd ->
+                val isolated = MediaIsolationCoordinator.runIsolatedJob(
+                    context = context,
+                    what = MediaIsolatedWorkerService.MSG_PROBE_VIDEO,
+                    inputFd = inPfd,
+                )
+                if (isolated != null) {
+                    return mapOf(
+                        "uri" to uri.toString(),
+                        "displayName" to displayName,
+                        "mimeType" to mimeType,
+                        "mediaType" to "video",
+                        "sizeBytes" to sizeBytes,
+                        "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
+                        "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
+                        "durationMs" to isolated.getLong(MediaIsolatedWorkerService.RESULT_DURATION_MS, 0L),
+                        "hasAudio" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_HAS_AUDIO, false),
+                        "rotationDegrees" to isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0),
+                        "exifOrientation" to 1,
+                        "isHdr" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_IS_HDR, false),
+                        "colorTransfer" to 0,
+                        "colorStandard" to 0,
+                        "requiresImagePredecode" to false,
+                        "metadataProbed" to true,
+                    )
+                }
+            }
+        } catch (_: Throwable) {}
+
         var width = 0
         var height = 0
         var durationMs = 0L
@@ -833,7 +928,7 @@ class MediaPickerHandler(private val context: Context) {
             if (isContentUri) {
                 retriever.setDataSource(context, uri)
             } else {
-                retriever.setDataSource(uri.path ?: uri.toString())
+                retriever.setDataSource(requireSafeLocalInputFile(uri.path ?: uri.toString()).absolutePath)
             }
             width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
             height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
@@ -894,6 +989,44 @@ class MediaPickerHandler(private val context: Context) {
         mimeType: String,
         sizeBytes: Long,
     ): Map<String, Any?> {
+        // Secua Z2 L13 (Tier-1): probe untrusted image EXIF/bounds in isolatedProcess first.
+        try {
+            openReadOnlyPfd(uri, isContentUri)?.use { inPfd ->
+                val isolated = MediaIsolationCoordinator.runIsolatedJob(
+                    context = context,
+                    what = MediaIsolatedWorkerService.MSG_PROBE_IMAGE,
+                    inputFd = inPfd,
+                )
+                if (isolated != null) {
+                    val w = isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0)
+                    val h = isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0)
+                    if (w > 0 && h > 0) {
+                        val orient = isolated.getInt(
+                            MediaIsolatedWorkerService.RESULT_EXIF_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                        val rot = isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0)
+                        return mapOf(
+                            "uri" to uri.toString(),
+                            "displayName" to displayName,
+                            "mimeType" to mimeType,
+                            "mediaType" to "image",
+                            "sizeBytes" to sizeBytes,
+                            "width" to w,
+                            "height" to h,
+                            "durationMs" to 0,
+                            "hasAudio" to false,
+                            "rotationDegrees" to rot,
+                            "exifOrientation" to orient,
+                            "isHdr" to false,
+                            "requiresImagePredecode" to shouldPredecodeImage(displayName, mimeType, orient),
+                            "metadataProbed" to true,
+                        )
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
         var width = 0
         var height = 0
         var exifOrientation = ExifInterface.ORIENTATION_NORMAL
@@ -922,7 +1055,7 @@ class MediaPickerHandler(private val context: Context) {
                 val src = if (isContentUri) {
                     ImageDecoder.createSource(context.contentResolver, uri)
                 } else {
-                    ImageDecoder.createSource(File(uri.path ?: uri.toString()))
+                    ImageDecoder.createSource(requireSafeLocalInputFile(uri.path ?: uri.toString()))
                 }
                 val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
                     width = info.size.width
@@ -1013,7 +1146,7 @@ class MediaPickerHandler(private val context: Context) {
     private fun openInputStream(uri: Uri, isContentUri: Boolean) = if (isContentUri) {
         context.contentResolver.openInputStream(uri)
     } else {
-        File(uri.path ?: uri.toString()).takeIf { it.exists() }?.inputStream()
+        requireSafeLocalInputFile(uri.path ?: uri.toString()).takeIf { it.exists() }?.inputStream()
     }
 
     private fun tryPersistReadPermission(uri: Uri) {

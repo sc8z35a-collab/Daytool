@@ -15,18 +15,24 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Secua Z1 (server side): per-IP limit on the sign-in endpoints. The key is the
+  // Secua Z2 (server side): per-IP limits on auth and sync endpoints. The key is the
   // client IP from CF-Connecting-IP; period must be 10 or 60 seconds.
   "ratelimits": [
     {
       "name": "AUTH_RATE_LIMITER",
       "namespace_id": "1001",
       "simple": { "limit": 20, "period": 60 }
+    },
+    {
+      "name": "SYNC_RATE_LIMITER",
+      "namespace_id": "1002",
+      "simple": { "limit": 120, "period": 60 }
     }
   ],
   "vars": {
     "GOOGLE_JWKS_URL": "https://www.googleapis.com/oauth2/v3/certs",
-    "ACCESS_TOKEN_TTL_SECONDS": "3600",
-    "REFRESH_TOKEN_TTL_SECONDS": "7776000"
+    "ACCESS_TOKEN_TTL_SECONDS": "900",
+    "REFRESH_TOKEN_TTL_SECONDS": "7776000",
+    "EXPECTED_ANDROID_PACKAGE": "io.github.sc8z35a.daytool"
   }
 }

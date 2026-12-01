@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:uuid/uuid.dart';
@@ -103,12 +104,24 @@ class ApiClient {
     String Function()? clientIntegrityHeader,
     Future<String?> Function()? deviceBindingPublicKey,
     Future<String?> Function(String message)? signDeviceProof,
+    Future<String?> Function({
+      required String htm,
+      required String htu,
+      String? ath,
+    })? signDpopProof,
+    Future<List<String>?> Function(String challenge)? exportAttestationChain,
+    Future<String?> Function(String requestHash)? requestPlayIntegrityToken,
+    bool allowInsecureLocalhost = kDebugMode,
   }) : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
        _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
        _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
        _clientIntegrityHeader = clientIntegrityHeader,
        _deviceBindingPublicKey = deviceBindingPublicKey,
        _signDeviceProof = signDeviceProof,
+       _signDpopProof = signDpopProof,
+       _exportAttestationChain = exportAttestationChain,
+       _requestPlayIntegrityToken = requestPlayIntegrityToken,
+       _allowInsecureLocalhost = allowInsecureLocalhost,
        _http =
            httpClient ??
            _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
@@ -118,10 +131,18 @@ class ApiClient {
   final bool Function()? _isCloudBlockedBySecurity;
   final String Function()? _clientIntegrityHeader;
 
-  /// TEPPEKI L15: the hardware-held device key (public half as base64 SPKI) and
-  /// its signer. Both null in tests and on devices without a usable key store.
+  /// Secua Z2 L17 / L18: hardware device-binding key, DPoP signer, Key Attestation chain
+  /// exporter, and Play Integrity client. Optional so unit tests can opt in selectively.
   final Future<String?> Function()? _deviceBindingPublicKey;
   final Future<String?> Function(String message)? _signDeviceProof;
+  final Future<String?> Function({
+    required String htm,
+    required String htu,
+    String? ath,
+  })? _signDpopProof;
+  final Future<List<String>?> Function(String challenge)? _exportAttestationChain;
+  final Future<String?> Function(String requestHash)? _requestPlayIntegrityToken;
+  final bool _allowInsecureLocalhost;
   final http.Client _http;
   final Uuid _uuid = const Uuid();
 
@@ -173,10 +194,11 @@ class ApiClient {
         ? _baseUrl.substring(0, _baseUrl.length - 1)
         : _baseUrl;
     final parsed = Uri.parse('$normalized$path');
-    // Enterprise transport rule: strictly require HTTPS for non-localhost endpoints.
-    final isLocalhost =
-        parsed.host == 'localhost' || parsed.host == '127.0.0.1';
-    if (parsed.scheme != 'https' && !isLocalhost) {
+    // Secua Z2 L19: strictly require HTTPS in release builds (cleartext localhost only in debug).
+    final isDebugLocalhost =
+        _allowInsecureLocalhost &&
+        (parsed.host == 'localhost' || parsed.host == '127.0.0.1');
+    if (parsed.scheme != 'https' && !isDebugLocalhost) {
       throw const ApiException(
         statusCode: 0,
         code: 'INSECURE_TRANSPORT',
@@ -186,23 +208,76 @@ class ApiClient {
     return parsed;
   }
 
+  /// Secua Z2 L18: fetches a single-use server-signed challenge for Key Attestation / Play Integrity.
+  /// Returns null gracefully if the backend does not yet expose `/v1/auth/challenge`.
+  Future<String?> fetchAuthChallenge(String deviceId) async {
+    try {
+      final data = await _postJson(
+        '/v1/auth/challenge',
+        body: {'deviceId': deviceId},
+        attachDpop: false,
+      );
+      final challenge = data['challenge'];
+      return challenge is String && challenge.isNotEmpty ? challenge : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<AuthSession> exchangeGoogleIdToken({
     required String idToken,
     required String deviceId,
   }) async {
+    // Secua Z2 L18: obtain one-time server challenge and attest the device key BEFORE
+    // reading publicKeySpki / signing deviceProof / DPoP so the attested leaf certificate
+    // matches the exact device key registered on the server.
+    String? attestationChallenge;
+    List<String>? attestationChain;
+    String? playIntegrityToken;
+
+    if ((_exportAttestationChain != null || _requestPlayIntegrityToken != null) &&
+        isConfigured &&
+        _isCloudBlockedBySecurity?.call() != true) {
+      attestationChallenge = await fetchAuthChallenge(deviceId);
+      if (attestationChallenge != null) {
+        if (_exportAttestationChain != null) {
+          try {
+            attestationChain = await _exportAttestationChain(attestationChallenge)
+                .timeout(const Duration(seconds: 10));
+          } catch (_) {}
+        }
+        if (_requestPlayIntegrityToken != null) {
+          try {
+            playIntegrityToken = await _requestPlayIntegrityToken(attestationChallenge)
+                .timeout(const Duration(seconds: 10));
+          } catch (_) {}
+        }
+      }
+    }
+
     final binding = await _deviceBindingFields(
       DeviceBindingMessages.signIn(deviceId: deviceId, idToken: idToken),
     );
     final data = await _postJson(
       '/v1/auth/google',
-      body: {'idToken': idToken, 'deviceId': deviceId, ...?binding},
+      body: {
+        'idToken': idToken,
+        'deviceId': deviceId,
+        ...?binding,
+        if (attestationChallenge != null &&
+            (attestationChain != null || playIntegrityToken != null))
+          'attestationChallenge': attestationChallenge,
+        if (attestationChain != null && attestationChain.isNotEmpty)
+          'attestationChain': attestationChain,
+        if (playIntegrityToken != null && playIntegrityToken.isNotEmpty)
+          'playIntegrityToken': playIntegrityToken,
+      },
     );
     return _sessionFrom(data, deviceId);
   }
 
-  /// Rotates the refresh token. A session bound to the device key (TEPPEKI L15) is
-  /// only refreshed with a valid signature from that key; an unbound one (signed in
-  /// before 1.3.0) is bound by the same request when the key can sign.
+  /// Rotates the refresh token. A session bound to the device key (TEPPEKI L17) is
+  /// only refreshed with a valid signature from that key.
   Future<AuthSession> refreshSession({
     required String refreshToken,
     required String deviceId,
@@ -278,10 +353,24 @@ class ApiClient {
     return SyncResponseData.fromJson(data);
   }
 
+  static String _accessTokenHash(String accessToken) {
+    final digest = crypto.sha256.convert(utf8.encode(accessToken)).bytes;
+    return base64Url.encode(digest).replaceAll('=', '');
+  }
+
+  static String _canonicalHtu(Uri uri) => Uri(
+        scheme: uri.scheme,
+        userInfo: uri.userInfo,
+        host: uri.host,
+        port: uri.hasPort ? uri.port : null,
+        path: uri.path,
+      ).toString();
+
   Future<Map<String, dynamic>> _postJson(
     String path, {
     required Map<String, dynamic> body,
     String? accessToken,
+    bool attachDpop = true,
   }) async {
     if (!isConfigured) {
       throw const ApiException(
@@ -301,6 +390,25 @@ class ApiClient {
 
     final targetUri = _uri(path);
 
+    String? dpopProof;
+    if (attachDpop && _signDpopProof != null) {
+      try {
+        dpopProof = await _signDpopProof(
+          htm: 'POST',
+          htu: _canonicalHtu(targetUri),
+          ath: accessToken != null ? _accessTokenHash(accessToken) : null,
+        ).timeout(const Duration(seconds: 10));
+      } catch (_) {
+        dpopProof = null;
+      }
+    }
+
+    final authHeader = accessToken == null
+        ? null
+        : (dpopProof != null && dpopProof.isNotEmpty
+            ? 'DPoP $accessToken'
+            : 'Bearer $accessToken');
+
     http.Response response;
     try {
       final integrity = _clientIntegrityHeader?.call();
@@ -313,9 +421,8 @@ class ApiClient {
                   .toString(),
               'x-daytool-nonce': _uuid.v4(),
               'x-daytool-client-integrity': ?integrity,
-              'authorization': ?accessToken == null
-                  ? null
-                  : 'Bearer $accessToken',
+              if (dpopProof != null && dpopProof.isNotEmpty) 'dpop': dpopProof,
+              'authorization': ?authHeader,
             },
             body: jsonEncode(body),
           )

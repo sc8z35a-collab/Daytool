@@ -13,7 +13,7 @@ enum SecurityThreatLevel {
   final String labelJa;
 
   static SecurityThreatLevel fromId(String? id) => SecurityThreatLevel.values
-      .firstWhere((e) => e.id == id, orElse: () => SecurityThreatLevel.safe);
+      .firstWhere((e) => e.id == id, orElse: () => SecurityThreatLevel.warning);
 }
 
 class SecurityCheckStep {
@@ -44,7 +44,7 @@ class SecurityCheckStep {
       id: (raw['id'] as String?) ?? '',
       layer: (raw['layer'] as String?) ?? '',
       labelJa: (raw['labelJa'] as String?) ?? '',
-      passed: (raw['passed'] as bool?) ?? true,
+      passed: (raw['passed'] as bool?) ?? false,
       severity: SecurityThreatLevel.fromId(raw['severity'] as String?),
       detail: (raw['detail'] as String?) ?? '',
     );
@@ -100,9 +100,11 @@ class SecurityAuditReport {
     required this.cleartextBlocked,
     required this.playIntegrityConfigured,
     required this.steps,
+    this.trustTier = 'tier_c',
   });
 
   final SecurityThreatLevel overallStatus;
+  final String trustTier; // 'tier_a' | 'tier_b' | 'tier_c' | 'tier_d'
   final bool isDebugBuild;
   final int totalChecks;
   final int passedChecks;
@@ -116,6 +118,8 @@ class SecurityAuditReport {
   final bool playIntegrityConfigured;
   final List<SecurityCheckStep> steps;
 
+  SecurityTrustTier get resolvedTrustTier => SecurityTrustTier.fromId(trustTier);
+
   bool get isSafe => overallStatus == SecurityThreatLevel.safe;
   bool get isCritical => overallStatus == SecurityThreatLevel.critical;
   bool get isWarning => overallStatus == SecurityThreatLevel.warning;
@@ -125,8 +129,11 @@ class SecurityAuditReport {
 
   factory SecurityAuditReport.fromMap(Map<Object?, Object?> raw) {
     final rawSteps = (raw['steps'] as List<Object?>?) ?? const [];
+    final overall = SecurityThreatLevel.fromId(raw['overallStatus'] as String?);
+    final defaultTier = overall == SecurityThreatLevel.critical ? 'tier_d' : 'tier_c';
     return SecurityAuditReport(
-      overallStatus: SecurityThreatLevel.fromId(raw['overallStatus'] as String?),
+      overallStatus: overall,
+      trustTier: (raw['trustTier'] as String?) ?? defaultTier,
       isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
       totalChecks: (raw['totalChecks'] as num?)?.toInt() ?? rawSteps.length,
       passedChecks: (raw['passedChecks'] as num?)?.toInt() ?? 0,
@@ -162,6 +169,7 @@ class SecurityPostureSummary {
     required this.playIntegrityConfigured,
     required this.masvsLevel,
     required this.totalCheckpoints,
+    this.trustTier = 'tier_c',
     this.systemName = SecuaZ1.systemName,
     this.defenseName = SecuaZ1.defenseName,
     this.totalLayers = SecuaZ1.layerCount,
@@ -180,9 +188,12 @@ class SecurityPostureSummary {
   final bool playIntegrityConfigured;
   final String masvsLevel;
   final int totalCheckpoints;
+  final String trustTier;
   final String systemName;
   final String defenseName;
   final int totalLayers;
+
+  SecurityTrustTier get resolvedTrustTier => SecurityTrustTier.fromId(trustTier);
 
   String get distributionLabelJa => switch (distributionChannel) {
         'google_play' => 'Google Play 正規配信',
@@ -202,8 +213,9 @@ class SecurityPostureSummary {
     cleartextBlocked: true,
     deviceLockSecured: false,
     playIntegrityConfigured: false,
-    masvsLevel: 'OWASP MASVS-L2',
+    masvsLevel: 'OWASP MASVS v2.1 L2+R+P',
     totalCheckpoints: SecuaZ1.checkpointCount,
+    trustTier: 'tier_c',
   );
 
   factory SecurityPostureSummary.fromMap(Map<Object?, Object?> raw) {
@@ -219,9 +231,10 @@ class SecurityPostureSummary {
       cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
       deviceLockSecured: (raw['deviceLockSecured'] as bool?) ?? false,
       playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
-      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS-L2',
+      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS v2.1 L2+R+P',
       totalCheckpoints:
           (raw['totalCheckpoints'] as num?)?.toInt() ?? SecuaZ1.checkpointCount,
+      trustTier: (raw['trustTier'] as String?) ?? 'tier_c',
       systemName: (raw['systemName'] as String?) ?? SecuaZ1.systemName,
       defenseName: (raw['defenseName'] as String?) ?? SecuaZ1.defenseName,
       totalLayers: (raw['totalLayers'] as num?)?.toInt() ?? SecuaZ1.layerCount,
@@ -229,7 +242,7 @@ class SecurityPostureSummary {
   }
 }
 
-/// The sign-in state the native audit cannot see (TEPPEKI L15).
+/// The sign-in state the native audit cannot see (TEPPEKI L17).
 class AuditSessionFacts {
   const AuditSessionFacts({required this.signedIn, required this.deviceBound});
 
@@ -260,12 +273,14 @@ class SecurityChannel {
         'runFullAudit',
         {'stepDelayMs': stepDelayMs, ..._clientFacts(session)},
       );
-      if (raw == null) return _fallbackSafeReport();
+      if (raw == null) {
+        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
+      }
       return SecurityAuditReport.fromMap(raw);
     } on MissingPluginException {
-      return _fallbackSafeReport();
-    } catch (_) {
-      return _fallbackSafeReport();
+      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
+    } catch (e) {
+      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
     }
   }
 
@@ -277,12 +292,14 @@ class SecurityChannel {
         'runQuickSilentAudit',
         _clientFacts(session),
       );
-      if (raw == null) return _fallbackSafeReport();
+      if (raw == null) {
+        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
+      }
       return SecurityAuditReport.fromMap(raw);
     } on MissingPluginException {
-      return _fallbackSafeReport();
-    } catch (_) {
-      return _fallbackSafeReport();
+      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
+    } catch (e) {
+      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
     }
   }
 
@@ -298,7 +315,7 @@ class SecurityChannel {
     }
   }
 
-  /// TEPPEKI L15: base64 SPKI of this device's hardware key (created on first use);
+  /// TEPPEKI L15 / L17: base64 SPKI of this device's hardware key (created on first use);
   /// null when the key cannot be created (the sign-in then stays unbound).
   Future<String?> getDeviceBindingPublicKey() async {
     try {
@@ -361,42 +378,156 @@ class SecurityChannel {
     }
   }
 
+  /// Constant-time hardware HMAC check: always fails closed (`false`) on null or error.
   Future<bool> verifyIntegrityHmac(String payload, String expectedHex) async {
+    if (expectedHex.isEmpty) return false;
     try {
       final ok = await _methodChannel.invokeMethod<bool>(
         'verifyIntegrityHmac',
         {'payload': payload, 'expectedHex': expectedHex},
       );
-      return ok ?? true;
+      return ok ?? false;
     } catch (_) {
-      return true;
+      return false;
     }
   }
 
-  /// What only the Dart side knows: TEPPEKI L9 (pinning), L13 (obfuscation) and
-  /// L15 (whether the current sign-in is bound to the device key).
+  /// Secua Z2 L17: signs an RFC 9449 DPoP proof JWT (`typ: dpop+jwt`, `alg: ES256`) using
+  /// the hardware-held device-binding key; returns null when unavailable.
+  Future<String?> signDpopProof({
+    required String htm,
+    required String htu,
+    String? ath,
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'signDpopProof',
+        {'htm': htm, 'htu': htu, 'ath': ?ath},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Secua Z2 L18: generates an attested device key bound to [challenge] and returns its
+  /// leaf-first Base64 DER certificate chain; null when unsupported/unavailable.
+  Future<List<String>?> exportAttestationChain(String challenge) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<List<Object?>>(
+        'exportAttestationChain',
+        {'challenge': challenge},
+      );
+      if (raw == null || raw.isEmpty) return null;
+      return raw.whereType<String>().toList(growable: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Secua Z2 L18: requests a Google Play Integrity Standard token bound to [requestHash];
+  /// returns null on non-Play / direct-APK / offline devices.
+  Future<String?> requestPlayIntegrityToken(String requestHash) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'requestPlayIntegrityToken',
+        {'requestHash': requestHash},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #1 (Tier 1): derives a 32-byte persistent key (64 hex chars) coupled to
+  /// update-invariant integrity facts (`signingPin + deviceLocked + bootState`).
+  Future<String?> derivePersistentSubkey({
+    required String ikmHex,
+    required String domain,
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'derivePersistentSubkey',
+        {'ikmHex': ikmHex, 'domain': domain},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #3 (L22): appends a zero-PII, hash-chained Secua Z2 audit event.
+  Future<Map<String, Object?>?> appendSecuaAuditEvent({
+    required String eventCode,
+    required String severity,
+    required String layer,
+    required String detail,
+  }) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'appendSecuaAuditEvent',
+        {
+          'eventCode': eventCode,
+          'severity': severity,
+          'layer': layer,
+          'detail': detail,
+        },
+      );
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #3 (L22): verifies the Secua Z2 cross-anchored offline audit log chain.
+  Future<Map<String, Object?>?> verifySecuaAuditChain() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'verifySecuaAuditChain',
+      );
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// What only the Dart side knows: TEPPEKI L4 (obfuscation), L10 (encrypted DB),
+  /// L15 (build-time plugin manifest pin), L17 (device-bound sign-in), and L19 (TLS pinning).
   static Map<String, Object> _clientFacts(AuditSessionFacts session) => {
         'dartObfuscated': AppConfig.dartObfuscated,
         'tlsPinning': AppConfig.tlsCertPins.isNotEmpty,
         'signedIn': session.signedIn,
         'sessionDeviceBound': session.deviceBound,
+        'encryptedDbActive': true,
+        'pluginManifestPinned': true,
       };
 
-  static SecurityAuditReport _fallbackSafeReport() {
+  static SecurityAuditReport _fallbackFailClosedReport(String reason) {
     return SecurityAuditReport(
-      overallStatus: SecurityThreatLevel.safe,
-      isDebugBuild: true,
+      overallStatus: SecurityThreatLevel.critical,
+      trustTier: 'tier_d',
+      isDebugBuild: false,
       totalChecks: SecuaZ1.layerCount,
-      passedChecks: SecuaZ1.layerCount,
+      passedChecks: 0,
       elapsedMs: 1,
       checkedAtMs: DateTime.now().millisecondsSinceEpoch,
       distributionChannel: 'owner_direct',
       installerPackage: '',
       signingFingerprintShort: '—',
-      keystoreHardwareLevel: 'AndroidKeyStore',
+      keystoreHardwareLevel: 'Unavailable',
       cleartextBlocked: true,
       playIntegrityConfigured: false,
-      steps: const [],
+      steps: [
+        SecurityCheckStep(
+          index: 1,
+          total: SecuaZ1.layerCount,
+          id: 'teppeki_channel_fail_close',
+          layer: SecuaZ1.defenseName,
+          labelJa: 'ネイティブ監査チャネル',
+          passed: false,
+          severity: SecurityThreatLevel.critical,
+          detail: reason,
+        ),
+      ],
     );
   }
 }

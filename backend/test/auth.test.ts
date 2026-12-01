@@ -150,6 +150,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-002',
       email: 'bob@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -177,6 +178,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-002',
       email: 'bob@example.com',
+      email_verified: true,
       iat: nowSec - 7200,
       exp: nowSec - 3600,
     });
@@ -200,6 +202,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'other-app.apps.googleusercontent.com',
       sub: 'google-sub-002',
       email: 'bob@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -229,6 +232,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-rot',
       email: 'rot@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -251,6 +255,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-rot',
       email: 'rot@example.com',
+      email_verified: true,
       iat: nowSec - 5,
       exp: nowSec + 3600,
     });
@@ -274,6 +279,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-refresh',
       email: 'refresh@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -380,6 +386,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-theft',
       email: 'theft@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -443,6 +450,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-concurrent',
       email: 'concurrent@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -477,6 +485,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       aud: 'test-web-client.apps.googleusercontent.com',
       sub: 'google-sub-logout',
       email: 'logout@example.com',
+      email_verified: true,
       iat: nowSec - 10,
       exp: nowSec + 3600,
     });
@@ -523,5 +532,125 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
       env,
     );
     expect(deviceWide.status).toBe(401);
+  });
+
+  it('Secua Z2 L20: rejects unverified emails, malformed Google signatures, kid floods, short JWT secrets, wildcard CORS, and oversized logout fields', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { fetcher, getFetchCount } = createJwksFetcher(() => [keyV1.publicJwk]);
+
+    // 1. Unverified email -> 401 EMAIL_NOT_VERIFIED
+    const unverifiedToken = await signGoogleIdToken(keyV1, {
+      iss: 'https://accounts.google.com',
+      aud: 'test-web-client.apps.googleusercontent.com',
+      sub: 'google-sub-unverified',
+      email: 'unverified@example.com',
+      email_verified: false,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const unverRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken: unverifiedToken, deviceId: 'dev-unver' }),
+      }),
+      env,
+      fetcher,
+    );
+    expect(unverRes.status).toBe(401);
+    expect(((await unverRes.json()) as { error: { code: string } }).error.code).toBe(
+      'EMAIL_NOT_VERIFIED',
+    );
+
+    // 2. Malformed base64url signature in Google ID token -> 401 INVALID_SIGNATURE (not 500)
+    const parts = unverifiedToken.split('.');
+    const badSigToken = `${parts[0]}.${parts[1]}.!!!not-base64!!!`;
+    const badSigRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken: badSigToken, deviceId: 'dev-badsig' }),
+      }),
+      env,
+      fetcher,
+    );
+    expect(badSigRes.status).toBe(401);
+    expect(((await badSigRes.json()) as { error: { code: string } }).error.code).toBe(
+      'INVALID_SIGNATURE',
+    );
+
+    // 3. Unknown kid flood does not amplify outbound JWKS fetches past cooldown
+    const beforeFlood = getFetchCount();
+    for (let i = 0; i < 5; i++) {
+      const unknownHeader = toBase64Url(
+        new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: `unknown-${i}` })),
+      );
+      const unknownToken = `${unknownHeader}.${parts[1]}.${parts[2]}`;
+      const r = await routeRequest(
+        new Request('https://api.daytool.test/v1/auth/google', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ idToken: unknownToken, deviceId: 'dev-flood' }),
+        }),
+        env,
+        fetcher,
+      );
+      expect(r.status).toBe(401);
+      expect(((await r.json()) as { error: { code: string } }).error.code).toBe('UNKNOWN_KID');
+    }
+    expect(getFetchCount() - beforeFlood).toBe(1);
+
+    // 4. Short JWT_SECRET (< 32 bytes) -> 500 SERVER_MISCONFIGURED
+    const goodToken = await signGoogleIdToken(keyV1, {
+      iss: 'https://accounts.google.com',
+      aud: 'test-web-client.apps.googleusercontent.com',
+      sub: 'google-sub-short-secret',
+      email: 'short@example.com',
+      email_verified: true,
+      iat: nowSec - 10,
+      exp: nowSec + 3600,
+    });
+    const shortSecretRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/google', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken: goodToken, deviceId: 'dev-short' }),
+      }),
+      { ...env, JWT_SECRET: 'test-24-bytes-too-short!' },
+      fetcher,
+    );
+    expect(shortSecretRes.status).toBe(500);
+    expect(((await shortSecretRes.json()) as { error: { code: string } }).error.code).toBe(
+      'SERVER_MISCONFIGURED',
+    );
+
+    // 5. Wildcard CORS is never emitted; only explicitly configured origins are echoed
+    const noCorsRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/health', {
+        headers: { origin: 'https://evil.example' },
+      }),
+      env,
+    );
+    expect(noCorsRes.headers.get('access-control-allow-origin')).toBeNull();
+    const allowedCorsRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/health', {
+        headers: { origin: 'https://admin.daytool.test' },
+      }),
+      { ...env, ALLOWED_ORIGINS: 'https://admin.daytool.test' },
+    );
+    expect(allowedCorsRes.headers.get('access-control-allow-origin')).toBe(
+      'https://admin.daytool.test',
+    );
+
+    // 6. Oversized logout refreshToken -> 400 VALIDATION_ERROR
+    const badLogoutRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: 'x'.repeat(513) }),
+      }),
+      env,
+    );
+    expect(badLogoutRes.status).toBe(400);
   });
 });

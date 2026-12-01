@@ -1,0 +1,165 @@
+package io.github.sc8z35a.daytool.media
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Message
+import android.os.Messenger
+import android.os.ParcelFileDescriptor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Secua Z2 L13 — 2-Tier Hybrid Media Process Isolation Coordinator (Novel Idea #2 / Q21:A).
+ *
+ * 1. Dispatches untrusted metadata probing and image pre-decoding to [MediaIsolatedWorkerService]
+ *    (`android:isolatedProcess="true"`) over read-only/write-only [ParcelFileDescriptor] IPC,
+ *    unbinds immediately after each job so the isolated process can be reaped cleanly.
+ * 2. Verifies at runtime via [PackageManager] that BOTH Tier-1 (`isolatedProcess="true"`) and
+ *    Tier-2 (`:media_worker`) services are properly configured and non-exported (`exported="false"`).
+ */
+object MediaIsolationCoordinator {
+
+    private val isolatedDispatchCount = AtomicInteger(0)
+
+    data class IsolationPosture(
+        val tier1IsolatedProcessVerified: Boolean,
+        val tier2HwWorkerVerified: Boolean,
+        val isolatedJobsCompleted: Int,
+        val detailJa: String,
+    )
+
+    fun verifyManifestIsolation(context: Context): IsolationPosture {
+        val pm = context.packageManager
+        val pkg = context.packageName
+
+        val tier1Ok = try {
+            val info = pm.getServiceInfo(
+                ComponentName(pkg, MediaIsolatedWorkerService::class.java.name),
+                0,
+            )
+            !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
+        } catch (_: Throwable) {
+            false
+        }
+
+        val tier2Ok = try {
+            val info = pm.getServiceInfo(
+                ComponentName(pkg, MediaHwWorkerService::class.java.name),
+                0,
+            )
+            !info.exported && info.processName.endsWith(":media_worker") && info.processName != pkg
+        } catch (_: Throwable) {
+            false
+        }
+
+        val count = isolatedDispatchCount.get()
+        val detail = when {
+            tier1Ok && tier2Ok ->
+                "2段プロセス分離有効（isolatedProcess + :media_worker / 非公開・FD IPC 実績 $count 件）"
+            tier1Ok || tier2Ok ->
+                "一部メディア分離構成が不完全です（Tier1=$tier1Ok / Tier2=$tier2Ok）"
+            else ->
+                "メディア処理のプロセス分離設定を検出できませんでした"
+        }
+        return IsolationPosture(
+            tier1IsolatedProcessVerified = tier1Ok,
+            tier2HwWorkerVerified = tier2Ok,
+            isolatedJobsCompleted = count,
+            detailJa = detail,
+        )
+    }
+
+    /**
+     * Executes a single disposable isolated-process IPC request with read-only [inputFd]
+     * (and optional write-only [outputFd]), closing and unbinding immediately on completion.
+     * Returns null if binding or IPC times out so the caller can decide fallback policy.
+     */
+    fun runIsolatedJob(
+        context: Context,
+        what: Int,
+        inputFd: ParcelFileDescriptor,
+        outputFd: ParcelFileDescriptor? = null,
+        maxDimension: Int? = null,
+        timeoutMs: Long = 8_000L,
+    ): Bundle? {
+        val appContext = context.applicationContext
+        val replyThread = HandlerThread("daytool-isolated-reply").apply { start() }
+        val connectedLatch = CountDownLatch(1)
+        val replyLatch = CountDownLatch(1)
+        val serviceRef = AtomicReference<Messenger?>(null)
+        val resultRef = AtomicReference<Bundle?>(null)
+
+        val replyMessenger = Messenger(
+            object : Handler(replyThread.looper) {
+                override fun handleMessage(msg: Message) {
+                    resultRef.set(Bundle(msg.data))
+                    replyLatch.countDown()
+                }
+            },
+        )
+
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+                serviceRef.set(service?.let { Messenger(it) })
+                connectedLatch.countDown()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                replyLatch.countDown()
+            }
+        }
+
+        val intent = Intent(appContext, MediaIsolatedWorkerService::class.java)
+        var bound = false
+        return try {
+            bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
+                return null
+            }
+            val remote = serviceRef.get() ?: return null
+            val requestBundle = Bundle().apply {
+                putParcelable(MediaIsolatedWorkerService.EXTRA_INPUT_FD, inputFd)
+                if (outputFd != null) {
+                    putParcelable(MediaIsolatedWorkerService.EXTRA_OUTPUT_FD, outputFd)
+                }
+                if (maxDimension != null && maxDimension > 0) {
+                    putInt(MediaIsolatedWorkerService.EXTRA_MAX_DIMENSION, maxDimension)
+                }
+            }
+            val msg = Message.obtain(null, what).apply {
+                data = requestBundle
+                replyTo = replyMessenger
+            }
+            remote.send(msg)
+            if (!replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                return null
+            }
+            val res = resultRef.get()
+            if (res?.getBoolean(MediaIsolatedWorkerService.RESULT_OK, false) == true) {
+                isolatedDispatchCount.incrementAndGet()
+                res
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            if (bound) {
+                try {
+                    appContext.unbindService(conn)
+                } catch (_: Throwable) {}
+            }
+            replyThread.quitSafely()
+        }
+    }
+}

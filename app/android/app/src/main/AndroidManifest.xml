@@ -1,8 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <!-- Network for first-time Google Sign-In & delta sync when online -->
-    <!-- TEPPEKI L16: hide other apps' overlay windows while DAYTOOL is in front (Android 12+) -->
+    <!-- TEPPEKI L16: hide other apps' overlay windows (Android 12+) and detect screen captures (Android 14+) -->
     <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS" />
+    <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
@@ -66,6 +67,18 @@
             android:exported="false"
             android:foregroundServiceType="mediaProcessing|dataSync" />
 
+        <!-- Secua Z2 L13 (Tier-1): zero-privilege disposable isolatedProcess sandbox for untrusted media parsing/predecode -->
+        <service
+            android:name=".media.MediaIsolatedWorkerService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
+        <!-- Secua Z2 L13 (Tier-2): dedicated private :media_worker process for HW MediaCodec isolation -->
+        <service
+            android:name=".media.MediaHwWorkerService"
+            android:exported="false"
+            android:process=":media_worker" />
+
         <!-- Rocin'Time v1.0 streaming time-capsule sealing/scrubbing/unlocking service -->
         <service
             android:name=".rocintime.RocinTimeForegroundService"
@@ -109,11 +122,15 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
-        <!-- TEPPEKI L6: Android 11+ hides packages not declared here, so the root manager
-             check (SecurityEngine.ROOT_MANAGER_PACKAGES) could never see them -->
+        <!-- Secua Z2 L6: Android 11+ hides packages not declared here, so the root/hook
+             manager check (SecurityEngine.ROOT_MANAGER_PACKAGES) needs explicit <queries> entries -->
         <package android:name="com.topjohnwu.magisk" />
         <package android:name="eu.chainfire.supersu" />
         <package android:name="me.weishu.kernelsu" />
+        <package android:name="com.rifsxd.ksunext" />
+        <package android:name="me.bmax.apatch" />
+        <package android:name="org.lsposed.manager" />
+        <package android:name="com.sukisu.ultra" />
         <package android:name="com.koushikdutta.superuser" />
         <package android:name="com.noshufou.android.su" />
     </queries>

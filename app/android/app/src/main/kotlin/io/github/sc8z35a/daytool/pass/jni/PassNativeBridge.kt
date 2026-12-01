@@ -51,6 +51,52 @@ object PassNativeBridge {
     @JvmStatic external fun nativeMediaStreamSize(handle: Long): Long
 
     @JvmStatic external fun nativeRunAntiTamper(apkPath: String, harden: Boolean): String
+
+    @JvmStatic external fun nativeHardenProcess(): Boolean
+
+    @JvmStatic external fun nativeDerivePersistentKey(
+        ikm: ByteArray,
+        signingPin: String,
+        deviceLocked: Boolean,
+        bootState: String,
+        domain: String,
+    ): ByteArray?
+
+    @JvmStatic external fun nativeComputeRuntimeVerdictMac(
+        ikm: ByteArray,
+        apkHash: String,
+        bootHash: String,
+        nonce: String,
+        payload: ByteArray,
+    ): ByteArray?
+
+    @JvmStatic external fun nativeVerifyRuntimeVerdictMac(
+        ikm: ByteArray,
+        apkHash: String,
+        bootHash: String,
+        nonce: String,
+        payload: ByteArray,
+        expectedMac: ByteArray,
+    ): Boolean
+
+    @JvmStatic external fun nativeSecuaAuditAppend(
+        path: String,
+        hmacKey: ByteArray,
+        wallMs: Long,
+        monoMs: Long,
+        eventCode: String,
+        severity: String,
+        layer: String,
+        detail: String,
+        passAnchor: String,
+    ): String
+
+    @JvmStatic external fun nativeSecuaAuditVerify(
+        path: String,
+        hmacKey: ByteArray,
+        minSeq: Long,
+        expectedPassAnchor: String,
+    ): String
 }
 
 class PassNativeException(val code: String, message: String) : Exception(message)

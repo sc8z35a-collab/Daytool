@@ -1,13 +1,17 @@
 import { Env, HttpError, jsonResponse } from './env.js';
 import { handleHealth } from './routes/health.js';
-import { handleGoogleAuth, handleLogout, handleRefreshAuth } from './routes/auth.js';
+import {
+  handleAuthChallenge,
+  handleGoogleAuth,
+  handleLogout,
+  handleRefreshAuth,
+} from './routes/auth.js';
 import { handleSync } from './routes/sync.js';
 
-const CORS_HEADERS: Record<string, string> = {
-  'access-control-allow-origin': '*',
+const CORS_BASE_HEADERS: Record<string, string> = {
   'access-control-allow-methods': 'GET, POST, OPTIONS',
   'access-control-allow-headers':
-    'authorization, content-type, x-daytool-timestamp, x-daytool-nonce, x-daytool-client-integrity',
+    'authorization, content-type, dpop, x-daytool-timestamp, x-daytool-nonce, x-daytool-client-integrity',
   'access-control-max-age': '86400',
 };
 
@@ -21,10 +25,26 @@ const SECURITY_HEADERS: Record<string, string> = {
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
 };
 
-function withSecurityAndCors(response: Response): Response {
+function parseAllowedOrigins(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== '*'),
+  );
+}
+
+function withSecurityAndCors(response: Response, request: Request, env: Env): Response {
   const headers = new Headers(response.headers);
-  for (const [k, v] of Object.entries(CORS_HEADERS)) {
-    headers.set(k, v);
+  const origin = request.headers.get('origin');
+  const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+  if (origin && allowedOrigins.has(origin)) {
+    headers.set('access-control-allow-origin', origin);
+    headers.set('vary', 'Origin');
+    for (const [k, v] of Object.entries(CORS_BASE_HEADERS)) {
+      headers.set(k, v);
+    }
   }
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
     headers.set(k, v);
@@ -37,29 +57,32 @@ function withSecurityAndCors(response: Response): Response {
 }
 
 /**
- * Secua Z1 (server side): limits sign-in attempts per client IP, so a single source
- * cannot hammer token exchange / refresh. Cloudflare always sets CF-Connecting-IP in
- * production; without it (local tools, tests) there is nothing to key on.
+ * Secua Z2 / TEPPEKI L20: per-IP rate limiting on auth and sync endpoints.
+ * Fails closed (503) when the limiter throws so an error cannot silently bypass
+ * brute-force or abuse protection. Cloudflare sets CF-Connecting-IP in production.
  */
-async function enforceAuthRateLimit(request: Request, env: Env, route: string): Promise<void> {
+async function enforceRateLimit(
+  request: Request,
+  limiter: RateLimit | undefined,
+  route: string,
+  errorMessage: string,
+): Promise<void> {
   const ip = request.headers.get('cf-connecting-ip');
-  const limiter = env.AUTH_RATE_LIMITER;
   if (!ip || !limiter) return;
   let allowed: boolean;
   try {
     allowed = (await limiter.limit({ key: `${route}:${ip}` })).success;
   } catch (err) {
-    // A limiter outage must not lock every user out of signing in.
-    console.error('Rate limiter unavailable:', err);
-    return;
+    console.error('Rate limiter unavailable (fail-close):', err);
+    throw new HttpError(
+      503,
+      'RATE_LIMITER_UNAVAILABLE',
+      'Rate limiter is temporarily unavailable. Please retry shortly.',
+      { 'retry-after': '30' },
+    );
   }
   if (!allowed) {
-    throw new HttpError(
-      429,
-      'RATE_LIMITED',
-      'Too many sign-in attempts. Please wait a minute and try again.',
-      { 'retry-after': '60' },
-    );
+    throw new HttpError(429, 'RATE_LIMITED', errorMessage, { 'retry-after': '60' });
   }
 }
 
@@ -69,7 +92,7 @@ export async function routeRequest(
   fetcher: typeof fetch = fetch,
 ): Promise<Response> {
   if (request.method === 'OPTIONS') {
-    return withSecurityAndCors(new Response(null, { status: 204 }));
+    return withSecurityAndCors(new Response(null, { status: 204 }), request, env);
   }
 
   const url = new URL(request.url);
@@ -77,22 +100,52 @@ export async function routeRequest(
 
   try {
     if (request.method === 'GET' && path === '/v1/health') {
-      return withSecurityAndCors(handleHealth());
+      return withSecurityAndCors(handleHealth(), request, env);
+    }
+    if (request.method === 'POST' && path === '/v1/auth/challenge') {
+      await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        'challenge',
+        'Too many challenge requests. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleAuthChallenge(request, env), request, env);
     }
     if (request.method === 'POST' && path === '/v1/auth/google') {
-      await enforceAuthRateLimit(request, env, 'google');
-      return withSecurityAndCors(await handleGoogleAuth(request, env, fetcher));
+      await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        'google',
+        'Too many sign-in attempts. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleGoogleAuth(request, env, fetcher), request, env);
     }
     if (request.method === 'POST' && path === '/v1/auth/refresh') {
-      await enforceAuthRateLimit(request, env, 'refresh');
-      return withSecurityAndCors(await handleRefreshAuth(request, env));
+      await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        'refresh',
+        'Too many sign-in attempts. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleRefreshAuth(request, env), request, env);
     }
     if (request.method === 'POST' && path === '/v1/auth/logout') {
-      await enforceAuthRateLimit(request, env, 'logout');
-      return withSecurityAndCors(await handleLogout(request, env));
+      await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        'logout',
+        'Too many sign-in attempts. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleLogout(request, env), request, env);
     }
     if (request.method === 'POST' && path === '/v1/sync') {
-      return withSecurityAndCors(await handleSync(request, env));
+      await enforceRateLimit(
+        request,
+        env.SYNC_RATE_LIMITER,
+        'sync',
+        'Too many sync requests. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleSync(request, env), request, env);
     }
 
     throw new HttpError(404, 'NOT_FOUND', `Route ${request.method} ${path} not found.`);
@@ -109,6 +162,8 @@ export async function routeRequest(
           err.status,
           err.headers,
         ),
+        request,
+        env,
       );
     }
 
@@ -123,6 +178,8 @@ export async function routeRequest(
         },
         500,
       ),
+      request,
+      env,
     );
   }
 }

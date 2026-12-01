@@ -66,6 +66,10 @@ class AppInfoScreen extends ConsumerWidget {
                     _InfoRow('パッケージ ID', posture.packageName),
                     const _InfoRow('ビルド SHA', AppConfig.buildCommitSha),
                     _InfoRow('配布チャネル', posture.distributionLabelJa),
+                    _InfoRow(
+                      '信頼ティア',
+                      (sec.lastReport?.resolvedTrustTier ?? posture.resolvedTrustTier).shortLabelJa,
+                    ),
                     _InfoRow('署名フィンガープリント', posture.signingFingerprintShort),
                     const _InfoRow('ライセンス', 'GNU GPL v3.0', isLast: true),
                   ],
@@ -86,7 +90,7 @@ class AppInfoScreen extends ConsumerWidget {
                       // Wraps instead of pushing the badge off screen with large fonts
                       const Expanded(
                         child: Text(
-                          'SECUA Z1 SECURITY',
+                          'SECUA Z2 SECURITY',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
@@ -132,36 +136,35 @@ class AppInfoScreen extends ConsumerWidget {
                         _SecurityGuaranteeItem(
                           icon: Icons.verified_user_outlined,
                           title:
-                              '${posture.systemName}・${posture.defenseName} ${posture.totalLayers}層防御',
+                              '${posture.systemName}・${posture.defenseName} ${posture.totalLayers}層防御（6ドメイン）',
                           subtitle:
-                              '署名・APK 構造・デバッガ・フック・Root・OS/ブート・通信・鍵・改ざん封印・画面・解析耐性など'
-                              '${posture.totalCheckpoints} 項目を、起動時とアプリに戻るたびに検査（${posture.masvsLevel} を参考に設計）',
+                              'サプライチェーン・直接 syscall 監視・ハードウェア証明・暗号化 DB・2段メディア隔離・DPoP など '
+                              '${posture.totalCheckpoints} 項目を検査（${posture.masvsLevel} 準拠設計）',
                         ),
                         _SecurityGuaranteeItem(
                           icon: Icons.memory_rounded,
                           title: 'ハードウェア支援暗号 (${posture.keystoreHardwareLevel})',
                           subtitle:
-                              '取り出せない Android Keystore の鍵で認証情報を暗号化し、HMAC-SHA256 の封印で改ざんを検知',
+                              '取り出せない Android Keystore の鍵で認証情報・SQLite DB・監査連鎖を保護し、HMAC-SHA256 封印で改ざんを検知',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.lock_outline_rounded,
-                          title: 'HTTPS 専用通信・トークン盗用の検知',
+                          title: 'HTTPS 専用通信・DPoP・トークン盗用防御',
                           subtitle:
-                              '平文 HTTP は遮断し、ユーザーが追加した証明書は信頼しません。更新トークンの再利用（盗用）を'
-                              '検知すると、その端末のログインをすべて無効化。サーバーはログインの試行回数も制限',
+                              '平文 HTTP は遮断し、RFC 9449 DPoP とハードウェア鍵証明で端末を拘束。更新トークンの盗用や失効時は即時にセッションを無効化',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.radar_rounded,
-                          title: '侵入を検知したときの自動防御',
+                          title: 'ネイティブ即時遮断・クロスアンカー監査',
                           subtitle:
-                              'Frida・Xposed・デバッガ・再署名 APK などを検知すると、トークン消去・画面の撮影遮断・'
-                              'クラウド通信の遮断・ロックダウンを自動で実行',
+                              'Frida・Xposed・デバッガ・再署名 APK などを検知すると、Kotlin/Rust ネイティブ側から PASS 即時ロック・'
+                              'トークン消去・画面撮影遮断・ロックダウンを同期実行',
                         ),
                         const _SecurityGuaranteeItem(
                           icon: Icons.visibility_off_outlined,
-                          title: 'オンデバイス・メディア処理',
+                          title: 'オンデバイス隔離メディア処理',
                           subtitle:
-                              '動画・画像ファイル本体は端末内の FFmpeg だけで処理。外部サーバーへのメディア送信は 0 バイト',
+                              'メディア解析はゼロ権限 isolatedProcess と専用 :media_worker に分離し、端末内の FFmpeg のみで処理。外部送信は 0 バイト',
                           isLast: true,
                         ),
                         const SizedBox(height: 12),
@@ -285,7 +288,7 @@ class _InfoRow extends StatelessWidget {
   }
 }
 
-/// TEPPEKI's 16 layers with the result of the latest check (startup / resume / forced).
+/// TEPPEKI-24 layers grouped into 6 security domains with the latest audit result of each.
 class _TeppekiLayerList extends StatelessWidget {
   const _TeppekiLayerList({required this.steps});
 
@@ -298,7 +301,7 @@ class _TeppekiLayerList extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         const Text(
-          '${SecuaZ1.defenseName}（${SecuaZ1.defenseNameLatin}）${SecuaZ1.layerCount}層',
+          '${SecuaZ1.defenseName}（${SecuaZ1.defenseNameLatin}）${SecuaZ1.layerCount}層（${SecuaZ1.domainCount}ドメイン）',
           style: TextStyle(
             fontSize: 12,
             fontWeight: FontWeight.w700,
@@ -307,12 +310,31 @@ class _TeppekiLayerList extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 6),
-        for (var i = 0; i < SecuaZ1.layerCount; i++)
-          _TeppekiLayerRow(
-            number: i + 1,
-            name: SecuaZ1.layerNames[i],
-            step: byIndex[i + 1],
+        for (var d = 0; d < SecuaZ1.domainCount; d++) ...[
+          Padding(
+            padding: EdgeInsets.only(top: d == 0 ? 2 : 8, bottom: 3),
+            child: Text(
+              SecuaZ1.domainNames[d],
+              style: const TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: DaytoolColors.inkMuted,
+                letterSpacing: 0.3,
+              ),
+            ),
           ),
+          for (var offset = 0; offset < SecuaZ1.layersPerDomain; offset++)
+            Builder(
+              builder: (_) {
+                final i = d * SecuaZ1.layersPerDomain + offset;
+                return _TeppekiLayerRow(
+                  number: i + 1,
+                  name: SecuaZ1.layerNames[i],
+                  step: byIndex[i + 1],
+                );
+              },
+            ),
+        ],
       ],
     );
   }
