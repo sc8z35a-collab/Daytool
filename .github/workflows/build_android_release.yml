@@ -139,6 +139,9 @@ jobs:
       - name: Build Radio core (libradio_core.so 64-bit, Oboe 1.11.2 + libFLAC 1.5.0, 16 KB aligned)
         run: scripts/build_radio_core.sh
 
+      - name: Build SS Mangan core (libmangan_core.so 64-bit, 16 KB aligned)
+        run: scripts/build_mangan_core.sh
+
       - name: Install Flutter dependencies & generate Drift code
         working-directory: app
         run: |
@@ -146,13 +149,14 @@ jobs:
           dart run build_runner build
 
       # Never sign and publish a build that does not analyze cleanly, has known Rust advisories, or fails tests.
-      - name: Quality & SCA gate (flutter analyze + flutter test + PASS & Rocin'Time core tests + cargo-deny)
+      - name: Quality & SCA gate (flutter analyze + flutter test + PASS/Mangan/Rocin'Time core tests + cargo-deny)
         shell: bash
         run: |
           set -euo pipefail
           (cd app && flutter analyze && flutter test)
           (cd rust/daytool_crypto_common && cargo test --release)
           (cd rust/pass_core && cargo deny check advisories bans licenses sources && cargo test --locked --release)
+          (cd rust/mangan_core && cargo deny check advisories bans licenses sources && cargo test --locked --release)
           (cd rust/rocintime_core && cargo deny check advisories bans licenses sources && cargo test --release)
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)

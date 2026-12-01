@@ -74,3 +74,12 @@ Statically linked Rust crates (exact versions in `rust/rocintime_core/Cargo.lock
 - **AndroidX WebKit** (`androidx.webkit:webkit:1.18.0`) — Apache License 2.0.
 
 
+## SS Mangan native core (`rust/mangan_core`, shipped as `libmangan_core.so`)
+Statically linked Rust crates (exact versions in `rust/mangan_core/Cargo.lock`), isolated from `rust/pass_core` and GPL-3.0 compatible:
+- **Brave `adblock` (`adblock-rust` 0.13.6)** — **Mozilla Public License 2.0 (MPL-2.0)** (compatible with GPL-3.0 under MPL-2.0 Section 3.3).
+- **`ammonia` (4.2.5)** — MIT OR Apache-2.0 (HTML5 Airlock Reader zero-JS sanitizer).
+- **RustCrypto / dalek / standard crates** (`aes-gcm`, `hkdf`, `sha2`, `x25519-dalek`, `zeroize`, `subtle`, `getrandom`, `url`, `serde`, `serde_json`, `libc`, `jni`) — MIT OR Apache-2.0 / BSD-3-Clause.
+- **Built-in / Optional Filter Rules**: EasyList / EasyPrivacy syntax compatible filter rules — dual-licensed under **GNU GPL v3.0+** and **CC BY-SA 3.0+** (`https://easylist.to/pages/licence.html`).
+- **AndroidX WebKit (`androidx.webkit:webkit:1.18.0`)** — Apache License 2.0.
+
+

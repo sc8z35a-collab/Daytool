@@ -37,7 +37,7 @@ object CrashRecorder {
     /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
     const val REASON_MEMORY_LIMITER_API37 = 16
 
-    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, IGNORE }
+    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, SS_MANGAN_RUNNER, IGNORE }
 
     data class ClassifiedExit(
         val bucket: ProcessExitBucket,
@@ -48,7 +48,7 @@ object CrashRecorder {
 
     /**
      * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`
-     * exits and recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
+     * and `:ss_mangan` exits, recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
      */
     fun classifyProcessExit(
         processName: String,
@@ -64,6 +64,7 @@ object CrashRecorder {
 
         val bucket = when {
             processName == "$mainPackage:cash_drive" -> ProcessExitBucket.CASH_DRIVE_RUNNER
+            processName == "$mainPackage:ss_mangan" -> ProcessExitBucket.SS_MANGAN_RUNNER
             processName == mainPackage || processName == "$mainPackage:media_worker" -> ProcessExitBucket.MAIN_APP
             else -> ProcessExitBucket.IGNORE
         }
@@ -94,6 +95,7 @@ object CrashRecorder {
 
     private val installed = AtomicBoolean(false)
     private val cashDriveInstalled = AtomicBoolean(false)
+    private val ssManganInstalled = AtomicBoolean(false)
     private val fileLock = Any()
 
     fun installUncaughtExceptionHandler(context: Context) {
@@ -138,6 +140,20 @@ object CrashRecorder {
             } finally {
                 previous?.uncaughtException(thread, throwable)
             }
+        }
+    }
+
+    /**
+     * Zero-persistence, zero-PII uncaught exception handler for `:ss_mangan` (Q5:A, Q16:A).
+     * Never writes stack traces, URLs, queries, or crash artifacts to disk, and never
+     * pollutes main `last_crash.txt`.
+     */
+    fun installSsManganUncaughtExceptionHandler(@Suppress("UNUSED_PARAMETER") context: Context) {
+        if (!ssManganInstalled.compareAndSet(false, true)) return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            // Intentionally zero disk writes in `:ss_mangan` to guarantee zero forensic residue.
+            previous?.uncaughtException(thread, throwable)
         }
     }
 

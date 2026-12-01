@@ -145,6 +145,29 @@
             android:exported="false"
             android:isolatedProcess="true" />
 
+        <!-- SS Mangan (Security Secret Mangan): isolated ephemeral search & WebView process (:ss_mangan, non-exported).
+             Intentionally declares ZERO additional permissions (no ACCESS_LOCAL_NETWORK on Android 17+). -->
+        <activity
+            android:name=".mangan.SsManganActivity"
+            android:exported="false"
+            android:process=":ss_mangan"
+            android:excludeFromRecents="true"
+            android:hardwareAccelerated="true"
+            android:theme="@style/NormalTheme"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
+
+        <!-- SS Mangan: minimal schema-validated IPC broker in main process (non-exported) -->
+        <service
+            android:name=".mangan.SsManganBrokerService"
+            android:exported="false" />
+
+        <!-- SS Mangan (Idea #4): zero-privilege isolatedProcess pre-quarantine for untrusted JSON/HTML/blocklist bytes -->
+        <service
+            android:name=".mangan.SsManganQuarantineService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
         <receiver
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />

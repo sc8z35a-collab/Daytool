@@ -131,6 +131,63 @@ jobs:
       - name: Attestation revocation snapshot is well-formed
         run: python3 scripts/update_attestation_snapshot.py --check
 
+  mangan_core:
+    name: SS Mangan core (Rust) lint, SCA, test & Android 16 KB cross-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rust toolchain (pinned, Android 64-bit targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal -c clippy,rustfmt \
+            -t aarch64-linux-android -t x86_64-linux-android
+          rustup default 1.100.0
+          rustc --version
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-deny
+            rust/mangan_core/target
+          key: mangan-core-${{ runner.os }}-${{ hashFiles('rust/mangan_core/Cargo.lock') }}
+          restore-keys: mangan-core-${{ runner.os }}-
+
+      - name: Supply-chain & license check (cargo-deny, isolated MPL-2.0 policy)
+        working-directory: rust/mangan_core
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+          cargo deny check advisories bans licenses sources
+
+      - name: Format
+        working-directory: rust/mangan_core
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rust/mangan_core
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+
+      - name: Tests (URL/SSRF, adblock, Airlock ammonia, reranker, DoH/ODoH/OHTTP, loopback proxy)
+        working-directory: rust/mangan_core
+        run: cargo test --locked --release
+
+      - name: Android 64-bit cross-build + 16 KB page alignment check
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+          scripts/build_mangan_core.sh
+
   rocintime_core:
     name: Rocin'Time core (Rust + WASM + Python cross-decrypt + Android 16 KB)
     runs-on: ubuntu-latest

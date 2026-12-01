@@ -1,0 +1,7 @@
+# Android 15+/16/17 devices use 16 KB memory pages: every LOAD segment of libmangan_core.so
+# must be 16 KB aligned (verified by scripts/build_mangan_core.sh via llvm-objdump).
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]

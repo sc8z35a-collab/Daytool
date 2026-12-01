@@ -24,6 +24,7 @@ import io.github.sc8z35a.daytool.cashdrive.CashDriveChannelHandler
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.itizu.ItizuChannelHandler
+import io.github.sc8z35a.daytool.mangan.SsManganChannelHandler
 import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
@@ -94,6 +95,9 @@ class MainActivity : FlutterActivity() {
     /** Cash Drive APP v1.0 isolated archive & runner channel (:cash_drive + isolatedProcess quarantine). */
     private var cashDriveHandler: CashDriveChannelHandler? = null
 
+    /** SS Mangan (Security Secret Mangan) isolated ephemeral search & WebView channel (:ss_mangan). */
+    private var ssManganHandler: SsManganChannelHandler? = null
+
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
     private var pendingLegacyPermission: PendingLegacyPermission? = null
@@ -163,6 +167,7 @@ class MainActivity : FlutterActivity() {
                 passHandler?.forceLockNow("security_lockdown:$reason")
                 itizuHandler?.onCriticalSecurityDetected(reason)
                 cashDriveHandler?.forceTerminateForSecurityLockdown(reason)
+                ssManganHandler?.forceTerminateForSecurityLockdown(reason)
             }
         }
 
@@ -181,6 +186,15 @@ class MainActivity : FlutterActivity() {
         // 0e. Cash Drive APP v1.0 (isolated :cash_drive runner + isolatedProcess .cdsave quarantine)
         cashDriveHandler?.dispose()
         cashDriveHandler = CashDriveChannelHandler(
+            activity = this,
+            messenger = messenger,
+            securityEngine = securityEngine,
+            lockPassVaultNow = { reason -> passHandler?.forceLockNow(reason) },
+        )
+
+        // 0f. SS Mangan (Security Secret Mangan: isolated :ss_mangan ephemeral search + Airlock + isolatedProcess quarantine)
+        ssManganHandler?.dispose()
+        ssManganHandler = SsManganChannelHandler(
             activity = this,
             messenger = messenger,
             securityEngine = securityEngine,
@@ -1068,6 +1082,8 @@ class MainActivity : FlutterActivity() {
         radioHandler = null
         cashDriveHandler?.dispose()
         cashDriveHandler = null
+        ssManganHandler?.dispose()
+        ssManganHandler = null
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false

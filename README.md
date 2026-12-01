@@ -73,9 +73,16 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **GPL v3 クリーンオフライン地図＆純 Kotlin ルーター**: `maplibre` + Ed25519 署名検証済み愛知オフラインパック（PMTiles + OSM 自転車道路グラフ + `ITZH0001` DEM 地平線テーブル）＋外部 Google Maps Intent ハンドオフ。
 - 仕様書・POCO F7 実機検証ランブック: [`docs/COUNTRY_ITIZU_SPEC_V1_JA.md`](docs/COUNTRY_ITIZU_SPEC_V1_JA.md) / [`docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md)
 
-### ツール 7 作目：「Cash Drive APP v1.0」（隔離アーカイブ＆ランナー基盤・0 件シェル）
-- 自作ゲーム・お蔵入りアプリの隔離実行基盤（`:cash_drive` プロセス + `isolatedProcess` 検疫 + `CDSV1` 暗号スナップショット）。初期収容 0 件。
+### ツール 7 作目：「Cash Drive APP v1.0」（隔離アーカイブ＆ランナー基盤）
+- 自作ゲーム・お蔵入りアプリの隔離実行基盤（`:cash_drive` プロセス + `isolatedProcess` 検疫 + `CDSV1` 暗号スナップショット）。
 - 仕様書: [`docs/CASH_DRIVE_SPEC_V1_JA.md`](docs/CASH_DRIVE_SPEC_V1_JA.md)
+
+### ツール 8 作目：「SS Mangan（セキュリティー・シークレット・マンガン）」
+- **全揮発・隔離プロセス匿名検索クライアント**: Android 16（API 36）以上・64-bit 端末（POCO F7 / HyperOS 3+ 想定）向けランタイムゲートと Secua Z2 連動で動作。メインプロセスの `WebView.disableWebView()` を維持したまま独立プロセス `:ss_mangan`（`setDataDirectorySuffix("ss_mangan")`＋`ProfileStore` 揮発プロファイル）で隔離実行し、バックグラウンド遷移・パニック消去・Secua Z2 L21 検知時に Cookie/Storage/キャッシュおよびプロセスを即時焼却します。
+- **純フェイルクローズ匿名出口＆規約準拠ハイブリッド検索**: システム VPN（`TRANSPORT_VPN`）または外部 HTTP/SOCKS5 プロキシ（Orbot 等）が未構成の場合はすべての通信を遮断。無料インタラクティブ検索（Startpage / DuckDuckGo Lite / Brave Web）と、任意 BYOK（Brave Search API・自前 SearXNG JSON API）に対応し、ODoH（RFC 9230）/ DoH（RFC 8484）＋短命 Rust ループバック `CONNECT:443` プロキシ（`127.0.0.1:0`）で HTTPS-Only・トラッカー遮断（`adblock-rust`）・オフライン脅威ハッシュ照合を行います。
+- **4 つのセキュリティ拡張**: ① **Airlock ゼロ JS 先読み**（Rust `ammonia 4.2.5` 無害化→必要時のみ WebView 昇格）、② **プライバシー漏洩予算＆自動焼却**（Canvas/WebGL/Audio 指紋試行や別ドメイン遷移で `ProfileStore` 自動ローテート）、③ **端末内ノイズ除去リランカー**（uBlacklist 互換ブロック／一次資料ブースト・URL 重複統合）、④ **無権限 `isolatedProcess` 事前検疫**（JSON/HTML/フィルタリストを `ParcelFileDescriptor` 越しに事前検証）。
+- **入力・認証保護**: OS 生体認証 / 端末ロック（`BiometricPrompt`）・`FLAG_SECURE`・`IME_FLAG_NO_PERSONALIZED_LEARNING`＋`PassImeGuard`＋内蔵簡易キーパッド・30 秒自動消去クリップボード・ゼロ PII メモリ内診断（最大 256 件）・Android 17 向け `ACCESS_LOCAL_NETWORK` 非宣言を徹底。
+- 仕様書・POCO F7 実機検証ランブック: [`docs/SS_MANGAN_SPEC_V1_JA.md`](docs/SS_MANGAN_SPEC_V1_JA.md) / [`docs/ss_mangan/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/ss_mangan/POCO_F7_VERIFICATION_RUNBOOK.md)
 
 ---
 
@@ -84,22 +91,24 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 ```text
 Daytool/
 ├── LICENSE                          # GNU General Public License v3.0（DAYTOOL 本体）
-├── NOTICE.md                        # Third-party / FFmpegKit Full GPL / OSS notices
+├── NOTICE.md                        # Third-party / FFmpegKit Full GPL / SS Mangan MPL-2.0 / OSS notices
 ├── THIRD_PARTY_NOTICES.md           # DAYTOOL Radio CC-BY-3.0 / CC0-1.0 音源帰属
 ├── backend/                         # Cloudflare Workers (TypeScript) + D1 + Vitest
 ├── app/                             # Flutter Android App (io.github.sc8z35a.daytool) + Kotlin Channels
 │   ├── assets/plugins/              # android-play-forge ZIP 4 種 + manifest.json + MANUAL_JA.md
 │   ├── assets/itizu/                # Country Itizu 愛知 120 地点カタログ + 自転車プロファイル
 │   ├── assets/radio/                # DAYTOOL Radio pack_manifest.json（SHA-256・帰属メタ）
-│   └── assets/cash_drive/           # Cash Drive 静的マニフェスト（0 件検証済み）
+│   └── assets/cash_drive/           # Cash Drive 静的マニフェスト & .cdpak エントリ
 ├── plugins/android-play-forge/      # プラグインの単一ソース（MIT License）
 ├── rust/daytool_crypto_common/      # PASS / Rocin'Time 共通暗号クレート
 ├── rust/pass_core/                  # Bucket PASS 2026 + Cash Drive .cdsave コア（libpass_core.so）
+├── rust/mangan_core/                # SS Mangan 匿名検索・Airlock・ODoH・プロキシコア（libmangan_core.so）
 ├── rust/rocintime_core/             # Rocin'Time v1.0 コア（librocintime_core.so + decryptor.wasm）
 ├── cpp/radio_core/                  # DAYTOOL Radio C++20 エンジン（Oboe + libFLAC + ORT 1.32.0）
 ├── tools/                           # Radio INT8 ONNX 学習・量子化 & 40 楽器 .rdpk ビルダー
 ├── scripts/setup_dev_env.sh         # 全ツール統合の冪等開発環境セットアップ（apt/Python/ORT/Wasmtime/pmtiles/Rust/npm/Flutter）
 ├── scripts/build_all_native.sh      # 全ネイティブ .so (16 KB) + decryptor.wasm + 任意フル音源パック一括ビルド
+├── scripts/build_mangan_core.sh     # mangan_core を Android 64-bit 用にビルドし 16 KB アラインを検査
 ├── scripts/fetch_radio_studio_packs.sh # GitHub Release radio-packs-v1 から SHA-256 検証取得 / --clean
 ├── scripts/package_plugin.py        # 決定的プラグイン ZIP 生成と --verify
 ├── scripts/package_cash_drive.py    # 決定的 Cash Drive マニフェスト生成と --verify
