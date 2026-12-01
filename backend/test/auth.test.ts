@@ -616,7 +616,7 @@ describe('DAYTOOL Auth (Real RS256 JWKS + HS256 JWT + Refresh Rotation)', () => 
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ idToken: goodToken, deviceId: 'dev-short' }),
       }),
-      { ...env, JWT_SECRET: 'only-24-bytes-too-short!' },
+      { ...env, JWT_SECRET: 'test-24-bytes-too-short!' },
       fetcher,
     );
     expect(shortSecretRes.status).toBe(500);
