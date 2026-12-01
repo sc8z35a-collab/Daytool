@@ -1,11 +1,18 @@
-# android-play-forge — Enterprise Android release pipeline (copy to .github/workflows/).
+# android-play-forge v2.2.0 — Enterprise Android release pipeline (copy to .github/workflows/).
 #
-# - Pull requests / pushes: quality & security gates only (no secrets are used).
+# - Pull requests / pushes: quality, secret (guard + Gitleaks), contract, and OSV gates only (no secrets used).
 # - "Run workflow" (workflow_dispatch): gates + signed release APK / AAB + 16 KB / signing
-#   verification + SBOM + checksums. The user only clicks a button in the browser.
-#
-# Expects the android-play-forge scripts copied into the project at .android-play-forge/scripts/
-# (Phase 2B does this). Track N (native Gradle) by default; set FORGE_TRACK=flutter for Flutter.
+#   verification + SBOM + checksums.
+# - Security hardening:
+#   * All third-party GitHub Actions pinned to exact 40-char commit SHAs (verified 2026-11-30).
+#   * First-time keystore generation is BLOCKED on Public repositories and encrypted with GPG AES-256
+#     using a dedicated KEYSTORE_ARTIFACT_PASSPHRASE (>= 16 chars, distinct from ANDROID_KEYSTORE_PASSWORD).
+#   * Monotonic versionCode (UTC minute offset or explicit workflow input) avoids GITHUB_RUN_NUMBER resets.
+# - Tracks:
+#   * FORGE_TRACK=native  : Native Kotlin / Compose / NativeAssetShellActivity (Gradle)
+#   * FORGE_TRACK=flutter : Flutter (supports optional FORGE_DART_DEFINE_FILE)
+#   * Unity / Godot       : Export Android Gradle Project / Android Build Template first, then use Track native
+#                           (or invoke Unity GameCI / Godot headless export before the Gradle step; see references/01, 02).
 name: Android Enterprise Release (APK / AAB)
 
 on:
@@ -20,8 +27,13 @@ on:
         required: true
         default: 'both'
         options: [apk, aab, both]
+      version_code:
+        description: '任意: 明示的な整数 versionCode（空欄時は UTC 分ベースの単調増加値を自動計算）'
+        type: string
+        required: false
+        default: ''
       generate_new_keystore:
-        description: '初回のみ true: アップロード鍵 (PKCS12) を生成し Base64 を 1 日だけ Artifact 出力'
+        description: '初回のみ true（Private リポ限定）: アップロード鍵を生成し GPG AES-256 暗号化 Artifact 出力'
         type: boolean
         required: true
         default: false
@@ -39,6 +51,8 @@ env:
   FORGE_GRADLE_VERSION: '9.9.3'  # Track N. Flutter keeps the Flutter-supported wrapper version.
   FORGE_FLUTTER_VERSION: '3.50.1'
   OSV_SCANNER_VERSION: 'v2.7.1'
+  GITLEAKS_VERSION: 'v8.30.1'
+  FORGE_DART_DEFINE_FILE: ''     # Flutter 用: 例 config/prod.json（空なら未使用）
 
 jobs:
   gates:
@@ -46,22 +60,30 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
 
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          fi
+
       - name: Setup Gradle
         if: env.FORGE_TRACK == 'native'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: ${{ env.FORGE_GRADLE_VERSION }}
 
       - name: Setup Flutter
         if: env.FORGE_TRACK == 'flutter'
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FORGE_FLUTTER_VERSION }}
           channel: stable
@@ -74,8 +96,17 @@ jobs:
             --output reports/security_audit.md --json reports/security_audit.json --strict
           cat reports/security_audit.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Secret scan
-        run: python3 .android-play-forge/scripts/guard_security_edit.py --scan .
+      - name: Secret scan (guard_security_edit + Gitleaks)
+        run: |
+          python3 .android-play-forge/scripts/guard_security_edit.py --scan .
+          go install "github.com/zricethezav/gitleaks/v8@${GITLEAKS_VERSION}"
+          "$(go env GOPATH)/bin/gitleaks" detect --source . --redact --exit-code 1
+
+      - name: Cross-language contract check (optional when bundled)
+        run: |
+          if [ -f .android-play-forge/scripts/verify_forge_contracts.py ]; then
+            python3 .android-play-forge/scripts/verify_forge_contracts.py --project .
+          fi
 
       - name: Pre-release dependency guard
         if: env.FORGE_TRACK == 'native'
@@ -107,7 +138,7 @@ jobs:
           if [ ${#TARGETS[@]} -eq 0 ]; then echo "No lockfile/SBOM to scan"; exit 0; fi
           "$(go env GOPATH)/bin/osv-scanner" scan source "${TARGETS[@]}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: forge-gate-reports
@@ -122,54 +153,97 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
 
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          fi
+
       - name: Setup Gradle
         if: env.FORGE_TRACK == 'native'
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: ${{ env.FORGE_GRADLE_VERSION }}
 
       - name: Setup Flutter
         if: env.FORGE_TRACK == 'flutter'
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           flutter-version: ${{ env.FORGE_FLUTTER_VERSION }}
           channel: stable
           cache: true
 
-      - name: Prepare upload keystore (decode secret or first-time generate)
+      - name: Resolve monotonic versionCode
+        id: ver
+        shell: bash
+        env:
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION_CODE}" ]]; then
+            if ! [[ "${INPUT_VERSION_CODE}" =~ ^[0-9]+$ ]] || (( INPUT_VERSION_CODE < 1 || INPUT_VERSION_CODE > 2100000000 )); then
+              echo "::error::version_code must be an integer between 1 and 2100000000."; exit 1
+            fi
+            VC="${INPUT_VERSION_CODE}"
+          else
+            # Monotonic UTC-minute counter (epoch minutes - 29,000,000 -> ~890,000 in late 2026, max 2,100,000,000).
+            # Never resets even if the workflow file is renamed or the repository is recreated.
+            VC="$(( $(date -u +%s) / 60 - 29000000 ))"
+          fi
+          echo "code=${VC}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved versionCode: ${VC}" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Prepare upload keystore (decode secret or Private-only GPG-encrypted first-time generate)
         id: keystore
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEYSTORE_ARTIFACT_PASSPHRASE: ${{ secrets.KEYSTORE_ARTIFACT_PASSPHRASE }}
           GENERATE_NEW_KEYSTORE: ${{ inputs.generate_new_keystore }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -euo pipefail
+          umask 077
           KS="${RUNNER_TEMP}/upload.keystore"
           ALIAS="${ANDROID_KEY_ALIAS:-upload}"
-          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || ${#ANDROID_KEYSTORE_PASSWORD} -lt 6 ]]; then
-            echo "::error::Secret ANDROID_KEYSTORE_PASSWORD (6+ chars) is required."; exit 1
+          if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || ${#ANDROID_KEYSTORE_PASSWORD} -lt 16 ]]; then
+            echo "::error::Secret ANDROID_KEYSTORE_PASSWORD (16+ chars) is required."; exit 1
           fi
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
             printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KS}"
             keytool -list -keystore "${KS}" -alias "${ALIAS}" -storepass:env ANDROID_KEYSTORE_PASSWORD >/dev/null
             echo "generated=false" >> "${GITHUB_OUTPUT}"
           elif [[ "${GENERATE_NEW_KEYSTORE}" == "true" ]]; then
+            if [[ "${REPO_PRIVATE}" != "true" ]]; then
+              echo "::error::generate_new_keystore is BLOCKED on Public repositories (Artifacts are readable). Generate the upload keystore locally with keytool and set ANDROID_KEYSTORE_BASE64."; exit 1
+            fi
+            if [[ -z "${KEYSTORE_ARTIFACT_PASSPHRASE}" || ${#KEYSTORE_ARTIFACT_PASSPHRASE} -lt 16 ]]; then
+              echo "::error::Secret KEYSTORE_ARTIFACT_PASSPHRASE (16+ chars, distinct from ANDROID_KEYSTORE_PASSWORD) is required for GPG AES-256 encryption."; exit 1
+            fi
+            if [[ "${KEYSTORE_ARTIFACT_PASSPHRASE}" == "${ANDROID_KEYSTORE_PASSWORD}" ]]; then
+              echo "::error::KEYSTORE_ARTIFACT_PASSPHRASE must differ from ANDROID_KEYSTORE_PASSWORD."; exit 1
+            fi
             keytool -genkeypair -storetype PKCS12 -keystore "${KS}" -alias "${ALIAS}" -keyalg RSA -keysize 4096 \
               -validity 10000 -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEYSTORE_PASSWORD \
               -dname "CN=Upload Key, O=App Owner, C=JP" >/dev/null 2>&1
             base64 -w 0 "${KS}" > "${RUNNER_TEMP}/release_keystore_base64.txt"
+            gpg --batch --yes --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 \
+              --passphrase-fd 3 3<<<"${KEYSTORE_ARTIFACT_PASSPHRASE}" \
+              --output "${RUNNER_TEMP}/release_keystore_base64.txt.gpg" \
+              "${RUNNER_TEMP}/release_keystore_base64.txt"
+            shred -u "${RUNNER_TEMP}/release_keystore_base64.txt" 2>/dev/null || rm -f "${RUNNER_TEMP}/release_keystore_base64.txt"
             echo "generated=true" >> "${GITHUB_OUTPUT}"
           else
-            echo "::error::ANDROID_KEYSTORE_BASE64 is empty and generate_new_keystore=false. Run once with generate_new_keystore=true."; exit 1
+            echo "::error::ANDROID_KEYSTORE_BASE64 is empty and generate_new_keystore=false. Run once on a Private repo with generate_new_keystore=true (or generate locally with keytool)."; exit 1
           fi
           chmod 600 "${KS}"
           echo "path=${KS}" >> "${GITHUB_OUTPUT}"
@@ -181,13 +255,21 @@ jobs:
             echo "| SHA-1 | \`$(printf '%s\n' "${INFO}" | awk -F'SHA1: ' '/SHA1:/ {print $2; exit}')\` |"
             echo "| SHA-256 | \`$(printf '%s\n' "${INFO}" | awk -F'SHA256: ' '/SHA256:/ {print $2; exit}')\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
+          if [[ "${GENERATE_NEW_KEYSTORE}" == "true" && -z "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            {
+              echo ""
+              echo "> **Action required**: Download \`upload-keystore-base64-gpg\`, decrypt locally with:"
+              echo "> \`gpg --decrypt release_keystore_base64.txt.gpg > release_keystore_base64.txt\` (using \`KEYSTORE_ARTIFACT_PASSPHRASE\`),"
+              echo "> paste into Secret \`ANDROID_KEYSTORE_BASE64\`, back up offline, and delete the Artifact immediately."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
 
-      - name: Upload generated keystore (first run only, 1 day)
+      - name: Upload GPG-encrypted generated keystore (first run only, Private repo only, 1 day)
         if: steps.keystore.outputs.generated == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: upload-keystore-base64
-          path: ${{ runner.temp }}/release_keystore_base64.txt
+          name: upload-keystore-base64-gpg
+          path: ${{ runner.temp }}/release_keystore_base64.txt.gpg
           retention-days: 1
 
       - name: Build signed release (native)
@@ -197,13 +279,23 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
           FORMAT: ${{ inputs.build_format }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
+          FORGE_API_BASE_URL: ${{ vars.FORGE_API_BASE_URL }}
+          FORGE_GOOGLE_WEB_CLIENT_ID: ${{ vars.FORGE_GOOGLE_WEB_CLIENT_ID }}
+          FORGE_CLOUD_PROJECT_NUMBER: ${{ vars.FORGE_CLOUD_PROJECT_NUMBER }}
+          FORGE_REQUIRES_BACKEND: ${{ vars.FORGE_REQUIRES_BACKEND }}
         run: |
           set -euo pipefail
           GRADLE=./gradlew; [ -x ./gradlew ] || GRADLE=gradle
           TASKS=()
           [[ "${FORMAT}" == "apk" || "${FORMAT}" == "both" ]] && TASKS+=(":${FORGE_APP_MODULE}:assembleRelease")
           [[ "${FORMAT}" == "aab" || "${FORMAT}" == "both" ]] && TASKS+=(":${FORGE_APP_MODULE}:bundleRelease")
-          "$GRADLE" "${TASKS[@]}" -Pforge.versionCode="${GITHUB_RUN_NUMBER}" --stacktrace
+          PROPS=("-Pforge.versionCode=${VERSION_CODE}")
+          [ -n "${FORGE_API_BASE_URL}" ] && PROPS+=("-Pforge.apiBaseUrl=${FORGE_API_BASE_URL}")
+          [ -n "${FORGE_GOOGLE_WEB_CLIENT_ID}" ] && PROPS+=("-Pforge.googleWebClientId=${FORGE_GOOGLE_WEB_CLIENT_ID}")
+          [ -n "${FORGE_CLOUD_PROJECT_NUMBER}" ] && PROPS+=("-Pforge.cloudProjectNumber=${FORGE_CLOUD_PROJECT_NUMBER}")
+          [ -n "${FORGE_REQUIRES_BACKEND}" ] && PROPS+=("-Pforge.requiresBackend=${FORGE_REQUIRES_BACKEND}")
+          "$GRADLE" "${TASKS[@]}" "${PROPS[@]}" --stacktrace
           mkdir -p dist
           find "${FORGE_APP_MODULE}/build/outputs" \( -name '*-release.apk' -o -name '*-release.aab' \) -exec cp {} dist/ \;
           cp "${FORGE_APP_MODULE}/build/outputs/mapping/release/mapping.txt" dist/ 2>/dev/null || true
@@ -215,16 +307,21 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
           FORMAT: ${{ inputs.build_format }}
+          VERSION_CODE: ${{ steps.ver.outputs.code }}
         run: |
           set -euo pipefail
           flutter pub get
           mkdir -p dist
+          DEFINE_ARGS=()
+          if [ -n "${FORGE_DART_DEFINE_FILE}" ] && [ -f "${FORGE_DART_DEFINE_FILE}" ]; then
+            DEFINE_ARGS+=(--dart-define-from-file="${FORGE_DART_DEFINE_FILE}")
+          fi
           if [[ "${FORMAT}" == "apk" || "${FORMAT}" == "both" ]]; then
-            flutter build apk --release --build-number="${GITHUB_RUN_NUMBER}"
+            flutter build apk --release --build-number="${VERSION_CODE}" "${DEFINE_ARGS[@]}"
             cp build/app/outputs/flutter-apk/app-release.apk dist/
           fi
           if [[ "${FORMAT}" == "aab" || "${FORMAT}" == "both" ]]; then
-            flutter build appbundle --release --build-number="${GITHUB_RUN_NUMBER}"
+            flutter build appbundle --release --build-number="${VERSION_CODE}" "${DEFINE_ARGS[@]}"
             cp build/app/outputs/bundle/release/app-release.aab dist/
           fi
           cp build/app/outputs/mapping/release/mapping.txt dist/ 2>/dev/null || true
@@ -239,13 +336,16 @@ jobs:
           (cd dist && sha256sum ./*.apk ./*.aab 2>/dev/null > SHA256SUMS.txt || true)
           cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-${{ github.run_number }}
+          name: release-${{ steps.ver.outputs.code }}
           path: dist/
           retention-days: 14
           if-no-files-found: error
 
-      - name: Remove temporary keystore files
+      - name: Shred temporary keystore files
         if: always()
-        run: rm -f "${RUNNER_TEMP}/upload.keystore" "${RUNNER_TEMP}/release_keystore_base64.txt"
+        run: |
+          for f in "${RUNNER_TEMP}/upload.keystore" "${RUNNER_TEMP}/release_keystore_base64.txt" "${RUNNER_TEMP}/release_keystore_base64.txt.gpg"; do
+            [ -e "$f" ] && (shred -u "$f" 2>/dev/null || rm -f "$f")
+          done

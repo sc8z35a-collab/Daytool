@@ -67,10 +67,11 @@ SECRET_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     ("anthropic-key", "block", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{30,}\b")),
     ("service-account-json", "block", re.compile(r'"type"\s*:\s*"service_account"[\s\S]{0,4000}"private_key"\s*:\s*"-----BEGIN')),
     ("literal-signing-password", "block", re.compile(r"\b(?:storePassword|keyPassword)\s*(?:=|:|\s)\s*[\"'](?![\"'])(?!\$)(?!\{\{)[^\"'\n]{4,}[\"']")),
-    ("literal-jwt-secret", "block", re.compile(r"\bJWT_SECRET(?:_CURRENT|_PREVIOUS)?\s*[=:]\s*[\"'][^\"'\n{}$]{16,}[\"']")),
+    ("literal-jwt-secret", "block", re.compile(r"\b(?:JWT_SECRET(?:_CURRENT|_PREVIOUS)?|JWT_KEYS_JSON)\s*[=:]\s*[\"'][^\"'\n{}$]{16,}[\"']")),
+    ("literal-backend-secret", "block", re.compile(r"\b(?:ACCOUNT_ID_PEPPER|RTDN_WEBHOOK_SECRET|ADMIN_TOKEN|KEYSTORE_ARTIFACT_PASSPHRASE)\s*[=:]\s*[\"'](?![\"'])(?!\$)(?!\{\{)[^\"'\n]{16,}[\"']")),
 ]
 
-PLACEHOLDER_HINTS = ("example", "placeholder", "changeme", "your-", "your_", "dummy", "test-", "xxxx", "{{")
+PLACEHOLDER_HINTS = ("example", "placeholder", "changeme", "your-", "your_", "dummy", "test-", "xxxx", "{{", "with-at-least-", "-chars-min")
 
 
 def _line_of(text: str, index: int) -> int:
@@ -91,7 +92,7 @@ def scan_secrets(text: str, path: str) -> list[Finding]:
             line = lines[line_no - 1] if 0 < line_no <= len(lines) else ""
             if ALLOW_MARKER in line:
                 continue
-            if rule in ("literal-signing-password", "literal-jwt-secret") and _looks_like_placeholder(m.group(0)):
+            if rule in ("literal-signing-password", "literal-jwt-secret", "literal-backend-secret") and _looks_like_placeholder(m.group(0)):
                 continue
             if rule == "google-api-key" and path.replace("\\", "/").endswith("google-services.json"):
                 # Firebase config keys are public identifiers: restrict them in Cloud Console instead.
@@ -110,20 +111,35 @@ def _is_debug_source(path: str) -> bool:
     return "/src/debug/" in p or "/src/androidTest/" in p or "/src/test/" in p
 
 
-def _release_block(text: str) -> Optional[tuple[int, str]]:
-    m = re.search(r"\b(?:getByName\(\s*\"release\"\s*\)|release)\s*\{", text)
-    if not m:
-        return None
-    depth, i = 0, m.end() - 1
+def _balanced_block(text: str, start_brace: int) -> str:
+    depth, i = 0, start_brace
     while i < len(text):
         if text[i] == "{":
             depth += 1
         elif text[i] == "}":
             depth -= 1
             if depth == 0:
-                return m.start(), text[m.start(): i + 1]
+                return text[start_brace: i + 1]
         i += 1
-    return m.start(), text[m.start():]
+    return text[start_brace:]
+
+
+def _release_block(text: str) -> Optional[tuple[int, str]]:
+    """Extracts the `release { ... }` block inside `buildTypes { ... }`, avoiding `signingConfigs { release {`."""
+    search_offset = 0
+    scope = text
+    bt = re.search(r"\bbuildTypes\s*\{", text)
+    if bt:
+        bt_body = _balanced_block(text, bt.end() - 1)
+        search_offset = bt.end() - 1
+        scope = bt_body
+
+    m = re.search(r"\b(?:getByName\(\s*[\"']release[\"']\s*\)|named\(\s*[\"']release[\"']\s*\)|release)\s*\{", scope)
+    if not m:
+        return None
+    block = _balanced_block(scope, m.end() - 1)
+    abs_start = search_offset + m.start()
+    return abs_start, scope[m.start(): m.end() - 1] + block
 
 
 def scan_android_config(text: str, path: str) -> list[Finding]:
@@ -150,7 +166,7 @@ def scan_android_config(text: str, path: str) -> list[Finding]:
         block = _release_block(text)
         if block:
             offset, rel = block
-            for m in re.finditer(r'signingConfig\s*(?:=\s*)?signingConfigs\.(?:getByName\(\s*"debug"\s*\)|debug)', rel):
+            for m in re.finditer(r'signingConfig\s*(?:=\s*)?signingConfigs\.(?:getByName\(\s*["\']debug["\']\s*\)|debug)', rel):
                 findings.append(Finding("debug-signing-release", "block", "release をデバッグ鍵で署名しないでください（署名情報がなければビルドを失敗させる）", path, _line_of(text, offset + m.start())))
             for m in re.finditer(r"\b(?:isDebuggable\s*=\s*true|debuggable\s+true)", rel):
                 findings.append(Finding("debuggable-release", "block", "release で debuggable を有効にしないでください", path, _line_of(text, offset + m.start())))
@@ -158,6 +174,21 @@ def scan_android_config(text: str, path: str) -> list[Finding]:
     if re.search(r"CertificatePinner\.Builder\(\)\s*\.\s*add\(", text) or re.search(r"\bsha256/[A-Za-z0-9+/=]{43,44}", text):
         m = re.search(r"CertificatePinner|sha256/", text)
         findings.append(Finding("hardcoded-pin", "warn", "ハードコードの証明書ピンは証明書の自動更新で通信断を招きます", path, _line_of(text, m.start() if m else 0)))
+    return findings
+
+
+def scan_bash_command(command: str) -> list[Finding]:
+    findings = [f for f in scan_secrets(command, "<bash>") if f.severity == "block"]
+    # Block writing keystores into the repository tree (allow /tmp or $RUNNER_TEMP only).
+    ks_write = re.search(
+        r"(?:-keystore\s+|[>]{1,2}\s*|tee\s+)(?!['\"]?(?:/tmp/|\$\{?RUNNER_TEMP\}?))([^\s'\"|;&]+\.(?:jks|keystore|p12)\b|[^\s'\"|;&]*release_keystore_base64\.txt\b)",
+        command,
+    )
+    if ks_write:
+        findings.append(Finding("bash-keystore-write", "block", f"リポジトリ内へ署名鍵ファイルを書き込むコマンドをブロックしました: {ks_write.group(1)}", "<bash>", 1))
+    # Block injecting cleartext/debuggable flags directly via shell redirection/sed into release configs.
+    if re.search(r'usesCleartextTraffic\s*=\s*"true"|cleartextTrafficPermitted\s*=\s*"true"|android:debuggable\s*=\s*"true"', command):
+        findings.append(Finding("bash-insecure-android-config", "block", "シェル経由で平文 HTTP や debuggable=true を書き込まないでください", "<bash>", 1))
     return findings
 
 
@@ -204,17 +235,19 @@ def scan_tree(root: Path) -> list[Finding]:
     return findings
 
 
-def _hook_content(payload: dict) -> tuple[str, str]:
+def _hook_content(payload: dict) -> tuple[str, str, str]:
     tool_input = payload.get("tool_input") or {}
+    tool = str(payload.get("tool_name") or "")
+    if tool == "Bash":
+        return tool, "<bash>", str(tool_input.get("command") or "")
     path = str(tool_input.get("file_path") or tool_input.get("path") or "")
-    tool = payload.get("tool_name", "")
     if tool == "Write":
-        return path, str(tool_input.get("content") or "")
+        return tool, path, str(tool_input.get("content") or "")
     if tool == "Edit":
-        return path, str(tool_input.get("new_string") or "")
+        return tool, path, str(tool_input.get("new_string") or "")
     if tool == "MultiEdit":
-        return path, "\n".join(str(e.get("new_string") or "") for e in tool_input.get("edits") or [])
-    return path, ""
+        return tool, path, "\n".join(str(e.get("new_string") or "") for e in tool_input.get("edits") or [])
+    return tool, path, ""
 
 
 def run_hook(mode: str) -> int:
@@ -223,17 +256,22 @@ def run_hook(mode: str) -> int:
     except (json.JSONDecodeError, ValueError):
         return 0  # fail open
     try:
-        path, content = _hook_content(payload)
-        if not path:
-            return 0
-        if mode == "pre":
-            # Scan only what is being written; block on blocking findings.
-            findings = [f for f in scan_text(content, path) if f.severity == "block"]
-            if Path(path).name.endswith((".jks", ".keystore", ".p12")):
-                findings.append(Finding("keystore-in-tree", "block", "署名鍵ファイルを書き込まないでください", path, 1))
+        tool, path, content = _hook_content(payload)
+        if tool == "Bash":
+            if mode != "pre" or not content:
+                return 0
+            findings = scan_bash_command(content)
         else:
-            p = Path(path)
-            findings = scan_file(p, path) if p.is_file() else []
+            if not path:
+                return 0
+            if mode == "pre":
+                # Scan only what is being written; block on blocking findings.
+                findings = [f for f in scan_text(content, path) if f.severity == "block"]
+                if Path(path).name.endswith((".jks", ".keystore", ".p12")):
+                    findings.append(Finding("keystore-in-tree", "block", "署名鍵ファイルを書き込まないでください", path, 1))
+            else:
+                p = Path(path)
+                findings = scan_file(p, path) if p.is_file() else []
         if not findings:
             return 0
         header = "android-play-forge guard: " + ("この変更をブロックしました。" if mode == "pre" else "編集後のファイルに問題があります。")

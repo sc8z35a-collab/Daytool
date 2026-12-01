@@ -4,16 +4,16 @@
 
 | ファイル | 役割 |
 | :-- | :-- |
-| `RaspSecurityGuard.kt` | 3 段階リスク判定（Low: 記録のみ / Medium: 機密 API だけサーバーで拒否 / High: 改ざん確証時のみ資格情報の破棄）。署名証明書はアップロード鍵とアプリ署名鍵の両方を許可 |
-| `StrongBoxCryptoStore.kt` | Keystore の鍵 3 本に固定（端末署名 EC P-256 = TEE、トークン用 AES-GCM、ユーザーデータ用 AES-GCM = StrongBox 優先）、DER → R‖S 変換、`EncryptedTokenStore` |
-| `KillSwitchAndCryptoShredder.kt` | `/v1/app-config` の判定の保存とオフライン適用、**資格情報と機密キャッシュだけ** を破棄（ユーザーデータは消さない） |
+| `RaspSecurityGuard.kt` | 3 段階リスク判定（本番で `allowedSigningCertSha256` が空なら Fail-Closed で HIGH、マルチ署名 APK は全署名者一致を要求） |
+| `StrongBoxCryptoStore.kt` | Keystore の鍵 3 本に固定（Android 17 上限 50,000 鍵対策）、境界検証付き DER → R‖S 変換、`fd.sync()` 付き `EncryptedTokenStore`、`hasDeviceSigningKey()` |
+| `KillSwitchAndCryptoShredder.kt` | `/v1/app-config` の判定保存・オフライン適用、**資格情報と機密キャッシュだけ** を破棄し `reauth_required` / `onReauthRequired` で再ログインへ遷移 |
 | `PlayIntegrityStandardClient.kt` | Standard request（事前準備・`requestHash` バインド・プロバイダ失効時の再準備）、Worker と同じ `signInOperation()` |
-| `SecureHttpClientFactory.kt` | OkHttp 5.5.1、TLS 1.3/強い 1.2 のみ、`AndroidDns`（API 29+、ECH 用の HTTPS レコード）、DPoP-Proof 付与 |
+| `SecureHttpClientFactory.kt` | OkHttp 5.5.1、`allowedApiHosts` 限定で Bearer＋DPoP 付与・リダイレクト無効化、任意の `DnsOverHttps` 注入（`AndroidDns` の平文 DNS 注意点を明記）、`createDpopProof()` ヘルパー |
 | `TamperEvidentAuditQueue.kt` | 端末内のハッシュ連鎖イベントキュー（PII マスク、上限付き、アンカーで検証継続） |
-| `PlayBillingManagerV9.kt` | Billing 9.1（`enableAutoServiceReconnection`、保留中購入、`obfuscatedAccountId` = SHA-256(userId)、権利付与はサーバー検証後のみ） |
-| `ForcedUpdateManager.kt` | Soft（FLEXIBLE）/ Forced（IMMEDIATE）の 2 段階更新、途中離脱の再開 |
-| `NativeAssetShellActivity.kt` | Web ゲーム・WASM をローカル完全同梱で動かすセキュアシェル（`WebViewAssetLoader`、オリジン限定ブリッジ、外部遷移禁止、COOP/COEP、`.wasm` の MIME、没入モード） |
+| `PlayBillingManagerV9.kt` | Billing 9.1（明示的 `subscriptionProductIds` / `consumableProductIds`、サーバー発行 `billingAccountId` 使用、INAPP＋SUBS 復元、`onPurchaseError` 通知） |
+| `ForcedUpdateManager.kt` | Soft（FLEXIBLE＋`InstallStateUpdatedListener`）/ Forced（IMMEDIATE＋Play キャッシュ遅延時 `onForcedUpdateUnavailable` フォールバック） |
+| `NativeAssetShellActivity.kt` | Web ゲーム・WASM 同梱シェル（`APP_HOST` 以外のサブリソースを HTTP 403 遮断、厳格 CSP、API 26 ガード付き Safe Browsing、`.wasm`/`.mjs`/`.glb`/`.ktx2`/`.wgsl` 等の MIME 定義、COOP/COEP） |
 
-## 検証（android-play-forge 2.1.0 の作成時）
+## 検証メモ（android-play-forge v2.2.0）
 
-`../android-build-config/` と組み合わせ、Gradle 9.9.3 / AGP 9.5.3 / KGP 2.4.21 / compileSdk 37.2 / JDK 21 で `./gradlew :app:assembleDebug` が成功（Kotlin の警告 0）。API は実物のライブラリ（OkHttp 5.5.1 の `okhttp3.android.AndroidDns`、Billing 9.1.0、Integrity 1.6.0、App Update 2.1.0、WebKit 1.18.0）に対してコンパイル確認済み。実機での動作確認は案件ごとに行うこと。
+`../android-build-config/` のバージョンカタログ（Gradle 9.9.3 / AGP 9.5.3 / KGP 2.4.21 / compileSdk 37.2 / OkHttp 5.5.1 / Billing 9.1.0 / Integrity 1.6.0 / App Update 2.1.0 / WebKit 1.18.0）に合わせて設計済み。ターゲット案件へ組み込んだ後は必ず `./gradlew :app:assembleDebug` と `./gradlew :app:bundleRelease`、および実機での動作確認を実施すること。

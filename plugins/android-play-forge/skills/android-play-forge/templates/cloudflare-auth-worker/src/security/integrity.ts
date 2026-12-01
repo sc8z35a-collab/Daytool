@@ -75,11 +75,23 @@ export function evaluateIntegrity(payload: IntegrityPayload, policy: IntegrityPo
   }
 
   const app = payload.appIntegrity ?? {};
-  const allowed = new Set(policy.allowedCertDigests.map(normalizeCertDigest));
-  const certs = (app.certificateSha256Digest ?? []).map(normalizeCertDigest);
-  if (allowed.size > 0 && certs.length > 0 && !certs.some((c) => allowed.has(c))) {
-    raise('high', 'unknown_signing_certificate'); // re-signed / tampered binary
+  if (app.packageName && app.packageName !== policy.packageName) {
+    raise('high', 'app_package_mismatch');
   }
+  const allowed = new Set(policy.allowedCertDigests.map(normalizeCertDigest).filter((c) => c.length > 0));
+  const certs = (app.certificateSha256Digest ?? []).map(normalizeCertDigest).filter((c) => c.length > 0);
+  if (policy.mode === 'play') {
+    if (allowed.size === 0) {
+      raise('high', 'missing_allowed_cert_config');
+    } else if (certs.length === 0) {
+      raise('high', 'missing_signing_certificate');
+    } else if (!certs.every((c) => allowed.has(c))) {
+      raise('high', 'unknown_signing_certificate'); // re-signed / tampered binary
+    }
+  } else if (allowed.size > 0 && certs.length > 0 && !certs.every((c) => allowed.has(c))) {
+    raise('high', 'unknown_signing_certificate');
+  }
+
   switch (app.appRecognitionVerdict) {
     case 'PLAY_RECOGNIZED':
       break;
@@ -87,7 +99,7 @@ export function evaluateIntegrity(payload: IntegrityPayload, policy: IntegrityPo
       raise(policy.mode === 'play' ? 'high' : 'medium', 'unrecognized_version');
       break;
     default:
-      raise('medium', 'app_unevaluated');
+      raise(policy.mode === 'play' ? 'high' : 'medium', 'app_unevaluated');
   }
 
   const device = payload.deviceIntegrity?.deviceRecognitionVerdict ?? [];

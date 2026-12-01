@@ -9,6 +9,7 @@ import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.math.BigInteger
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -30,7 +31,7 @@ interface DeviceProofSigner {
 }
 
 /**
- * Android Keystore wrapper with a FIXED set of keys (Android 17 introduces per-app keystore limits):
+ * Android Keystore wrapper with a FIXED set of keys (Android 17 enforces per-app keystore limits: 50,000 keys):
  *  - forge.device.sign : EC P-256 request-signing key, TEE (fast; StrongBox can be slow per signature)
  *  - forge.token.wrap  : AES-256-GCM for credentials & sensitive caches (crypto-shredded on HIGH risk)
  *  - forge.data.wrap   : AES-256-GCM for user data (StrongBox when available; NEVER shredded automatically)
@@ -55,6 +56,8 @@ class StrongBoxCryptoStore(
     val hasStrongBox: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+
+    fun hasDeviceSigningKey(): Boolean = keyStore.containsAlias(DEVICE_SIGN_ALIAS)
 
     @Synchronized
     fun ensureDeviceSigningKey() {
@@ -145,19 +148,35 @@ class StrongBoxCryptoStore(
         }
     }
 
-    /** ASN.1 DER SEQUENCE{INTEGER r, INTEGER s} → 64-byte R||S (JOSE ES256). */
+    /** ASN.1 DER SEQUENCE{INTEGER r, INTEGER s} → 64-byte R||S (JOSE ES256) with strict bounds checks. */
     private fun derToRawEcdsa(der: ByteArray): ByteArray {
+        require(der.size >= 8) { "DER signature too short" }
         var i = 0
         require(der[i++].toInt() == 0x30) { "Not a DER sequence" }
-        if (der[i].toInt() and 0x80 != 0) i += (der[i].toInt() and 0x7F) + 1 else i++
+        val seqLenByte = der[i++].toInt() and 0xFF
+        val seqLen = if ((seqLenByte and 0x80) != 0) {
+            val numBytes = seqLenByte and 0x7F
+            require(numBytes in 1..2 && i + numBytes <= der.size) { "Invalid DER length" }
+            var acc = 0
+            repeat(numBytes) { acc = (acc shl 8) or (der[i++].toInt() and 0xFF) }
+            acc
+        } else {
+            seqLenByte
+        }
+        require(i + seqLen == der.size) { "DER sequence length mismatch" }
+
         fun readInt(): ByteArray {
-            require(der[i++].toInt() == 0x02) { "Not a DER integer" }
-            val len = der[i++].toInt()
+            require(i + 2 <= der.size && der[i++].toInt() == 0x02) { "Not a DER integer" }
+            val len = der[i++].toInt() and 0xFF
+            require(len in 1..33 && i + len <= der.size) { "Invalid DER integer length: $len" }
             val v = der.copyOfRange(i, i + len)
             i += len
             return unsigned32(BigInteger(1, v))
         }
-        return readInt() + readInt()
+        val r = readInt()
+        val s = readInt()
+        require(i == der.size) { "Unexpected trailing bytes in DER signature" }
+        return r + s
     }
 
     private fun b64url(bytes: ByteArray): String =
@@ -172,10 +191,15 @@ class EncryptedTokenStore(context: Context, private val crypto: StrongBoxCryptoS
     @Synchronized
     fun write(session: JSONObject) {
         val tmp = File(file.parentFile, "session.bin.tmp")
-        tmp.writeBytes(crypto.encrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, session.toString().toByteArray(), aad))
+        val ciphertext = crypto.encrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, session.toString().toByteArray(), aad)
+        FileOutputStream(tmp).use { out ->
+            out.write(ciphertext)
+            out.flush()
+            out.fd.sync()
+        }
         if (!tmp.renameTo(file)) {
             file.delete()
-            tmp.renameTo(file)
+            check(tmp.renameTo(file)) { "Failed to atomically replace session store" }
         }
     }
 

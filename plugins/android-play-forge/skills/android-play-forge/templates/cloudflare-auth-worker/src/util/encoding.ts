@@ -46,6 +46,17 @@ export function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
+export function base64ToBytes(input: string): Uint8Array {
+  const normalized = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) throw new Error('Invalid base64 input');
+  const pad = normalized.length % 4;
+  const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 export async function sha256Bytes(input: string | Uint8Array): Promise<Uint8Array> {
   const data = typeof input === 'string' ? utf8(input) : input;
   return new Uint8Array(await crypto.subtle.digest('SHA-256', data));
@@ -57,6 +68,13 @@ export async function sha256Hex(input: string | Uint8Array): Promise<string> {
 
 export async function sha256Base64Url(input: string | Uint8Array): Promise<string> {
   return bytesToBase64Url(await sha256Bytes(input));
+}
+
+export async function hmacSha256Hex(secret: string, input: string | Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', utf8(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const data = typeof input === 'string' ? utf8(input) : input;
+  const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
+  return bytesToHex(mac);
 }
 
 export function randomToken(byteLength = 32): string {

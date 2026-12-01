@@ -32,7 +32,7 @@ class RaspSecurityGuard(
     allowedSigningCertSha256: Set<String>,
     private val isProductionBuild: Boolean,
 ) {
-    private val allowedCerts = allowedSigningCertSha256.map { normalizeHex(it) }.toSet()
+    private val allowedCerts = allowedSigningCertSha256.map { normalizeHex(it) }.filter { it.isNotEmpty() }.toSet()
 
     fun assess(): RiskAssessment {
         val high = mutableListOf<String>()
@@ -48,7 +48,12 @@ class RaspSecurityGuard(
 
         if (isProductionBuild && isDebuggableApk()) high += "debuggable_production_build"
         if (isProductionBuild && Debug.isDebuggerConnected()) high += "debugger_attached"
-        if (allowedCerts.isNotEmpty() && !signingCertificateAllowed()) high += "signing_certificate_mismatch"
+        if (isProductionBuild && allowedCerts.isEmpty()) {
+            // Fail closed in production so omitting allowedSigningCertSha256 never disables tamper checks.
+            high += "missing_allowed_cert_config"
+        } else if (allowedCerts.isNotEmpty() && !signingCertificateAllowed()) {
+            high += "signing_certificate_mismatch"
+        }
 
         val level = when {
             high.isNotEmpty() -> RiskLevel.HIGH
@@ -96,7 +101,8 @@ class RaspSecurityGuard(
 
     private fun signingCertificateAllowed(): Boolean {
         val digests = currentSigningCertDigests()
-        return digests.isNotEmpty() && digests.any { it in allowedCerts }
+        // Require EVERY active signer to be in the allow-list (multi-signer APKs cannot smuggle an extra signer).
+        return digests.isNotEmpty() && digests.all { it in allowedCerts }
     }
 
     @Suppress("DEPRECATION")

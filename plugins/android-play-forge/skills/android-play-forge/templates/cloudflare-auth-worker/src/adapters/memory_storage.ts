@@ -2,6 +2,7 @@ import {
   type AuditRow,
   ConflictError,
   type DeviceRecord,
+  type PruneSummary,
   type PurchaseRecord,
   type RefreshTokenRecord,
   type Storage,
@@ -51,7 +52,9 @@ export class MemoryStorage implements Storage {
     this.users.delete(userId);
     for (const [k, d] of this.devices) if (d.userId === userId) this.devices.delete(k);
     for (const [k, t] of this.refreshTokens) if (t.userId === userId) this.refreshTokens.delete(k);
-    for (const [k, p] of this.purchases) if (p.userId === userId) this.purchases.delete(k);
+    for (const [k, p] of this.purchases) {
+      if (p.userId === userId) this.purchases.set(k, { ...p, userId: null });
+    }
   }
 
   async upsertDevice(device: DeviceRecord): Promise<void> {
@@ -111,19 +114,27 @@ export class MemoryStorage implements Storage {
     return true;
   }
 
-  async getLastAuditHash(): Promise<string | null> {
-    return this.audit.length > 0 ? this.audit[this.audit.length - 1]!.hash : null;
+  async getLastAuditHash(chainKey: string): Promise<string | null> {
+    for (let i = this.audit.length - 1; i >= 0; i--) {
+      if (this.audit[i]!.chainKey === chainKey) return this.audit[i]!.hash;
+    }
+    return null;
   }
 
   async insertAudit(row: AuditRow): Promise<void> {
-    if (this.audit.some((r) => r.prevHash === row.prevHash || r.hash === row.hash)) {
+    if (
+      this.audit.some(
+        (r) => (r.chainKey === row.chainKey && r.prevHash === row.prevHash) || r.hash === row.hash,
+      )
+    ) {
       throw new ConflictError('audit chain conflict');
     }
     this.audit.push({ ...row, seq: this.audit.length + 1 });
   }
 
-  async listAudit(limit: number): Promise<AuditRow[]> {
-    return this.audit.slice(0, limit).map((r) => ({ ...r }));
+  async listAudit(limit: number, chainKey?: string): Promise<AuditRow[]> {
+    const filtered = chainKey ? this.audit.filter((r) => r.chainKey === chainKey) : this.audit;
+    return filtered.slice(0, limit).map((r) => ({ ...r }));
   }
 
   async getAppConfig(): Promise<unknown | null> {
@@ -135,12 +146,47 @@ export class MemoryStorage implements Storage {
   }
 
   async getPurchase(purchaseToken: string): Promise<PurchaseRecord | null> {
-    return this.purchases.get(purchaseToken) ?? null;
+    const p = this.purchases.get(purchaseToken);
+    return p ? { ...p } : null;
   }
 
   async upsertPurchase(purchase: PurchaseRecord): Promise<void> {
     const existing = this.purchases.get(purchase.purchaseToken);
-    this.purchases.set(purchase.purchaseToken, existing ? { ...existing, state: purchase.state, acknowledged: purchase.acknowledged, updatedAt: purchase.updatedAt } : purchase);
+    if (existing) {
+      this.purchases.set(purchase.purchaseToken, {
+        ...existing,
+        userId: purchase.userId ?? existing.userId,
+        accountHash: purchase.accountHash || existing.accountHash,
+        state: purchase.state,
+        orderId: purchase.orderId ?? existing.orderId,
+        acknowledged: purchase.acknowledged,
+        consumed: purchase.consumed,
+        revokedAt: purchase.revokedAt,
+        revokeReason: purchase.revokeReason,
+        updatedAt: purchase.updatedAt,
+      });
+    } else {
+      this.purchases.set(purchase.purchaseToken, { ...purchase });
+    }
+  }
+
+  async reattachPurchasesByAccountHash(accountHash: string, userId: string, nowMs: number): Promise<number> {
+    if (!accountHash) return 0;
+    let count = 0;
+    for (const [k, p] of this.purchases) {
+      if (p.accountHash === accountHash && p.userId === null) {
+        this.purchases.set(k, { ...p, userId, updatedAt: nowMs });
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async listPurchasesByUser(userId: string): Promise<PurchaseRecord[]> {
+    return Array.from(this.purchases.values())
+      .filter((p) => p.userId === userId)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map((p) => ({ ...p }));
   }
 
   async incrementCounter(key: string, windowStart: number): Promise<number> {
@@ -151,5 +197,32 @@ export class MemoryStorage implements Storage {
     }
     c.count += 1;
     return c.count;
+  }
+
+  async pruneExpired(nowSeconds: number): Promise<PruneSummary> {
+    let nonces = 0;
+    for (const [k, exp] of this.nonces) {
+      if (exp < nowSeconds) {
+        this.nonces.delete(k);
+        nonces += 1;
+      }
+    }
+    let refreshTokens = 0;
+    const staleRevoked = nowSeconds - 7 * 86400;
+    for (const [k, t] of this.refreshTokens) {
+      if (t.expiresAt < nowSeconds || (t.revokedAt !== null && t.revokedAt < staleRevoked)) {
+        this.refreshTokens.delete(k);
+        refreshTokens += 1;
+      }
+    }
+    let rateCounters = 0;
+    const staleRate = nowSeconds - 3600;
+    for (const [k, c] of this.counters) {
+      if (c.windowStart < staleRate) {
+        this.counters.delete(k);
+        rateCounters += 1;
+      }
+    }
+    return { nonces, refreshTokens, rateCounters };
   }
 }

@@ -4,7 +4,7 @@
 Single source of truth: plugins/android-play-forge/
 Outputs (app/assets/plugins/):
   android-play-forge-universal.zip     all three AIs (plugin layout + .agents/skills copy)
-  android-play-forge-antigravity.zip   Google Antigravity (.agents/skills + GEMINI.md)
+  android-play-forge-antigravity.zip   Google Antigravity (.agents/skills + GEMINI.md + agents/ + hooks/)
   android-play-forge-claude-code.zip   Claude Code plugin (no CLAUDE.md / GEMINI.md / AGENTS.md at root)
   android-play-forge-codex.zip         OpenAI Codex (.agents/skills + AGENTS.md + agents/openai.yaml)
   manifest.json                        sizes, SHA-256, file counts, descriptions (read by the app)
@@ -35,8 +35,8 @@ SRC = REPO / "plugins" / "android-play-forge"
 OUT = REPO / "app" / "assets" / "plugins"
 TOP = "android-play-forge"
 SKILL_REL = "skills/android-play-forge"
-FIXED_DATE = (2026, 11, 29, 0, 0, 0)  # reproducible timestamp (bump with each plugin release)
-VERIFIED_AT = "2026-11-29"
+FIXED_DATE = (2026, 11, 30, 0, 0, 0)  # reproducible timestamp (bump with each plugin release)
+VERIFIED_AT = "2026-11-30"
 EXCLUDE_PARTS = {"__pycache__", ".DS_Store", "node_modules", ".wrangler", "dist", ".gradle", "build"}
 DOC_FILES = ["docs/MANUAL_JA.md", "docs/MANUAL_EN.md", "docs/PROMPT_TEMPLATES_JA.md"]
 
@@ -87,12 +87,12 @@ VARIANTS = [
         file_name="android-play-forge-antigravity.zip",
         title="Google Antigravity 版",
         target="Google Antigravity",
-        description=".agents/skills/android-play-forge と GEMINI.md の構成。ワークスペースかグローバルのスキルフォルダへコピーして使う。",
-        install_hint=".agents/skills/android-play-forge を <ワークスペース>/.agents/skills/ または ~/.gemini/config/skills/ へコピー",
+        description=".agents/skills/android-play-forge と GEMINI.md・agents/・hooks/ を同梱。スキルフォルダへコピーして使う。",
+        install_hint=".agents/skills/android-play-forge を <ワークスペース>/.agents/skills/ または ~/.gemini/config/skills/ へコピー（agents/ と hooks/ も同梱）",
         start_here="docs/start-here/antigravity.md",
         recommended=False,
-        layout="skills-only",
-        select=lambda p: _common(p) or p in ("GEMINI.md", "AGENTS.md"),
+        layout="antigravity",
+        select=lambda p: _common(p) or p in ("GEMINI.md", "AGENTS.md") or p.startswith(("agents/", "hooks/")),
         add_agents_skills_copy=True,
     ),
     Variant(
@@ -100,7 +100,7 @@ VARIANTS = [
         file_name="android-play-forge-claude-code.zip",
         title="Claude Code 版",
         target="Claude Code",
-        description="Claude Code プラグイン（スキル・サブエージェント 3 体・安全フック）。claude plugin validate --strict 合格構成。",
+        description="Claude Code プラグイン（スキル・サブエージェント 3 体・編集/Bash 安全フック）。strict 検証合格構成。",
         install_hint="claude plugin marketplace add <展開先> → claude plugin install android-play-forge@android-play-forge",
         start_here="docs/start-here/claude-code.md",
         recommended=False,
@@ -139,7 +139,13 @@ def entries_for(variant: Variant, files: list[str]) -> dict[str, bytes]:
     entries: dict[str, bytes] = {}
     for rel in files:
         if variant.select(rel):
-            entries[f"{TOP}/{rel}"] = read_source(rel)
+            content = read_source(rel)
+            if variant.id == "antigravity" and (rel == "hooks/hooks.json" or rel.startswith("agents/")):
+                content = content.replace(
+                    b"skills/android-play-forge/",
+                    b".agents/skills/android-play-forge/",
+                )
+            entries[f"{TOP}/{rel}"] = content
         if variant.add_agents_skills_copy and rel.startswith(SKILL_REL + "/"):
             entries[f"{TOP}/.agents/{rel}"] = read_source(rel)
     entries[f"{TOP}/START_HERE_JA.md"] = read_source(variant.start_here)

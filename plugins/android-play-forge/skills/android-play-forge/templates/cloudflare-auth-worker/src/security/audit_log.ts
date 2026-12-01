@@ -30,41 +30,61 @@ export function maskPii(value: unknown, depth = 0): unknown {
   return value;
 }
 
-export async function computeAuditHash(prevHash: string, entry: { ts: number; actor: string; action: string; detail: string }): Promise<string> {
+export function shardKeyFor(actor: string, tsMs: number, shards = 16): string {
+  const day = new Date(tsMs).toISOString().slice(0, 10);
+  // 32-bit FNV-1a gives deterministic shard routing with zero async overhead.
+  let h = 2166136261;
+  for (let i = 0; i < actor.length; i++) {
+    h ^= actor.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const bucket = (h >>> 0) % shards;
+  return `${day}:s${bucket}`;
+}
+
+export async function computeAuditHash(
+  prevHash: string,
+  entry: { chainKey: string; ts: number; actor: string; action: string; detail: string },
+): Promise<string> {
   return sha256Hex(`${prevHash}\n${canonicalJson(entry)}`);
 }
 
 export async function appendAudit(
   storage: Storage,
-  event: { actor: string; action: string; detail?: Record<string, unknown>; ts?: number },
-  maxAttempts = 4,
+  event: { actor: string; action: string; detail?: Record<string, unknown>; ts?: number; chainKey?: string },
+  maxAttempts = 8,
 ): Promise<AuditRow> {
   const ts = event.ts ?? Date.now();
   const detail = JSON.stringify(maskPii(event.detail ?? {}));
   const actor = String(maskPii(event.actor));
+  const chainKey = event.chainKey ?? shardKeyFor(actor, ts);
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const prevHash = (await storage.getLastAuditHash()) ?? GENESIS_HASH;
-    const hash = await computeAuditHash(prevHash, { ts, actor, action: event.action, detail });
-    const row: AuditRow = { prevHash, hash, ts, actor, action: event.action, detail };
+    const prevHash = (await storage.getLastAuditHash(chainKey)) ?? GENESIS_HASH;
+    const hash = await computeAuditHash(prevHash, { chainKey, ts, actor, action: event.action, detail });
+    const row: AuditRow = { chainKey, prevHash, hash, ts, actor, action: event.action, detail };
     try {
       await storage.insertAudit(row);
       return row;
     } catch (err) {
       if (!(err instanceof ConflictError)) throw err;
-      // Another isolate appended first: re-read the tip and retry.
+      // Another isolate appended to the same shard first: re-read tip and retry.
     }
   }
   throw new Error('audit append failed after retries');
 }
 
-export async function verifyAuditChain(rows: AuditRow[]): Promise<{ ok: true } | { ok: false; brokenAtIndex: number }> {
-  let prev = GENESIS_HASH;
+export async function verifyAuditChain(
+  rows: AuditRow[],
+): Promise<{ ok: true } | { ok: false; brokenAtIndex: number; chainKey: string }> {
+  const prevByChain = new Map<string, string>();
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
-    if (r.prevHash !== prev) return { ok: false, brokenAtIndex: i };
-    const expected = await computeAuditHash(prev, { ts: r.ts, actor: r.actor, action: r.action, detail: r.detail });
-    if (expected !== r.hash) return { ok: false, brokenAtIndex: i };
-    prev = r.hash;
+    const chainKey = r.chainKey || 'global';
+    const prev = prevByChain.get(chainKey) ?? GENESIS_HASH;
+    if (r.prevHash !== prev) return { ok: false, brokenAtIndex: i, chainKey };
+    const expected = await computeAuditHash(prev, { chainKey, ts: r.ts, actor: r.actor, action: r.action, detail: r.detail });
+    if (expected !== r.hash) return { ok: false, brokenAtIndex: i, chainKey };
+    prevByChain.set(chainKey, r.hash);
   }
   return { ok: true };
 }
