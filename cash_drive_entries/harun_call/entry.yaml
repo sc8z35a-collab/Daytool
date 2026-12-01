@@ -1,0 +1,28 @@
+# Cash Drive APP — ハールーン・コール (harun_call) v1.0.0
+# ビルド手順:
+#   1. python3 tools/harun_call_builder.py
+#   2. python3 scripts/package_cash_drive.py
+#   3. python3 scripts/package_cash_drive.py --verify
+
+id: harun_call
+title: "ハールーン・コール"
+version: "1.0.0"
+category: homemade_game
+runtime: web_sandbox
+status: experimental
+license: GPL-3.0-or-later
+third_party_notices: "Voices pre-rendered offline via eSpeak NG (GPL-3.0-or-later) + custom DSP; drop-in replacement supported under src_assets/voices/. Voxel font atlas rasterized at build time from Noto Sans CJK (OFL-1.1)."
+entrypoint: "index.html"
+post_mortem:
+  summary: "『あっらーやな』→ハールーン・アッラシード『呼んだ？』／ハールーヨ・ネツサマシート『こんにちは』の高速コール＆レスポンス 2.5D ボクセルリズムアクション。WebGL2 正投影 3D ボクセル MRT・2D Radiance Cascades GI・熱伝導セルオートマトン・音韻ドリフト召喚・64 KiB 決定論リプレイ・360度図鑑ビューアをゼロ外部依存・ホスト無変更で実装。"
+  known_issues:
+    - "初回バンドル音声は GPL-3.0 互換オフライン合成＋DSP 生成。自前収録や Apache-2.0 TTS（Qwen3-TTS 等）へ差し替える場合は src_assets/voices/ に同名 .ogg/.wav を配置して再ビルドしてください。"
+    - "Bluetooth A2DP 遅延や HyperOS Game Turbo のフレーム介入がある場合はゲーム内オーディオキャリブレーション（±250ms）で補正してください。"
+  shelved_year: 2026
+capabilities:
+  wasm: false
+  failure_capsule: true
+  target_fps: 120
+  orientation: portrait
+  max_memory_mb: 256
+  max_save_mb: 16

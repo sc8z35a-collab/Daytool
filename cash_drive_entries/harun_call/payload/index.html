@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>ハールーン・コール — Cash Drive APP</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <div id="appRoot" class="app-root">
+    <!-- Full-viewport 120Hz WebGL2 2.5D Orthographic Voxel Canvas -->
+    <canvas id="glCanvas" class="gl-canvas"></canvas>
+
+    <!-- Screen 0: Progressive Prewarm Loader (KHR_parallel_shader_compile — Q35:A) -->
+    <section id="screenLoader" class="overlay-screen active">
+      <div class="loader-card">
+        <div class="badge-row">
+          <span class="pill pill-gold">CASH DRIVE · WEBGL2 2D VOXEL</span>
+          <span class="pill pill-cyan">120Hz AMOLED</span>
+        </div>
+        <h1 class="title-main">ハールーン・コール</h1>
+        <p class="subtitle">「あっらーやな」→「呼んだ？」／「こんにちは」</p>
+        <div class="progress-track">
+          <div id="loaderFill" class="progress-fill"></div>
+        </div>
+        <p id="loaderStatus" class="mono-status">シェーダ並列最適化を準備中...</p>
+      </div>
+    </section>
+
+    <!-- Screen 1: Title & Stage Select -->
+    <section id="screenMenu" class="overlay-screen">
+      <header class="menu-header">
+        <div>
+          <h1 class="menu-title">ハールーン・コール</h1>
+          <div id="menuMetaBadge" class="mono-mini">API 36+ · 120Hz · ZERO-DEP</div>
+        </div>
+        <div class="header-actions">
+          <button id="btnOpenCalib" class="btn-icon" type="button">設定/補正</button>
+          <button id="btnOpenBestiary" class="btn-icon" type="button">360°図鑑</button>
+          <button id="btnOpenReplays" class="btn-icon" type="button">再現劇場</button>
+        </div>
+      </header>
+
+      <div class="menu-body">
+        <div class="panel">
+          <div class="panel-label">難易度選択（お気楽は末尾フリック自動アシスト付）</div>
+          <div id="diffGrid" class="chip-grid"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-label">ステージ選択（1〜2分スコアアタック＋無限コール）</div>
+          <div id="stageList" class="stage-list"></div>
+        </div>
+
+        <div class="menu-footer-row">
+          <button id="btnShowGuide" class="btn-secondary" type="button">操作ガイド</button>
+          <button id="btnStartStage" class="btn-primary" type="button">掛け合い開始</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 2: Live Gameplay Portrait 3-Zone HUD (Top 60% Stage / Mid 15% Track / Bottom 25% Pads) -->
+    <section id="screenPlay" class="play-hud">
+      <!-- Slim Top Telemetry Strip (keeps 60% 2D Voxel Stage unobstructed) -->
+      <div class="play-top-bar">
+        <div class="stat-col">
+          <span id="hudScore" class="hud-score">000000</span>
+          <span id="hudStageLabel" class="mono-mini">Stage 1 · 112 BPM</span>
+        </div>
+        <div class="heat-box">
+          <div class="heat-header">
+            <span id="hudHeatLabel" class="mono-mini">宮殿熱狂 15%</span>
+            <span id="hudFeverBadge" class="fever-tag hidden">冷却FEVER ×3</span>
+          </div>
+          <div class="heat-bar-track">
+            <div class="heat-cryo-zone" title="75〜99% 冷却カウンター圏"></div>
+            <div id="hudHeatFill" class="heat-bar-fill"></div>
+          </div>
+        </div>
+        <button id="btnPause" class="btn-pause" type="button">II</button>
+      </div>
+
+      <!-- Optional Zero-PII Diagnostics Overlay -->
+      <div id="diagOverlay" class="diag-overlay hidden"></div>
+
+      <!-- Middle-to-Bottom Hint Strip -->
+      <div id="hudActionHint" class="action-hint"></div>
+
+      <!-- Bottom 25%: Ergonomic Dual-Thumb 4-Syllable Pads + Flick Zone (16px edge guard for Predictive Back) -->
+      <div id="padDeck" class="pad-deck">
+        <button class="syllable-pad" data-pad="0" type="button">
+          <span class="pad-kana">あっ</span>
+          <span class="pad-sub">L1 · ↓冷却 / ↑ツッコミ</span>
+        </button>
+        <button class="syllable-pad" data-pad="1" type="button">
+          <span class="pad-kana">らー</span>
+          <span class="pad-sub">L2 · ↓冷却 / ↑ツッコミ</span>
+        </button>
+        <button class="syllable-pad" data-pad="2" type="button">
+          <span class="pad-kana">や</span>
+          <span class="pad-sub">R1 · ↓冷却 / ↑ツッコミ</span>
+        </button>
+        <button class="syllable-pad" data-pad="3" type="button">
+          <span class="pad-kana">な</span>
+          <span class="pad-sub">R2 · ↓冷却 / ↑ツッコミ</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- Screen 3: Pause Overlay -->
+    <section id="screenPause" class="overlay-screen modal-dim">
+      <div class="modal-card">
+        <h2 class="modal-title">一時停止</h2>
+        <p id="pauseMeta" class="mono-status"></p>
+        <div class="modal-actions">
+          <button id="btnResume" class="btn-primary" type="button">続行</button>
+          <button id="btnRestart" class="btn-secondary" type="button">やり直す</button>
+          <button id="btnQuitToMenu" class="btn-secondary" type="button">選曲へ戻る</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 4: Result Summary & 64 KiB Chaos Replay Save -->
+    <section id="screenResult" class="overlay-screen modal-dim">
+      <div class="modal-card result-card">
+        <div class="result-rank-row">
+          <span id="resRank" class="rank-badge">S</span>
+          <div>
+            <h2 id="resTitle" class="modal-title">ステージ完了</h2>
+            <p id="resSub" class="mono-mini"></p>
+          </div>
+        </div>
+        <div id="resStatsGrid" class="stats-grid"></div>
+        <div id="resDiscoveries" class="discover-box"></div>
+        <div class="modal-actions">
+          <button id="btnSaveReplay" class="btn-cyan" type="button">カオス再現を保存 (≤64KiB)</button>
+          <button id="btnReplayStage" class="btn-primary" type="button">もう一度遊ぶ</button>
+          <button id="btnResultMenu" class="btn-secondary" type="button">選曲へ戻る</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 5: 360-Degree Voxel Bestiary & Sound Room (Q38:A) -->
+    <section id="screenBestiary" class="viewer-hud">
+      <header class="viewer-top">
+        <button id="btnBestiaryBack" class="btn-icon" type="button">戻る</button>
+        <div class="viewer-title-wrap">
+          <div id="bestiaryName" class="viewer-title">ハールーン・アッラシード</div>
+          <div id="bestiaryLine" class="mono-mini">「呼んだ？」</div>
+        </div>
+        <button id="btnBestiaryVoice" class="btn-icon" type="button">ボイス再生</button>
+      </header>
+      <div id="viewerDragZone" class="viewer-drag-zone"></div>
+      <footer class="viewer-bottom">
+        <p id="bestiaryBio" class="viewer-bio"></p>
+        <div class="viewer-tools">
+          <button id="btnShatterTest" class="btn-cyan" type="button">ボクセル粉砕・再構築</button>
+          <button id="btnLightCycle" class="btn-secondary" type="button">照明: 黄金宮殿</button>
+          <button id="btnZoomCycle" class="btn-secondary" type="button">拡大: 1.0x</button>
+        </div>
+        <div id="bestiaryTabs" class="bestiary-tabs"></div>
+      </footer>
+    </section>
+
+    <!-- Screen 6: 64 KiB Chaos Replay Theater (Novel Idea #3) -->
+    <section id="screenReplays" class="overlay-screen modal-dim">
+      <div class="modal-card">
+        <h2 class="modal-title">千夜一夜カオス再現劇場</h2>
+        <p class="mono-mini">決定論シード＋入力列（最大 64 KiB）で 360° 視点切替再生</p>
+        <div id="replayList" class="stage-list"></div>
+        <div class="modal-actions">
+          <button id="btnReplaysBack" class="btn-secondary" type="button">戻る</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Replay Playback Floating Controls -->
+    <section id="screenReplayBar" class="replay-bar hidden">
+      <button id="btnReplayExit" class="btn-icon" type="button">終了</button>
+      <span id="replayStatusText" class="mono-mini">再現中 · ドラッグで 360° 回転</span>
+      <button id="btnReplaySlow" class="btn-icon" type="button">0.5x スロー</button>
+    </section>
+
+    <!-- Screen 7: Audio Sync Calibration & Quality Settings (Q25:A) -->
+    <section id="screenCalib" class="overlay-screen modal-dim">
+      <div class="modal-card">
+        <h2 class="modal-title">音響同期・品質設定</h2>
+        <p id="calibHardwareInfo" class="mono-mini"></p>
+        <div class="calib-row">
+          <button id="btnOffsetMinus10" class="btn-icon" type="button">-10ms</button>
+          <button id="btnOffsetMinus1" class="btn-icon" type="button">-1ms</button>
+          <span id="calibOffsetVal" class="calib-value">0 ms</span>
+          <button id="btnOffsetPlus1" class="btn-icon" type="button">+1ms</button>
+          <button id="btnOffsetPlus10" class="btn-icon" type="button">+10ms</button>
+        </div>
+        <div class="calib-beat-box">
+          <div id="calibFlashDot" class="calib-dot"></div>
+          <button id="btnCalibBeatToggle" class="btn-cyan" type="button">4拍テスト音 開始/停止</button>
+          <button id="btnCalibTap" class="btn-secondary" type="button">拍に合わせてタップ計測</button>
+        </div>
+        <div class="panel-label">120Hz 品質モード</div>
+        <div id="qualityChips" class="chip-grid"></div>
+        <label class="toggle-row">
+          <input id="chkDiag" type="checkbox" />
+          <span>ゼロ PII 描画/メモリ診断オーバーレイを表示</span>
+        </label>
+        <div class="modal-actions">
+          <button id="btnCalibSave" class="btn-primary" type="button">保存して戻る</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 8: 15-Second Quick Guide Modal -->
+    <section id="screenGuide" class="overlay-screen modal-dim">
+      <div class="modal-card">
+        <h2 class="modal-title">15秒でわかる ハールーン・コール</h2>
+        <ul class="guide-list">
+          <li><strong>① 音節タップ</strong>：流れてくる「あっ・らー・や・な」に合わせて下部 4 パッドを叩くと、<strong>ハールーン・アッラシード「呼んだ？」</strong>が降臨！</li>
+          <li><strong>② 過熱→冷却カウンター</strong>：黄金召喚を続けると宮殿が過熱。<strong>75〜99%</strong> の赤い帯で末尾を<strong>下フリック（↓）</strong>すると<strong>ハールーヨ・ネツサマシート「こんにちは」</strong>が出現し、宮殿を氷結させて <strong>×3.0 冷却 FEVER</strong> が発動！</li>
+          <li><strong>③ 音韻ドリフト＆ツッコミ</strong>：タイミングや抑揚が少しズレると珍ハイブリッド変異体が召喚！乱入キャラは<strong>上フリック（↑）</strong>でボクセル粉砕ツッコミ！</li>
+        </ul>
+        <div class="modal-actions">
+          <button id="btnGuideOk" class="btn-primary" type="button">了解して遊ぶ</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="src/ui/app_controller.mjs"></script>
+</body>
+</html>
