@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../../core/motion/daytool_motion.dart';
 import '../../../core/theme/daytool_theme.dart';
 import '../cash_drive_manifest_pin.dart';
 import '../data/cash_drive_channel.dart';
 import '../data/cash_drive_models.dart';
+import '../muse_browser_plugin/muse_browser_plugin_screen.dart';
 import '../state/cash_drive_controller.dart';
 
 /// Main archive-registry shell for **Cash Drive APP v1.0** (Q13:A, Q14:A).
@@ -117,6 +119,18 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
     return result;
   }
 
+  bool _isMusePluginModule(CashDriveEntry entry) =>
+      entry.runtime == CashDriveRuntime.flutterModule &&
+      entry.entrypoint == 'muse_browser_plugin';
+
+  void _openMusePluginModule(CashDriveEntry entry) {
+    Navigator.of(context).push(
+      DaytoolPageRoute<void>(
+        builder: (_) => MuseBrowserPluginScreen(entry: entry),
+      ),
+    );
+  }
+
   Future<void> _showEntryDetailSheet(CashDriveEntry entry) async {
     final ctrl = ref.read(cashDriveControllerProvider.notifier);
     await showModalBottomSheet<void>(
@@ -131,6 +145,9 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
           builder: (ctx, sheetRef, _) {
             final st = sheetRef.watch(cashDriveControllerProvider);
             final rt = st.runtimeStateFor(entry.id);
+            final isMusePlugin = _isMusePluginModule(entry);
+            final canOpenMusePlugin =
+                isMusePlugin && st.manifestVerified && !rt.quarantined && (st.env?.catalogReadable ?? true);
             final canLaunch = (st.env?.executionAllowed ?? false) && !rt.quarantined;
 
             return SafeArea(
@@ -274,6 +291,22 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                           onPressed: st.busy ? null : () => ctrl.clearQuarantine(entry.id),
                           icon: const Icon(Icons.health_and_safety_outlined, size: 17),
                           label: const Text('セーフモードで自動隔離を解除'),
+                        )
+                      else if (isMusePlugin)
+                        FilledButton.icon(
+                          key: ValueKey('cash_drive_open_flutter_module_${entry.id}'),
+                          onPressed: (!canOpenMusePlugin || st.busy)
+                              ? null
+                              : () {
+                                  Navigator.of(sheetCtx).pop();
+                                  _openMusePluginModule(entry);
+                                },
+                          icon: const Icon(Icons.travel_explore_rounded, size: 18),
+                          label: Text(
+                            canOpenMusePlugin
+                                ? 'MUSE Browser plugin を開く（オフライン出力）'
+                                : 'Fail-Close 検証未通過のため出力不可',
+                          ),
                         )
                       else
                         FilledButton.icon(
@@ -563,6 +596,12 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                   entry: entry,
                   runtimeState: st.runtimeStateFor(entry.id),
                   onTap: () => _showEntryDetailSheet(entry),
+                  onQuickOpen: _isMusePluginModule(entry) &&
+                          st.manifestVerified &&
+                          !st.runtimeStateFor(entry.id).quarantined &&
+                          (st.env?.catalogReadable ?? true)
+                      ? () => _openMusePluginModule(entry)
+                      : null,
                 ),
                 const SizedBox(height: 10),
               ],
@@ -774,11 +813,13 @@ class _EntryCard extends StatelessWidget {
     required this.entry,
     required this.runtimeState,
     required this.onTap,
+    this.onQuickOpen,
   });
 
   final CashDriveEntry entry;
   final CashDriveEntryRuntimeState runtimeState;
   final VoidCallback onTap;
+  final VoidCallback? onQuickOpen;
 
   @override
   Widget build(BuildContext context) {
@@ -837,6 +878,18 @@ class _EntryCard extends StatelessWidget {
               runtimeState.epitaphJa,
               style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, height: 1.4),
             ),
+            if (onQuickOpen != null) ...[
+              const SizedBox(height: 10),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton.tonalIcon(
+                  key: ValueKey('cash_drive_quick_open_${entry.id}'),
+                  onPressed: onQuickOpen,
+                  icon: const Icon(Icons.travel_explore_rounded, size: 16),
+                  label: const Text('プラグイン出力を開く（API 24+）'),
+                ),
+              ),
+            ],
           ],
         ),
       ),

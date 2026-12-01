@@ -1,12 +1,12 @@
 # Cash Drive APP v1.0 — アーキテクチャ・脅威モデル・実装仕様書（DAYTOOL）
 
-本書は DAYTOOL（`io.github.sc8z35a.daytool`）内の第 6 ツール **「Cash Drive APP」**（自作ゲームおよびお蔵入りアプリへの統合アクセス基盤・初期収容 0 件空シェル）の確定仕様書です。
+本書は DAYTOOL（`io.github.sc8z35a.daytool`）内の第 6 ツール **「Cash Drive APP」**（自作ゲーム・お蔵入りアプリ・外部エージェント向けオフラインプラグインへの統合アクセス基盤）の確定仕様書です。
 
-- **初期収容数**: 0 件（空の器・アーカイブ・レジストリ基盤）
+- **収容エントリ**: 1 件（第 1 号公式エントリ: `muse_browser_plugin` / **MUSE Browser plugin** — 詳細は `docs/cash_drive/MUSE_BROWSER_PLUGIN_SPEC_V1_JA.md` 参照）
 - **経済要素**: なし（純粋ブランド名。実通貨・課金・広告・外部決済・仮想通貨・共通ポイント非搭載）
 - **配布チャネル**: Google Play（Tier-A）＋公式直接配布 APK（Tier-B）両対応
-- **ライセンス**: 本体 GNU GPL v3.0。将来収容する全エントリは `scripts/package_cash_drive.py` で許可ライセンス（GPL-3.0 互換）および禁止バイナリ不在を機械検証する
-- **対象動作環境**: POCO F7（Snapdragon 8s Gen 4 / 12 GB LPDDR5X / 120 Hz AMOLED / HyperOS 3 最新以降）相当以上の Android 16（API 36）〜17（API 37）+。DAYTOOL 全体の `minSdk = 24` は維持し、Cash Drive 作品ランナー起動のみ実行時 API 36+ かつ 64-bit 厳格ゲート（API 36 未満はカタログ・お蔵入りメモ閲覧専用）
+- **ライセンス**: 本体 GNU GPL v3.0。収容する全エントリは `scripts/package_cash_drive.py` で許可ライセンス（GPL-3.0 互換）および禁止バイナリ不在を機械検証する
+- **対象動作環境**: POCO F7（Snapdragon 8s Gen 4 / 12 GB LPDDR5X / 120 Hz AMOLED / HyperOS 3 最新以降）相当以上の Android 16（API 36）〜17（API 37）+。DAYTOOL 全体の `minSdk = 24` は維持し、`:cash_drive` 隔離ランナー起動は実行時 API 36+ かつ 64-bit 厳格ゲートを維持する一方、`muse_browser_plugin` のようなオフラインプラグイン出力型 `flutter_module` は検証済みマニフェスト通過時に API 24+ から利用可能とする
 
 ---
 

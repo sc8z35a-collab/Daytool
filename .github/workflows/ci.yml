@@ -49,6 +49,8 @@ jobs:
         run: |
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
+          python3 tools/muse_browser_plugin/gen_manifest.py --verify
+          PYTHONDONTWRITEBYTECODE=1 python3 -W error::ResourceWarning tools/muse_browser_plugin/test_muse_browser_plugin.py
           python3 scripts/package_cash_drive.py --verify
 
       - name: Verify Country Itizu Aichi spot pin & offline pack self-test

@@ -1,0 +1,49 @@
+# SearXNG user-space configuration tuned for Meta Muse Secure VM (2026-12-01)
+# - Runs rootless without Docker or Valkey inside `/home/hatch/workspace/muse-browser-plugin/`
+# - Binds strictly to loopback 127.0.0.1:__SEARXNG_PORT__
+# - Uses HTTP GET + JSON API format for Sentinel read-friendly operation
+# - Routes external engine fetches through Sentinel egress proxy & CA bundle when present
+
+use_default_settings: true
+
+general:
+  debug: false
+  instance_name: "MUSE Local SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  formats:
+    - html
+    - json
+  ban_time_on_fail: 5
+  max_ban_time_on_fail: 120
+
+server:
+  port: __SEARXNG_PORT__
+  bind_address: "127.0.0.1"
+  base_url: false
+  limiter: false
+  public_instance: false
+  secret_key: "__SEARXNG_SECRET_KEY__"
+  image_proxy: false
+  method: "GET"
+  http_protocol_version: "1.1"
+  default_http_headers:
+    X-Content-Type-Options: nosniff
+    X-Robots-Tag: noindex, nofollow
+    Referrer-Policy: no-referrer
+
+valkey:
+  url: false
+
+outgoing:
+  request_timeout: 5.0
+  max_request_timeout: 12.0
+  pool_connections: 32
+  pool_maxsize: 16
+  enable_http2: true
+__OUTGOING_TLS_VERIFY_LINE__
+__OUTGOING_PROXIES_BLOCK__

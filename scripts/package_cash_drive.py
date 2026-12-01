@@ -279,9 +279,11 @@ def build_cdpak_bytes(entry_dir: Path, entry_meta: dict[str, Any]) -> tuple[byte
         if payload_dir.is_dir():
             rel_paths: list[Path] = []
             for root, dirs, files in os.walk(payload_dir, followlinks=False):
-                dirs.sort()
+                dirs[:] = sorted(d for d in dirs if d != "__pycache__")
                 files.sort()
                 for fname in files:
+                    if fname.endswith(".pyc"):
+                        continue
                     full = Path(root) / fname
                     if full.is_symlink():
                         raise ValueError(f"[{entry_id}] symlinks are forbidden: {full}")

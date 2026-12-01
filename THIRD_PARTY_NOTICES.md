@@ -92,3 +92,12 @@ No CC-BY-NC, CC-BY-SA, or proprietary/restrictive sample libraries are included.
 - **Google Oboe `1.11.2`** — Apache License 2.0 (https://github.com/google/oboe)
 - **Xiph.Org libFLAC `1.5.0`** — BSD 3-Clause License (https://github.com/xiph/flac)
 - **Bytecode Alliance Wasmtime `v51.0.0`** — Apache License 2.0 with LLVM Exception (CI/WASI verification tool, https://github.com/bytecodealliance/wasmtime)
+
+---
+
+## 4. Cash Drive APP — MUSE Browser plugin Optional User-Space Components (Muse Secure VM)
+
+The `muse_browser_plugin` entry bundled in DAYTOOL Cash Drive APP contains only first-party GPL-3.0-or-later code. When the exported installer (`install.sh`) is executed by the user inside their own Meta Muse Secure VM, it optionally installs the following pinned third-party open-source projects into isolated user-space Python virtual environments (NOT bundled inside the DAYTOOL APK):
+
+- **SearXNG `2026.11.30+ac80ddb03`** — GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`, https://github.com/searxng/searxng). Local loopback (`127.0.0.1:18888`) metasearch engine running without Docker or Valkey.
+- **Playwright for Python `1.65.2`** — Apache License 2.0 (`Apache-2.0`, https://github.com/microsoft/playwright-python, released 2026-11-13, PyPI Trusted Publishing attested). Drives Muse Secure VM's bundled `/opt/meta-chromium/chrome` browser.

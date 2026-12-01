@@ -1,0 +1,16 @@
+# Pinned optional Muse Secure VM user-space dependencies (Verified 2026-12-01)
+# Core `muse-browse` CLI requires ZERO external pip packages (Python 3.10+ stdlib only).
+#
+# Tier-2 Playwright browser controller (Apache-2.0):
+# Verified on PyPI 2026-12-01 (Released 2026-11-13, Trusted Publishing attested):
+#   playwright-1.65.2-py3-none-manylinux1_x86_64.whl
+#     sha256:58932d35f56767ab7ebcdd3d4a733bfb3e62a1a5bc43c08e28b9fa9b3e61cf33
+#   playwright-1.65.2.tar.gz
+#     sha256:8b031f81de9cdbe8550d8fe8b58dba47d96239e53177ee4cd47dab0fff07a87e
+playwright==1.65.2
+
+# Tier-0 Local SearXNG metasearch engine (AGPL-3.0-or-later):
+# Installed into separate `.venv-searxng` from pinned commit:
+#   REPO: https://github.com/searxng/searxng.git
+#   PINNED_SNAPSHOT: 2026.11.30+ac80ddb03
+#   PINNED_COMMIT_PREFIX: ac80ddb03
