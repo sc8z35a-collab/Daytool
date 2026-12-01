@@ -15,14 +15,17 @@ describe('Android ⇄ Worker contract', () => {
 });
 
 describe('hash-chained audit log', () => {
-  it('detects modification of any past entry', async () => {
+  it('detects modification of any past entry across shards', async () => {
     const storage = new MemoryStorage();
-    for (let i = 0; i < 4; i++) await appendAudit(storage, { actor: 'u1', action: `a${i}`, detail: { i }, ts: 1000 + i });
+    for (let i = 0; i < 4; i++) await appendAudit(storage, { actor: 'u1', action: `a${i}`, detail: { i }, ts: 1_800_000_000_000 + i });
+    await appendAudit(storage, { actor: 'u2', action: 'other', detail: { x: 1 }, ts: 1_800_000_000_010 });
     const rows = await storage.listAudit(100);
     expect(await verifyAuditChain(rows)).toEqual({ ok: true });
 
     rows[1] = { ...rows[1]!, detail: JSON.stringify({ i: 999 }) };
-    expect(await verifyAuditChain(rows)).toEqual({ ok: false, brokenAtIndex: 1 });
+    const result = await verifyAuditChain(rows);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.brokenAtIndex).toBe(1);
   });
 
   it('masks PII and secrets before storing', () => {
@@ -86,6 +89,20 @@ describe('Play Integrity policy', () => {
 
   it('accepts a healthy Play-recognized app', () => {
     expect(evaluateIntegrity(good, policy)).toEqual({ risk: 'low', reasons: [], accepted: true });
+  });
+
+  it('fails closed in play mode when allowedCertDigests or certificateSha256Digest is empty', () => {
+    expect(evaluateIntegrity(good, { ...policy, allowedCertDigests: [] })).toMatchObject({
+      risk: 'high',
+      accepted: false,
+      reasons: ['missing_allowed_cert_config'],
+    });
+    const noCerts = { ...good, appIntegrity: { ...good.appIntegrity, certificateSha256Digest: [] } };
+    expect(evaluateIntegrity(noCerts, policy)).toMatchObject({
+      risk: 'high',
+      accepted: false,
+      reasons: ['missing_signing_certificate'],
+    });
   });
 
   it('rejects binding mismatches and re-signed binaries', () => {

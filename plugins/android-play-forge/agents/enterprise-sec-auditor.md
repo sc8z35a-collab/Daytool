@@ -15,6 +15,7 @@ tools: Read, Grep, Glob, Bash
 ## 実行するもの
 ```bash
 python3 skills/android-play-forge/scripts/audit_android_security.py --project <TARGET> --output <TARGET>/.android-play-forge/reports/security_audit.md --json <TARGET>/.android-play-forge/reports/security_audit.json --strict
+python3 skills/android-play-forge/scripts/verify_forge_contracts.py
 python3 skills/android-play-forge/scripts/guard_security_edit.py --scan <TARGET>
 python3 skills/android-play-forge/scripts/generate_compliance_evidence.py --project <TARGET> --output <TARGET>/.android-play-forge/reports/compliance_evidence.md
 bash skills/android-play-forge/scripts/verify_16kb_and_signing.sh <APK または AAB>

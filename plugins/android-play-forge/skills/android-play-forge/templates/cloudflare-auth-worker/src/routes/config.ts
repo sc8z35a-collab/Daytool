@@ -4,16 +4,39 @@ import { type AppConfig, DEFAULT_APP_CONFIG, evaluateForClient, parseAppConfig }
 import { timingSafeEqual } from '../util/encoding.js';
 import type { Deps } from './auth.js';
 
+const CONFIG_CACHE_TTL_MS = 30_000;
+let configCache = new WeakMap<object, { config: AppConfig; expiresAtMs: number }>();
+
+function cacheKeyFor(deps: Deps): object {
+  return (deps.env.DB as unknown as object | undefined) ?? deps.storage;
+}
+
+export function clearAppConfigCache(): void {
+  configCache = new WeakMap();
+}
+
 export async function loadAppConfig(deps: Deps): Promise<AppConfig> {
+  const key = cacheKeyFor(deps);
+  const nowMs = deps.nowSeconds() * 1000;
+  const cached = configCache.get(key);
+  if (cached && cached.expiresAtMs > nowMs) return cached.config;
+
   const raw = await deps.storage.getAppConfig();
-  return raw ? parseAppConfig(raw) : DEFAULT_APP_CONFIG;
+  const config = raw ? parseAppConfig(raw) : DEFAULT_APP_CONFIG;
+  configCache.set(key, { config, expiresAtMs: nowMs + CONFIG_CACHE_TTL_MS });
+  return config;
 }
 
 /** Public: the app calls this on start-up (and caches the last value for offline use). */
-export async function handleAppConfig(request: Request, deps: Deps, userId: string | null): Promise<Response> {
+export async function handleAppConfig(
+  request: Request,
+  deps: Deps,
+  userId: string | null,
+  preloadedConfig?: AppConfig,
+): Promise<Response> {
   const versionCode = Number.parseInt(request.headers.get('x-app-version-code') ?? '0', 10);
   if (!Number.isFinite(versionCode) || versionCode < 0) throw new HttpError(400, 'INVALID_VERSION', 'x-app-version-code header required.');
-  const config = await loadAppConfig(deps);
+  const config = preloadedConfig ?? (await loadAppConfig(deps));
   const decision = await evaluateForClient(config, versionCode, userId);
   return jsonResponse(
     {
@@ -40,7 +63,9 @@ function requireAdmin(request: Request, deps: Deps): void {
 export async function handleAdminPutConfig(request: Request, deps: Deps): Promise<Response> {
   requireAdmin(request, deps);
   const config = parseAppConfig(await readJson<unknown>(request));
-  await deps.storage.putAppConfig(config, deps.nowSeconds());
+  const nowSec = deps.nowSeconds();
+  await deps.storage.putAppConfig(config, nowSec);
+  configCache.set(cacheKeyFor(deps), { config, expiresAtMs: nowSec * 1000 + CONFIG_CACHE_TTL_MS });
   await appendAudit(deps.storage, { actor: 'admin', action: 'app_config_updated', detail: { minVersionCode: config.minVersionCode, killed: config.killedVersionCodes, disabledRoutes: config.disabledRoutes } });
   return jsonResponse({ ok: true, config });
 }

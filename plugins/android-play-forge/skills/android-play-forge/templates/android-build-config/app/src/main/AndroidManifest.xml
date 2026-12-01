@@ -3,14 +3,19 @@
   android-play-forge manifest baseline (merge into the converted app).
   - No usesCleartextTraffic attribute (deprecated plan in Android 17): cleartext is denied by
     network_security_config.xml instead.
-  - android:appCategory="game" only for games (exempts them from the Android 17 large-screen
-    orientation/resizability override); remove it for every other domain.
+  - android:appCategory="game" only for games (exempts them from the Android 17 OS large-screen
+    orientation/resizability override; note it does NOT exempt games from Google Play's
+    2027-04 foldable screenshots or 2027-08 Tier 3 adaptive quality requirements).
+  - On-device NPU inference (Android 17+ / LiteRT): uncomment android.hardware.npu below.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Android 17+ NPU access declaration (uncomment if using LiteRT / NNAPI NPU acceleration): -->
+    <!-- <uses-feature android:name="android.hardware.npu" android:required="false" /> -->
 
     <application
         android:name="android.app.Application"

@@ -36,6 +36,7 @@ export interface RefreshTokenRecord {
 
 export interface AuditRow {
   seq?: number;
+  chainKey: string;
   prevHash: string;
   hash: string;
   ts: number;
@@ -46,14 +47,25 @@ export interface AuditRow {
 
 export interface PurchaseRecord {
   purchaseToken: string;
-  userId: string;
+  /** Nullable: anonymized to null on user deletion while keeping non-PII accountHash for accounting & re-registration recovery. */
+  userId: string | null;
+  accountHash: string;
   productId: string;
   kind: 'product' | 'subscription';
   state: string;
   orderId: string | null;
   acknowledged: boolean;
+  consumed: boolean;
+  revokedAt: number | null;
+  revokeReason: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PruneSummary {
+  nonces: number;
+  refreshTokens: number;
+  rateCounters: number;
 }
 
 export class ConflictError extends Error {}
@@ -62,7 +74,7 @@ export interface Storage {
   upsertUserByGoogleSub(input: { googleSub: string; email: string; displayName: string | null; now: number; newId: string }): Promise<UserRecord>;
   getUser(userId: string): Promise<UserRecord | null>;
   getUserByGoogleSub(googleSub: string): Promise<UserRecord | null>;
-  /** Deletes the user and everything that references them (devices, tokens, purchases). */
+  /** Deletes PII (user, devices, refresh tokens) and anonymizes purchase records (user_id = NULL) for legal retention & recovery. */
   deleteUser(userId: string): Promise<void>;
 
   upsertDevice(device: DeviceRecord): Promise<void>;
@@ -79,19 +91,25 @@ export interface Storage {
   /** Returns true the first time a key is seen inside its TTL (replay protection). */
   consumeOnce(key: string, expiresAt: number, now: number): Promise<boolean>;
 
-  getLastAuditHash(): Promise<string | null>;
-  /** Throws ConflictError when prevHash is already taken (another writer appended first). */
+  getLastAuditHash(chainKey: string): Promise<string | null>;
+  /** Throws ConflictError when (chainKey, prevHash) is already taken (another writer appended first). */
   insertAudit(row: AuditRow): Promise<void>;
-  listAudit(limit: number): Promise<AuditRow[]>;
+  listAudit(limit: number, chainKey?: string): Promise<AuditRow[]>;
 
   getAppConfig(): Promise<unknown | null>;
   putAppConfig(config: unknown, now: number): Promise<void>;
 
   getPurchase(purchaseToken: string): Promise<PurchaseRecord | null>;
   upsertPurchase(purchase: PurchaseRecord): Promise<void>;
+  /** Re-associates previously anonymized purchases (user_id IS NULL) when the same Google account re-registers. */
+  reattachPurchasesByAccountHash(accountHash: string, userId: string, nowMs: number): Promise<number>;
+  listPurchasesByUser(userId: string): Promise<PurchaseRecord[]>;
 
   /** Fixed-window counter; returns the count after increment. */
   incrementCounter(key: string, windowStart: number): Promise<number>;
+
+  /** Sweeps expired nonces, old refresh tokens, and stale rate-limit windows (called by the daily Cron trigger). */
+  pruneExpired(nowSeconds: number): Promise<PruneSummary>;
 }
 
 type Row = Record<string, unknown>;
@@ -133,9 +151,10 @@ export class D1Storage implements Storage {
   }
 
   async deleteUser(userId: string): Promise<void> {
-    // Explicit deletes (D1 enforces foreign keys, but explicit statements keep this portable).
+    // Anonymize purchases instead of physical deletion: preserves non-PII accounting records
+    // and lets re-registering users restore paid entitlements via account_hash.
     await this.db.batch([
-      this.db.prepare('DELETE FROM purchases WHERE user_id = ?1').bind(userId),
+      this.db.prepare('UPDATE purchases SET user_id = NULL WHERE user_id = ?1').bind(userId),
       this.db.prepare('DELETE FROM refresh_tokens WHERE user_id = ?1').bind(userId),
       this.db.prepare('DELETE FROM devices WHERE user_id = ?1').bind(userId),
       this.db.prepare('DELETE FROM users WHERE id = ?1').bind(userId),
@@ -224,11 +243,8 @@ export class D1Storage implements Storage {
       .run();
   }
 
-  async consumeOnce(key: string, expiresAt: number, now: number): Promise<boolean> {
-    // Opportunistic sweep keeps the table small without a cron trigger.
-    if (Math.random() < 0.02) {
-      await this.db.prepare('DELETE FROM used_nonces WHERE expires_at < ?1').bind(now).run();
-    }
+  async consumeOnce(key: string, expiresAt: number, _now: number): Promise<boolean> {
+    // Expired rows are pruned by the daily Cron trigger (pruneExpired) instead of random hot-path DELETEs.
     const res = await this.db
       .prepare('INSERT INTO used_nonces (nonce_key, expires_at) VALUES (?1, ?2) ON CONFLICT(nonce_key) DO NOTHING')
       .bind(key, expiresAt)
@@ -236,16 +252,19 @@ export class D1Storage implements Storage {
     return (res.meta.changes ?? 0) === 1;
   }
 
-  async getLastAuditHash(): Promise<string | null> {
-    const row = await this.db.prepare('SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1').first<Row>();
+  async getLastAuditHash(chainKey: string): Promise<string | null> {
+    const row = await this.db
+      .prepare('SELECT hash FROM audit_log WHERE chain_key = ?1 ORDER BY seq DESC LIMIT 1')
+      .bind(chainKey)
+      .first<Row>();
     return row ? str(row, 'hash') : null;
   }
 
   async insertAudit(row: AuditRow): Promise<void> {
     try {
       await this.db
-        .prepare('INSERT INTO audit_log (prev_hash, hash, ts, actor, action, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)')
-        .bind(row.prevHash, row.hash, row.ts, row.actor, row.action, row.detail)
+        .prepare('INSERT INTO audit_log (chain_key, prev_hash, hash, ts, actor, action, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)')
+        .bind(row.chainKey, row.prevHash, row.hash, row.ts, row.actor, row.action, row.detail)
         .run();
     } catch (err) {
       if (String(err).includes('UNIQUE')) throw new ConflictError('audit chain conflict');
@@ -253,10 +272,13 @@ export class D1Storage implements Storage {
     }
   }
 
-  async listAudit(limit: number): Promise<AuditRow[]> {
-    const res = await this.db.prepare('SELECT * FROM audit_log ORDER BY seq ASC LIMIT ?1').bind(limit).all<Row>();
+  async listAudit(limit: number, chainKey?: string): Promise<AuditRow[]> {
+    const res = chainKey
+      ? await this.db.prepare('SELECT * FROM audit_log WHERE chain_key = ?1 ORDER BY seq ASC LIMIT ?2').bind(chainKey, limit).all<Row>()
+      : await this.db.prepare('SELECT * FROM audit_log ORDER BY seq ASC LIMIT ?1').bind(limit).all<Row>();
     return (res.results ?? []).map((r) => ({
       seq: Number(r.seq),
+      chainKey: str(r, 'chain_key') || 'global',
       prevHash: str(r, 'prev_hash'),
       hash: str(r, 'hash'),
       ts: Number(r.ts),
@@ -280,29 +302,58 @@ export class D1Storage implements Storage {
 
   async getPurchase(purchaseToken: string): Promise<PurchaseRecord | null> {
     const row = await this.db.prepare('SELECT * FROM purchases WHERE purchase_token = ?1').bind(purchaseToken).first<Row>();
-    if (!row) return null;
-    return {
-      purchaseToken: str(row, 'purchase_token'),
-      userId: str(row, 'user_id'),
-      productId: str(row, 'product_id'),
-      kind: str(row, 'kind') as PurchaseRecord['kind'],
-      state: str(row, 'state'),
-      orderId: (row.order_id as string | null) ?? null,
-      acknowledged: Number(row.acknowledged ?? 0) === 1,
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at),
-    };
+    return row ? this.toPurchase(row) : null;
   }
 
   async upsertPurchase(p: PurchaseRecord): Promise<void> {
     await this.db
       .prepare(
-        `INSERT INTO purchases (purchase_token, user_id, product_id, kind, state, order_id, acknowledged, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(purchase_token) DO UPDATE SET state = excluded.state, acknowledged = excluded.acknowledged, updated_at = excluded.updated_at`,
+        `INSERT INTO purchases (purchase_token, user_id, account_hash, product_id, kind, state, order_id, acknowledged, consumed, revoked_at, revoke_reason, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(purchase_token) DO UPDATE SET
+           user_id = COALESCE(excluded.user_id, purchases.user_id),
+           account_hash = CASE WHEN excluded.account_hash != '' THEN excluded.account_hash ELSE purchases.account_hash END,
+           state = excluded.state,
+           order_id = COALESCE(excluded.order_id, purchases.order_id),
+           acknowledged = excluded.acknowledged,
+           consumed = excluded.consumed,
+           revoked_at = excluded.revoked_at,
+           revoke_reason = excluded.revoke_reason,
+           updated_at = excluded.updated_at`,
       )
-      .bind(p.purchaseToken, p.userId, p.productId, p.kind, p.state, p.orderId, p.acknowledged ? 1 : 0, p.createdAt, p.updatedAt)
+      .bind(
+        p.purchaseToken,
+        p.userId,
+        p.accountHash,
+        p.productId,
+        p.kind,
+        p.state,
+        p.orderId,
+        p.acknowledged ? 1 : 0,
+        p.consumed ? 1 : 0,
+        p.revokedAt,
+        p.revokeReason,
+        p.createdAt,
+        p.updatedAt,
+      )
       .run();
+  }
+
+  async reattachPurchasesByAccountHash(accountHash: string, userId: string, nowMs: number): Promise<number> {
+    if (!accountHash) return 0;
+    const res = await this.db
+      .prepare('UPDATE purchases SET user_id = ?1, updated_at = ?2 WHERE account_hash = ?3 AND user_id IS NULL')
+      .bind(userId, nowMs, accountHash)
+      .run();
+    return res.meta.changes ?? 0;
+  }
+
+  async listPurchasesByUser(userId: string): Promise<PurchaseRecord[]> {
+    const res = await this.db
+      .prepare('SELECT * FROM purchases WHERE user_id = ?1 ORDER BY updated_at DESC')
+      .bind(userId)
+      .all<Row>();
+    return (res.results ?? []).map((r) => this.toPurchase(r));
   }
 
   async incrementCounter(key: string, windowStart: number): Promise<number> {
@@ -317,6 +368,39 @@ export class D1Storage implements Storage {
       .bind(key, windowStart)
       .first<Row>();
     return Number(row?.count ?? 1);
+  }
+
+  async pruneExpired(nowSeconds: number): Promise<PruneSummary> {
+    const staleRateCutoff = nowSeconds - 3600;
+    const staleRefreshCutoff = nowSeconds - 7 * 86400;
+    const [noncesRes, refreshRes, rateRes] = await this.db.batch([
+      this.db.prepare('DELETE FROM used_nonces WHERE expires_at < ?1').bind(nowSeconds),
+      this.db.prepare('DELETE FROM refresh_tokens WHERE expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?2)').bind(nowSeconds, staleRefreshCutoff),
+      this.db.prepare('DELETE FROM rate_counters WHERE window_start < ?1').bind(staleRateCutoff),
+    ]);
+    return {
+      nonces: noncesRes?.meta.changes ?? 0,
+      refreshTokens: refreshRes?.meta.changes ?? 0,
+      rateCounters: rateRes?.meta.changes ?? 0,
+    };
+  }
+
+  private toPurchase(row: Row): PurchaseRecord {
+    return {
+      purchaseToken: str(row, 'purchase_token'),
+      userId: (row.user_id as string | null) ?? null,
+      accountHash: str(row, 'account_hash'),
+      productId: str(row, 'product_id'),
+      kind: str(row, 'kind') as PurchaseRecord['kind'],
+      state: str(row, 'state'),
+      orderId: (row.order_id as string | null) ?? null,
+      acknowledged: Number(row.acknowledged ?? 0) === 1,
+      consumed: Number(row.consumed ?? 0) === 1,
+      revokedAt: numOrNull(row, 'revoked_at'),
+      revokeReason: (row.revoke_reason as string | null) ?? null,
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
   }
 
   private toUser(row: Row): UserRecord {

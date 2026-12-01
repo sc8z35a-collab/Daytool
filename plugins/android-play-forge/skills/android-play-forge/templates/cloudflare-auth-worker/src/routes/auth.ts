@@ -4,10 +4,12 @@ import type { Telemetry } from '../adapters/telemetry.js';
 import { verifyGoogleIdToken } from '../auth/google_jwks.js';
 import { signAccessToken, signingKeysFromEnv } from '../auth/jwt.js';
 import { issueRefreshToken, revokeRefreshToken, rotateRefreshToken } from '../auth/refresh.js';
-import { validatePublicJwk } from '../auth/dpop.js';
+import { validatePublicJwk, verifyDpopProof } from '../auth/dpop.js';
+import { computeBillingAccountId } from '../billing/play_billing.js';
 import { appendAudit } from '../security/audit_log.js';
 import { decodeIntegrityToken, evaluateIntegrity, type RiskLevel } from '../security/integrity.js';
-import { canonicalJson, sha256Base64Url } from '../util/encoding.js';
+import { authenticatedClientKey, type RateLimiter } from '../security/rate_limit.js';
+import { canonicalJson, sha256Base64Url, sha256Hex } from '../util/encoding.js';
 
 export interface Deps {
   env: Env;
@@ -15,6 +17,7 @@ export interface Deps {
   telemetry: Telemetry;
   fetcher: typeof fetch;
   nowSeconds: () => number;
+  rateLimiter?: RateLimiter;
 }
 
 interface GoogleSignInBody {
@@ -59,7 +62,12 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
 
   let risk: RiskLevel = 'low';
   let reasons: string[] = [];
-  if (env.PLAY_SERVICE_ACCOUNT_JSON) {
+  const integrityDisabledForTest = env.INTEGRITY_MODE === 'disabled-dev' && env.APP_ENV === 'test';
+  if (!integrityDisabledForTest) {
+    // Fail-closed in production: Play Integrity cannot be silently skipped by omitting a secret.
+    if (!env.PLAY_SERVICE_ACCOUNT_JSON) {
+      throw new HttpError(500, 'SERVER_MISCONFIGURED', 'PLAY_SERVICE_ACCOUNT_JSON is required unless INTEGRITY_MODE=disabled-dev with APP_ENV=test.');
+    }
     if (!body.integrityToken) throw new HttpError(401, 'INTEGRITY_REQUIRED', 'Play Integrity token is required.');
     const payload = await decodeIntegrityToken(body.integrityToken, env.APP_PACKAGE_NAME, env.PLAY_SERVICE_ACCOUNT_JSON, deps.fetcher);
     const decision = evaluateIntegrity(payload, {
@@ -78,6 +86,7 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
     }
   }
 
+  const billingAccountId = await computeBillingAccountId(google.sub, env);
   const user = await storage.upsertUserByGoogleSub({
     googleSub: google.sub,
     email: google.email,
@@ -85,6 +94,9 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
     now,
     newId: crypto.randomUUID(),
   });
+  // Re-attach previously anonymized purchases if the user deleted their account and re-registered.
+  const reattached = await storage.reattachPurchasesByAccountHash(billingAccountId, user.id, now * 1000);
+
   const existingDevice = await storage.getDevice(user.id, body.deviceId);
   if (existingDevice?.killed) throw new HttpError(403, 'DEVICE_BLOCKED', 'This device has been blocked.');
   await storage.upsertDevice({
@@ -102,10 +114,11 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
     signingKeysFromEnv(env),
   );
   const refresh = await issueRefreshToken(storage, { userId: user.id, deviceId: body.deviceId, ttlSeconds: intVar(env.REFRESH_TOKEN_TTL_SECONDS, 2_592_000), now });
-  await appendAudit(storage, { actor: user.id, action: 'signin', detail: { deviceId: body.deviceId, risk, reasons } });
+  await appendAudit(storage, { actor: user.id, action: 'signin', detail: { deviceId: body.deviceId, risk, reasons, reattached } });
 
   return jsonResponse({
-    user: { id: user.id, email: user.email, displayName: user.displayName },
+    user: { id: user.id, email: user.email, displayName: user.displayName, billingAccountId },
+    billingAccountId,
     accessToken: access.token,
     accessTokenExpiresAt: access.expiresAt,
     refreshToken: refresh.token,
@@ -117,8 +130,45 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
 export async function handleRefresh(request: Request, deps: Deps): Promise<Response> {
   const { env, storage } = deps;
   const body = await readJson<{ refreshToken?: string }>(request);
+  const presented = body.refreshToken ?? '';
   const now = deps.nowSeconds();
-  const rotated = await rotateRefreshToken(storage, body.refreshToken ?? '', {
+
+  if (!presented || presented.length < 20 || presented.length > 200) {
+    throw new HttpError(401, 'INVALID_REFRESH_TOKEN', 'Malformed refresh token.');
+  }
+  const existing = await storage.getRefreshToken(await sha256Hex(presented));
+  if (!existing) throw new HttpError(401, 'INVALID_REFRESH_TOKEN', 'Unknown refresh token.');
+
+  // Detect reuse before device check so a replayed token always revokes its entire family.
+  if (existing.usedAt !== null) {
+    await storage.revokeFamily(existing.familyId, 'reuse_detected', now);
+    await appendAudit(storage, { actor: existing.userId, action: 'refresh_reuse_detected', detail: { familyId: existing.familyId } });
+    deps.telemetry.log('security', 'refresh_reuse_detected', { familyId: existing.familyId });
+    throw new HttpError(401, 'REFRESH_TOKEN_REUSED', 'Refresh token reuse detected. All sessions of this login were revoked.');
+  }
+  if (existing.revokedAt !== null) {
+    throw new HttpError(401, 'REFRESH_TOKEN_REVOKED', 'Session was revoked. Please sign in again.');
+  }
+
+  const device = await storage.getDevice(existing.userId, existing.deviceId);
+  if (!device || device.killed) throw new HttpError(403, 'DEVICE_BLOCKED', 'This device has been blocked.');
+
+  // Bind refresh to the StrongBox/TEE device key (DPoP proof without ath because access token may be expired).
+  await verifyDpopProof({
+    proof: request.headers.get('dpop-proof'),
+    method: request.method,
+    url: request.url,
+    publicJwk: device.publicKeyJwk,
+    expectedKid: existing.deviceId,
+    storage,
+    nowSeconds: now,
+  });
+
+  if (deps.rateLimiter && !(await deps.rateLimiter.allow(authenticatedClientKey(existing.userId, existing.deviceId, '/v1/auth/refresh')))) {
+    throw new HttpError(429, 'RATE_LIMITED', 'Too many refresh requests. Try again later.');
+  }
+
+  const rotated = await rotateRefreshToken(storage, presented, {
     ttlSeconds: intVar(env.REFRESH_TOKEN_TTL_SECONDS, 2_592_000),
     now,
     onReuse: async (familyId, userId) => {
@@ -126,8 +176,6 @@ export async function handleRefresh(request: Request, deps: Deps): Promise<Respo
       deps.telemetry.log('security', 'refresh_reuse_detected', { familyId });
     },
   });
-  const device = await storage.getDevice(rotated.userId, rotated.deviceId);
-  if (!device || device.killed) throw new HttpError(403, 'DEVICE_BLOCKED', 'This device has been blocked.');
 
   const access = await signAccessToken(
     { iss: env.API_ISSUER || 'android-play-forge', sub: rotated.userId, did: rotated.deviceId, ttlSeconds: intVar(env.ACCESS_TOKEN_TTL_SECONDS, 900), nowSeconds: now },
@@ -143,6 +191,24 @@ export async function handleRefresh(request: Request, deps: Deps): Promise<Respo
 
 export async function handleLogout(request: Request, deps: Deps): Promise<Response> {
   const body = await readJson<{ refreshToken?: string }>(request);
-  if (body.refreshToken) await revokeRefreshToken(deps.storage, body.refreshToken, deps.nowSeconds());
+  const now = deps.nowSeconds();
+  if (body.refreshToken && body.refreshToken.length >= 20 && body.refreshToken.length <= 200) {
+    const existing = await deps.storage.getRefreshToken(await sha256Hex(body.refreshToken));
+    if (existing) {
+      const device = await deps.storage.getDevice(existing.userId, existing.deviceId);
+      if (device) {
+        await verifyDpopProof({
+          proof: request.headers.get('dpop-proof'),
+          method: request.method,
+          url: request.url,
+          publicJwk: device.publicKeyJwk,
+          expectedKid: existing.deviceId,
+          storage: deps.storage,
+          nowSeconds: now,
+        });
+      }
+      await revokeRefreshToken(deps.storage, body.refreshToken, now);
+    }
+  }
   return jsonResponse({ ok: true });
 }

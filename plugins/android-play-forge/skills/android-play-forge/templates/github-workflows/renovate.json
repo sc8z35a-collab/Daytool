@@ -9,6 +9,13 @@
   "minimumReleaseAge": "14 days",
   "ignoreUnstable": true,
   "respectLatest": true,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["security"],
+    "minimumReleaseAge": "0 days",
+    "schedule": ["at any time"]
+  },
   "packageRules": [
     {
       "description": "AndroidX + Compose BOM together (one PR, one CI run)",

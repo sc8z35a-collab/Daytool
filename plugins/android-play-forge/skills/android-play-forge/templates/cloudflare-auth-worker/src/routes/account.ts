@@ -66,7 +66,7 @@ export function handleDeleteAccountPage(deps: Deps): Response {
 <script nonce="${nonce}" src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
 </head><body>
 <h1>アカウントとデータの削除</h1>
-<div class="box"><p>${appName} のアカウントと、サーバーに保存された関連データ（プロフィール、端末登録、ログイン情報、購入記録）を削除します。法令で保存が必要な記録は、個人を特定しない形で必要な期間だけ保持します。</p>
+<div class="box"><p>${appName} のアカウントと、サーバーに保存された関連データ（プロフィール、端末登録、ログイン情報）を削除します。法令上および不正防止のために保持が必要な課金記録は、アカウント情報と切り離した非個人情報（匿名化状態）としてのみ保持します。</p>
 <p>削除するには、アプリで使っている Google アカウントでログインしてください。</p></div>
 <div class="cf-turnstile" data-sitekey="${siteKey}" data-callback="onTurnstile"></div>
 <div id="g_id_onload" data-client_id="${clientId}" data-callback="onGoogle" data-auto_prompt="false"></div>

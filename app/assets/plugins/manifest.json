@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "plugin": "android-play-forge",
-  "version": "2.1.0",
-  "verifiedAt": "2026-11-29",
+  "version": "2.2.0",
+  "verifiedAt": "2026-11-30",
   "license": "MIT",
   "source": "plugins/android-play-forge",
-  "sourceSha256": "13f74c846bd60c4951eeaa63f4bae5a39b2f5863249a05ba3d69ce2645d2a10b",
+  "sourceSha256": "2d688eab6be25a4869eca4d66ef9e5327206bfe4f290762465196ec2809f26eb",
   "packages": [
     {
       "id": "universal",
@@ -15,33 +15,33 @@
       "description": "3 つの AI すべてで使えるオールインワン。迷ったらこれ。Claude Code のプラグイン構成と .agents/skills の両方を同梱。",
       "installHint": "ZIP をそのまま AI のチャットに添付するか、START_HERE_JA.md の手順で各 AI にインストール",
       "recommended": true,
-      "sizeBytes": 416621,
-      "sha256": "dc2c80154a4bc8daedd49b5ea5ee81198d2f0430a2977227482f723d53ad598c",
-      "fileCount": 183
+      "sizeBytes": 505220,
+      "sha256": "3bd0d8535b3f196015805325098a5908fff6685ac7e4998f5e9f194f7f5c7a1f",
+      "fileCount": 189
     },
     {
       "id": "antigravity",
       "fileName": "android-play-forge-antigravity.zip",
       "title": "Google Antigravity 版",
       "target": "Google Antigravity",
-      "description": ".agents/skills/android-play-forge と GEMINI.md の構成。ワークスペースかグローバルのスキルフォルダへコピーして使う。",
-      "installHint": ".agents/skills/android-play-forge を <ワークスペース>/.agents/skills/ または ~/.gemini/config/skills/ へコピー",
+      "description": ".agents/skills/android-play-forge と GEMINI.md・agents/・hooks/ を同梱。スキルフォルダへコピーして使う。",
+      "installHint": ".agents/skills/android-play-forge を <ワークスペース>/.agents/skills/ または ~/.gemini/config/skills/ へコピー（agents/ と hooks/ も同梱）",
       "recommended": false,
-      "sizeBytes": 208869,
-      "sha256": "68a455540b345fb1df8b0cc464cdfebdf0bd888b890abf0339b24a1e82aa22d6",
-      "fileCount": 92
+      "sizeBytes": 260276,
+      "sha256": "20946bb8dcd405c9552917f29b178e620ef38a779004a7fd9a808c86dd3243b9",
+      "fileCount": 99
     },
     {
       "id": "claude-code",
       "fileName": "android-play-forge-claude-code.zip",
       "title": "Claude Code 版",
       "target": "Claude Code",
-      "description": "Claude Code プラグイン（スキル・サブエージェント 3 体・安全フック）。claude plugin validate --strict 合格構成。",
+      "description": "Claude Code プラグイン（スキル・サブエージェント 3 体・編集/Bash 安全フック）。strict 検証合格構成。",
       "installHint": "claude plugin marketplace add <展開先> → claude plugin install android-play-forge@android-play-forge",
       "recommended": false,
-      "sizeBytes": 223258,
-      "sha256": "2362c628e5830042a066a29e090d3527360d2977d348d4ccd4cb5bca9d613fee",
-      "fileCount": 97
+      "sizeBytes": 269102,
+      "sha256": "e3e8256981680e608c8e146b6841c45509586960cb9ba97b544d377ce8ba9e37",
+      "fileCount": 100
     },
     {
       "id": "codex",
@@ -51,14 +51,14 @@
       "description": ".agents/skills/android-play-forge（agents/openai.yaml で自動呼び出し有効）と AGENTS.md の構成。",
       "installHint": ".agents/skills/android-play-forge を ~/.agents/skills/ または <リポジトリ>/.agents/skills/ へコピー。呼び出しは $android-play-forge",
       "recommended": false,
-      "sizeBytes": 207510,
-      "sha256": "8c641473cc2dcbcab9733ce0d99b617a401984799745a4a26c208a81835e6ba7",
-      "fileCount": 91
+      "sizeBytes": 253289,
+      "sha256": "a34ea4625f6ce7b878c3b986519659705daf698a4ad86c0f0e58ff4bb9299922",
+      "fileCount": 94
     }
   ],
   "manual": {
     "fileName": "MANUAL_JA.md",
-    "sizeBytes": 17008,
-    "sha256": "ec87c90736514fb625ecf7453e424b1e9bb346b116a1a4044b14a98b3813b12b"
+    "sizeBytes": 20561,
+    "sha256": "25614b0868313425d578922bb9fbc306c1e2723b54fa09b372fe0b426ff313cc"
   }
 }

@@ -217,9 +217,12 @@ class PluginPromptBuilder {
     final cleaned = sanitizeTarget(target);
     final targetText = cleaned.isEmpty ? '<対象プロジェクトのパス または GitHub URL>' : cleaned;
     final invocation = switch (package.id) {
-      'claude-code' => 'Claude Code の android-play-forge プラグイン（/android-play-forge）を使って、',
-      'codex' => r'$android-play-forge スキルを使って、',
-      'antigravity' => 'android-play-forge スキル（.agents/skills/android-play-forge）を使って、',
+      'claude-code' =>
+        'Claude Code の android-play-forge プラグイン（/android-play-forge。未導入のまま ZIP を添付した場合は ${package.fileName} を展開して START_HERE_JA.md と SKILL.md に従ってください）を使って、',
+      'codex' =>
+        r'$android-play-forge スキル（未導入のまま ZIP を添付した場合は ' '${package.fileName} を展開して START_HERE_JA.md と SKILL.md に従ってください）を使って、',
+      'antigravity' =>
+        'android-play-forge スキル（.agents/skills/android-play-forge。未導入のまま ZIP を添付した場合は ${package.fileName} を展開して START_HERE_JA.md と SKILL.md に従ってください）を使って、',
       _ => '添付した ${package.fileName} を展開し、START_HERE_JA.md と SKILL.md に従って android-play-forge で、',
     };
 
@@ -237,7 +240,9 @@ class PluginPromptBuilder {
       ..writeln('進め方:')
       ..writeln('- SKILL.md の Phase 0〜5 に従い、各 Phase で指定された references を読んでください。')
       ..writeln('- バージョンは check_latest_versions.py で一次ソースを確認し、プレリリースは使わないでください。')
-      ..writeln('- 棚卸し表（inventory.md）の全行を検証してから先へ進んでください。')
+      ..writeln(
+        '- 棚卸し表（inventory.md）の全行を検証し、Phase 3 で audit_android_security.py --strict・verify_forge_contracts.py・guard_security_edit.py --scan を全通過してから先へ進んでください。',
+      )
       ..writeln('- 秘密情報（パスワード・鍵・トークン）はチャットで求めず、Phase 4 で Web 画面の登録手順書（SETUP_GUIDE_JA.md）を出したら止まってください。')
       ..write('- 実行できなかったテストやビルドは「未実行」と正直に報告してください。');
     return buf.toString();

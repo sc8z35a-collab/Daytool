@@ -6,4 +6,4 @@
 
 `com.example.forge` と `{{...}}` は案件の値に置き換える。Flutter（Track F）・Unity/Godot（Track U/G）にはこの AGP/Gradle を当てはめず、`references/01-2026-12-latest-stack.md` のトラック表に従う（ライブラリ版と NSC・マニフェスト方針は共通で使える）。
 
-検証: android-play-forge 2.1.0 の作成時に、このフォルダと `../android-security-kotlin/` を組み合わせたプロジェクトで `./gradlew :app:assembleDebug` が成功することを確認済み（Gradle 9.9.3 / AGP 9.5.3 / KGP 2.4.21 / JDK 21）。
+検証: ベース構成は android-play-forge 2.1.0 作成時に `./gradlew :app:assembleDebug` 成功を確認済み（Gradle 9.9.3 / AGP 9.5.3 / KGP 2.4.21 / JDK 21）。2.2.0 で追加した `-Pforge.*` / `REQUIRES_BACKEND` / `okhttp-dnsoverhttps`・Android 17 NPU 任意宣言を含む最終ビルドは、対象案件への組み込み後に必ず `./gradlew :app:assembleDebug` と `./gradlew :app:bundleRelease` で確認すること。

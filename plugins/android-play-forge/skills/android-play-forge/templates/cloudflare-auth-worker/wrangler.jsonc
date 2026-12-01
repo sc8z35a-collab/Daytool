@@ -4,7 +4,11 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
-  "observability": { "enabled": true },
+  // Cloudflare Observability transitions from Workers Logs pricing on 2026-12-01.
+  // Keep head_sampling_rate low (e.g. 0.1 = 10%) or adjust to your monthly log budget.
+  "observability": { "enabled": true, "head_sampling_rate": 0.1 },
+  // Daily maintenance Cron (03:00 UTC) sweeps expired nonces, old refresh tokens, and stale rate counters.
+  "triggers": { "crons": ["0 3 * * *"] },
   "d1_databases": [
     {
       "binding": "DB",
@@ -13,24 +17,29 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Workers Rate Limiting binding (per-location counters). Remove if unavailable on your plan;
-  // the code then falls back to the D1-backed fixed-window limiter.
+  // Workers Rate Limiting binding (per-location approximate counters; Paid plan recommended for commercial load).
+  // Remove if unavailable on your plan; the code then falls back to the D1-backed fixed-window limiter.
   "ratelimits": [
     { "name": "RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } }
   ],
   "vars": {
     "APP_PACKAGE_NAME": "{{APPLICATION_ID}}",
+    "APP_ENV": "production",
     "API_ISSUER": "{{WORKER_NAME}}",
     "GOOGLE_JWKS_URL": "https://www.googleapis.com/oauth2/v3/certs",
-    "JWT_KID_CURRENT": "k1",
-    "JWT_KID_PREVIOUS": "k0",
     "ACCESS_TOKEN_TTL_SECONDS": "900",
     "REFRESH_TOKEN_TTL_SECONDS": "2592000",
     "INTEGRITY_MODE": "play",
     "TURNSTILE_SITE_KEY": "{{TURNSTILE_SITE_KEY}}",
     "ACCOUNT_DELETION_CONTACT": "{{SUPPORT_EMAIL}}"
   }
-  // Secrets (set in the dashboard: Settings → Variables and Secrets → type "Secret"):
-  //   GOOGLE_CLIENT_IDS, JWT_SECRET_CURRENT, JWT_SECRET_PREVIOUS, PLAY_SERVICE_ACCOUNT_JSON,
-  //   TURNSTILE_SECRET_KEY, ADMIN_TOKEN, ALLOWED_CERT_SHA256
+  // Secrets (set in Cloudflare Dashboard: Settings -> Variables and Secrets -> type "Secret"):
+  //   GOOGLE_CLIENT_IDS           : Comma-separated Web OAuth Client ID(s)
+  //   JWT_KEYS_JSON               : Atomic keyring JSON array, e.g. [{"kid":"k1","secret":"<32+ random chars>"}]
+  //   ACCOUNT_ID_PEPPER           : >= 32 random chars for non-PII billingAccountId HMAC derivation
+  //   PLAY_SERVICE_ACCOUNT_JSON   : Google Cloud Service Account JSON (Play Integrity + Play Developer API)
+  //   ALLOWED_CERT_SHA256         : Comma-separated SHA-256 digests (Play App Signing cert + Upload cert)
+  //   RTDN_WEBHOOK_SECRET         : >= 24 random chars shared with Cloud Pub/Sub Push subscription
+  //   TURNSTILE_SECRET_KEY        : Cloudflare Turnstile secret for /account/delete
+  //   ADMIN_TOKEN                 : >= 32 random chars for /v1/admin/*
 }

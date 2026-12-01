@@ -43,6 +43,29 @@ if (releaseRequested && !hasReleaseSigning) {
 
 fun forgeProperty(name: String): String = (findProperty(name) as String?)?.trim().orEmpty()
 
+val forgeApiBaseUrl = forgeProperty("forge.apiBaseUrl")
+val forgeGoogleWebClientId = forgeProperty("forge.googleWebClientId")
+val forgeCloudProjectNumber = forgeProperty("forge.cloudProjectNumber").toLongOrNull() ?: 0L
+val forgeRequiresBackend = forgeProperty("forge.requiresBackend").ifEmpty { "true" }.equals("true", ignoreCase = true)
+
+if (releaseRequested) {
+    val invalidPlaceholders = listOf(forgeApiBaseUrl, forgeGoogleWebClientId).any { it.contains("{{") || it.contains("}}") }
+    if (invalidPlaceholders) {
+        throw GradleException("Unresolved {{...}} placeholder detected in forge.* Gradle properties.")
+    }
+    if (forgeRequiresBackend) {
+        if (!forgeApiBaseUrl.startsWith("https://")) {
+            throw GradleException("Release build requires -Pforge.apiBaseUrl=https://... (set -Pforge.requiresBackend=false for 100% offline apps).")
+        }
+        if (forgeGoogleWebClientId.isEmpty()) {
+            throw GradleException("Release build requires -Pforge.googleWebClientId=... (Web OAuth Client ID).")
+        }
+        if (forgeCloudProjectNumber <= 0L) {
+            throw GradleException("Release build requires numeric -Pforge.cloudProjectNumber=<GCP Project Number> for Play Integrity.")
+        }
+    }
+}
+
 // Named with a "forge" prefix on purpose: inside android { } an unqualified `compileSdkMinor` would
 // resolve to the extension's own (null) property and silently compile against 37.0.
 val (forgeCompileSdkMajor, forgeCompileSdkMinor) = libs.versions.compileSdk.get().split(".").let {
@@ -62,9 +85,9 @@ android {
         versionCode = forgeProperty("forge.versionCode").toIntOrNull() ?: 1
         versionName = forgeProperty("forge.versionName").ifEmpty { "1.0.0" }
 
-        buildConfigField("String", "API_BASE_URL", "\"${forgeProperty("forge.apiBaseUrl")}\"")
-        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"${forgeProperty("forge.googleWebClientId")}\"")
-        buildConfigField("long", "CLOUD_PROJECT_NUMBER", "${forgeProperty("forge.cloudProjectNumber").toLongOrNull() ?: 0L}L")
+        buildConfigField("String", "API_BASE_URL", "\"$forgeApiBaseUrl\"")
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$forgeGoogleWebClientId\"")
+        buildConfigField("long", "CLOUD_PROJECT_NUMBER", "${forgeCloudProjectNumber}L")
     }
 
     signingConfigs {
@@ -104,7 +127,8 @@ android {
             useLegacyPackaging = false
         }
         resources {
-            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}", "/META-INF/*.kotlin_module")
+            // Keep /META-INF/*.kotlin_module intact so Kotlin reflection & kotlinx.serialization metadata work cleanly.
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
         }
     }
 

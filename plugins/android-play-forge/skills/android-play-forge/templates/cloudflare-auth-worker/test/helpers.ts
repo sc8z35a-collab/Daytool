@@ -8,19 +8,40 @@ export function makeEnv(overrides: Partial<Env> = {}): Env {
   return {
     DB: undefined as unknown as D1Database,
     APP_PACKAGE_NAME: 'com.example.forge',
+    APP_ENV: 'test',
+    INTEGRITY_MODE: 'disabled-dev',
     API_ISSUER: 'forge-test',
     GOOGLE_JWKS_URL: JWKS_URL,
     GOOGLE_CLIENT_IDS: WEB_CLIENT_ID,
-    JWT_SECRET_CURRENT: 'current-secret-with-at-least-32-characters-0001', // android-play-forge: allow-secret (test fixture)
-    JWT_SECRET_PREVIOUS: 'previous-secret-with-at-least-32-characters-0000', // android-play-forge: allow-secret (test fixture)
-    JWT_KID_CURRENT: 'k1',
-    JWT_KID_PREVIOUS: 'k0',
+    JWT_KEYS_JSON: JSON.stringify([
+      { kid: 'k1', secret: 'current-secret-with-at-least-32-characters-0001' }, // android-play-forge: allow-secret (test fixture)
+      { kid: 'k0', secret: 'previous-secret-with-at-least-32-characters-0000' }, // android-play-forge: allow-secret (test fixture)
+    ]),
     ACCESS_TOKEN_TTL_SECONDS: '900',
     REFRESH_TOKEN_TTL_SECONDS: '2592000',
     ADMIN_TOKEN: 'admin-token-with-at-least-32-characters-xyz',
+    ACCOUNT_ID_PEPPER: 'account-id-pepper-with-at-least-32-characters-99',
+    RTDN_WEBHOOK_SECRET: 'rtdn-webhook-shared-secret-24-chars-min',
     TURNSTILE_SITE_KEY: 'site-key',
     ...overrides,
   };
+}
+
+/** Creates a valid ephemeral PKCS#8 RSA Service Account JSON fixture for Play Billing/Integrity unit tests. */
+export async function createFakeServiceAccountJson(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['sign', 'verify'],
+  )) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey('pkcs8', pair.privateKey)) as ArrayBuffer);
+  let binary = '';
+  for (let i = 0; i < pkcs8.length; i++) binary += String.fromCharCode(pkcs8[i]!);
+  const b64 = btoa(binary).match(/.{1,64}/g)?.join('\n') ?? '';
+  return JSON.stringify({
+    client_email: 'forge-test@example.iam.gserviceaccount.com',
+    private_key: `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----`,
+  });
 }
 
 /** Fake Google: RSA key pair + JWKS endpoint + ID token signer. */

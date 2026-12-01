@@ -2,13 +2,21 @@ import { HttpError } from '../env.js';
 import { base64UrlToBytes, base64UrlToJson, bytesToBase64Url, jsonToBase64Url, utf8 } from '../util/encoding.js';
 
 /**
- * Access tokens: HS256 with Dual-Key `kid` rotation.
- * - sign with CURRENT, verify with CURRENT or PREVIOUS (selected by the `kid` header)
- * - rotation: put the new secret in PREVIOUS → swap → remove the old one after the token TTL
+ * Access tokens: HS256 with atomic `kid` rotation via a single secret (`JWT_KEYS_JSON`).
+ * - Put `[{"kid":"k2","secret":"..."},{"kid":"k1","secret":"..."}]` into `JWT_KEYS_JSON`:
+ *   index 0 signs new tokens, all entries verify existing tokens — zero-downtime in one secret update.
+ * - Legacy `JWT_SECRET_CURRENT` / `JWT_SECRET_PREVIOUS` remains supported as fallback.
  */
+export interface KeyEntry {
+  kid: string;
+  secret: string;
+}
+
 export interface SigningKeys {
-  current: { kid: string; secret: string };
-  previous?: { kid: string; secret: string } | undefined;
+  current: KeyEntry;
+  previous?: KeyEntry | undefined;
+  /** Optional full verification keyring (when loaded from JWT_KEYS_JSON). */
+  verifyKeys?: KeyEntry[] | undefined;
 }
 
 export interface AccessClaims {
@@ -62,13 +70,9 @@ export async function verifyAccessToken(token: string, keys: SigningKeys, expect
   }
   if (header.alg !== 'HS256') throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unexpected alg.');
 
-  const secret =
-    header.kid === keys.current.kid
-      ? keys.current.secret
-      : keys.previous && header.kid === keys.previous.kid
-        ? keys.previous.secret
-        : null;
-  if (!secret) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unknown key id.');
+  const ring = keys.verifyKeys && keys.verifyKeys.length > 0 ? keys.verifyKeys : keys.previous ? [keys.current, keys.previous] : [keys.current];
+  const matched = ring.find((entry) => entry.kid === header.kid);
+  if (!matched) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unknown key id.');
 
   let sig: Uint8Array;
   try {
@@ -77,7 +81,7 @@ export async function verifyAccessToken(token: string, keys: SigningKeys, expect
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Bad signature encoding.');
   }
   // crypto.subtle.verify compares MACs in constant time.
-  const ok = await crypto.subtle.verify('HMAC', await hmacKey(secret), sig, utf8(`${h}.${p}`));
+  const ok = await crypto.subtle.verify('HMAC', await hmacKey(matched.secret), sig, utf8(`${h}.${p}`));
   if (!ok) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Signature mismatch.');
 
   const now = nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -87,12 +91,46 @@ export async function verifyAccessToken(token: string, keys: SigningKeys, expect
   return claims;
 }
 
-export function signingKeysFromEnv(env: { JWT_SECRET_CURRENT: string; JWT_SECRET_PREVIOUS?: string; JWT_KID_CURRENT?: string; JWT_KID_PREVIOUS?: string }): SigningKeys {
+export function signingKeysFromEnv(env: {
+  JWT_KEYS_JSON?: string;
+  JWT_SECRET_CURRENT?: string;
+  JWT_SECRET_PREVIOUS?: string;
+  JWT_KID_CURRENT?: string;
+  JWT_KID_PREVIOUS?: string;
+}): SigningKeys {
+  if (env.JWT_KEYS_JSON) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(env.JWT_KEYS_JSON);
+    } catch {
+      throw new HttpError(500, 'SERVER_MISCONFIGURED', 'JWT_KEYS_JSON must be valid JSON.');
+    }
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new HttpError(500, 'SERVER_MISCONFIGURED', 'JWT_KEYS_JSON must be a non-empty array of {kid, secret}.');
+    }
+    const entries: KeyEntry[] = [];
+    const seen = new Set<string>();
+    for (const raw of parsed) {
+      const e = raw as Partial<KeyEntry> | null;
+      if (!e || typeof e.kid !== 'string' || !e.kid || typeof e.secret !== 'string' || e.secret.length < 32) {
+        throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Each JWT_KEYS_JSON entry requires non-empty kid and >= 32-char secret.');
+      }
+      if (seen.has(e.kid)) throw new HttpError(500, 'SERVER_MISCONFIGURED', `Duplicate kid in JWT_KEYS_JSON: ${e.kid}`);
+      seen.add(e.kid);
+      entries.push({ kid: e.kid, secret: e.secret });
+    }
+    return { current: entries[0]!, previous: entries[1], verifyKeys: entries };
+  }
+
+  if (!env.JWT_SECRET_CURRENT) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Set JWT_KEYS_JSON (recommended) or JWT_SECRET_CURRENT.');
+  }
   const currentKid = env.JWT_KID_CURRENT || 'k1';
   const previousKid = env.JWT_KID_PREVIOUS || 'k0';
+  const previous = env.JWT_SECRET_PREVIOUS && previousKid !== currentKid ? { kid: previousKid, secret: env.JWT_SECRET_PREVIOUS } : undefined;
   return {
     current: { kid: currentKid, secret: env.JWT_SECRET_CURRENT },
-    previous:
-      env.JWT_SECRET_PREVIOUS && previousKid !== currentKid ? { kid: previousKid, secret: env.JWT_SECRET_PREVIOUS } : undefined,
+    previous,
+    verifyKeys: previous ? [{ kid: currentKid, secret: env.JWT_SECRET_CURRENT }, previous] : [{ kid: currentKid, secret: env.JWT_SECRET_CURRENT }],
   };
 }

@@ -9,26 +9,36 @@ export interface Env {
 
   // vars
   APP_PACKAGE_NAME: string;
+  /** "production" (default, fail-closed) or "test" (allows disabled-dev Play Integrity only in tests). */
+  APP_ENV?: string;
   API_ISSUER?: string;
   GOOGLE_JWKS_URL?: string;
+  /** Legacy vars kept for backward compatibility when JWT_KEYS_JSON is not set. */
   JWT_KID_CURRENT?: string;
   JWT_KID_PREVIOUS?: string;
   ACCESS_TOKEN_TTL_SECONDS?: string;
   REFRESH_TOKEN_TTL_SECONDS?: string;
-  /** "play" (production: only Play-recognized binaries) or "sideload-test" (CI-signed test APKs allowed). */
+  /** "play" (production: only Play-recognized binaries), "sideload-test" (CI test APKs), or "disabled-dev" (APP_ENV=test only). */
   INTEGRITY_MODE?: string;
   TURNSTILE_SITE_KEY?: string;
   ACCOUNT_DELETION_CONTACT?: string;
 
   // secrets
   GOOGLE_CLIENT_IDS: string;
-  JWT_SECRET_CURRENT: string;
+  /** Atomic multi-key JSON array: [{"kid":"k2","secret":"...32+ chars..."},{"kid":"k1","secret":"..."}]. Index 0 signs; all verify. */
+  JWT_KEYS_JSON?: string;
+  /** Legacy single secrets (used only when JWT_KEYS_JSON is unset). */
+  JWT_SECRET_CURRENT?: string;
   JWT_SECRET_PREVIOUS?: string;
   PLAY_SERVICE_ACCOUNT_JSON?: string;
   TURNSTILE_SECRET_KEY?: string;
   ADMIN_TOKEN?: string;
   /** Comma separated SHA-256 certificate digests (hex from keytool, or base64url). Upload key + Play app signing key. */
   ALLOWED_CERT_SHA256?: string;
+  /** Secret pepper (>= 32 chars) used to derive stable non-PII billingAccountId = HMAC-SHA256(pepper, google_sub). */
+  ACCOUNT_ID_PEPPER?: string;
+  /** Shared secret (>= 24 chars) for Google Cloud Pub/Sub Push RTDN webhook (X-Forge-Rtdn-Secret or ?token=). */
+  RTDN_WEBHOOK_SECRET?: string;
 }
 
 export class HttpError extends Error {

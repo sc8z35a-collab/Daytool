@@ -48,6 +48,7 @@ class KillSwitchAndCryptoShredder(
     private val crypto: StrongBoxCryptoStore,
     private val tokenStore: EncryptedTokenStore,
     private val audit: TamperEvidentAuditQueue,
+    private val onReauthRequired: ((reason: String) -> Unit)? = null,
 ) {
     private val prefs = context.getSharedPreferences("forge_remote_control", Context.MODE_PRIVATE)
     private val sensitiveCacheDir = File(context.cacheDir, "forge_sensitive")
@@ -59,6 +60,14 @@ class KillSwitchAndCryptoShredder(
 
     fun lastDecision(): AppConfigDecision? =
         prefs.getString("last_decision", null)?.let { runCatching { AppConfigDecision.parse(JSONObject(it)) }.getOrNull() }
+
+    /** True after credentials were shredded until the user completes a fresh Google sign-in + device key registration. */
+    fun isReauthRequired(): Boolean = prefs.getBoolean("reauth_required", false)
+
+    /** Call only after POST /v1/auth/google succeeds with the newly generated device public key. */
+    fun clearReauthRequired() {
+        prefs.edit().putBoolean("reauth_required", false).apply()
+    }
 
     fun onRiskAssessed(assessment: RiskAssessment) {
         audit.enqueue("rasp_assessment", mapOf("level" to assessment.level.name, "signals" to assessment.signals.joinToString(",")))
@@ -76,8 +85,13 @@ class KillSwitchAndCryptoShredder(
         crypto.deleteKey(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS)
         crypto.deleteKey(StrongBoxCryptoStore.DEVICE_SIGN_ALIAS)
         sensitiveCacheDir.deleteRecursively()
-        prefs.edit().putLong("shredded_at", System.currentTimeMillis()).putString("shred_reason", reason).apply()
+        prefs.edit()
+            .putLong("shredded_at", System.currentTimeMillis())
+            .putString("shred_reason", reason)
+            .putBoolean("reauth_required", true)
+            .apply()
         audit.enqueue("credentials_shredded", mapOf("reason" to reason))
+        onReauthRequired?.invoke(reason)
     }
 
     fun sensitiveCache(): File = sensitiveCacheDir.apply { mkdirs() }

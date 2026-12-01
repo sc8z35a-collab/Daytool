@@ -26,15 +26,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Plugin self-validation (manifests, SKILL.md, openai.yaml, hooks, links, secrets)
         run: python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
 
+      - name: Cross-language contract tests (Kotlin <-> Worker <-> CI <-> Hooks)
+        run: python3 plugins/android-play-forge/skills/android-play-forge/scripts/verify_forge_contracts.py
+
       - name: Packaged assets match the source (reproducible ZIPs + manifest SHA-256)
         run: python3 scripts/package_plugin.py --verify
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
