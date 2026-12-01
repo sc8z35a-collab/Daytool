@@ -175,9 +175,12 @@ dependencies {
     implementation("androidx.media3:media3-session:1.11.1")
     // Secua Z2 L18: Google Play Integrity Standard API (graceful fallback on non-Play APK builds).
     implementation("com.google.android.play:integrity:1.6.0")
+    // Country Itizu: Karney (2013) WGS84 ellipsoidal geodesic solver (MIT, pure Java, 0 native .so).
+    implementation("net.sf.geographiclib:GeographicLib-Java:2.1")
 
-    // JVM unit tests for the pure-Kotlin TEPPEKI helpers (DER / attestation / ECDSA)
+    // JVM unit tests for the pure-Kotlin TEPPEKI / PASS / Country Itizu helpers
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
 
 flutter {

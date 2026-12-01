@@ -75,6 +75,14 @@ jobs:
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
 
+      - name: Validate Country Itizu Aichi spot pin & offline pack self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/country_itizu_spot_pin.py --verify
+          python3 -m pip install --quiet cryptography
+          python3 scripts/build_aichi_offline_pack.py --self-test
+
       # Bucket PASS 2026 / Secua Z2 / Rocin'Time crypto & anti-tamper cores: Rust -> .so for
       # Android ABIs (16 KB page aligned) + wasm32-wasip2 decryptor, with cargo-deny SCA.
       - name: Rust toolchain (pinned, Android & WASI targets) + cargo-ndk + cargo-deny
@@ -295,10 +303,15 @@ jobs:
           DAYTOOL_EXPECTED_SIGNING_SHA256: ${{ steps.cert_meta.outputs.signing_pins }}
           PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
+          ITIZU_PACK_ED25519_PUBKEY_HEX: ${{ vars.ITIZU_PACK_ED25519_PUBKEY_HEX }}
         run: |
           set -euo pipefail
           # Secua Z2 / TEPPEKI L4: obfuscate Dart code; the symbol files (needed to read
           # obfuscated crash stacks with `flutter symbolize`) are kept as an artifact.
+          EXTRA_DEFINES=()
+          if [[ -n "${ITIZU_PACK_ED25519_PUBKEY_HEX:-}" ]]; then
+            EXTRA_DEFINES+=(--dart-define=ITIZU_PACK_ED25519_PUBKEY_HEX="${ITIZU_PACK_ED25519_PUBKEY_HEX}")
+          fi
           flutter build apk --release \
             --obfuscate \
             --split-debug-info=build/debug-info \
@@ -306,7 +319,8 @@ jobs:
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
             --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
-            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}"
+            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}" \
+            "${EXTRA_DEFINES[@]}"
 
       - name: Build Signed Release App Bundle (AAB)
         if: inputs.build_format == 'aab' || inputs.build_format == 'both'
@@ -322,6 +336,7 @@ jobs:
           GOOGLE_PLAY_APP_SIGNING_SHA256: ${{ secrets.GOOGLE_PLAY_APP_SIGNING_SHA256 }}
           PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
+          ITIZU_PACK_ED25519_PUBKEY_HEX: ${{ vars.ITIZU_PACK_ED25519_PUBKEY_HEX }}
         run: |
           set -euo pipefail
           # Secua Z2 L2 (Fail-Close): Google Play re-signs AABs with the Play App Signing key.
@@ -331,6 +346,10 @@ jobs:
             echo "::error title=GOOGLE_PLAY_APP_SIGNING_SHA256 未設定::AAB ビルドには Play Console → アプリの完全性 → アプリ署名鍵の SHA-256 を GitHub Secret 'GOOGLE_PLAY_APP_SIGNING_SHA256' に登録する必要があります（空ピンビルド禁止）。"
             exit 1
           fi
+          EXTRA_DEFINES=()
+          if [[ -n "${ITIZU_PACK_ED25519_PUBKEY_HEX:-}" ]]; then
+            EXTRA_DEFINES+=(--dart-define=ITIZU_PACK_ED25519_PUBKEY_HEX="${ITIZU_PACK_ED25519_PUBKEY_HEX}")
+          fi
           flutter build appbundle --release \
             --obfuscate \
             --split-debug-info=build/debug-info \
@@ -338,7 +357,8 @@ jobs:
             --dart-define=DAYTOOL_API_BASE_URL="${DAYTOOL_API_BASE_URL}" \
             --dart-define=GOOGLE_SERVER_CLIENT_ID="${GOOGLE_SERVER_CLIENT_ID}" \
             --dart-define=DAYTOOL_BUILD_SHA="${DAYTOOL_BUILD_SHA}" \
-            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}"
+            --dart-define=DAYTOOL_TLS_CERT_PINS="${DAYTOOL_TLS_CERT_PINS}" \
+            "${EXTRA_DEFINES[@]}"
 
       # Kotlin unit tests (TEPPEKI attestation parser, attestation chain, device-binding
       # helpers). After the Flutter build, which writes the Gradle wrapper and
@@ -408,6 +428,39 @@ jobs:
               echo "::error::${f} does not contain 64-bit libradio_core.so for arm64-v8a and x86_64"
               exit 1
             fi
+          done
+
+      - name: Check the release contains Country Itizu assets & 16 KB aligned MapLibre native .so
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in app/build/app/outputs/flutter-apk/app-release.apk app/build/app/outputs/bundle/release/app-release.aab; do
+            [[ -f "${f}" ]] || continue
+            listing="$(unzip -l "${f}")"
+            spots="$(printf '%s\n' "${listing}" | grep -c 'assets/itizu/aichi_spots_v1\.json$' || true)"
+            paved="$(printf '%s\n' "${listing}" | grep -c 'assets/itizu/profiles/itizu_bicycle_paved\.brf$' || true)"
+            gravel="$(printf '%s\n' "${listing}" | grep -c 'assets/itizu/profiles/itizu_bicycle_gravel\.brf$' || true)"
+            ml_arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/libmaplibre-native-c\.so$' || true)"
+            echo "${f}: spots=${spots} paved=${paved} gravel=${gravel} maplibre_arm64=${ml_arm64}"
+            if [[ "${spots}" -lt 1 || "${paved}" -lt 1 || "${gravel}" -lt 1 ]]; then
+              echo "::error::${f} missing bundled Country Itizu assets"
+              exit 1
+            fi
+            if [[ "${ml_arm64}" -lt 1 ]]; then
+              echo "::error::${f} missing arm64-v8a/libmaplibre-native-c.so"
+              exit 1
+            fi
+            TMP_ML="$(mktemp -d)"
+            unzip -q -o "${f}" '*arm64-v8a/libmaplibre-native-c.so' -d "${TMP_ML}"
+            find "${TMP_ML}" -name 'libmaplibre-native-c.so' -exec sh -c '
+              bad="$(readelf -lW "$1" | awk "/LOAD/ {a=\$NF; if (a != \"0x4000\" && a != \"0x10000\" && a != \"0x20000\" && a != \"0x40000\" && a != \"0x100000\" && a != \"0x200000\") print a}")"
+              if [ -n "$bad" ]; then
+                echo "::error::$1 is NOT 16 KB aligned (LOAD align=$bad)" >&2
+                exit 1
+              fi
+              echo "OK 16 KB aligned: $1"
+            ' _ {} \;
+            rm -rf "${TMP_ML}"
           done
 
       # R8 mapping: needed to read obfuscated Kotlin stack traces of this exact build.

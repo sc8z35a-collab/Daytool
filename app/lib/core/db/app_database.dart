@@ -111,6 +111,144 @@ class TimelineDraftItemsTable extends Table {
   Set<Column> get primaryKey => {draftId, id};
 }
 
+/// Country Itizu: local-only anti-reset lock state (NEVER uploaded to Cloudflare D1).
+class ItizuLockStateTable extends Table {
+  @override
+  String get tableName => 'itizu_lock_state';
+
+  TextColumn get id => text()();
+  IntColumn get stateSeq => integer().withDefault(const Constant(0))();
+  BoolColumn get isLocked => boolean().withDefault(const Constant(false))();
+  BoolColumn get tamperHalted => boolean().withDefault(const Constant(false))();
+  TextColumn get tamperReason => text().withDefault(const Constant(''))();
+  TextColumn get missionId => text().nullable()();
+  IntColumn get season => integer().withDefault(const Constant(1))();
+  TextColumn get seasonCommitRoot => text().withDefault(const Constant(''))();
+  TextColumn get seasonScheduleJson => text().withDefault(const Constant('[]'))();
+  IntColumn get spotIndex => integer().withDefault(const Constant(0))();
+  TextColumn get spotId => text().nullable()();
+  TextColumn get spotName => text().nullable()();
+  TextColumn get municipality => text().nullable()();
+  TextColumn get areaGroup => text().nullable()();
+  RealColumn get targetLat => real().nullable()();
+  RealColumn get targetLon => real().nullable()();
+  IntColumn get drawnAtUtcMs => integer().nullable()();
+  IntColumn get drawnElapsedMs => integer().nullable()();
+  IntColumn get drawnBootCount => integer().withDefault(const Constant(-1))();
+  RealColumn get startLat => real().nullable()();
+  RealColumn get startLon => real().nullable()();
+  RealColumn get startGeodesicDistanceM => real().nullable()();
+  RealColumn get plannedRouteDistanceM => real().nullable()();
+  RealColumn get plannedElevationGainM => real().nullable()();
+  TextColumn get plannedRoutePolylineJson => text().withDefault(const Constant('[]'))();
+  TextColumn get bicycleProfile => text().withDefault(const Constant('paved'))();
+  TextColumn get merkleProofJson => text().withDefault(const Constant('[]'))();
+  IntColumn get chainHeadSeq => integer().withDefault(const Constant(0))();
+  TextColumn get chainHeadSha512 => text().withDefault(const Constant(''))();
+  TextColumn get sealHmacHex => text().withDefault(const Constant(''))();
+  TextColumn get sealEcdsaSigBase64 => text().withDefault(const Constant(''))();
+  IntColumn get updatedAtMs => integer()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// Country Itizu: local-only detailed arrival telemetry & hash-chained proof log (NEVER synced to D1).
+class ItizuArrivalRecordsTable extends Table {
+  @override
+  String get tableName => 'itizu_arrival_records';
+
+  TextColumn get missionId => text()();
+  IntColumn get season => integer()();
+  IntColumn get completionNumber => integer()();
+  TextColumn get spotId => text()();
+  TextColumn get spotName => text()();
+  TextColumn get municipality => text()();
+  TextColumn get areaGroup => text()();
+  RealColumn get targetLat => real()();
+  RealColumn get targetLon => real()();
+  IntColumn get drawnAtUtcMs => integer()();
+  IntColumn get arrivedAtUtcMs => integer()();
+  IntColumn get monotonicDurationMs => integer()();
+  RealColumn get startLat => real().nullable()();
+  RealColumn get startLon => real().nullable()();
+  RealColumn get startGeodesicDistanceM => real()();
+  RealColumn get plannedRouteDistanceM => real()();
+  RealColumn get plannedElevationGainM => real()();
+  RealColumn get actualEkfDistanceM => real()();
+  RealColumn get actualElevationGainM => real()();
+  RealColumn get avgSpeedKmh => real()();
+  RealColumn get maxSpeedKmh => real()();
+  TextColumn get bicycleProfile => text()();
+  TextColumn get arrivalNetworkMode => text()();
+  RealColumn get finalGeodesicDistanceM => real()();
+  RealColumn get finalWeightedAccuracyM => real()();
+  IntColumn get satellitesUsed => integer()();
+  IntColumn get l5LockCount => integer()();
+  IntColumn get qzssLockCount => integer()();
+  RealColumn get meanBasebandCn0DbHz => real()();
+  RealColumn get spoofCheckScore => real()();
+  IntColumn get gnssStallRecoveries => integer()();
+  BoolColumn get hasGpxTrack => boolean().withDefault(const Constant(false))();
+  TextColumn get skyplotJson => text().withDefault(const Constant('[]'))();
+  TextColumn get seasonCommitRoot => text().withDefault(const Constant(''))();
+  TextColumn get merkleProofJson => text().withDefault(const Constant('[]'))();
+  TextColumn get prevEntrySha512 => text()();
+  TextColumn get entrySha512 => text()();
+  TextColumn get keystoreEcdsaSigBase64 => text()();
+
+  @override
+  Set<Column> get primaryKey => {missionId};
+}
+
+/// Country Itizu: optional local-only GPX track points (recording defaults OFF, NEVER synced to D1).
+class ItizuTrackPointsTable extends Table {
+  @override
+  String get tableName => 'itizu_track_points';
+
+  TextColumn get missionId => text()();
+  IntColumn get seq => integer()();
+  IntColumn get timestampUtcMs => integer()();
+  IntColumn get elapsedMs => integer()();
+  RealColumn get lat => real()();
+  RealColumn get lon => real()();
+  RealColumn get elevationM => real()();
+  RealColumn get speedMps => real()();
+  RealColumn get accuracyM => real()();
+  BoolColumn get isOfflineGnss => boolean()();
+  RealColumn get cumulativeDistanceM => real()();
+
+  @override
+  Set<Column> get primaryKey => {missionId, seq};
+}
+
+/// Country Itizu: per-season non-repeating visited spot progress (NEVER synced to D1).
+class ItizuSpotProgressTable extends Table {
+  @override
+  String get tableName => 'itizu_spot_progress';
+
+  IntColumn get season => integer()();
+  TextColumn get spotId => text()();
+  TextColumn get missionId => text()();
+  IntColumn get completedAtUtcMs => integer()();
+
+  @override
+  Set<Column> get primaryKey => {season, spotId};
+}
+
+/// Country Itizu: local-only preferences & verified offline pack metadata (NEVER synced to D1).
+class ItizuPrefsTable extends Table {
+  @override
+  String get tableName => 'itizu_local_prefs';
+
+  TextColumn get key => text()();
+  TextColumn get value => text()();
+  IntColumn get updatedAtMs => integer()();
+
+  @override
+  Set<Column> get primaryKey => {key};
+}
+
 @DriftDatabase(
   tables: [
     UserSettingsTable,
@@ -118,6 +256,11 @@ class TimelineDraftItemsTable extends Table {
     SyncMetaTable,
     TimelineDraftsTable,
     TimelineDraftItemsTable,
+    ItizuLockStateTable,
+    ItizuArrivalRecordsTable,
+    ItizuTrackPointsTable,
+    ItizuSpotProgressTable,
+    ItizuPrefsTable,
   ],
 )
 class AppDatabase extends _$AppDatabase {
@@ -127,7 +270,7 @@ class AppDatabase extends _$AppDatabase {
   static const int syncBatchLimit = 200;
 
   @override
-  int get schemaVersion => 2;
+  int get schemaVersion => 3;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
@@ -137,6 +280,13 @@ class AppDatabase extends _$AppDatabase {
         await m.addColumn(exportLogsTable, exportLogsTable.audioCodec);
         // Rebuild with the composite (draft_id, id) primary key, copying rows.
         await m.alterTable(TableMigration(timelineDraftItemsTable));
+      }
+      if (from < 3) {
+        await m.createTable(itizuLockStateTable);
+        await m.createTable(itizuArrivalRecordsTable);
+        await m.createTable(itizuTrackPointsTable);
+        await m.createTable(itizuSpotProgressTable);
+        await m.createTable(itizuPrefsTable);
       }
     },
   );
@@ -479,5 +629,90 @@ class AppDatabase extends _$AppDatabase {
         timelineDraftsTable,
       )..where((t) => t.id.equals(draftId))).go();
     });
+  }
+
+  // --- Country Itizu Local-Only Persistence (NEVER synced to Cloudflare D1) ---
+
+  Future<ItizuLockStateTableData?> getItizuLockState() {
+    return (select(itizuLockStateTable)
+          ..where((t) => t.id.equals('primary')))
+        .getSingleOrNull();
+  }
+
+  Future<void> upsertItizuLockState(ItizuLockStateTableCompanion entry) async {
+    await transaction(() async {
+      await into(itizuLockStateTable).insertOnConflictUpdate(entry);
+    });
+    // Force durable WAL sync so abrupt task-kill / power loss never loses an active lock.
+    try {
+      await customStatement('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch (_) {
+      // In-memory test databases do not use WAL files.
+    }
+  }
+
+  Future<void> recordItizuArrivalAndUpdateState({
+    required ItizuArrivalRecordsTableCompanion arrival,
+    required ItizuSpotProgressTableCompanion progress,
+    required ItizuLockStateTableCompanion nextLockState,
+  }) async {
+    await transaction(() async {
+      await into(itizuArrivalRecordsTable).insertOnConflictUpdate(arrival);
+      await into(itizuSpotProgressTable).insertOnConflictUpdate(progress);
+      await into(itizuLockStateTable).insertOnConflictUpdate(nextLockState);
+    });
+    try {
+      await customStatement('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch (_) {}
+  }
+
+  Future<List<ItizuArrivalRecordsTableData>> getItizuArrivalRecords() {
+    return (select(itizuArrivalRecordsTable)
+          ..orderBy([(t) => OrderingTerm.desc(t.completionNumber)]))
+        .get();
+  }
+
+  Stream<List<ItizuArrivalRecordsTableData>> watchItizuArrivalRecords() {
+    return (select(itizuArrivalRecordsTable)
+          ..orderBy([(t) => OrderingTerm.desc(t.completionNumber)]))
+        .watch();
+  }
+
+  Future<List<ItizuSpotProgressTableData>> getItizuVisitedSpotsForSeason(
+    int season,
+  ) {
+    return (select(itizuSpotProgressTable)
+          ..where((t) => t.season.equals(season)))
+        .get();
+  }
+
+  Future<void> insertItizuTrackPoint(ItizuTrackPointsTableCompanion point) async {
+    await into(itizuTrackPointsTable).insertOnConflictUpdate(point);
+  }
+
+  Future<List<ItizuTrackPointsTableData>> getItizuTrackPoints(
+    String missionId,
+  ) {
+    return (select(itizuTrackPointsTable)
+          ..where((t) => t.missionId.equals(missionId))
+          ..orderBy([(t) => OrderingTerm.asc(t.seq)]))
+        .get();
+  }
+
+  Future<String?> getItizuPref(String key) async {
+    final row = await (select(itizuPrefsTable)
+          ..where((t) => t.key.equals(key)))
+        .getSingleOrNull();
+    return row?.value;
+  }
+
+  Future<void> setItizuPref(String key, String value, {int? nowMs}) async {
+    await into(itizuPrefsTable).insertOnConflictUpdate(
+      ItizuPrefsTableCompanion.insert(
+        key: key,
+        value: value,
+        updatedAtMs: nowMs ?? DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
   }
 }
