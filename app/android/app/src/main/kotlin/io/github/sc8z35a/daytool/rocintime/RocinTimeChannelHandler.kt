@@ -375,6 +375,7 @@ class RocinTimeChannelHandler(
                             storage.assertFreeSpace(totalInputBytes * 3L + 64L * 1024L * 1024L)
 
                             val outTmpZip = File(work, "capsule_out.zip")
+                            val (wasmFile, wasmSigFile) = extractBundledWasm(work)
                             val req = JSONObject()
                                 .put("items", itemsArr)
                                 .put("outZipPath", outTmpZip.absolutePath)
@@ -383,6 +384,12 @@ class RocinTimeChannelHandler(
                                 .put("acknowledgeTimelockOnly", ackTimelockOnly)
                                 .put("sanitizeMedia", sanitizeMedia)
                                 .put("enforceSizeBudget", true)
+                            if (wasmFile != null) {
+                                req.put("wasmPath", wasmFile.absolutePath)
+                            }
+                            if (wasmSigFile != null) {
+                                req.put("wasmSigJsonPath", wasmSigFile.absolutePath)
+                            }
 
                             RocinTimeForegroundService.startSafely(context, "Rocin'Time 封印中", "10年固定カプセルを生成中...")
                             pollFuture = startProgressPoller("seal", "Rocin'Time 封印中")
@@ -572,6 +579,37 @@ class RocinTimeChannelHandler(
             lower.endsWith(".txt") || lower.endsWith(".md") -> "text/plain"
             else -> "application/octet-stream"
         }
+    }
+
+    /**
+     * Idea 14: Extracts the APK-bundled 2036 standalone `decryptor.wasm` (and optional
+     * Dual PQC signature JSON) into `workDir` so Rust `jni_bridge` can fail-closed verify
+     * and auto-embed it whenever the 3.0x/30.0x storage budget permits.
+     */
+    private fun extractBundledWasm(workDir: File): Pair<File?, File?> {
+        val wasmOut = File(workDir, "decryptor.wasm")
+        val hasWasm = runCatching {
+            context.assets.open("rocintime/decryptor.wasm").use { input ->
+                wasmOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            true
+        }.getOrElse {
+            wasmOut.delete()
+            false
+        }
+        if (!hasWasm) return Pair(null, null)
+
+        val sigOut = File(workDir, "decryptor.wasm.pqc.sig.json")
+        val hasSig = runCatching {
+            context.assets.open("rocintime/decryptor.wasm.pqc.sig.json").use { input ->
+                sigOut.outputStream().use { output -> input.copyTo(output) }
+            }
+            true
+        }.getOrElse {
+            sigOut.delete()
+            false
+        }
+        return Pair(wasmOut, if (hasSig) sigOut else null)
     }
 
     private fun jsonToMap(obj: JSONObject): Map<String, Any?> {

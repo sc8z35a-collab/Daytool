@@ -168,6 +168,7 @@ class RocinTimeSealResult {
     required this.healthRatio,
     required this.savedRelativePath,
     required this.sourceMediaUris,
+    this.embeddedWasm = false,
   });
 
   final int outputZipBytes;
@@ -182,6 +183,7 @@ class RocinTimeSealResult {
   final double healthRatio;
   final String savedRelativePath;
   final List<String> sourceMediaUris;
+  final bool embeddedWasm;
 
   RocinTimeSealResult clearRecoverySheet() => RocinTimeSealResult(
         outputZipBytes: outputZipBytes,
@@ -196,6 +198,7 @@ class RocinTimeSealResult {
         healthRatio: healthRatio,
         savedRelativePath: savedRelativePath,
         sourceMediaUris: sourceMediaUris,
+        embeddedWasm: embeddedWasm,
       );
 
   factory RocinTimeSealResult.fromMap(Map<Object?, Object?> m) {
@@ -215,6 +218,7 @@ class RocinTimeSealResult {
       healthRatio: (m['healthRatio'] as num?)?.toDouble() ?? 0.0,
       savedRelativePath: saved['relativePath'] as String? ?? '',
       sourceMediaUris: uris.map((e) => e.toString()).toList(growable: false),
+      embeddedWasm: m['embeddedWasm'] as bool? ?? false,
     );
   }
 }

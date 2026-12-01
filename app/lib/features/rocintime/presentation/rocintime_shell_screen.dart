@@ -441,6 +441,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   '保存先: ${res.savedRelativePath}\n'
                   'ZIP容量: ${formatBytesHuman(res.outputZipBytes)} (${res.geometryTier})\n'
                   'Superblock健全性: ${res.healthySuperblocks} / 3 (リードバック検証済)\n'
+                  '2036単体WASM同梱: ${res.embeddedWasm ? "あり (検証済 decryptor.wasm)" : "自動スキップ (容量予算優先)"}\n'
                   '解錠予定: ${formatUtcTimestamp(res.unlockUtcUnix)} (#${res.unlockRound})',
                   style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5, height: 1.5),
                 ),

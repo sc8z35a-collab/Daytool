@@ -161,6 +161,10 @@ struct SealReqDto {
     argon2_t: Option<u32>,
     #[serde(rename = "argon2P")]
     argon2_p: Option<u32>,
+    #[serde(rename = "wasmPath")]
+    wasm_path: Option<String>,
+    #[serde(rename = "wasmSigJsonPath")]
+    wasm_sig_json_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -387,6 +391,29 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
             }
         };
 
+        let (wasm_bytes_opt, wasm_sig_opt) = if let Some(ref wp) = req.wasm_path {
+            let meta = std::fs::metadata(wp)?;
+            if meta.len() > 4 * 1024 * 1024 {
+                return Err(RocinError::InvalidInput(
+                    "bundled decryptor.wasm exceeds 4 MiB safety limit".into(),
+                ));
+            }
+            let bytes = std::fs::read(wp)?;
+            let sig_json = match req.wasm_sig_json_path {
+                Some(ref sp) if !sp.is_empty() => Some(std::fs::read_to_string(sp)?),
+                _ => None,
+            };
+            let pinned = crate::signing::pinned_release_public_key();
+            let verified_sig = crate::signing::verify_wasm_for_embed(
+                &bytes,
+                sig_json.as_deref(),
+                pinned.as_ref(),
+            )?;
+            (Some(bytes), verified_sig)
+        } else {
+            (None, None)
+        };
+
         let sealed = seal_files_streaming(
             &files,
             Path::new(&req.out_zip_path),
@@ -397,8 +424,8 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
                 beacon_pk_g2_override: None,
                 sanitize_media: req.sanitize_media,
                 enforce_size_budget: req.enforce_size_budget,
-                optional_wasm: None,
-                optional_wasm_sig: None,
+                optional_wasm: wasm_bytes_opt.as_deref(),
+                optional_wasm_sig: wasm_sig_opt,
                 auto_embed_wasm_within_budget: true,
             },
             Some(&progress_callback),
@@ -415,6 +442,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
             "recoverySheet": sealed.recovery_sheet,
             "healthySuperblocks": sealed.readback_health.healthy_superblock_copies,
             "healthRatio": sealed.readback_health.health_ratio,
+            "embeddedWasm": sealed.manifest.core.embedded_wasm.is_some(),
         });
         Ok(resp.to_string().into_bytes())
     }));

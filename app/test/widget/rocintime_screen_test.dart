@@ -86,6 +86,7 @@ class _FakeRocinTimeChannel extends RocinTimeChannel {
       healthRatio: 1.0,
       savedRelativePath: 'Download/DAYTOOL/RocinTime/RocinTime_2036_test.zip',
       sourceMediaUris: ['content://media/external/images/media/42'],
+      embeddedWasm: true,
     );
   }
 
@@ -257,6 +258,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('rocintime_execute_seal_btn')));
     await tester.pumpAndSettle();
     expect(fake.sealCalls, 1);
+    expect(find.textContaining('2036単体WASM同梱: あり'), findsOneWidget);
     expect(find.byKey(const ValueKey('rocintime_recovery_sheet_box')), findsOneWidget);
     expect(find.byKey(const ValueKey('rocintime_delete_originals_btn')), findsNothing);
 

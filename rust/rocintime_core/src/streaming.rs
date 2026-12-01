@@ -61,7 +61,8 @@ pub fn should_auto_embed_wasm(
     base_rtime_bytes: u64,
     wasm_bytes_len: u64,
 ) -> bool {
-    const ZIP_META_OVERHEAD: u64 = 32 * 1024;
+    // Covers SPEC_V1.md + KAT_VECTORS.json + README.txt + manifest.json (including ~22 KiB Dual PQC sig hex) + ZIP64 headers.
+    const ZIP_META_OVERHEAD: u64 = 64 * 1024;
     let projected = base_rtime_bytes
         .saturating_add(wasm_bytes_len)
         .saturating_add(ZIP_META_OVERHEAD);

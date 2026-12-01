@@ -78,12 +78,12 @@ jobs:
       # Bucket PASS 2026 crypto core: Rust -> libpass_core.so for every ABI, with
       # 16 KB page alignment verified (Android 15+). Its tests (unit + RFC / NIST ACVP
       # known-answer vectors) are part of the quality gate below.
-      - name: Rust toolchain (stable, Android targets) + cargo-ndk
+      - name: Rust toolchain (stable, Android & WASI targets) + cargo-ndk
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal \
-            -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android
+            -t aarch64-linux-android -t armv7-linux-androideabi -t x86_64-linux-android -t wasm32-wasip2
           rustup default stable
           cargo install cargo-ndk --version 4.1.2 --locked
 
@@ -98,6 +98,30 @@ jobs:
       - name: Build PASS core (libpass_core.so, 16 KB aligned)
         run: scripts/build_pass_core.sh
 
+      - name: Build Rocin'Time core (librocintime_core.so 16 KB aligned + decryptor.wasm asset)
+        shell: bash
+        env:
+          ROCINTIME_RELEASE_MLDSA65_PK_HEX: ${{ vars.ROCINTIME_RELEASE_MLDSA65_PK_HEX }}
+          ROCINTIME_RELEASE_SLH_DSA_PK_HEX: ${{ vars.ROCINTIME_RELEASE_SLH_DSA_PK_HEX }}
+          ROCINTIME_WASM_DUAL_PQC_SIG_JSON: ${{ vars.ROCINTIME_WASM_DUAL_PQC_SIG_JSON }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${ROCINTIME_RELEASE_MLDSA65_PK_HEX:-}" || -n "${ROCINTIME_RELEASE_SLH_DSA_PK_HEX:-}" ]]; then
+            if [[ -z "${ROCINTIME_RELEASE_MLDSA65_PK_HEX:-}" || -z "${ROCINTIME_RELEASE_SLH_DSA_PK_HEX:-}" || -z "${ROCINTIME_WASM_DUAL_PQC_SIG_JSON:-}" ]]; then
+              echo "::error::Pinned Rocin'Time PQC release requires all 3 repo variables: ROCINTIME_RELEASE_MLDSA65_PK_HEX, ROCINTIME_RELEASE_SLH_DSA_PK_HEX, and ROCINTIME_WASM_DUAL_PQC_SIG_JSON."
+              exit 1
+            fi
+          fi
+          scripts/build_rocintime_core.sh
+          scripts/build_rocintime_core.sh --wasm
+          mkdir -p app/android/app/src/main/assets/rocintime
+          cp rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm \
+            app/android/app/src/main/assets/rocintime/decryptor.wasm
+          if [[ -n "${ROCINTIME_WASM_DUAL_PQC_SIG_JSON:-}" ]]; then
+            printf '%s\n' "${ROCINTIME_WASM_DUAL_PQC_SIG_JSON}" > \
+              app/android/app/src/main/assets/rocintime/decryptor.wasm.pqc.sig.json
+          fi
+
       - name: Install Flutter dependencies & generate Drift code
         working-directory: app
         run: |
@@ -105,12 +129,14 @@ jobs:
           dart run build_runner build
 
       # Never sign and publish a build that does not analyze cleanly or fails its tests.
-      - name: Quality gate (flutter analyze + flutter test + PASS core tests)
+      - name: Quality gate (flutter analyze + flutter test + PASS & Rocin'Time core tests)
         shell: bash
         run: |
           set -euo pipefail
           (cd app && flutter analyze && flutter test)
+          (cd rust/daytool_crypto_common && cargo test --release)
           (cd rust/pass_core && cargo test --locked --release)
+          (cd rust/rocintime_core && cargo test --release)
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
         id: keystore
@@ -330,6 +356,37 @@ jobs:
             if [[ "${n}" -lt 3 ]]; then
               echo "::error::${f} does not contain libpass_core.so for arm64-v8a, armeabi-v7a and x86_64"
               exit 1
+            fi
+          done
+
+      - name: Check the release contains Rocin'Time core (64-bit 16 KB) & decryptor.wasm
+        shell: bash
+        env:
+          ROCINTIME_WASM_DUAL_PQC_SIG_JSON: ${{ vars.ROCINTIME_WASM_DUAL_PQC_SIG_JSON }}
+        run: |
+          set -euo pipefail
+          scripts/build_rocintime_core.sh --verify-only
+          for f in app/build/app/outputs/flutter-apk/app-release.apk app/build/app/outputs/bundle/release/app-release.aab; do
+            [[ -f "${f}" ]] || continue
+            listing="$(unzip -l "${f}")"
+            arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/librocintime_core\.so$' || true)"
+            x64="$(printf '%s\n' "${listing}" | grep -c 'x86_64/librocintime_core\.so$' || true)"
+            wasm="$(printf '%s\n' "${listing}" | grep -c 'assets/rocintime/decryptor\.wasm$' || true)"
+            echo "${f}: arm64=${arm64} x86_64=${x64} decryptor.wasm=${wasm}"
+            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 ]]; then
+              echo "::error::${f} does not contain 64-bit librocintime_core.so for arm64-v8a and x86_64"
+              exit 1
+            fi
+            if [[ "${wasm}" -lt 1 ]]; then
+              echo "::error::${f} does not contain bundled assets/rocintime/decryptor.wasm"
+              exit 1
+            fi
+            if [[ -n "${ROCINTIME_WASM_DUAL_PQC_SIG_JSON:-}" ]]; then
+              sig="$(printf '%s\n' "${listing}" | grep -c 'assets/rocintime/decryptor\.wasm\.pqc\.sig\.json$' || true)"
+              if [[ "${sig}" -lt 1 ]]; then
+                echo "::error::${f} missing assets/rocintime/decryptor.wasm.pqc.sig.json"
+                exit 1
+              fi
             fi
           done
 

@@ -59,5 +59,6 @@ rust/rocintime_core/target/
 # Offline PQC release signing seeds (Q37: NEVER commit private keys/seeds)
 *.pqc.seed
 .pqc_keys/
-# Native .so libraries are built by scripts/build_{pass,rocintime}_core.sh (CI) and never committed
+# Native .so libraries & generated decryptor.wasm assets are built by CI scripts and never committed
 app/android/app/src/main/jniLibs/
+app/android/app/src/main/assets/rocintime/

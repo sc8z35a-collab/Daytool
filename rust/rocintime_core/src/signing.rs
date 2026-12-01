@@ -220,6 +220,81 @@ impl DualPqPublicKey {
     }
 }
 
+/// Idea 14: Validates an APK-bundled `decryptor.wasm` before embedding into a capsule.
+///
+/// - When `pinned_pk` is `Some(pk)` (production pinned release build): **fail-closed** — requires
+///   `sig_json` to be present, verifies the SHA-512 hash (if present in JSON) AND verifies BOTH
+///   ML-DSA-65 and SLH-DSA-SHA2-128s signatures under `CTX_WASM_V1`. Any mismatch or missing
+///   signature returns `Err(RocinError::SignatureInvalid)`.
+/// - When `pinned_pk` is `None` (unpinned build before initial offline key ceremony): permits
+///   embedding without a PQC signature (`Ok(None)`) while preserving SHA-512 recording in
+///   `manifest.json`.
+pub fn verify_wasm_for_embed(
+    wasm_bytes: &[u8],
+    sig_json: Option<&str>,
+    pinned_pk: Option<&DualPqPublicKey>,
+) -> Result<Option<crate::capsule::DualPqSigHex>> {
+    use sha2::{Digest, Sha512};
+
+    if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\x00asm" {
+        return Err(RocinError::Format(
+            "bundled decryptor.wasm missing WebAssembly magic header".into(),
+        ));
+    }
+
+    let parsed_sig: Option<(Option<String>, crate::capsule::DualPqSigHex)> = match sig_json {
+        Some(raw) if !raw.trim().is_empty() => {
+            let v: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| RocinError::Format(format!("invalid wasm sig json: {e}")))?;
+            let ml_hex = v["mldsa65_sig_hex"]
+                .as_str()
+                .ok_or_else(|| RocinError::Format("missing mldsa65_sig_hex".into()))?
+                .to_string();
+            let slh_hex = v["slh_dsa_sha2_128s_sig_hex"]
+                .as_str()
+                .ok_or_else(|| RocinError::Format("missing slh_dsa_sha2_128s_sig_hex".into()))?
+                .to_string();
+            let sha_opt = v["wasm_sha512_hex"].as_str().map(str::to_string);
+            Some((
+                sha_opt,
+                crate::capsule::DualPqSigHex {
+                    mldsa65_sig_hex: ml_hex,
+                    slh_dsa_sha2_128s_sig_hex: slh_hex,
+                },
+            ))
+        }
+        _ => None,
+    };
+
+    if let Some((Some(expected_sha), _)) = &parsed_sig {
+        let actual_sha: [u8; 64] = Sha512::digest(wasm_bytes).into();
+        if crate::capsule::hex_encode(&actual_sha) != *expected_sha {
+            return Err(RocinError::SignatureInvalid(
+                "bundled decryptor.wasm SHA-512 mismatch",
+            ));
+        }
+    }
+
+    match pinned_pk {
+        Some(pk) => {
+            let (_, sig_hex) = parsed_sig.ok_or(RocinError::SignatureInvalid(
+                "pinned release build requires Dual PQC signature for decryptor.wasm",
+            ))?;
+            let sig = DualPqSignature {
+                mldsa65_sig: crate::capsule::hex_decode(&sig_hex.mldsa65_sig_hex)?,
+                slh_dsa_sig: crate::capsule::hex_decode(&sig_hex.slh_dsa_sha2_128s_sig_hex)?,
+            };
+            if !pk.verify(wasm_bytes, CTX_WASM_V1, &sig) {
+                return Err(RocinError::SignatureInvalid(
+                    "bundled decryptor.wasm Dual PQC signature verification failed",
+                ));
+            }
+            Ok(Some(sig_hex))
+        }
+        None => Ok(parsed_sig.map(|(_, s)| s)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +326,39 @@ mod tests {
         let mut bad_slh = sig.clone();
         bad_slh.slh_dsa_sig[0] ^= 0x01;
         assert!(!pk.verify(msg, CTX_MANIFEST_V1, &bad_slh));
+    }
+
+    #[test]
+    fn wasm_embed_verification_fail_closed_when_pinned() {
+        use sha2::{Digest, Sha512};
+
+        let kp = DualPqKeypair::from_seeds(&[0x55; 32], &[0x66; 16], &[0x77; 16], &[0x88; 16]);
+        let pk = kp.public_key();
+        let wasm = b"\x00asm\x01\x00\x00\x00valid-wasm-payload";
+        let sha: [u8; 64] = Sha512::digest(wasm).into();
+        let sig = kp.sign_deterministic(wasm, CTX_WASM_V1).unwrap();
+        let sig_json = serde_json::json!({
+            "wasm_sha512_hex": crate::capsule::hex_encode(&sha),
+            "mldsa65_sig_hex": crate::capsule::hex_encode(&sig.mldsa65_sig),
+            "slh_dsa_sha2_128s_sig_hex": crate::capsule::hex_encode(&sig.slh_dsa_sig),
+        })
+        .to_string();
+
+        // 1. Pinned PK + valid Dual PQC sig -> Ok(Some(..))
+        assert!(verify_wasm_for_embed(wasm, Some(&sig_json), Some(&pk))
+            .unwrap()
+            .is_some());
+
+        // 2. Pinned PK + missing sig -> fail-closed Err
+        assert!(verify_wasm_for_embed(wasm, None, Some(&pk)).is_err());
+
+        // 3. Pinned PK + 1-bit tampered WASM -> fail-closed Err
+        let mut bad_wasm = wasm.to_vec();
+        bad_wasm[9] ^= 0x01;
+        assert!(verify_wasm_for_embed(&bad_wasm, Some(&sig_json), Some(&pk)).is_err());
+
+        // 4. Unpinned build + no sig -> Ok(None) (valid magic still enforced)
+        assert!(verify_wasm_for_embed(wasm, None, None).unwrap().is_none());
+        assert!(verify_wasm_for_embed(b"not-wasm", None, None).is_err());
     }
 }
