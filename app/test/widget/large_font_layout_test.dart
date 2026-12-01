@@ -166,7 +166,7 @@ final Map<String, _Case> _cases = {
     expect: 'DAYTOOL バージョンと情報',
   ),
   'login': (home: () => const LoginScreen(), open: null, expect: 'Google でサインイン'),
-  'app info': (home: () => const AppInfoScreen(), open: null, expect: 'SECUA Z1 SECURITY'),
+  'app info': (home: () => const AppInfoScreen(), open: null, expect: 'SECUA Z2 SECURITY'),
   'device info': (home: () => const DeviceInfoScreen(), open: null, expect: '診断ログ（クラッシュ・書き出しステージ）'),
   'timeline': (home: () => const MediaConcatScreen(startFreshOnOpen: false), open: _addClips, expect: '書き出し'),
   'clip menu': (home: () => const MediaConcatScreen(startFreshOnOpen: false), open: _openClipMenu, expect: '動画の長さ'),

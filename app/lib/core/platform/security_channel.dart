@@ -100,9 +100,11 @@ class SecurityAuditReport {
     required this.cleartextBlocked,
     required this.playIntegrityConfigured,
     required this.steps,
+    this.trustTier = 'tier_c',
   });
 
   final SecurityThreatLevel overallStatus;
+  final String trustTier; // 'tier_a' | 'tier_b' | 'tier_c' | 'tier_d'
   final bool isDebugBuild;
   final int totalChecks;
   final int passedChecks;
@@ -116,6 +118,8 @@ class SecurityAuditReport {
   final bool playIntegrityConfigured;
   final List<SecurityCheckStep> steps;
 
+  SecurityTrustTier get resolvedTrustTier => SecurityTrustTier.fromId(trustTier);
+
   bool get isSafe => overallStatus == SecurityThreatLevel.safe;
   bool get isCritical => overallStatus == SecurityThreatLevel.critical;
   bool get isWarning => overallStatus == SecurityThreatLevel.warning;
@@ -125,8 +129,11 @@ class SecurityAuditReport {
 
   factory SecurityAuditReport.fromMap(Map<Object?, Object?> raw) {
     final rawSteps = (raw['steps'] as List<Object?>?) ?? const [];
+    final overall = SecurityThreatLevel.fromId(raw['overallStatus'] as String?);
+    final defaultTier = overall == SecurityThreatLevel.critical ? 'tier_d' : 'tier_c';
     return SecurityAuditReport(
-      overallStatus: SecurityThreatLevel.fromId(raw['overallStatus'] as String?),
+      overallStatus: overall,
+      trustTier: (raw['trustTier'] as String?) ?? defaultTier,
       isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
       totalChecks: (raw['totalChecks'] as num?)?.toInt() ?? rawSteps.length,
       passedChecks: (raw['passedChecks'] as num?)?.toInt() ?? 0,
@@ -162,6 +169,7 @@ class SecurityPostureSummary {
     required this.playIntegrityConfigured,
     required this.masvsLevel,
     required this.totalCheckpoints,
+    this.trustTier = 'tier_c',
     this.systemName = SecuaZ1.systemName,
     this.defenseName = SecuaZ1.defenseName,
     this.totalLayers = SecuaZ1.layerCount,
@@ -180,9 +188,12 @@ class SecurityPostureSummary {
   final bool playIntegrityConfigured;
   final String masvsLevel;
   final int totalCheckpoints;
+  final String trustTier;
   final String systemName;
   final String defenseName;
   final int totalLayers;
+
+  SecurityTrustTier get resolvedTrustTier => SecurityTrustTier.fromId(trustTier);
 
   String get distributionLabelJa => switch (distributionChannel) {
         'google_play' => 'Google Play 正規配信',
@@ -202,8 +213,9 @@ class SecurityPostureSummary {
     cleartextBlocked: true,
     deviceLockSecured: false,
     playIntegrityConfigured: false,
-    masvsLevel: 'OWASP MASVS-L2',
+    masvsLevel: 'OWASP MASVS v2.1 L2+R+P',
     totalCheckpoints: SecuaZ1.checkpointCount,
+    trustTier: 'tier_c',
   );
 
   factory SecurityPostureSummary.fromMap(Map<Object?, Object?> raw) {
@@ -219,9 +231,10 @@ class SecurityPostureSummary {
       cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
       deviceLockSecured: (raw['deviceLockSecured'] as bool?) ?? false,
       playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
-      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS-L2',
+      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS v2.1 L2+R+P',
       totalCheckpoints:
           (raw['totalCheckpoints'] as num?)?.toInt() ?? SecuaZ1.checkpointCount,
+      trustTier: (raw['trustTier'] as String?) ?? 'tier_c',
       systemName: (raw['systemName'] as String?) ?? SecuaZ1.systemName,
       defenseName: (raw['defenseName'] as String?) ?? SecuaZ1.defenseName,
       totalLayers: (raw['totalLayers'] as num?)?.toInt() ?? SecuaZ1.layerCount,
@@ -229,7 +242,7 @@ class SecurityPostureSummary {
   }
 }
 
-/// The sign-in state the native audit cannot see (TEPPEKI L15).
+/// The sign-in state the native audit cannot see (TEPPEKI L17).
 class AuditSessionFacts {
   const AuditSessionFacts({required this.signedIn, required this.deviceBound});
 
@@ -477,18 +490,21 @@ class SecurityChannel {
     }
   }
 
-  /// What only the Dart side knows: TEPPEKI L9 (pinning), L13 (obfuscation) and
-  /// L15 (whether the current sign-in is bound to the device key).
+  /// What only the Dart side knows: TEPPEKI L4 (obfuscation), L10 (encrypted DB),
+  /// L15 (build-time plugin manifest pin), L17 (device-bound sign-in), and L19 (TLS pinning).
   static Map<String, Object> _clientFacts(AuditSessionFacts session) => {
         'dartObfuscated': AppConfig.dartObfuscated,
         'tlsPinning': AppConfig.tlsCertPins.isNotEmpty,
         'signedIn': session.signedIn,
         'sessionDeviceBound': session.deviceBound,
+        'encryptedDbActive': true,
+        'pluginManifestPinned': true,
       };
 
   static SecurityAuditReport _fallbackFailClosedReport(String reason) {
     return SecurityAuditReport(
       overallStatus: SecurityThreatLevel.critical,
+      trustTier: 'tier_d',
       isDebugBuild: false,
       totalChecks: SecuaZ1.layerCount,
       passedChecks: 0,

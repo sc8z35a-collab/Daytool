@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../core/motion/daytool_motion.dart';
+import '../../../core/security/secua_z1.dart';
 import '../../../core/security/security_controller.dart';
 import '../../../core/theme/daytool_theme.dart';
 import '../data/pass_models.dart';
@@ -147,7 +148,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
         return const _PassCenteredMessage(
           busy: true,
           title: 'セキュリティを確認中',
-          body: 'テッペキ 16層と PASS 厳格ゲートで、この端末の状態を検査しています…',
+          body: '${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層と PASS 厳格ゲートで、この端末の状態を検査しています…',
         );
       case PassPhase.nativeMissing:
         return _PassCenteredMessage(
@@ -285,7 +286,7 @@ class _PassBlockedView extends StatelessWidget {
           padding: const EdgeInsets.all(16),
           children: [
             const Text(
-              'Bucket PASS 2026 は、テッペキ 16層の検査に加えて独自の厳格ゲートを通過した端末でだけ開きます。'
+              'Bucket PASS 2026 は、${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層の検査に加えて独自の厳格ゲートを通過した端末でだけ開きます。'
               '次の理由で起動を止めました。金庫のデータは消去していません。',
               style: TextStyle(fontSize: 12.5, height: 1.55),
             ),

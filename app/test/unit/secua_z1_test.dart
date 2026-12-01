@@ -35,7 +35,7 @@ void main() {
     }
   });
 
-  group('Secua Z1 audit wiring', () {
+  group('Secua Z2 audit wiring', () {
     const channel = MethodChannel('io.github.sc8z35a.daytool/security');
     final calls = <MethodCall>[];
 
@@ -47,16 +47,17 @@ void main() {
           calls.add(call);
           return <String, Object?>{
             'overallStatus': 'safe',
-            'totalChecks': 16,
-            'passedChecks': 16,
+            'trustTier': 'tier_b',
+            'totalChecks': SecuaZ2.layerCount,
+            'passedChecks': SecuaZ2.layerCount,
             'steps': [
-              for (var i = 1; i <= 16; i++)
+              for (var i = 1; i <= SecuaZ2.layerCount; i++)
                 {
                   'index': i,
-                  'total': 16,
+                  'total': SecuaZ2.layerCount,
                   'id': 'teppeki_l$i',
                   'layer': 'テッペキ L$i',
-                  'labelJa': 'L$i ${SecuaZ1.layerNames[i - 1]}',
+                  'labelJa': 'L$i ${SecuaZ2.layerNames[i - 1]}',
                   'passed': true,
                   'severity': 'safe',
                   'detail': 'ok',
@@ -72,7 +73,7 @@ void main() {
           .setMockMethodCallHandler(channel, null);
     });
 
-    test('both audits tell the native engine about obfuscation, TLS pinning and the sign-in', () async {
+    test('both audits tell the native engine about obfuscation, TLS pinning, encrypted DB, manifest pin, and sign-in', () async {
       const security = SecurityChannel();
       final quick = await security.runQuickSilentAudit();
       final full = await security.runFullAudit(
@@ -86,6 +87,8 @@ void main() {
         // Tests run unobfuscated and without pins
         expect(args['dartObfuscated'], isFalse);
         expect(args['tlsPinning'], isFalse);
+        expect(args['encryptedDbActive'], isTrue);
+        expect(args['pluginManifestPinned'], isTrue);
       }
       final quickArgs = (calls.first.arguments as Map).cast<String, Object?>();
       expect(quickArgs['signedIn'], isFalse);
@@ -94,25 +97,29 @@ void main() {
       expect(fullArgs['stepDelayMs'], 0);
       expect(fullArgs['signedIn'], isTrue);
       expect(fullArgs['sessionDeviceBound'], isTrue);
-      expect(quick.totalChecks, SecuaZ1.layerCount);
-      expect(full.steps, hasLength(SecuaZ1.layerCount));
+      expect(quick.totalChecks, SecuaZ2.layerCount);
+      expect(quick.resolvedTrustTier, SecurityTrustTier.tierB);
+      expect(full.steps, hasLength(SecuaZ2.layerCount));
     });
 
-    test('posture summary carries the system name and the 16 layers', () {
+    test('posture summary carries Secua Z2, 24 layers, 64 checkpoints, and trustTier', () {
       final posture = SecurityPostureSummary.fromMap(const {
-        'systemName': 'Secua Z1',
+        'systemName': 'Secua Z2',
         'defenseName': 'テッペキ',
-        'totalLayers': 16,
-        'totalCheckpoints': 43,
+        'totalLayers': 24,
+        'totalCheckpoints': 64,
+        'trustTier': 'tier_a',
       });
-      expect(posture.systemName, 'Secua Z1');
+      expect(posture.systemName, 'Secua Z2');
       expect(posture.defenseName, 'テッペキ');
-      expect(posture.totalLayers, 16);
-      expect(posture.totalCheckpoints, 43);
-      expect(SecuaZ1.layerCount, 16);
-      expect(SecuaZ1.checkpointCount, 43);
-      expect(SecurityPostureSummary.fallback.totalLayers, SecuaZ1.layerCount);
-      expect(SecuaZ1.layerNames, hasLength(SecuaZ1.layerCount));
+      expect(posture.totalLayers, 24);
+      expect(posture.totalCheckpoints, 64);
+      expect(posture.resolvedTrustTier, SecurityTrustTier.tierA);
+      expect(SecuaZ2.layerCount, 24);
+      expect(SecuaZ2.checkpointCount, 64);
+      expect(SecuaZ2.domainNames, hasLength(SecuaZ2.domainCount));
+      expect(SecurityPostureSummary.fallback.totalLayers, SecuaZ2.layerCount);
+      expect(SecuaZ2.layerNames, hasLength(SecuaZ2.layerCount));
     });
   });
 }

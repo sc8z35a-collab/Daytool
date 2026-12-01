@@ -18,8 +18,8 @@ import 'package:material_ui/material_ui.dart';
 SecurityAuditReport _report(SecurityThreatLevel level) => SecurityAuditReport(
       overallStatus: level,
       isDebugBuild: false,
-      totalChecks: 16,
-      passedChecks: level == SecurityThreatLevel.safe ? 16 : 15,
+      totalChecks: 24,
+      passedChecks: level == SecurityThreatLevel.safe ? 24 : 23,
       elapsedMs: 10,
       checkedAtMs: 1700000000000,
       distributionChannel: 'owner_direct',

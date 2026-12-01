@@ -55,8 +55,8 @@ class _FakeSecurityChannel extends SecurityChannel {
 const _safeReport = SecurityAuditReport(
   overallStatus: SecurityThreatLevel.safe,
   isDebugBuild: false,
-  totalChecks: 16,
-  passedChecks: 16,
+  totalChecks: 24,
+  passedChecks: 24,
   elapsedMs: 12,
   checkedAtMs: 1700000000000,
   distributionChannel: 'owner_direct',
@@ -71,8 +71,8 @@ const _safeReport = SecurityAuditReport(
 const _warningReport = SecurityAuditReport(
   overallStatus: SecurityThreatLevel.warning,
   isDebugBuild: false,
-  totalChecks: 16,
-  passedChecks: 15,
+  totalChecks: 24,
+  passedChecks: 23,
   elapsedMs: 15,
   checkedAtMs: 1700000000000,
   distributionChannel: 'owner_direct',
@@ -83,11 +83,11 @@ const _warningReport = SecurityAuditReport(
   playIntegrityConfigured: false,
   steps: [
     SecurityCheckStep(
-      index: 10,
-      total: 16,
-      id: 'root_privilege_escalation',
-      layer: 'Layer 3',
-      labelJa: 'Root・権限昇格環境検査',
+      index: 7,
+      total: 24,
+      id: 'teppeki_l7_root_os',
+      layer: 'テッペキ L7',
+      labelJa: '現代型 Root・OS 保護',
       passed: false,
       severity: SecurityThreatLevel.warning,
       detail: 'su binary found',
@@ -97,9 +97,10 @@ const _warningReport = SecurityAuditReport(
 
 const _criticalReport = SecurityAuditReport(
   overallStatus: SecurityThreatLevel.critical,
+  trustTier: 'tier_d',
   isDebugBuild: false,
-  totalChecks: 16,
-  passedChecks: 15,
+  totalChecks: 24,
+  passedChecks: 23,
   elapsedMs: 18,
   checkedAtMs: 1700000000000,
   distributionChannel: 'owner_direct',
@@ -111,10 +112,10 @@ const _criticalReport = SecurityAuditReport(
   steps: [
     SecurityCheckStep(
       index: 6,
-      total: 16,
-      id: 'memory_maps_injection',
-      layer: 'Layer 2',
-      labelJa: 'プロセスメモリ空間フック検知',
+      total: 24,
+      id: 'teppeki_l6_hook_memory',
+      layer: 'テッペキ L6',
+      labelJa: 'メモリ・フック注入検知',
       passed: false,
       severity: SecurityThreatLevel.critical,
       detail: 'frida-agent-64.so mapped in /proc/self/maps',
@@ -132,7 +133,7 @@ const _sampleSession = AuthSession(
 );
 
 void main() {
-  test('SecurityController streams 16-step forced audit and keeps safe environment unblocked', () async {
+  test('SecurityController streams 24-step forced audit and keeps safe environment unblocked', () async {
     final store = MemorySessionStore();
     await store.writeSession(_sampleSession);
     final channel = _FakeSecurityChannel(
@@ -142,16 +143,16 @@ void main() {
         SecurityAuditProgressEvent(
           type: 'step_started',
           index: 1,
-          total: 16,
-          id: 'apk_signature_chain',
-          labelJa: 'APK 署名証明書チェーンを検証中...',
+          total: 24,
+          id: 'teppeki_l1_supply_chain',
+          labelJa: 'ビルド来歴と失効スナップショットを検証中...',
         ),
         SecurityAuditProgressEvent(
           type: 'step_completed',
-          index: 16,
-          total: 16,
-          id: 'play_integrity_readiness',
-          labelJa: 'Play Integrity・通信保護構成を検証中...',
+          index: 24,
+          total: 24,
+          id: 'teppeki_l24_verification_gate',
+          labelJa: '信頼ティア（Tier-A〜D）を総合評価中...',
           passed: true,
           severity: SecurityThreatLevel.safe,
         ),
@@ -184,8 +185,8 @@ void main() {
     expect(state.lockedDown, isFalse);
     expect(state.cloudSyncBlocked, isFalse);
     expect(state.screenProtected, isFalse);
-    expect(seenLabels.any((s) => s.contains('1/16:APK 署名証明書')), isTrue);
-    expect(seenLabels.any((s) => s.contains('16/16:Play Integrity')), isTrue);
+    expect(seenLabels.any((s) => s.contains('1/24:ビルド来歴')), isTrue);
+    expect(seenLabels.any((s) => s.contains('24/24:信頼ティア')), isTrue);
     expect(await store.readSession(), isNotNull);
   });
 

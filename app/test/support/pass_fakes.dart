@@ -204,8 +204,8 @@ class SafeSecurityChannel extends SecurityChannel {
   SecurityAuditReport _report() => const SecurityAuditReport(
         overallStatus: SecurityThreatLevel.safe,
         isDebugBuild: false,
-        totalChecks: 16,
-        passedChecks: 16,
+        totalChecks: 24,
+        passedChecks: 24,
         elapsedMs: 1,
         checkedAtMs: 1700000000000,
         distributionChannel: 'owner_direct',

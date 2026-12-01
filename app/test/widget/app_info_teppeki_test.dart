@@ -15,9 +15,10 @@ class _RootedDeviceChannel extends SecurityChannel {
   }) async =>
       SecurityAuditReport(
         overallStatus: SecurityThreatLevel.warning,
+        trustTier: 'tier_c',
         isDebugBuild: false,
-        totalChecks: 16,
-        passedChecks: 15,
+        totalChecks: SecuaZ2.layerCount,
+        passedChecks: SecuaZ2.layerCount - 1,
         elapsedMs: 9,
         checkedAtMs: 0,
         distributionChannel: 'owner_direct',
@@ -27,16 +28,16 @@ class _RootedDeviceChannel extends SecurityChannel {
         cleartextBlocked: true,
         playIntegrityConfigured: false,
         steps: [
-          for (var i = 1; i <= 16; i++)
+          for (var i = 1; i <= SecuaZ2.layerCount; i++)
             SecurityCheckStep(
               index: i,
-              total: 16,
+              total: SecuaZ2.layerCount,
               id: 'teppeki_l$i',
               layer: 'テッペキ L$i',
-              labelJa: 'L$i ${SecuaZ1.layerNames[i - 1]}',
-              passed: i != 6,
-              severity: i == 6 ? SecurityThreatLevel.warning : SecurityThreatLevel.safe,
-              detail: i == 6 ? 'Root 管理アプリを検出 (com.topjohnwu.magisk)' : '正常 $i',
+              labelJa: 'L$i ${SecuaZ2.layerNames[i - 1]}',
+              passed: i != 7,
+              severity: i == 7 ? SecurityThreatLevel.warning : SecurityThreatLevel.safe,
+              detail: i == 7 ? 'Root 管理アプリを検出 (com.topjohnwu.magisk)' : '正常 $i',
             ),
         ],
       );
@@ -49,8 +50,8 @@ class _RootedDeviceChannel extends SecurityChannel {
 }
 
 void main() {
-  testWidgets('app info lists the 16 TEPPEKI layers with the latest result of each', (tester) async {
-    tester.view.physicalSize = const Size(412, 4000);
+  testWidgets('app info lists all 24 TEPPEKI layers across 6 domains with the latest result of each', (tester) async {
+    tester.view.physicalSize = const Size(412, 5200);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -67,14 +68,17 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pump(const Duration(seconds: 1));
 
-    expect(find.text('SECUA Z1 SECURITY'), findsOneWidget);
-    for (var i = 1; i <= SecuaZ1.layerCount; i++) {
+    expect(find.text('SECUA Z2 SECURITY'), findsOneWidget);
+    for (final domain in SecuaZ2.domainNames) {
+      expect(find.text(domain), findsOneWidget);
+    }
+    for (var i = 1; i <= SecuaZ2.layerCount; i++) {
       expect(find.text('L$i'), findsOneWidget);
     }
     // The warning layer shows what was found; the others show their result
     expect(find.textContaining('Root 管理アプリを検出'), findsOneWidget);
     expect(find.byIcon(Icons.warning_amber_rounded), findsOneWidget);
-    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(15));
-    expect(find.text('テッペキ 16層を今すぐ検査'), findsOneWidget);
+    expect(find.byIcon(Icons.check_circle_rounded), findsNWidgets(SecuaZ2.layerCount - 1));
+    expect(find.text('テッペキ 24層を今すぐ検査'), findsOneWidget);
   });
 }
