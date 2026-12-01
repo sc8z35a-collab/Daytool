@@ -52,7 +52,13 @@ app/android/app/release/
 __pycache__/
 *.pyc
 
-# Rust (Bucket PASS 2026 native core)
+# Rust (Bucket PASS 2026 & Rocin'Time v1.0 native cores)
+rust/daytool_crypto_common/target/
 rust/pass_core/target/
-# libpass_core.so is built by scripts/build_pass_core.sh (CI) and never committed
+rust/rocintime_core/target/
+# Offline PQC release signing seeds (Q37: NEVER commit private keys/seeds)
+*.pqc.seed
+.pqc_keys/
+# Native .so libraries & generated decryptor.wasm assets are built by CI scripts and never committed
 app/android/app/src/main/jniLibs/
+app/android/app/src/main/assets/rocintime/

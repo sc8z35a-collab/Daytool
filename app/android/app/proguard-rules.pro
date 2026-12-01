@@ -20,6 +20,11 @@
 -keep class io.github.sc8z35a.daytool.pass.jni.PassNativeBridge {
     native <methods>;
 }
+# Rocin'Time v1.0 Foreground Service & librocintime_core.so JNI boundary
+-keep class io.github.sc8z35a.daytool.rocintime.RocinTimeForegroundService { *; }
+-keep class io.github.sc8z35a.daytool.rocintime.jni.RocinTimeNativeBridge {
+    native <methods>;
+}
 -keep class com.daytool.app.** { *; }
 -dontwarn com.daytool.app.**
 

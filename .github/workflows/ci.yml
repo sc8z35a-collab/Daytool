@@ -118,6 +118,168 @@ jobs:
       - name: Attestation revocation snapshot is well-formed
         run: python3 scripts/update_attestation_snapshot.py --check
 
+  rocintime_core:
+    name: Rocin'Time core (Rust + WASM + Python cross-decrypt + Android 16 KB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Rust toolchain (stable, Android 64-bit & wasm32-wasip2 targets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt \
+            -t aarch64-linux-android -t x86_64-linux-android -t wasm32-wasip2
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk
+            rust/rocintime_core/target
+          key: rocintime-core-${{ runner.os }}-${{ hashFiles('rust/rocintime_core/Cargo.lock') }}
+          restore-keys: rocintime-core-${{ runner.os }}-
+
+      - name: Format & Clippy (daytool_crypto_common + rocintime_core)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/daytool_crypto_common/Cargo.toml --check
+          cargo clippy --manifest-path rust/daytool_crypto_common/Cargo.toml --release --all-targets -- -D warnings
+          cargo fmt --manifest-path rust/rocintime_core/Cargo.toml --check
+          cargo clippy --manifest-path rust/rocintime_core/Cargo.toml --release --all-targets -- -D warnings
+          cargo clippy --manifest-path rust/rocintime_core/Cargo.toml --release --features android-jni --all-targets -- -D warnings
+
+      - name: Tests (unit + KAT + streaming + test-short-lock domain separation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path rust/daytool_crypto_common/Cargo.toml --release
+          cargo test --manifest-path rust/rocintime_core/Cargo.toml --release
+          cargo test --manifest-path rust/rocintime_core/Cargo.toml --release --features test-short-lock
+
+      - name: Guard against test-short-lock in release build scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^[[:space:]]*[^#[:space:]].*test-short-lock' scripts/build_rocintime_core.sh; then
+            echo "::error::test-short-lock MUST NOT appear in scripts/build_rocintime_core.sh" >&2
+            exit 1
+          fi
+
+      - name: Build 2036 standalone WASI decryptor (wasm32-wasip2)
+        run: scripts/build_rocintime_core.sh --wasm
+
+      - name: Install Wasmtime for 3-way 2036 cross-decryption gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          echo "${HOME}/.wasmtime/bin" >> "${GITHUB_PATH}"
+
+      - name: 3-way independent 2036 cross-decryption (CLI + Wasmtime WASI + Python ref) & Dual PQC ceremony
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet cryptography
+          python3 scripts/ref_decryptor.py kat --kat docs/rocintime/KAT_VECTORS.json
+          cargo build --manifest-path rust/rocintime_core/Cargo.toml --bin rocintime-cli --release
+          wasmtime --version
+          python3 - <<'PY'
+          import hashlib, json, struct, subprocess, tempfile
+          from pathlib import Path
+          import scripts.ref_decryptor as ref
+
+          cli = "rust/rocintime_core/target/release/rocintime-cli"
+          wasm = "rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm"
+
+          with tempfile.TemporaryDirectory() as td:
+              td_p = Path(td)
+              # 1. Offline Dual PQC ceremony: keygen -> sign WASM -> verify WASM
+              seed = td_p / "ephemeral_ci.pqc.seed"
+              pub = td_p / "ephemeral_ci_pub.json"
+              sig_json = td_p / "wasm.sig.json"
+              subprocess.check_call([cli, "keygen-pqc", "--out-seed", str(seed), "--out-pub", str(pub)])
+              subprocess.check_call([cli, "sign-wasm", "--seed", str(seed), "--wasm", wasm, "--out-sig", str(sig_json)])
+              subprocess.check_call([cli, "verify-wasm", "--pub", str(pub), "--wasm", wasm, "--sig", str(sig_json)])
+
+              # 2. Seal a 30 KiB UTF-8 text capsule with auto-embedded PQC-signed decryptor.wasm (Idea 12)
+              src = td_p / "ci_secret_2036.txt"
+              src.write_text(("CI 2036 3-way cross-decrypt proof — 日本語検証\n" * 600), encoding="utf-8")
+              cap = td_p / "capsule.zip"
+              sk = 0x20361130
+              pk = ref.encode_g2(ref.ec_mul(ref.G2_GEN, sk, ref.FP2_ZERO))
+              out = subprocess.check_output([
+                  cli, "seal",
+                  "--in", str(src), "--type", "text", "--out", str(cap),
+                  "--round", "35000000", "--passphrase", "CI-2036-Pass!",
+                  "--wasm", wasm, "--wasm-sig-json", str(sig_json),
+                  "--enforce-budget", "--fast-kdf", "--pk-hex", pk.hex(),
+              ], text=True)
+              info = json.loads(out)
+              assert info["embedded_wasm"] is True, "30 KiB text must auto-embed signed decryptor.wasm"
+              rc_file = td_p / "recovery.txt"
+              rc_file.write_text("\n".join(info["recovery_sheet"]) + "\n", encoding="utf-8")
+
+              unlock_r = info["unlock_round"]
+              q = ref.hash_to_g1(hashlib.sha256(struct.pack(">Q", unlock_r)).digest())
+              sig = ref.encode_g1(ref.ec_mul(q, sk, ref.FP_ZERO))
+
+              # 3a. Unlock via native rocintime-cli (passphrase)
+              cli_dir = td_p / "cli_out"
+              subprocess.check_call([
+                  cli, "unlock", "--in", str(cap), "--sig-hex", sig.hex(),
+                  "--out-dir", str(cli_dir), "--passphrase", "CI-2036-Pass!",
+                  "--pk-hex", pk.hex(),
+              ])
+              assert (cli_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+
+              # 3b. Unlock via Wasmtime running rocintime_wasm.wasm (BOTH passphrase AND --recovery-file!)
+              wasm_pw_dir = td_p / "wasm_pw_out"
+              wasm_rc_dir = td_p / "wasm_rc_out"
+              wasm_pw_dir.mkdir()
+              wasm_rc_dir.mkdir()
+              subprocess.check_call([
+                  "wasmtime", f"--dir={td_p}::/work", wasm,
+                  "--in", "/work/capsule.zip", "--sig-hex", sig.hex(),
+                  "--out-dir", "/work/wasm_pw_out", "--passphrase", "CI-2036-Pass!",
+                  "--pk-hex", pk.hex(),
+              ])
+              assert (wasm_pw_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              subprocess.check_call([
+                  "wasmtime", f"--dir={td_p}::/work", wasm,
+                  "--in", "/work/capsule.zip", "--sig-hex", sig.hex(),
+                  "--out-dir", "/work/wasm_rc_out", "--recovery-file", "/work/recovery.txt",
+                  "--pk-hex", pk.hex(),
+              ])
+              assert (wasm_rc_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+
+              # 3c. Unlock via independent pure-Python reference decryptor (scripts/ref_decryptor.py)
+              py_dir = td_p / "py_out"
+              subprocess.check_call([
+                  "python3", "scripts/ref_decryptor.py", "unlock",
+                  "--in", str(cap), "--sig-hex", sig.hex(),
+                  "--out-dir", str(py_dir), "--recovery-file", str(rc_file),
+                  "--pk-hex", pk.hex(),
+              ])
+              assert (py_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              print("CI_3WAY_CLI_WASM_PYTHON_CROSS_DECRYPT_AND_PQC_OK")
+          PY
+
+      - name: Android 64-bit cross-build + 16 KB ELF page alignment check
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+          scripts/build_rocintime_core.sh
+
   android_unit:
     name: Kotlin unit tests
     runs-on: ubuntu-latest

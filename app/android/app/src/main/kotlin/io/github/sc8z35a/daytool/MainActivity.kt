@@ -28,6 +28,7 @@ import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
 import io.github.sc8z35a.daytool.pass.PassVaultChannelHandler
 import io.github.sc8z35a.daytool.plugin.PluginPackageExporter
+import io.github.sc8z35a.daytool.rocintime.RocinTimeChannelHandler
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
 import kotlinx.coroutines.CompletableDeferred
@@ -77,6 +78,9 @@ class MainActivity : FlutterActivity() {
 
     /** Bucket PASS 2026 vault channel (instant-lock hooks below). */
     private var passHandler: PassVaultChannelHandler? = null
+
+    /** Rocin'Time v1.0 10-year fixed digital time capsule channel (API 36+/64-bit runtime gate). */
+    private var rocinTimeHandler: RocinTimeChannelHandler? = null
 
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
@@ -147,6 +151,10 @@ class MainActivity : FlutterActivity() {
                 passHandler?.forceLockNow("security_lockdown:$reason")
             }
         }
+
+        // 0b. Rocin'Time v1.0 (10-year fixed digital time capsule)
+        rocinTimeHandler?.dispose()
+        rocinTimeHandler = RocinTimeChannelHandler(this, messenger, securityEngine)
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->
@@ -917,6 +925,9 @@ class MainActivity : FlutterActivity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (rocinTimeHandler?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
         if (requestCode == MediaPickerHandler.REQ_PICK_DOCUMENTS ||
             requestCode == MediaPickerHandler.REQ_PICK_TREE
         ) {
@@ -1009,6 +1020,8 @@ class MainActivity : FlutterActivity() {
         pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
         pendingClipboardClear = null
         unregisterScreenCaptureDetection()
+        rocinTimeHandler?.dispose()
+        rocinTimeHandler = null
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false

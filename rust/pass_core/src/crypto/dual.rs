@@ -1,141 +1,29 @@
 //! Heterogeneous double AEAD: inner NIST AES-256-GCM, outer RFC 8439 ChaCha20-Poly1305.
-//!
-//! Every [`DualKey`] is single-purpose: it comes from HKDF-SHA-512 with a fresh salt per
-//! chunk / slot, and its 96-bit nonces are `prefix[4] || u64_be(counter)` (deterministic,
-//! so they can never collide under one key — no XChaCha needed, idea A).
+//! Delegated to `daytool_crypto_common::dual`.
 
-use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes256Gcm, KeyInit as _};
-use chacha20poly1305::ChaCha20Poly1305;
-use hkdf::Hkdf;
-use sha2::Sha512;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+pub use daytool_crypto_common::dual::{DualKey, DUAL_OVERHEAD, TAG_LEN};
 
-use crate::error::{PassError, Result};
-
-pub const TAG_LEN: usize = 16;
-/// Bytes added by [`DualKey::seal_in_place`].
-pub const DUAL_OVERHEAD: usize = 2 * TAG_LEN;
-
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct DualKey {
-    k_aes: [u8; 32],
-    k_chacha: [u8; 32],
-    prefix: [u8; 8],
-}
-
-impl DualKey {
-    /// HKDF-SHA-512(ikm, salt, info) → 72 bytes = K_aes || K_chacha || nonce prefixes.
-    pub fn derive(ikm: &[u8], salt: &[u8], info: &[u8]) -> DualKey {
-        let hk = Hkdf::<Sha512>::new(Some(salt), ikm);
-        let mut okm = [0u8; 72];
-        hk.expand(info, &mut okm).expect("72 <= 255*64");
-        let mut k = DualKey {
-            k_aes: [0; 32],
-            k_chacha: [0; 32],
-            prefix: [0; 8],
-        };
-        k.k_aes.copy_from_slice(&okm[..32]);
-        k.k_chacha.copy_from_slice(&okm[32..64]);
-        k.prefix.copy_from_slice(&okm[64..72]);
-        okm.zeroize();
-        k
-    }
-
-    fn nonces(&self, counter: u64) -> ([u8; 12], [u8; 12]) {
-        let mut n_aes = [0u8; 12];
-        let mut n_chacha = [0u8; 12];
-        n_aes[..4].copy_from_slice(&self.prefix[..4]);
-        n_aes[4..].copy_from_slice(&counter.to_be_bytes());
-        n_chacha[..4].copy_from_slice(&self.prefix[4..]);
-        n_chacha[4..].copy_from_slice(&counter.to_be_bytes());
-        (n_aes, n_chacha)
-    }
-
-    /// Encrypts `buf` in place and appends both tags (`buf.len()` grows by 32).
-    /// Both layers authenticate the same `aad`.
-    pub fn seal_in_place(&self, counter: u64, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
-        let (n_aes, n_chacha) = self.nonces(counter);
-        let aes =
-            Aes256Gcm::new_from_slice(&self.k_aes).map_err(|_| PassError::Crypto("aes key"))?;
-        let tag1 = aes
-            .encrypt_inout_detached(&n_aes.into(), aad, buf.as_mut_slice().into())
-            .map_err(|_| PassError::Crypto("aes-gcm seal"))?;
-        buf.extend_from_slice(&tag1);
-        let chacha = ChaCha20Poly1305::new_from_slice(&self.k_chacha)
-            .map_err(|_| PassError::Crypto("chacha key"))?;
-        let tag2 = chacha
-            .encrypt_inout_detached(&n_chacha.into(), aad, buf.as_mut_slice().into())
-            .map_err(|_| PassError::Crypto("chacha seal"))?;
-        buf.extend_from_slice(&tag2);
-        Ok(())
-    }
-
-    /// Reverses [`seal_in_place`]; on success `buf` holds the plaintext.
-    /// Any modification of ciphertext, tags or AAD returns [`PassError::Tampered`].
-    pub fn open_in_place(&self, counter: u64, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
-        if buf.len() < DUAL_OVERHEAD {
-            return Err(PassError::Tampered("ciphertext shorter than tags".into()));
-        }
-        let (n_aes, n_chacha) = self.nonces(counter);
-        let chacha = ChaCha20Poly1305::new_from_slice(&self.k_chacha)
-            .map_err(|_| PassError::Crypto("chacha key"))?;
-        let outer_len = buf.len() - TAG_LEN;
-        let mut tag2 = [0u8; TAG_LEN];
-        tag2.copy_from_slice(&buf[outer_len..]);
-        chacha
-            .decrypt_inout_detached(
-                &n_chacha.into(),
-                aad,
-                (&mut buf[..outer_len]).into(),
-                &tag2.into(),
-            )
-            .map_err(|_| PassError::Tampered("outer ChaCha20-Poly1305 tag mismatch".into()))?;
-        buf.truncate(outer_len);
-        let aes =
-            Aes256Gcm::new_from_slice(&self.k_aes).map_err(|_| PassError::Crypto("aes key"))?;
-        let inner_len = buf.len() - TAG_LEN;
-        let mut tag1 = [0u8; TAG_LEN];
-        tag1.copy_from_slice(&buf[inner_len..]);
-        let res = aes.decrypt_inout_detached(
-            &n_aes.into(),
-            aad,
-            (&mut buf[..inner_len]).into(),
-            &tag1.into(),
-        );
-        if res.is_err() {
-            // The buffer now holds AES-CTR garbage; never hand it out.
-            buf.zeroize();
-            return Err(PassError::Tampered("inner AES-256-GCM tag mismatch".into()));
-        }
-        buf.truncate(inner_len);
-        Ok(())
-    }
-}
+use crate::error::Result;
+use crate::secure::SecureBuf;
 
 /// One-shot helpers for small secrets (key slots): returns ciphertext || tags.
 pub fn seal_small(key: &DualKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD);
-    buf.extend_from_slice(plaintext);
-    key.seal_in_place(0, aad, &mut buf)?;
-    Ok(buf)
+    Ok(daytool_crypto_common::dual::seal_small(
+        key, aad, plaintext,
+    )?)
 }
 
-pub fn open_small(key: &DualKey, aad: &[u8], sealed: &[u8]) -> Result<crate::secure::SecureBuf> {
-    let mut buf = sealed.to_vec();
-    let res = key.open_in_place(0, aad, &mut buf);
-    let out = match res {
-        Ok(()) => Ok(crate::secure::SecureBuf::from_slice(&buf)),
-        Err(e) => Err(e),
-    };
-    buf.zeroize();
-    out
+pub fn open_small(key: &DualKey, aad: &[u8], sealed: &[u8]) -> Result<SecureBuf> {
+    Ok(daytool_crypto_common::dual::open_small(key, aad, sealed)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::{hex, unhex};
+    use aes_gcm::aead::AeadInOut;
+    use aes_gcm::{Aes256Gcm, KeyInit as _};
+    use chacha20poly1305::ChaCha20Poly1305;
 
     /// NIST GCM specification test cases 13 and 14 (AES-256, zero key and IV).
     #[test]
@@ -186,7 +74,6 @@ mod tests {
         k.open_in_place(5, b"aad", &mut buf).unwrap();
         assert_eq!(buf, b"hello dual aead");
 
-        // Wrong counter, wrong AAD, any flipped byte: all refused.
         let mut b1 = sealed.clone();
         assert!(k.open_in_place(6, b"aad", &mut b1).is_err());
         let mut b2 = sealed.clone();

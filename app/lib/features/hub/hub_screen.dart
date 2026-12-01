@@ -15,6 +15,7 @@ import '../auth/auth_controller.dart';
 import '../export_logs/export_logs_screen.dart';
 import '../media_concat/state/export_job_controller.dart';
 import '../pass/presentation/pass_shell_screen.dart';
+import '../rocintime/presentation/rocintime_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
 
 class HubScreen extends ConsumerWidget {
@@ -26,6 +27,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenAppInfo,
     this.onOpenAiPlugin,
     this.onOpenPass,
+    this.onOpenRocinTime,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -36,6 +38,9 @@ class HubScreen extends ConsumerWidget {
 
   /// Bucket PASS 2026 (PASS): the vault route, which runs its own strict gate.
   final VoidCallback? onOpenPass;
+
+  /// Rocin'Time v1.0: 10-year fixed digital time capsule route (API 36+/64-bit runtime gate).
+  final VoidCallback? onOpenRocinTime;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -83,6 +88,19 @@ class HubScreen extends ConsumerWidget {
       } else {
         Navigator.of(context).push(
           DaytoolPageRoute<void>(builder: (_) => const PassShellScreen()),
+        );
+      }
+    }
+
+    void openRocinTime() {
+      if (onOpenRocinTime != null) {
+        onOpenRocinTime!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: RocinTimeShellScreen.routeName),
+            builder: (_) => const RocinTimeShellScreen(),
+          ),
         );
       }
     }
@@ -391,6 +409,16 @@ class HubScreen extends ConsumerWidget {
                                 onTap: openPass,
                               ),
                             ),
+                            StaggeredEntrance(
+                              index: 3,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_rocintime_card'),
+                                icon: Icons.hourglass_top_rounded,
+                                title: "Rocin'Time（ロックタイム）",
+                                subtitle: '10年固定タイムカプセル（耐量子2要素・100% RS-FEC・ZIP64）',
+                                onTap: openRocinTime,
+                              ),
+                            ),
                           ];
                           return SingleChildScrollView(
                             child: Wrap(
@@ -414,7 +442,7 @@ class HubScreen extends ConsumerWidget {
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 3,
+                      index: 4,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),
