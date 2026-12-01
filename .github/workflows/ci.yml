@@ -150,9 +150,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-deny
             rust/rocintime_core/target
           key: rocintime-core-${{ runner.os }}-${{ hashFiles('rust/rocintime_core/Cargo.lock') }}
           restore-keys: rocintime-core-${{ runner.os }}-
+
+      - name: Supply-chain & license check (cargo-deny)
+        working-directory: rust/rocintime_core
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+          cargo deny check advisories bans licenses sources
 
       - name: Format & Clippy (daytool_crypto_common + rocintime_core)
         shell: bash

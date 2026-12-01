@@ -221,9 +221,11 @@ class RadioMediaService : MediaSessionService() {
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         aircheckStore = RadioAircheckStore(applicationContext)
 
-        // Recover any orphaned IS_PENDING FLAC airchecks from previous abrupt kills
+        // Recover any orphaned IS_PENDING FLAC airchecks and pre-extract bundled .rdpk/.onnx
+        // assets asynchronously so first playback starts cleanly even with full studio packs.
         telemetryExecutor.execute {
             runCatching { aircheckStore.recoverOrphanedPendingRecordings() }
+            runCatching { RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext) }
         }
 
         val player = EphemeralRadioPlayer(Looper.getMainLooper())

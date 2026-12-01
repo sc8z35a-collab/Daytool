@@ -102,7 +102,7 @@ PINNED_SOURCES: Dict[str, dict] = {
     },
     "spanish-classical-guitar": {
         "url": "https://github.com/freepats/spanish-classical-guitar.git",
-        "branch": "master",
+        "branch": "main",
         "commit": "6f4eb1b092acc88f5448cea1a0001bd07b971af8",
         "license": "CC0-1.0",
         "author": "FreePats Project",
@@ -118,7 +118,7 @@ PINNED_SOURCES: Dict[str, dict] = {
     },
     "lately-bass": {
         "url": "https://github.com/freepats/lately-bass.git",
-        "branch": "master",
+        "branch": "main",
         "commit": "e27530dec05161ec3b661e86f4feb2065e0675aa",
         "license": "CC0-1.0",
         "author": "FreePats Project",
@@ -126,7 +126,7 @@ PINNED_SOURCES: Dict[str, dict] = {
     },
     "legato_vocal_tutorial": {
         "url": "https://github.com/sfzinstruments/legato_vocal_tutorial.git",
-        "branch": "master",
+        "branch": "main",
         "commit": "fac6461ee4c7f498b23246eced644616fa58d2ec",
         "license": "CC0-1.0",
         "author": "Karoryfer Samples / sfzinstruments",
@@ -421,6 +421,7 @@ def ensure_sparse_repo(cache_root: Path, name: str) -> Path:
     info = PINNED_SOURCES[name]
     dst = cache_root / name
     if not (dst / ".git").is_dir():
+        dst.parent.mkdir(parents=True, exist_ok=True)
         subprocess.check_call(
             [
                 "git",
@@ -429,8 +430,6 @@ def ensure_sparse_repo(cache_root: Path, name: str) -> Path:
                 "1",
                 "--filter=blob:none",
                 "--no-checkout",
-                "--branch",
-                info["branch"],
                 info["url"],
                 str(dst),
             ],
@@ -439,14 +438,14 @@ def ensure_sparse_repo(cache_root: Path, name: str) -> Path:
         )
     head = subprocess.check_output(["git", "-C", str(dst), "rev-parse", "HEAD"], text=True).strip()
     if head != info["commit"]:
-        # Verify commit matches or checkout pinned commit
+        # Fetch and pin exact commit while keeping the working tree sparse/blobless
         subprocess.check_call(
-            ["git", "-C", str(dst), "fetch", "--depth", "1", "origin", info["commit"]],
+            ["git", "-C", str(dst), "fetch", "--depth", "1", "--filter=blob:none", "origin", info["commit"]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         subprocess.check_call(
-            ["git", "-C", str(dst), "checkout", "--no-overlay", info["commit"]],
+            ["git", "-C", str(dst), "update-ref", "--no-deref", "HEAD", info["commit"]],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

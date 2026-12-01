@@ -146,6 +146,12 @@ android {
         }
     }
 
+    androidResources {
+        // Keep large binary instrument banks, INT8 ONNX models, WASI decryptors, and PMTiles
+        // uncompressed inside APK/AAB (deflate gives negligible gain and slows packaging/extraction).
+        noCompress += listOf("rdpk", "onnx", "wasm", "pmtiles")
+    }
+
     packaging {
         // libpass_core.so (Bucket PASS 2026) is built by scripts/build_pass_core.sh into
         // src/main/jniLibs/<abi>/ with 16 KB aligned LOAD segments.

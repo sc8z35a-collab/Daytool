@@ -251,17 +251,12 @@ class RadioChannelHandler(
             }
             "listPacks" -> {
                 ioExecutor.execute {
-                    val dir = RadioPackTransferService.packDirectory(context)
-                    val packs = dir.listFiles()
-                        ?.filter { it.isFile && (it.name.endsWith(".rdpk") || it.name.endsWith(".onnx")) }
-                        ?.sortedBy { it.name }
-                        ?.map {
-                            mapOf(
-                                "name" to it.name,
-                                "sizeBytes" to it.length(),
-                            )
-                        }
-                        ?: emptyList()
+                    val packs = RadioPackTransferService.listAvailablePacks(context).map { (name, size) ->
+                        mapOf(
+                            "name" to name,
+                            "sizeBytes" to size,
+                        )
+                    }
                     mainHandler.post { result.success(packs) }
                 }
             }
@@ -324,8 +319,8 @@ class RadioChannelHandler(
         val mfr = (Build.MANUFACTURER ?: "").lowercase()
         val isHyperOsOrXiaomi = mfr.contains("xiaomi") || mfr.contains("poco") || mfr.contains("redmi")
 
-        val packDir = RadioPackTransferService.packDirectory(context)
-        val installedPacks = packDir.listFiles()?.count { it.isFile && it.name.endsWith(".rdpk") } ?: 0
+        val installedPacks = RadioPackTransferService.listAvailablePacks(context)
+            .count { (name, _) -> name.endsWith(".rdpk") }
 
         return mapOf(
             "apiLevel" to Build.VERSION.SDK_INT,
