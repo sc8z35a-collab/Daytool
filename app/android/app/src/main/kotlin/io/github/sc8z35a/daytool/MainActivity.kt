@@ -626,6 +626,77 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "signDpopProof" -> {
+                    val htm = call.argument<String>("htm") ?: ""
+                    val htu = call.argument<String>("htu") ?: ""
+                    val ath = call.argument<String>("ath")
+                    scope.launch {
+                        val proof = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.signDpopProof(
+                                htm = htm,
+                                htu = htu,
+                                ath = ath,
+                                allowInsecureLocalhost = BuildConfig.DEBUG,
+                            )
+                        }
+                        result.success(proof)
+                    }
+                }
+                "exportAttestationChain" -> {
+                    val challenge = call.argument<String>("challenge") ?: ""
+                    scope.launch {
+                        val chain = withContext(Dispatchers.IO) {
+                            securityEngine.deviceBinding.generateAttestedKeyAndExportChain(
+                                challenge.toByteArray(Charsets.UTF_8),
+                            )
+                        }
+                        result.success(chain)
+                    }
+                }
+                "requestPlayIntegrityToken" -> {
+                    val requestHash = call.argument<String>("requestHash") ?: ""
+                    scope.launch {
+                        val token = withContext(Dispatchers.IO) {
+                            securityEngine.playIntegrity.requestToken(requestHash)
+                        }
+                        result.success(token)
+                    }
+                }
+                "derivePersistentSubkey" -> {
+                    val ikmHex = call.argument<String>("ikmHex") ?: ""
+                    val domain = call.argument<String>("domain") ?: ""
+                    scope.launch {
+                        val derived = withContext(Dispatchers.IO) {
+                            securityEngine.derivePersistentSubkey(ikmHex, domain)
+                        }
+                        result.success(derived)
+                    }
+                }
+                "appendSecuaAuditEvent" -> {
+                    val eventCode = call.argument<String>("eventCode") ?: ""
+                    val severity = call.argument<String>("severity") ?: "safe"
+                    val layer = call.argument<String>("layer") ?: "L22"
+                    val detail = call.argument<String>("detail") ?: ""
+                    scope.launch {
+                        val entry = withContext(Dispatchers.IO) {
+                            securityEngine.appendSecuaAuditEvent(
+                                eventCode = eventCode,
+                                severity = severity,
+                                layer = layer,
+                                detail = detail,
+                            )
+                        }
+                        result.success(entry)
+                    }
+                }
+                "verifySecuaAuditChain" -> {
+                    scope.launch {
+                        val report = withContext(Dispatchers.IO) {
+                            securityEngine.verifySecuaAuditChain()
+                        }
+                        result.success(report)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }

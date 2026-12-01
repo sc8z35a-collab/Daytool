@@ -1,5 +1,6 @@
 import 'package:drift/drift.dart';
-import 'package:drift_flutter/drift_flutter.dart';
+
+import 'encrypted_database.dart';
 
 part 'app_database.g.dart';
 
@@ -141,7 +142,7 @@ class AppDatabase extends _$AppDatabase {
   );
 
   static QueryExecutor _openConnection() {
-    return driftDatabase(name: 'daytool_local');
+    return openEncryptedAppDatabase();
   }
 
   // --- Sync Meta Helpers ---

@@ -402,10 +402,33 @@ object CrashRecorder {
         }
     }
 
+    /**
+     * Removes diagnostic files older than 14 days so sensitive stack/device context is not
+     * retained indefinitely on disk (Secua Z2 L22).
+     */
+    fun pruneExpiredDiagnostics(context: Context, maxAgeMs: Long = 14L * 24L * 60L * 60L * 1000L) {
+        synchronized(fileLock) {
+            val dir = context.applicationContext.filesDir
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            listOf(CRASH_FILE, EXPORT_STAGE_FILE, NON_FATAL_FILE).forEach { name ->
+                try {
+                    val f = File(dir, name)
+                    if (f.exists() && f.lastModified() in 1 until cutoff) {
+                        f.delete()
+                        if (name == CRASH_FILE) {
+                            File(dir, CRASH_UNREAD_FLAG).delete()
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
     private fun writeSync(file: File, content: String, append: Boolean) {
         file.parentFile?.mkdirs()
+        val sanitized = CrashRedactor.redact(content)
         FileOutputStream(file, append).use { fos ->
-            fos.write(content.toByteArray(Charsets.UTF_8))
+            fos.write(sanitized.toByteArray(Charsets.UTF_8))
             fos.flush()
             try {
                 fos.fd.sync()

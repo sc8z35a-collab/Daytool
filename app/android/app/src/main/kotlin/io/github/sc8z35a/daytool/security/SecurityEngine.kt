@@ -15,8 +15,13 @@ import android.security.keystore.KeyProperties
 import android.view.View
 import android.view.WindowManager
 import io.github.sc8z35a.daytool.BuildConfig
+import io.github.sc8z35a.daytool.pass.jni.PassNative
+import io.github.sc8z35a.daytool.pass.jni.PassNativeBridge
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -33,12 +38,13 @@ import javax.crypto.SecretKey
 import javax.crypto.SecretKeyFactory
 
 /**
- * Secua Z1: DAYTOOL's security system.
+ * Secua Z1/Z2: DAYTOOL's security system.
  *
- * Its defense is TEPPEKI (テッペキ), 16 layers that are each backed by real checks
- * (43 in total). A layer reports the worst result of its checks:
+ * Its defense is TEPPEKI (テッペキ), backed by real runtime & native direct-syscall checks.
+ * A layer reports the worst result of its checks:
  * - `critical` (re-signed APK, debugger, Frida / Xposed injection...) quarantines the
- *   session, blocks cloud traffic and locks the app down (handled on the Dart side);
+ *   session, blocks cloud traffic, immediately locks PASS via [onCriticalDetected], and
+ *   locks the app down;
  * - `warning` (root, unlocked bootloader, permissive SELinux...) blocks cloud sync only;
  * - informational findings never restrict anything.
  *
@@ -58,8 +64,11 @@ class SecurityEngine(private val context: Context) {
     @Volatile
     private var hmacKeyCreatedThisProcess = false
 
-    /** TEPPEKI L15 / L17: hardware key that binds this device's sign-in. */
+    /** TEPPEKI L15 / L17: hardware key that binds this device's sign-in and DPoP proofs. */
     val deviceBinding = DeviceBindingKeys()
+
+    /** Secua Z2 L18: Google Play Integrity Standard API bridge (optional on non-Play APKs). */
+    val playIntegrity = PlayIntegrityBridge(context)
 
     /**
      * L21 native control-plane hook: invoked synchronously whenever [runAudit] reaches
@@ -131,7 +140,7 @@ class SecurityEngine(private val context: Context) {
         const val DEFENSE_NAME = "テッペキ"
         const val LAYER_COUNT = 16
 
-        /** Number of individual checks across the 16 layers (see [runAudit]). */
+        /** Number of individual checks across the layers (see [runAudit]). */
         const val CHECKPOINT_COUNT = 43
 
         private const val EXPECTED_PACKAGE = "io.github.sc8z35a.daytool"
@@ -144,6 +153,8 @@ class SecurityEngine(private val context: Context) {
         private const val SEAL_INIT_MARKER_NAME = "daytool_integrity_seal.init"
         private const val SEAL_TAMPER_FLAG_NAME = "daytool_integrity_tamper.flag"
         private const val LEGACY_SEAL_FILE_NAME = "daytool_integrity_seal.v1"
+        private const val SECUA_AUDIT_FILE_NAME = "secua_z2_audit.jsonl"
+        private const val SECUA_AUDIT_SEQ_FILE_NAME = "secua_z2_audit.seq"
 
         /** Active instrumentation frameworks injected into our process: confirmed tampering. */
         private val HOOK_MAP_SIGNATURES = listOf(
@@ -155,13 +166,25 @@ class SecurityEngine(private val context: Context) {
             "edxposed",
             "libsubstrate",
             "cycript",
+            "lsplant",
+            "dobby",
+            "sandhook",
+            "libwhale",
+            "libpine",
         )
 
-        /** Root tooling traces (Magisk / Zygisk / Riru): rooted device, not proof of an attack. */
+        /** Root tooling traces (Magisk / Zygisk / Riru / KernelSU / APatch / Shamiko). */
         private val ROOT_MAP_SIGNATURES = listOf(
             "libriru",
             "zygisk",
+            "zygisknext",
+            "rezygisk",
             "magisk",
+            "kernelsu",
+            "apatch",
+            "shamiko",
+            "trickystore",
+            "sukisu",
         )
 
         /** LD_PRELOAD values that point at instrumentation libraries. */
@@ -174,6 +197,7 @@ class SecurityEngine(private val context: Context) {
         )
 
         private val FRIDA_HEX_PORTS = setOf("69A2", "69A3") // 27042, 27043
+        private val FRIDA_TCP_PORTS = listOf(27042, 27043)
 
         private val HOOK_CLASS_NAMES = listOf(
             "de.robv.android.xposed.XposedBridge",
@@ -194,6 +218,9 @@ class SecurityEngine(private val context: Context) {
             "/sbin/.magisk",
             "/data/adb/magisk",
             "/data/adb/ksu",
+            "/data/adb/ksud",
+            "/data/adb/ap",
+            "/data/adb/apd",
         )
 
         /**
@@ -205,6 +232,10 @@ class SecurityEngine(private val context: Context) {
             "com.topjohnwu.magisk",
             "eu.chainfire.supersu",
             "me.weishu.kernelsu",
+            "com.rifsxd.ksunext",
+            "me.bmax.apatch",
+            "org.lsposed.manager",
+            "com.sukisu.ultra",
             "com.koushikdutta.superuser",
             "com.noshufou.android.su",
         )
@@ -329,6 +360,7 @@ class SecurityEngine(private val context: Context) {
         val signingSummary = inspectSigningCertificates()
         val installerInfo = resolveInstallerChannel()
         val maps = scanProcessMaps()
+        val nativeProbe = probeNativeAntiTamper(isDebugBuild)
 
         val layers = listOf(
             TeppekiLayer(1, "teppeki_l1_signature_pin", "署名ピン", "APK の署名を公式証明書と照合中...") {
@@ -346,18 +378,18 @@ class SecurityEngine(private val context: Context) {
             TeppekiLayer(4, "teppeki_l4_debugger", "デバッガ遮断", "デバッガと ptrace を検査中...") {
                 listOf(
                     checkDebuggerAttached(isDebugBuild),
-                    checkTracerPid(isDebugBuild),
+                    checkTracerPid(isDebugBuild, nativeProbe),
                     checkUsbDebugging(),
                     checkWirelessDebugging(),
                 )
             },
             TeppekiLayer(5, "teppeki_l5_hook_injection", "フック・注入検知", "フック・コード注入を検査中...") {
                 listOf(
-                    checkInjectedFrameworks(maps.first),
+                    checkInjectedFrameworks(maps.first, nativeProbe),
                     checkFridaSockets(),
                     checkRuntimeHookStack(),
                     checkEnvPreload(),
-                    checkInstrumentationThreads(),
+                    checkInstrumentationThreads(nativeProbe),
                     checkInjectorDescriptors(),
                 )
             },
@@ -366,8 +398,8 @@ class SecurityEngine(private val context: Context) {
                     checkRootBinaries(),
                     checkSuOnPath(),
                     checkRootManagerApps(),
-                    checkRootTraces(maps.second),
-                    checkRootMounts(),
+                    checkRootTraces(maps.second, nativeProbe),
+                    checkRootMounts(nativeProbe),
                 )
             },
             TeppekiLayer(7, "teppeki_l7_os_boot", "OS・ブート保護", "SELinux・ブートの保護を検証中...") {
@@ -458,9 +490,17 @@ class SecurityEngine(private val context: Context) {
         }
 
         if (overallSeverity == "critical") {
-            val criticalReason = stepMaps
-                .firstOrNull { it["severity"] == "critical" }
-                ?.get("id")?.toString() ?: "critical_finding"
+            val firstCritical = stepMaps.firstOrNull { it["severity"] == "critical" }
+            val criticalReason = firstCritical?.get("id")?.toString() ?: "critical_finding"
+            val criticalLayer = firstCritical?.get("layer")?.toString() ?: "L21"
+            try {
+                appendSecuaAuditEvent(
+                    eventCode = "CRITICAL_LOCKDOWN",
+                    severity = "critical",
+                    layer = criticalLayer,
+                    detail = criticalReason,
+                )
+            } catch (_: Throwable) {}
             try {
                 onCriticalDetected?.invoke(criticalReason)
             } catch (_: Throwable) {}
@@ -687,6 +727,162 @@ class SecurityEngine(private val context: Context) {
         }
     }
 
+    /**
+     * Novel Idea #1 (Tier 1): derives a 32-byte persistent key (64 hex chars) coupled to
+     * update-invariant integrity facts (`signingPin + deviceLocked + bootState`).
+     * Uses Rust `nativeDerivePersistentKey` when available and falls back to the byte-exact
+     * pure-Kotlin HKDF-SHA256 implementation in [TeppekiCrypto.derivePersistentKey].
+     */
+    fun derivePersistentSubkey(ikmHex: String, domain: String): String? {
+        if (ikmHex.length < 32 || ikmHex.length % 2 != 0 || domain.isBlank()) return null
+        val ikm = try {
+            PassNative.hexToBytes(ikmHex)
+        } catch (_: Throwable) {
+            return null
+        }
+        return try {
+            val signing = inspectSigningCertificates()
+            val hw = trustedHardwareAttestation
+            val pin = signing.sha256Hex.ifEmpty { "unknown" }
+            val locked = hw?.deviceLocked ?: checkVerifiedBoot().passed
+            val boot = hw?.bootState?.name ?: if (locked) "VERIFIED" else "UNVERIFIED"
+            val derived = if (PassNativeBridge.isAvailable) {
+                PassNativeBridge.nativeDerivePersistentKey(ikm, pin, locked, boot, domain)
+            } else {
+                null
+            } ?: TeppekiCrypto.derivePersistentKey(ikm, pin, locked, boot, domain)
+            PassNative.bytesToHex(derived)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            ikm.fill(0)
+        }
+    }
+
+    /**
+     * Derives a 32-byte hardware-backed audit HMAC key in memory (never written to disk).
+     */
+    private fun secuaAuditHmacKeyBytes(): ByteArray? = try {
+        val hex = computeIntegrityHmac("SECUA-Z2-AUDIT-HMAC-KEY-v1:${context.packageName}")
+        PassNative.hexToBytes(hex)
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * Novel Idea #3 (L22): appends one zero-PII, SHA-512 hash-chained, HMAC-authenticated
+     * entry to `secua_z2_audit.jsonl`, cross-anchoring [passAnchorHex] when supplied.
+     */
+    fun appendSecuaAuditEvent(
+        eventCode: String,
+        severity: String,
+        layer: String,
+        detail: String,
+        passAnchorHex: String = "",
+    ): Map<String, Any>? {
+        if (!PassNativeBridge.isAvailable) return null
+        val key = secuaAuditHmacKeyBytes() ?: return null
+        return try {
+            val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
+            val jsonStr = PassNativeBridge.nativeSecuaAuditAppend(
+                path = auditFile.absolutePath,
+                hmacKey = key,
+                wallMs = System.currentTimeMillis(),
+                monoMs = android.os.SystemClock.elapsedRealtime(),
+                eventCode = eventCode,
+                severity = severity,
+                layer = layer,
+                detail = detail,
+                passAnchor = passAnchorHex,
+            )
+            val obj = JSONObject(jsonStr)
+            if (obj.has("error")) return null
+            val seq = obj.optLong("seqNo", 0L)
+            if (seq > 0L) {
+                val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
+                val mac = computeIntegrityHmac("secua_audit_seq:$seq")
+                seqFile.writeText("$seq|$mac")
+            }
+            mapOf(
+                "seqNo" to seq,
+                "entryHashHex" to obj.optString("entryHashHex", ""),
+                "passAnchorHex" to obj.optString("passAnchorHex", ""),
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /**
+     * Novel Idea #3 (L22): verifies the entire Secua Z2 audit chain, monotonic sequence high-water
+     * mark, and optional PASS cross-anchor hash.
+     */
+    fun verifySecuaAuditChain(expectedPassAnchorHex: String = ""): Map<String, Any> {
+        val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
+        if (!auditFile.exists()) {
+            val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
+            if (seqFile.exists()) {
+                return mapOf("ok" to false, "count" to 0L, "breakReason" to "audit_file_deleted")
+            }
+            return mapOf("ok" to true, "count" to 0L, "lastHashHex" to "", "lastPassAnchorHex" to "")
+        }
+        if (!PassNativeBridge.isAvailable) {
+            return mapOf("ok" to false, "count" to 0L, "breakReason" to "native_unavailable")
+        }
+        val key = secuaAuditHmacKeyBytes()
+            ?: return mapOf("ok" to false, "count" to 0L, "breakReason" to "hmac_key_unavailable")
+        return try {
+            var minSeq = 0L
+            val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
+            if (seqFile.exists()) {
+                val parts = seqFile.readText().trim().split('|')
+                val storedSeq = parts.getOrNull(0)?.toLongOrNull() ?: 0L
+                val storedMac = parts.getOrNull(1) ?: ""
+                if (storedSeq > 0L && verifyIntegrityHmac("secua_audit_seq:$storedSeq", storedMac)) {
+                    minSeq = storedSeq
+                } else {
+                    return mapOf("ok" to false, "count" to 0L, "breakReason" to "seq_marker_tampered")
+                }
+            }
+            val raw = PassNativeBridge.nativeSecuaAuditVerify(
+                path = auditFile.absolutePath,
+                hmacKey = key,
+                minSeq = minSeq,
+                expectedPassAnchor = expectedPassAnchorHex,
+            )
+            val obj = JSONObject(raw)
+            mapOf(
+                "ok" to obj.optBoolean("ok", false),
+                "count" to obj.optLong("count", 0L),
+                "lastHashHex" to obj.optString("lastHashHex", ""),
+                "lastPassAnchorHex" to obj.optString("lastPassAnchorHex", ""),
+                "breakReason" to obj.optString("breakReason", ""),
+            )
+        } catch (t: Throwable) {
+            mapOf("ok" to false, "count" to 0L, "breakReason" to "verify_error:${t.javaClass.simpleName}")
+        } finally {
+            key.fill(0)
+        }
+    }
+
+    /**
+     * Runs Rust direct-syscall anti-tamper probe (`TracerPid`, `/proc/self/maps`,
+     * `/proc/self/mountinfo`, anonymous `rwxp`/`memfd:`, instrumentation threads, APK fingerprint).
+     * Returns null when `libpass_core.so` is not bundled on this ABI.
+     */
+    private fun probeNativeAntiTamper(isDebugBuild: Boolean): JSONObject? {
+        if (!PassNativeBridge.isAvailable) return null
+        return try {
+            val apkPath = context.applicationInfo.sourceDir ?: ""
+            val raw = PassNativeBridge.nativeRunAntiTamper(apkPath, !isDebugBuild)
+            if (raw.isBlank()) null else JSONObject(raw)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     // --- L1 / L2: signature pin ---
 
     private fun checkApkSignature(
@@ -875,7 +1071,7 @@ class SecurityEngine(private val context: Context) {
         )
     }
 
-    private fun checkTracerPid(isDebugBuild: Boolean): Finding {
+    private fun checkTracerPid(isDebugBuild: Boolean, nativeProbe: JSONObject? = null): Finding {
         var tracerPid = 0
         try {
             File("/proc/self/status").useLines { lines ->
@@ -883,12 +1079,14 @@ class SecurityEngine(private val context: Context) {
                 tracerPid = line?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
             }
         } catch (_: Throwable) {}
+        val nativeTracer = nativeProbe?.optInt("tracerPid", 0) ?: 0
+        val effectiveTracer = if (nativeTracer != 0) nativeTracer else tracerPid
 
-        if (tracerPid != 0 && !isDebugBuild) {
+        if (effectiveTracer != 0 && !isDebugBuild) {
             return Finding(
                 passed = false,
                 severity = "critical",
-                detail = "外部プロセスからの ptrace 監視を検知 (TracerPid=$tracerPid)",
+                detail = "外部プロセスからの ptrace 監視を検知 (TracerPid=$effectiveTracer)",
             )
         }
         return Finding(passed = true, severity = "safe", detail = "TracerPid=0（正常）")
@@ -944,12 +1142,28 @@ class SecurityEngine(private val context: Context) {
         return hookToken to rootToken
     }
 
-    private fun checkInjectedFrameworks(hookToken: String?): Finding {
+    private fun checkInjectedFrameworks(hookToken: String?, nativeProbe: JSONObject? = null): Finding {
         if (hookToken != null) {
             return Finding(
                 passed = false,
                 severity = "critical",
                 detail = "メモリ空間へ不正フレームワーク注入を検知 ($hookToken)",
+            )
+        }
+        val nativeHooks = nativeProbe?.optJSONArray("hookHits")
+        if (nativeHooks != null && nativeHooks.length() > 0) {
+            return Finding(
+                passed = false,
+                severity = "critical",
+                detail = "ネイティブ直接検査で不正フック注入を検知 (${nativeHooks.optString(0)})",
+            )
+        }
+        val memAnomalies = nativeProbe?.optJSONArray("memoryAnomalies")
+        if (memAnomalies != null && memAnomalies.length() > 0) {
+            return Finding(
+                passed = false,
+                severity = "critical",
+                detail = "実行可能な匿名メモリ/memfd 注入を検知 (${memAnomalies.optString(0)})",
             )
         }
         return Finding(passed = true, severity = "safe", detail = "不正注入ライブラリなし")
@@ -958,22 +1172,37 @@ class SecurityEngine(private val context: Context) {
     private fun checkFridaSockets(): Finding {
         var detected: String? = null
         try {
-            for (path in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
-                val f = File(path)
-                if (!f.canRead()) continue
-                f.useLines { lines ->
-                    for (line in lines.drop(1)) {
-                        val parts = line.trim().split(Regex("\\s+"))
-                        if (parts.size >= 2) {
-                            val localPortHex = parts[1].substringAfter(':', "").uppercase()
-                            if (localPortHex in FRIDA_HEX_PORTS) {
-                                detected = "port:$localPortHex"
-                                break
+            // Active non-blocking localhost probe works even on Android 10+ where SELinux
+            // blocks /proc/net/tcp reads for untrusted apps.
+            for (port in FRIDA_TCP_PORTS) {
+                try {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress("127.0.0.1", port), 30)
+                        detected = "tcp_local:$port"
+                    }
+                } catch (_: Throwable) {
+                    // Expected connection refused / timeout on clean devices
+                }
+                if (detected != null) break
+            }
+            if (detected == null) {
+                for (path in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
+                    val f = File(path)
+                    if (!f.canRead()) continue
+                    f.useLines { lines ->
+                        for (line in lines.drop(1)) {
+                            val parts = line.trim().split(Regex("\\s+"))
+                            if (parts.size >= 2) {
+                                val localPortHex = parts[1].substringAfter(':', "").uppercase()
+                                if (localPortHex in FRIDA_HEX_PORTS) {
+                                    detected = "port:$localPortHex"
+                                    break
+                                }
                             }
                         }
                     }
+                    if (detected != null) break
                 }
-                if (detected != null) break
             }
             if (detected == null) {
                 val unixFile = File("/proc/net/unix")
@@ -1047,7 +1276,15 @@ class SecurityEngine(private val context: Context) {
     }
 
     /** Frida's agent runs its own threads ("gum-js-loop", "frida-…") inside the hooked process. */
-    private fun checkInstrumentationThreads(): Finding {
+    private fun checkInstrumentationThreads(nativeProbe: JSONObject? = null): Finding {
+        val nativeThreads = nativeProbe?.optJSONArray("suspiciousThreads")
+        if (nativeThreads != null && nativeThreads.length() > 0) {
+            return Finding(
+                passed = false,
+                severity = "critical",
+                detail = "ネイティブ直接検査で解析スレッドを検知 (${nativeThreads.optString(0)})",
+            )
+        }
         val hit = try {
             File("/proc/self/task").listFiles()?.firstNotNullOfOrNull { task ->
                 val name = try {
@@ -1146,20 +1383,37 @@ class SecurityEngine(private val context: Context) {
         return Finding(passed = true, severity = "safe", detail = "Root 管理アプリなし")
     }
 
-    private fun checkRootTraces(rootToken: String?): Finding {
+    private fun checkRootTraces(rootToken: String?, nativeProbe: JSONObject? = null): Finding {
         if (rootToken != null) {
             return Finding(passed = false, severity = "warning", detail = "Root 環境のモジュール痕跡を検出 ($rootToken)")
+        }
+        val nativeRoots = nativeProbe?.optJSONArray("rootHits")
+        if (nativeRoots != null && nativeRoots.length() > 0) {
+            return Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ネイティブ直接検査で Root モジュール痕跡を検出 (${nativeRoots.optString(0)})",
+            )
         }
         return Finding(passed = true, severity = "safe", detail = "Root モジュールの痕跡なし")
     }
 
-    /** Magisk mounts its overlay (core/mirror, magisk tmpfs) into app namespaces unless hidden. */
-    private fun checkRootMounts(): Finding {
+    /** Magisk / KernelSU / APatch overlay mounts inspected via /proc/self/mounts and Rust /proc/self/mountinfo. */
+    private fun checkRootMounts(nativeProbe: JSONObject? = null): Finding {
+        val nativeMounts = nativeProbe?.optJSONArray("mountHits")
+        if (nativeMounts != null && nativeMounts.length() > 0) {
+            return Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ネイティブ mountinfo で Root オーバーレイを検出 (${nativeMounts.optString(0)})",
+            )
+        }
         val hit = try {
             File("/proc/self/mounts").useLines { lines ->
                 lines.firstOrNull { line ->
                     val lower = line.lowercase()
-                    lower.contains("magisk") || lower.contains("core/mirror")
+                    lower.contains("magisk") || lower.contains("core/mirror") ||
+                        lower.contains("/data/adb") || lower.contains("kernelsu") || lower.contains("apatch")
                 }
             }
         } catch (_: Throwable) {

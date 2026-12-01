@@ -499,4 +499,101 @@ object TeppekiCrypto {
             deviceId.isNotEmpty() && deviceId.length <= 128 &&
             HEX_64.matches(digest)
     }
+
+    // --- L17: RFC 9449 DPoP proof helpers ---
+
+    private val BASE64URL_SHA256 = Regex("[A-Za-z0-9_-]{43}")
+
+    /**
+     * Restricts DPoP signing to safe HTTP methods (`GET`/`POST`) and canonical `https://` URLs
+     * without query or fragment components (or localhost in debug mode).
+     */
+    fun isValidDpopRequest(
+        htm: String,
+        htu: String,
+        ath: String? = null,
+        allowInsecureLocalhost: Boolean = false,
+    ): Boolean {
+        val method = htm.trim().uppercase()
+        if (method != "GET" && method != "POST") return false
+        val trimmedUrl = htu.trim()
+        if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
+        if (trimmedUrl.contains('?') || trimmedUrl.contains('#') || trimmedUrl.any { it.isWhitespace() }) {
+            return false
+        }
+        val schemeOk = trimmedUrl.startsWith("https://") ||
+            (allowInsecureLocalhost &&
+                (trimmedUrl.startsWith("http://localhost:") ||
+                    trimmedUrl.startsWith("http://127.0.0.1:") ||
+                    trimmedUrl == "http://localhost" ||
+                    trimmedUrl == "http://127.0.0.1"))
+        if (!schemeOk) return false
+        if (ath != null && !BASE64URL_SHA256.matches(ath)) return false
+        return true
+    }
+
+    /** Encodes bytes as RFC 4648 base64url without padding (pure JVM/Kotlin, no android.util.Base64). */
+    fun base64UrlNoPad(bytes: ByteArray): String =
+        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+    /**
+     * Converts a NIST P-256 [java.security.interfaces.ECPublicKey] into an RFC 7517 public JWK map
+     * (`kty`, `crv`, `x`, `y`) with fixed 32-byte big-endian unsigned coordinates.
+     */
+    fun ecPublicKeyToJwk(publicKey: java.security.interfaces.ECPublicKey): Map<String, String> {
+        val w = publicKey.w
+        val x = bigIntToFixedUnsigned(w.affineX, 32)
+        val y = bigIntToFixedUnsigned(w.affineY, 32)
+        return linkedMapOf(
+            "crv" to "P-256",
+            "kty" to "EC",
+            "x" to base64UrlNoPad(x),
+            "y" to base64UrlNoPad(y),
+        )
+    }
+
+    private fun bigIntToFixedUnsigned(value: java.math.BigInteger, size: Int): ByteArray {
+        val raw = value.toByteArray()
+        val out = ByteArray(size)
+        var srcStart = 0
+        while (srcStart < raw.size && raw[srcStart].toInt() == 0) srcStart++
+        val len = raw.size - srcStart
+        require(len <= size) { "EC coordinate exceeds $size bytes" }
+        System.arraycopy(raw, srcStart, out, size - len, len)
+        return out
+    }
+
+    // --- Novel Idea #1: Tier-1 Persistent Integrity-Coupled KDF (matches Rust integrity_kdf.rs) ---
+
+    /**
+     * Pure-Kotlin RFC 5869 HKDF-SHA256 matching `rust/pass_core/src/integrity_kdf.rs`
+     * (`derive_persistent_key`) byte-for-byte so key derivation works identically even when
+     * `libpass_core.so` is absent on an unsupported ABI.
+     */
+    fun derivePersistentKey(
+        ikm: ByteArray,
+        signingPinHex: String,
+        deviceLocked: Boolean,
+        bootState: String,
+        domain: String,
+    ): ByteArray {
+        require(ikm.size >= 16) { "ikm too short" }
+        require(domain.isNotEmpty() && domain.length <= 128) { "invalid domain" }
+        val contextString =
+            "SECUA-Z2-PERSIST-v1|pin=${signingPinHex.trim().lowercase()}" +
+                "|locked=${if (deviceLocked) "1" else "0"}" +
+                "|boot=${bootState.trim().uppercase()}"
+        val salt = MessageDigest.getInstance("SHA-256")
+            .digest(contextString.toByteArray(Charsets.UTF_8))
+
+        val extractMac = javax.crypto.Mac.getInstance("HmacSHA256")
+        extractMac.init(javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"))
+        val prk = extractMac.doFinal(ikm)
+
+        val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
+        expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
+        expandMac.update(domain.toByteArray(Charsets.UTF_8))
+        expandMac.update(0x01.toByte())
+        return expandMac.doFinal()
+    }
 }

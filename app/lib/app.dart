@@ -235,24 +235,48 @@ class _DaytoolLifecycleAndCrashHostState
     extends ConsumerState<_DaytoolLifecycleAndCrashHost>
     with WidgetsBindingObserver {
   bool _checked = false;
+  Timer? _watchdogTimer;
+  final math.Random _rng = math.Random();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkUnreadCrash());
+    _scheduleWatchdog();
   }
 
   @override
   void dispose() {
+    _watchdogTimer?.cancel();
+    _watchdogTimer = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// Secua Z2 L21: jittered foreground-only watchdog (45–75s) so late-attached
+  /// instrumentation (Frida/ptrace after startup) is caught without draining background battery.
+  void _scheduleWatchdog() {
+    _watchdogTimer?.cancel();
+    final delaySec = 45 + _rng.nextInt(31);
+    _watchdogTimer = Timer(Duration(seconds: delaySec), () {
+      if (!mounted) return;
+      unawaited(ref.read(securityControllerProvider.notifier).runSilentCheck());
+      _scheduleWatchdog();
+    });
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       unawaited(ref.read(securityControllerProvider.notifier).runSilentCheck());
+      _scheduleWatchdog();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _watchdogTimer?.cancel();
+      _watchdogTimer = null;
     }
   }
 

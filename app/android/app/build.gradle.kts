@@ -170,6 +170,8 @@ dependencies {
     // Bucket PASS 2026: in-memory playback of encrypted vault videos (custom DataSource,
     // ALLOW_CAPTURE_BY_NONE, optional AOSP software-only decoders). No MediaSession module.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    // Secua Z2 L18: Google Play Integrity Standard API (graceful fallback on non-Play APK builds).
+    implementation("com.google.android.play:integrity:1.6.0")
 
     // JVM unit tests for the pure-Kotlin TEPPEKI helpers (DER / attestation / ECDSA)
     testImplementation("junit:junit:4.13.2")

@@ -379,6 +379,104 @@ class SecurityChannel {
     }
   }
 
+  /// Secua Z2 L17: signs an RFC 9449 DPoP proof JWT (`typ: dpop+jwt`, `alg: ES256`) using
+  /// the hardware-held device-binding key; returns null when unavailable.
+  Future<String?> signDpopProof({
+    required String htm,
+    required String htu,
+    String? ath,
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'signDpopProof',
+        {'htm': htm, 'htu': htu, 'ath': ?ath},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Secua Z2 L18: generates an attested device key bound to [challenge] and returns its
+  /// leaf-first Base64 DER certificate chain; null when unsupported/unavailable.
+  Future<List<String>?> exportAttestationChain(String challenge) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<List<Object?>>(
+        'exportAttestationChain',
+        {'challenge': challenge},
+      );
+      if (raw == null || raw.isEmpty) return null;
+      return raw.whereType<String>().toList(growable: false);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Secua Z2 L18: requests a Google Play Integrity Standard token bound to [requestHash];
+  /// returns null on non-Play / direct-APK / offline devices.
+  Future<String?> requestPlayIntegrityToken(String requestHash) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'requestPlayIntegrityToken',
+        {'requestHash': requestHash},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #1 (Tier 1): derives a 32-byte persistent key (64 hex chars) coupled to
+  /// update-invariant integrity facts (`signingPin + deviceLocked + bootState`).
+  Future<String?> derivePersistentSubkey({
+    required String ikmHex,
+    required String domain,
+  }) async {
+    try {
+      return await _methodChannel.invokeMethod<String>(
+        'derivePersistentSubkey',
+        {'ikmHex': ikmHex, 'domain': domain},
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #3 (L22): appends a zero-PII, hash-chained Secua Z2 audit event.
+  Future<Map<String, Object?>?> appendSecuaAuditEvent({
+    required String eventCode,
+    required String severity,
+    required String layer,
+    required String detail,
+  }) async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'appendSecuaAuditEvent',
+        {
+          'eventCode': eventCode,
+          'severity': severity,
+          'layer': layer,
+          'detail': detail,
+        },
+      );
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Novel Idea #3 (L22): verifies the Secua Z2 cross-anchored offline audit log chain.
+  Future<Map<String, Object?>?> verifySecuaAuditChain() async {
+    try {
+      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
+        'verifySecuaAuditChain',
+      );
+      if (raw == null) return null;
+      return raw.map((k, v) => MapEntry(k.toString(), v));
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// What only the Dart side knows: TEPPEKI L9 (pinning), L13 (obfuscation) and
   /// L15 (whether the current sign-in is bound to the device key).
   static Map<String, Object> _clientFacts(AuditSessionFacts session) => {

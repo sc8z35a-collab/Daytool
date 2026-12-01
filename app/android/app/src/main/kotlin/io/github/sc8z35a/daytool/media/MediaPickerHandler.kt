@@ -430,7 +430,7 @@ class MediaPickerHandler(private val context: Context) {
                 }
             } catch (_: Exception) {}
         } else {
-            val file = File(uri.path ?: uriString)
+            val file = requireSafeLocalInputFile(uri.path ?: uriString)
             if (file.exists()) {
                 displayName = file.name
                 sizeBytes = file.length()
@@ -448,6 +448,22 @@ class MediaPickerHandler(private val context: Context) {
             probeImageMetadata(uri, isContentUri, displayName, mimeType, sizeBytes)
         }
     }
+
+    private fun approvedStagingRoots(): List<File> =
+        listOfNotNull(context.cacheDir, context.externalCacheDir)
+
+    private fun requireSafeLocalInputFile(rawPath: String): File =
+        MediaPathPolicy.requireSafeLocalInput(
+            candidate = File(rawPath),
+            appPrivateDataRoot = File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = approvedStagingRoots(),
+        )
+
+    private fun requireSafeStagingTarget(rawPath: String): File =
+        MediaPathPolicy.requireContainedWithin(
+            target = File(rawPath),
+            allowedRoots = approvedStagingRoots(),
+        )
 
     /**
      * Resolves a media URI into a real local POSIX file path readable by FFmpeg
@@ -482,7 +498,7 @@ class MediaPickerHandler(private val context: Context) {
             } else {
                 uriString
             }
-            val localFile = File(rawPath)
+            val localFile = requireSafeLocalInputFile(rawPath)
             if (canOpenFileDirectly(localFile) && (isVideo || !localFile.absolutePath.contains('%'))) {
                 return mapOf(
                     "path" to localFile.absolutePath,
@@ -538,7 +554,7 @@ class MediaPickerHandler(private val context: Context) {
                 }
             } catch (_: Exception) {}
         } else {
-            val localFile = File(uri.path ?: uriString)
+            val localFile = requireSafeLocalInputFile(uri.path ?: uriString)
             if (localFile.exists()) {
                 if (displayName.isNullOrBlank()) displayName = localFile.name
                 expectedSize = localFile.length().coerceAtLeast(0L)
@@ -553,7 +569,7 @@ class MediaPickerHandler(private val context: Context) {
             mimeType = guessMimeFromName(resolvedDisplayName)
         }
 
-        val targetDir = File(targetDirPath)
+        val targetDir = requireSafeStagingTarget(targetDirPath)
         targetDir.mkdirs()
 
         // Verify sufficient free disk space (expectedSize + 64MB safety margin)
@@ -573,7 +589,10 @@ class MediaPickerHandler(private val context: Context) {
 
         val safeBase = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "in_clip" }
         val safeExt = resolveSafeExtension(resolvedDisplayName, mimeType, isVideo)
-        val outFile = File(targetDir, "$safeBase.$safeExt")
+        val outFile = MediaPathPolicy.requireContainedWithin(
+            target = File(targetDir, "$safeBase.$safeExt"),
+            allowedRoots = approvedStagingRoots(),
+        )
 
         var copiedBytes = 0L
         try {
@@ -691,14 +710,14 @@ class MediaPickerHandler(private val context: Context) {
     fun predecodeImageToFile(uriString: String, targetPath: String, maxDimension: Int?): Map<String, Any> {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
-        val outFile = File(targetPath)
+        val outFile = requireSafeStagingTarget(targetPath)
         outFile.parentFile?.mkdirs()
 
         val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = if (isContentUri) {
                 ImageDecoder.createSource(context.contentResolver, uri)
             } else {
-                ImageDecoder.createSource(File(uri.path ?: uriString))
+                ImageDecoder.createSource(requireSafeLocalInputFile(uri.path ?: uriString))
             }
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -1013,7 +1032,7 @@ class MediaPickerHandler(private val context: Context) {
     private fun openInputStream(uri: Uri, isContentUri: Boolean) = if (isContentUri) {
         context.contentResolver.openInputStream(uri)
     } else {
-        File(uri.path ?: uri.toString()).takeIf { it.exists() }?.inputStream()
+        requireSafeLocalInputFile(uri.path ?: uri.toString()).takeIf { it.exists() }?.inputStream()
     }
 
     private fun tryPersistReadPermission(uri: Uri) {

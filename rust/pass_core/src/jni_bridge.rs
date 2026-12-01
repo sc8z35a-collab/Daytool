@@ -331,6 +331,216 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Immediately sets PR_SET_DUMPABLE=0 at early Application startup (L4).
+#[no_mangle]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeHardenProcess<
+    'l,
+>(
+    _env: JNIEnv<'l>,
+    _class: JClass<'l>,
+) -> jboolean {
+    let ok = std::panic::catch_unwind(crate::anti_tamper::set_non_dumpable).unwrap_or(false);
+    if ok {
+        1
+    } else {
+        0
+    }
+}
+
+/// Novel Idea #1 (Tier 1): Derives a 32-byte persistent key coupled to update-invariant facts.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeDerivePersistentKey<
+    'l,
+>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ikm: JByteArray<'l>,
+    signing_pin: JString<'l>,
+    device_locked: jboolean,
+    boot_state: JString<'l>,
+    domain: JString<'l>,
+) -> jbyteArray {
+    let ikm_bytes = take_bytes(&mut env, &ikm);
+    let pin = jstr(&mut env, &signing_pin);
+    let boot = jstr(&mut env, &boot_state);
+    let dom = jstr(&mut env, &domain);
+    let res = std::panic::catch_unwind(|| {
+        let ctx = crate::integrity_kdf::PersistentIntegrityContext {
+            signing_pin_hex: pin,
+            device_locked: device_locked != 0,
+            boot_state: boot,
+        };
+        crate::integrity_kdf::derive_persistent_key(&ikm_bytes, &ctx, &dom)
+            .map(|buf| buf.as_slice().to_vec())
+    });
+    match res {
+        Ok(Ok(bytes)) => {
+            let z = Zeroizing::new(bytes);
+            to_java(&mut env, &z)
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Novel Idea #1 (Tier 2): Computes an ephemeral runtime verdict MAC bound to live binary/boot hashes.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeComputeRuntimeVerdictMac<
+    'l,
+>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ikm: JByteArray<'l>,
+    apk_hash: JString<'l>,
+    boot_hash: JString<'l>,
+    nonce: JString<'l>,
+    payload: JByteArray<'l>,
+) -> jbyteArray {
+    let ikm_bytes = take_bytes(&mut env, &ikm);
+    let payload_bytes = take_bytes(&mut env, &payload);
+    let apk = jstr(&mut env, &apk_hash);
+    let boot = jstr(&mut env, &boot_hash);
+    let n = jstr(&mut env, &nonce);
+    let res = std::panic::catch_unwind(|| {
+        let ctx = crate::integrity_kdf::RuntimeIntegrityContext {
+            apk_binary_hash_hex: apk,
+            verified_boot_hash_hex: boot,
+            session_nonce_hex: n,
+        };
+        crate::integrity_kdf::compute_runtime_verdict_mac(&ikm_bytes, &ctx, &payload_bytes)
+    });
+    match res {
+        Ok(Ok(mac)) => to_java(&mut env, &mac),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Novel Idea #1 (Tier 2): Constant-time verification of a runtime verdict MAC.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeVerifyRuntimeVerdictMac<
+    'l,
+>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    ikm: JByteArray<'l>,
+    apk_hash: JString<'l>,
+    boot_hash: JString<'l>,
+    nonce: JString<'l>,
+    payload: JByteArray<'l>,
+    expected_mac: JByteArray<'l>,
+) -> jboolean {
+    let ikm_bytes = take_bytes(&mut env, &ikm);
+    let payload_bytes = take_bytes(&mut env, &payload);
+    let mac_bytes = take_bytes(&mut env, &expected_mac);
+    let apk = jstr(&mut env, &apk_hash);
+    let boot = jstr(&mut env, &boot_hash);
+    let n = jstr(&mut env, &nonce);
+    let ok = std::panic::catch_unwind(|| {
+        let ctx = crate::integrity_kdf::RuntimeIntegrityContext {
+            apk_binary_hash_hex: apk,
+            verified_boot_hash_hex: boot,
+            session_nonce_hex: n,
+        };
+        crate::integrity_kdf::verify_runtime_verdict_mac(
+            &ikm_bytes,
+            &ctx,
+            &payload_bytes,
+            &mac_bytes,
+        )
+    })
+    .unwrap_or(false);
+    if ok {
+        1
+    } else {
+        0
+    }
+}
+
+/// Novel Idea #3 (L22): Appends a zero-PII, hash-chained, HMAC-authenticated Secua Z2 audit entry.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeSecuaAuditAppend<
+    'l,
+>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    path: JString<'l>,
+    hmac_key: JByteArray<'l>,
+    wall_ms: jlong,
+    mono_ms: jlong,
+    event_code: JString<'l>,
+    severity: JString<'l>,
+    layer: JString<'l>,
+    detail: JString<'l>,
+    pass_anchor: JString<'l>,
+) -> jstring {
+    let p = jstr(&mut env, &path);
+    let key = take_bytes(&mut env, &hmac_key);
+    let code = jstr(&mut env, &event_code);
+    let sev = jstr(&mut env, &severity);
+    let lyr = jstr(&mut env, &layer);
+    let det = jstr(&mut env, &detail);
+    let anchor = jstr(&mut env, &pass_anchor);
+    let json = std::panic::catch_unwind(|| {
+        match crate::audit_log::append_entry(
+            std::path::Path::new(&p),
+            &key,
+            wall_ms,
+            mono_ms,
+            &code,
+            &sev,
+            &lyr,
+            &det,
+            &anchor,
+        ) {
+            Ok(entry) => serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into()),
+            Err(e) => {
+                serde_json::json!({ "error": e.code(), "message": e.to_string() }).to_string()
+            }
+        }
+    })
+    .unwrap_or_else(|_| "{\"error\":\"panic\"}".into());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Novel Idea #3 (L22): Verifies the Secua Z2 audit chain and optional PASS cross-anchor.
+#[no_mangle]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_nativeSecuaAuditVerify<
+    'l,
+>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    path: JString<'l>,
+    hmac_key: JByteArray<'l>,
+    min_seq: jlong,
+    expected_pass_anchor: JString<'l>,
+) -> jstring {
+    let p = jstr(&mut env, &path);
+    let key = take_bytes(&mut env, &hmac_key);
+    let anchor = jstr(&mut env, &expected_pass_anchor);
+    let json = std::panic::catch_unwind(|| {
+        let min_opt = if min_seq > 0 {
+            Some(min_seq as u64)
+        } else {
+            None
+        };
+        let anchor_opt = if anchor.trim().is_empty() {
+            None
+        } else {
+            Some(anchor.as_str())
+        };
+        let report =
+            crate::audit_log::verify_chain(std::path::Path::new(&p), &key, min_opt, anchor_opt);
+        serde_json::to_string(&report).unwrap_or_else(|_| "{\"ok\":false}".into())
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"breakReason\":\"panic\"}".into());
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Keeps `jobjectArray` referenced for signatures generated by tools.
 #[allow(dead_code)]
 type ObjectArray = jobjectArray;

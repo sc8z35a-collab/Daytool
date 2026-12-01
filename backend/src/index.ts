@@ -1,6 +1,11 @@
 import { Env, HttpError, jsonResponse } from './env.js';
 import { handleHealth } from './routes/health.js';
-import { handleGoogleAuth, handleLogout, handleRefreshAuth } from './routes/auth.js';
+import {
+  handleAuthChallenge,
+  handleGoogleAuth,
+  handleLogout,
+  handleRefreshAuth,
+} from './routes/auth.js';
 import { handleSync } from './routes/sync.js';
 
 const CORS_BASE_HEADERS: Record<string, string> = {
@@ -96,6 +101,15 @@ export async function routeRequest(
   try {
     if (request.method === 'GET' && path === '/v1/health') {
       return withSecurityAndCors(handleHealth(), request, env);
+    }
+    if (request.method === 'POST' && path === '/v1/auth/challenge') {
+      await enforceRateLimit(
+        request,
+        env.AUTH_RATE_LIMITER,
+        'challenge',
+        'Too many challenge requests. Please wait a minute and try again.',
+      );
+      return withSecurityAndCors(await handleAuthChallenge(request, env), request, env);
     }
     if (request.method === 'POST' && path === '/v1/auth/google') {
       await enforceRateLimit(

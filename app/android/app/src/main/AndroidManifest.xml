@@ -103,11 +103,15 @@
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
         </intent>
-        <!-- TEPPEKI L6: Android 11+ hides packages not declared here, so the root manager
-             check (SecurityEngine.ROOT_MANAGER_PACKAGES) could never see them -->
+        <!-- Secua Z2 L6: Android 11+ hides packages not declared here, so the root/hook
+             manager check (SecurityEngine.ROOT_MANAGER_PACKAGES) needs explicit <queries> entries -->
         <package android:name="com.topjohnwu.magisk" />
         <package android:name="eu.chainfire.supersu" />
         <package android:name="me.weishu.kernelsu" />
+        <package android:name="com.rifsxd.ksunext" />
+        <package android:name="me.bmax.apatch" />
+        <package android:name="org.lsposed.manager" />
+        <package android:name="com.sukisu.ultra" />
         <package android:name="com.koushikdutta.superuser" />
         <package android:name="com.noshufou.android.su" />
     </queries>

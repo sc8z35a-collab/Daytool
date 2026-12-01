@@ -13,6 +13,18 @@ export interface Env {
   ALLOWED_ORIGINS?: string;
   /** Optional phased migration flag ('true') allowing legacy unbound refresh binding. Default off. */
   ALLOW_LEGACY_REFRESH_BINDING?: string;
+  /** Enforce DPoP (RFC 9449) on all authenticated API calls ('true'). */
+  REQUIRE_DPOP?: string;
+  /** Require server-side Android Key Attestation at sign-in ('true'). */
+  REQUIRE_ATTESTATION?: string;
+  /** Expected Android applicationId for Key Attestation Tag 709 & Play Integrity. */
+  EXPECTED_ANDROID_PACKAGE?: string;
+  /** Comma-separated expected release signing certificate SHA-256 hex digests. */
+  EXPECTED_SIGNING_SHA256?: string;
+  /** Optional Google OAuth bearer token for Play Integrity decodeIntegrityToken API. */
+  PLAY_INTEGRITY_ACCESS_TOKEN?: string;
+  /** Optional override for Google Key Attestation revocation status URL. */
+  ATTESTATION_REVOCATION_URL?: string;
 }
 
 export interface AuthContext {
@@ -21,6 +33,7 @@ export interface AuthContext {
   email: string;
   jkt?: string;
   epoch?: number;
+  dpopVerified?: boolean;
 }
 
 export class HttpError extends Error {

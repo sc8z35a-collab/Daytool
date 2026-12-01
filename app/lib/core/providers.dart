@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../features/auth/session_store.dart';
 import 'db/app_database.dart';
+import 'db/encrypted_database.dart';
 import 'network/api_client.dart';
 import 'network/sync_service.dart';
 import 'platform/device_spec_channel.dart';
@@ -16,7 +17,13 @@ import 'security/security_controller.dart';
 import 'settings/local_prefs.dart';
 
 final appDatabaseProvider = Provider<AppDatabase>((ref) {
-  final db = AppDatabase();
+  final db = AppDatabase(
+    openEncryptedAppDatabase(
+      keyManager: DatabaseKeyManager(
+        securityChannel: ref.watch(securityChannelProvider),
+      ),
+    ),
+  );
   ref.onDispose(db.close);
   return db;
 });
@@ -50,6 +57,16 @@ final apiClientProvider = Provider<ApiClient>((ref) {
         ref.read(securityChannelProvider).getDeviceBindingPublicKey(),
     signDeviceProof: (message) =>
         ref.read(securityChannelProvider).signDeviceProof(message),
+    signDpopProof: ({required htm, required htu, ath}) =>
+        ref.read(securityChannelProvider).signDpopProof(
+          htm: htm,
+          htu: htu,
+          ath: ath,
+        ),
+    exportAttestationChain: (challenge) =>
+        ref.read(securityChannelProvider).exportAttestationChain(challenge),
+    requestPlayIntegrityToken: (requestHash) =>
+        ref.read(securityChannelProvider).requestPlayIntegrityToken(requestHash),
   );
   ref.onDispose(client.dispose);
   return client;
