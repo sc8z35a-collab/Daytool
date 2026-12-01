@@ -414,7 +414,7 @@ jobs:
             fi
           done
 
-      - name: Check the release contains Radio core (64-bit 16 KB) & Cash Drive manifest
+      - name: Check the release contains Radio core + ONNX Runtime (64-bit 16 KB), bundled models & Cash Drive manifest
         shell: bash
         run: |
           set -euo pipefail
@@ -424,10 +424,18 @@ jobs:
             listing="$(unzip -l "${f}")"
             arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/libradio_core\.so$' || true)"
             x64="$(printf '%s\n' "${listing}" | grep -c 'x86_64/libradio_core\.so$' || true)"
+            ort_arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/libonnxruntime\.so$' || true)"
+            ort_x64="$(printf '%s\n' "${listing}" | grep -c 'x86_64/libonnxruntime\.so$' || true)"
+            onnx_std="$(printf '%s\n' "${listing}" | grep -c 'assets/radio/radio_standard_int8\.onnx$' || true)"
+            onnx_ult="$(printf '%s\n' "${listing}" | grep -c 'assets/radio/radio_ultra_int8\.onnx$' || true)"
             cd_manifest="$(printf '%s\n' "${listing}" | grep -c 'assets/cash_drive/manifest\.json$' || true)"
-            echo "${f}: radio arm64=${arm64} x86_64=${x64} cash_drive_manifest=${cd_manifest}"
-            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 ]]; then
-              echo "::error::${f} does not contain 64-bit libradio_core.so for arm64-v8a and x86_64"
+            echo "${f}: radio arm64=${arm64} x86_64=${x64} ort_arm64=${ort_arm64} ort_x64=${ort_x64} onnx=${onnx_std}/${onnx_ult} cash_drive_manifest=${cd_manifest}"
+            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 || "${ort_arm64}" -lt 1 || "${ort_x64}" -lt 1 ]]; then
+              echo "::error::${f} missing 64-bit libradio_core.so or libonnxruntime.so"
+              exit 1
+            fi
+            if [[ "${onnx_std}" -lt 1 || "${onnx_ult}" -lt 1 ]]; then
+              echo "::error::${f} missing bundled INT8 ONNX composer models"
               exit 1
             fi
             if [[ "${cd_manifest}" -lt 1 ]]; then

@@ -38,9 +38,48 @@ class RadioPackTransferService : JobService() {
 
         private const val CHANNEL_ID = "daytool_radio_pack_transfer"
         private const val NOTIF_ID = 46199
+        private const val MAX_REDIRECTS = 3
+        private val BUNDLED_ASSETS = arrayOf(
+            "radio_standard_int8.onnx",
+            "radio_ultra_int8.onnx",
+            "daytool_radio_starter_40inst_16bit.rdpk",
+        )
 
         fun packDirectory(context: Context): File =
             File(context.applicationContext.filesDir, "radio_packs").apply { mkdirs() }
+
+        /**
+         * Idempotently extracts bundled quantized INT8 ONNX models and the compact 40-instrument
+         * starter `.rdpk` from APK assets into `filesDir/radio_packs/` so ONNX Runtime and real
+         * studio mmap playback are active immediately on first launch without overwriting any
+         * user-downloaded Studio Standard/Ultra `.rdpk` packs.
+         */
+        fun ensureBundledAssetsExtracted(context: Context): File {
+            val dir = packDirectory(context)
+            val assets = context.applicationContext.assets
+            for (name in BUNDLED_ASSETS) {
+                val dest = File(dir, name)
+                if (dest.isFile && dest.length() > 0L) continue
+                val tmp = File(dir, "$name.extract.tmp")
+                runCatching {
+                    assets.open("radio/$name").use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            input.copyTo(output, bufferSize = 64 * 1024)
+                            output.flush()
+                        }
+                    }
+                    if (tmp.length() > 0L) {
+                        if (dest.exists()) dest.delete()
+                        tmp.renameTo(dest)
+                    } else {
+                        tmp.delete()
+                    }
+                }.onFailure {
+                    runCatching { tmp.delete() }
+                }
+            }
+            return dir
+        }
 
         /**
          * Schedules a User-Initiated Data Transfer job on Android 14+ (API 34+)
@@ -138,6 +177,40 @@ class RadioPackTransferService : JobService() {
         super.onDestroy()
     }
 
+    private fun openWithSafeRedirects(initialUrl: String): HttpURLConnection? {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!RadioGatePolicy.isAllowedPackUrl(currentUrl)) return null
+            val parsed = URL(currentUrl)
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                return conn
+            }
+            if (code in setOf(301, 302, 303, 307, 308) && hop < MAX_REDIRECTS) {
+                val loc = conn.getHeaderField("Location")?.trim()
+                conn.disconnect()
+                if (loc.isNullOrEmpty() || !RadioGatePolicy.isAllowedPackUrl(loc)) {
+                    return null
+                }
+                val nextHost = runCatching { URL(loc).host }.getOrDefault("")
+                if (!RadioGatePolicy.isAllowedRedirectHost(nextHost)) {
+                    return null
+                }
+                currentUrl = loc
+                continue
+            }
+            conn.disconnect()
+            return null
+        }
+        return null
+    }
+
     private fun downloadAndVerify(
         params: JobParameters,
         urlString: String,
@@ -149,15 +222,7 @@ class RadioPackTransferService : JobService() {
         val targetFile = File(dir, fileName)
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                requestMethod = "GET"
-            }
-            if (conn.responseCode !in 200..299) {
-                return false
-            }
+            conn = openWithSafeRedirects(urlString) ?: return false
             val totalLen = conn.contentLengthLong.coerceAtLeast(1L)
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L

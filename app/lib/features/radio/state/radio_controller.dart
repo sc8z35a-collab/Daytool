@@ -19,6 +19,8 @@ class RadioState {
     this.notice,
     this.telemetry = const RadioTelemetry(),
     this.airchecks = const [],
+    this.installedPacks = const [],
+    this.manifest = const RadioPackManifest(),
   });
 
   final RadioEnvironment? env;
@@ -33,6 +35,8 @@ class RadioState {
   final String? notice;
   final RadioTelemetry telemetry;
   final List<SavedAircheck> airchecks;
+  final List<InstalledRadioPack> installedPacks;
+  final RadioPackManifest manifest;
 
   RadioStation get currentStation =>
       kRadioStations[stationId.clamp(0, kRadioStations.length - 1)];
@@ -54,6 +58,8 @@ class RadioState {
     bool clearNotice = false,
     RadioTelemetry? telemetry,
     List<SavedAircheck>? airchecks,
+    List<InstalledRadioPack>? installedPacks,
+    RadioPackManifest? manifest,
   }) {
     return RadioState(
       env: env ?? this.env,
@@ -68,6 +74,8 @@ class RadioState {
       notice: clearNotice ? null : (notice ?? this.notice),
       telemetry: telemetry ?? this.telemetry,
       airchecks: airchecks ?? this.airchecks,
+      installedPacks: installedPacks ?? this.installedPacks,
+      manifest: manifest ?? this.manifest,
     );
   }
 }
@@ -158,11 +166,43 @@ class RadioController extends Notifier<RadioState> {
         recording: env.isRecording,
       );
       await refreshAirchecks();
+      await refreshPacks();
     } catch (e) {
       state = state.copyWith(
         loadingEnv: false,
         error: '環境確認に失敗しました: $e',
       );
+    }
+  }
+
+  Future<void> refreshPacks() async {
+    try {
+      final manifest = await _ch.loadPackManifest();
+      final installed = await _ch.listPacks();
+      state = state.copyWith(manifest: manifest, installedPacks: installed);
+    } catch (_) {}
+  }
+
+  Future<void> scheduleStudioPackDownload(RadioPackCatalogEntry pack) async {
+    state = state.copyWith(clearError: true, clearNotice: true);
+    try {
+      final ok = await _ch.schedulePackDownload(
+        url: pack.url,
+        fileName: pack.file,
+        sha256: pack.sha256,
+        estimatedBytes: pack.totalBytes,
+      );
+      if (ok) {
+        state = state.copyWith(
+          notice: 'UIDT バックグラウンド取得を開始しました: ${pack.file}（SHA-256 検証付き）',
+        );
+      } else {
+        state = state.copyWith(
+          error: 'パック取得ジョブの登録に失敗しました: ${pack.file}',
+        );
+      }
+    } catch (e) {
+      state = state.copyWith(error: 'パック取得エラー: $e');
     }
   }
 

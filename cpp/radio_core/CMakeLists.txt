@@ -118,19 +118,42 @@ else()
     )
 endif()
 
-# Optional ONNX Runtime C API integration
+# Optional ONNX Runtime C API integration (Linux x64 & Android arm64-v8a/x86_64)
 if(RADIO_ONNXRUNTIME_DIR AND EXISTS "${RADIO_ONNXRUNTIME_DIR}/include/onnxruntime_c_api.h")
-    target_compile_definitions(radio_core PRIVATE RADIO_ENABLE_ONNXRUNTIME=1)
-    target_include_directories(radio_core PRIVATE "${RADIO_ONNXRUNTIME_DIR}/include")
-    find_library(ORT_LIB NAMES onnxruntime PATHS "${RADIO_ONNXRUNTIME_DIR}/lib" NO_DEFAULT_PATH)
+    if(ANDROID)
+        set(_ORT_LIB_HINTS
+            "${RADIO_ONNXRUNTIME_DIR}/lib/android/${ANDROID_ABI}"
+            "${RADIO_ONNXRUNTIME_DIR}/lib/${ANDROID_ABI}"
+            "${RADIO_ONNXRUNTIME_DIR}/lib"
+        )
+    else()
+        set(_ORT_LIB_HINTS
+            "${RADIO_ONNXRUNTIME_DIR}/lib/linux-x64"
+            "${RADIO_ONNXRUNTIME_DIR}/lib"
+        )
+    endif()
+    find_library(ORT_LIB NAMES onnxruntime PATHS ${_ORT_LIB_HINTS} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
     if(ORT_LIB)
-        target_link_libraries(radio_core PRIVATE "${ORT_LIB}")
+        get_filename_component(ORT_LIB_DIR "${ORT_LIB}" DIRECTORY)
+        target_compile_definitions(radio_core PUBLIC RADIO_ENABLE_ONNXRUNTIME=1)
+        target_include_directories(radio_core PRIVATE "${RADIO_ONNXRUNTIME_DIR}/include")
+        target_link_libraries(radio_core PUBLIC "${ORT_LIB}")
+        if(NOT ANDROID)
+            set(CMAKE_BUILD_RPATH "${ORT_LIB_DIR}")
+        endif()
+        message(STATUS "DAYTOOL Radio: ONNX Runtime enabled (${ORT_LIB})")
+    else()
+        message(FATAL_ERROR "RADIO_ONNXRUNTIME_DIR=${RADIO_ONNXRUNTIME_DIR} set, but libonnxruntime.so not found in ${_ORT_LIB_HINTS}")
     endif()
 endif()
 
 if(RADIO_ENABLE_SANITIZERS AND NOT ANDROID)
     target_compile_options(radio_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(radio_core PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(RADIO_ENABLE_FUZZER AND NOT ANDROID)
+    target_compile_options(radio_core PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
 endif()
 
 # ---------------------------------------------------------------------------

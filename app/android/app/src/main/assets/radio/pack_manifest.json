@@ -1,0 +1,158 @@
+{
+  "schema_version": 1,
+  "release_tag": "radio-packs-v1",
+  "release_base_url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1",
+  "packs": [
+    {
+      "tier": "starter",
+      "file": "daytool_radio_starter_40inst_16bit.rdpk",
+      "format": "pcm16",
+      "sample_rate_hz": 48000,
+      "instruments": 40,
+      "real_recorded_instruments": 40,
+      "regions": 50,
+      "hot_head_offset": 16384,
+      "hot_head_bytes": 576000,
+      "body_offset": 606208,
+      "body_bytes": 2806560,
+      "total_bytes": 3412768,
+      "sha256": "f90abadda95089d991128612e0b7ea1c54a02b47094c69e6a254a915be5a801a",
+      "bundled": true,
+      "url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/daytool_radio_starter_40inst_16bit.rdpk"
+    },
+    {
+      "tier": "standard",
+      "file": "daytool_radio_standard_40inst_16bit.rdpk",
+      "format": "pcm16",
+      "sample_rate_hz": 48000,
+      "instruments": 40,
+      "real_recorded_instruments": 40,
+      "regions": 502,
+      "hot_head_offset": 49152,
+      "hot_head_bytes": 9638400,
+      "body_offset": 9699328,
+      "body_bytes": 128312108,
+      "total_bytes": 138011436,
+      "sha256": "eef384d9869ab9e412cf884ad13af034719b36de06b7bfdbeb40e59036d143f0",
+      "bundled": false,
+      "url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/daytool_radio_standard_40inst_16bit.rdpk"
+    },
+    {
+      "tier": "ultra",
+      "file": "daytool_radio_ultra_40inst_24bit.rdpk",
+      "format": "pcm24",
+      "sample_rate_hz": 48000,
+      "instruments": 40,
+      "real_recorded_instruments": 40,
+      "regions": 765,
+      "hot_head_offset": 65536,
+      "hot_head_bytes": 26438400,
+      "body_offset": 26509312,
+      "body_bytes": 459065400,
+      "total_bytes": 485574712,
+      "sha256": "f698c6436d75e4c9660631e20f5d13241cfc2027c4ea2797da961deb15f4169d",
+      "bundled": false,
+      "url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/daytool_radio_ultra_40inst_24bit.rdpk"
+    }
+  ],
+  "onnx_models": [
+    {
+      "tier": "standard",
+      "file": "radio_standard_int8.onnx",
+      "total_bytes": 10107,
+      "sha256": "3a6dc5fa0356c6eb4fdfcbc455df457bf05e5c2951d44d58b4d6a8d591b59142",
+      "bundled": true,
+      "url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/radio_standard_int8.onnx"
+    },
+    {
+      "tier": "ultra",
+      "file": "radio_ultra_int8.onnx",
+      "total_bytes": 24714,
+      "sha256": "ed58274eaf390eeb49a817e53e1b3762feb8667618ab597a415a97065790579d",
+      "bundled": true,
+      "url": "https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/radio_ultra_int8.onnx"
+    }
+  ],
+  "sources": [
+    {
+      "id": "SalamanderGrandPiano",
+      "title": "Salamander Grand Piano V3 (Yamaha C5)",
+      "author": "Alexander Holm",
+      "license": "CC-BY-3.0",
+      "url": "https://github.com/sfzinstruments/SalamanderGrandPiano.git",
+      "commit": "3382bf9496bba2486f5ab0de55a264d1dfc38404"
+    },
+    {
+      "id": "VSCO-2-CE",
+      "title": "Versilian Studios Chamber Orchestra 2 Community Edition (VSCO 2 CE)",
+      "author": "Versilian Studios LLC",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sgossner/VSCO-2-CE.git",
+      "commit": "6dd651d55dde97fd4028699be9d4481f26917891"
+    },
+    {
+      "id": "VCSL",
+      "title": "Versilian Community Sample Library (VCSL)",
+      "author": "Versilian Studios LLC",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sgossner/VCSL.git",
+      "commit": "c1ea7bcc3c7309650ab0da9d15c9cd1fbc4a4c7e"
+    },
+    {
+      "id": "GregSullivan.E-Pianos",
+      "title": "Greg Sullivan E-Pianos (Wurlitzer EP200)",
+      "author": "Greg Sullivan",
+      "license": "CC-BY-3.0",
+      "url": "https://github.com/sfzinstruments/GregSullivan.E-Pianos.git",
+      "commit": "8c3e581acda3594b553948ff0222d4f84a698376"
+    },
+    {
+      "id": "virtuosity_drums",
+      "title": "Virtuosity Drums",
+      "author": "Versilian Studios & Karoryfer Samples",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sfzinstruments/virtuosity_drums.git",
+      "commit": "9f04cf9a734527edfbb0a4eee1f674e45bbf71bc"
+    },
+    {
+      "id": "karoryfer.black-and-blue-basses",
+      "title": "Black And Blue Basses",
+      "author": "Karoryfer Samples",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sfzinstruments/karoryfer.black-and-blue-basses.git",
+      "commit": "6e7d674cdb41be7a54dbccb15472401ad01099b9"
+    },
+    {
+      "id": "spanish-classical-guitar",
+      "title": "Spanish Classical Guitar",
+      "author": "FreePats Project",
+      "license": "CC0-1.0",
+      "url": "https://github.com/freepats/spanish-classical-guitar.git",
+      "commit": "6f4eb1b092acc88f5448cea1a0001bd07b971af8"
+    },
+    {
+      "id": "Karoryfer.Emilyguitar",
+      "title": "Emilyguitar",
+      "author": "Karoryfer Lecolds",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sfzinstruments/Karoryfer.Emilyguitar.git",
+      "commit": "b4920dc662fd9cad6dcaccdeecffdd91c8725d8c"
+    },
+    {
+      "id": "lately-bass",
+      "title": "Lately Bass",
+      "author": "FreePats Project",
+      "license": "CC0-1.0",
+      "url": "https://github.com/freepats/lately-bass.git",
+      "commit": "e27530dec05161ec3b661e86f4feb2065e0675aa"
+    },
+    {
+      "id": "legato_vocal_tutorial",
+      "title": "Legato Vocal Sustain (Vowel Aah)",
+      "author": "Karoryfer Samples / sfzinstruments",
+      "license": "CC0-1.0",
+      "url": "https://github.com/sfzinstruments/legato_vocal_tutorial.git",
+      "commit": "fac6461ee4c7f498b23246eced644616fa58d2ec"
+    }
+  ]
+}

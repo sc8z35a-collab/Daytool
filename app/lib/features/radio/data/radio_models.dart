@@ -370,3 +370,116 @@ class RadioEngineEvent {
     );
   }
 }
+
+class InstalledRadioPack {
+  const InstalledRadioPack({
+    required this.name,
+    required this.sizeBytes,
+  });
+
+  final String name;
+  final int sizeBytes;
+
+  factory InstalledRadioPack.fromMap(Map<Object?, Object?> map) {
+    return InstalledRadioPack(
+      name: map['name']?.toString() ?? '',
+      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class RadioPackCatalogEntry {
+  const RadioPackCatalogEntry({
+    required this.tier,
+    required this.file,
+    required this.format,
+    required this.instruments,
+    required this.regions,
+    required this.totalBytes,
+    required this.sha256,
+    required this.url,
+    required this.bundled,
+  });
+
+  final String tier;
+  final String file;
+  final String format;
+  final int instruments;
+  final int regions;
+  final int totalBytes;
+  final String sha256;
+  final String url;
+  final bool bundled;
+
+  factory RadioPackCatalogEntry.fromJson(Map<String, dynamic> map) {
+    return RadioPackCatalogEntry(
+      tier: map['tier']?.toString() ?? 'standard',
+      file: map['file']?.toString() ?? '',
+      format: map['format']?.toString() ?? 'pcm16',
+      instruments: (map['instruments'] as num?)?.toInt() ?? 40,
+      regions: (map['regions'] as num?)?.toInt() ?? 0,
+      totalBytes: (map['total_bytes'] as num?)?.toInt() ?? 0,
+      sha256: map['sha256']?.toString() ?? '',
+      url: map['url']?.toString() ?? '',
+      bundled: map['bundled'] == true,
+    );
+  }
+}
+
+class RadioSampleCredit {
+  const RadioSampleCredit({
+    required this.title,
+    required this.author,
+    required this.license,
+    required this.url,
+  });
+
+  final String title;
+  final String author;
+  final String license;
+  final String url;
+
+  factory RadioSampleCredit.fromJson(Map<String, dynamic> map) {
+    return RadioSampleCredit(
+      title: map['title']?.toString() ?? '',
+      author: map['author']?.toString() ?? '',
+      license: map['license']?.toString() ?? '',
+      url: map['url']?.toString() ?? '',
+    );
+  }
+}
+
+class RadioPackManifest {
+  const RadioPackManifest({
+    this.releaseTag = '',
+    this.packs = const [],
+    this.credits = const [],
+  });
+
+  final String releaseTag;
+  final List<RadioPackCatalogEntry> packs;
+  final List<RadioSampleCredit> credits;
+
+  factory RadioPackManifest.fromJsonString(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return const RadioPackManifest();
+      final rawPacks = (decoded['packs'] as List?) ?? const [];
+      final rawSources = (decoded['sources'] as List?) ?? const [];
+      return RadioPackManifest(
+        releaseTag: decoded['release_tag']?.toString() ?? '',
+        packs: rawPacks
+            .whereType<Map<String, dynamic>>()
+            .map(RadioPackCatalogEntry.fromJson)
+            .toList(growable: false),
+        credits: rawSources
+            .whereType<Map<String, dynamic>>()
+            .map(RadioSampleCredit.fromJson)
+            .toList(growable: false),
+      );
+    } catch (_) {
+      return const RadioPackManifest();
+    }
+  }
+}
+

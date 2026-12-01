@@ -730,7 +730,30 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
     if (pack_files.empty()) {
         return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
     }
-    std::sort(pack_files.begin(), pack_files.end());
+    auto packRank = [high_quality_24bit](const std::filesystem::path& p) -> int {
+        const std::string name = p.filename().string();
+        const bool is_starter = (name.find("starter") != std::string::npos);
+        const bool is_ultra   = (name.find("ultra") != std::string::npos || name.find("24bit") != std::string::npos);
+        const bool is_std     = (name.find("standard") != std::string::npos);
+        if (high_quality_24bit) {
+            if (is_ultra && !is_starter) return 0;
+            if (is_std && !is_starter)   return 1;
+            if (!is_starter)             return 2;
+            return 3;
+        } else {
+            if (is_std && !is_starter)   return 0;
+            if (!is_starter && !is_ultra) return 1;
+            if (is_ultra && !is_starter) return 2;
+            return 3;
+        }
+    };
+    std::sort(pack_files.begin(), pack_files.end(),
+              [&](const std::filesystem::path& a, const std::filesystem::path& b) {
+                  const int ra = packRank(a);
+                  const int rb = packRank(b);
+                  if (ra != rb) return ra < rb;
+                  return a.filename().string() < b.filename().string();
+              });
 
     auto bank = std::make_unique<RdpkBank>();
     bank->sample_rate_hz_ = 48000U;
@@ -739,6 +762,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
     const uint64_t max_hot_head_bytes = static_cast<uint64_t>(std::max<uint32_t>(16U, max_anon_mb / 4U)) * 1024ULL * 1024ULL;
     uint64_t total_hot_bytes = 0;
     uint64_t total_body_bytes = 0;
+    uint64_t planned_mask = 0;
 
     // 1st pass: open, mmap read-only, validate every .rdpk file safely (O_NOFOLLOW).
     struct PendingPack {
@@ -768,14 +792,31 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
             ::close(fd);
             continue;
         }
+
+        RdpkHeader hdr{};
+        std::memcpy(&hdr, base, sizeof(RdpkHeader));
+
+        // Skip packs that contribute zero new instruments (e.g. starter superseded by full studio pack).
+        uint64_t pack_mask = 0;
+        for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
+            RdpkInstrumentDesc idesc{};
+            std::memcpy(&idesc,
+                        base + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(idesc),
+                        sizeof(idesc));
+            if (idesc.instrument_id < kRdpkMaxInstruments && idesc.region_count > 0) {
+                pack_mask |= (1ULL << idesc.instrument_id);
+            }
+        }
+        if ((pack_mask & ~planned_mask) == 0ULL) {
+            ::munmap(mapped, file_size);
+            ::close(fd);
+            continue;
+        }
         if (total_hot_bytes + val.hot_head_bytes > max_hot_head_bytes) {
             ::munmap(mapped, file_size);
             ::close(fd);
             continue;
         }
-
-        RdpkHeader hdr{};
-        std::memcpy(&hdr, base, sizeof(RdpkHeader));
 
         MappedPackFile mf;
         mf.fd = fd;
@@ -788,6 +829,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
 
         total_hot_bytes += hdr.hot_head_size;
         total_body_bytes += hdr.body_size;
+        planned_mask |= pack_mask;
         valid_packs.push_back(PendingPack{std::move(mf), hdr});
     }
 

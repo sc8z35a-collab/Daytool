@@ -141,9 +141,27 @@ object RadioGatePolicy {
         return trimmed.endsWith(".rdpk") || trimmed.endsWith(".onnx")
     }
 
+    private val ALLOWED_PACK_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "raw.githubusercontent.com",
+    )
+
     fun isAllowedPackUrl(url: String): Boolean {
         val trimmed = url.trim()
-        return trimmed.startsWith("https://") && trimmed.length > 12 && !trimmed.contains(' ')
+        if (!trimmed.startsWith("https://") || trimmed.length <= 12 || trimmed.contains(' ')) {
+            return false
+        }
+        val hostStart = "https://".length
+        val slash = trimmed.indexOf('/', hostStart)
+        val rawHost = if (slash > hostStart) trimmed.substring(hostStart, slash) else trimmed.substring(hostStart)
+        val host = rawHost.substringBefore(':').lowercase()
+        return host.isNotEmpty() && !host.contains('@')
+    }
+
+    fun isAllowedRedirectHost(host: String): Boolean {
+        return host.trim().lowercase() in ALLOWED_PACK_HOSTS
     }
 
     fun isValidSha256Hex(hex: String): Boolean {

@@ -44,6 +44,66 @@ class _WidgetFakeRadioChannel extends RadioChannel {
   Future<List<SavedAircheck>> listAirchecks() async => const [];
 
   @override
+  Future<List<InstalledRadioPack>> listPacks() async => const [
+        InstalledRadioPack(
+          name: 'daytool_radio_starter_40inst_16bit.rdpk',
+          sizeBytes: 3 * 1024 * 1024,
+        ),
+      ];
+
+  @override
+  Future<RadioPackManifest> loadPackManifest() async => const RadioPackManifest(
+        releaseTag: 'radio-packs-v1',
+        packs: [
+          RadioPackCatalogEntry(
+            tier: 'starter',
+            file: 'daytool_radio_starter_40inst_16bit.rdpk',
+            format: 'pcm16',
+            instruments: 40,
+            regions: 48,
+            totalBytes: 3 * 1024 * 1024,
+            sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            url: 'https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/daytool_radio_starter_40inst_16bit.rdpk',
+            bundled: true,
+          ),
+          RadioPackCatalogEntry(
+            tier: 'ultra',
+            file: 'daytool_radio_ultra_40inst_24bit.rdpk',
+            format: 'pcm24',
+            instruments: 40,
+            regions: 500,
+            totalBytes: 250 * 1024 * 1024,
+            sha256: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            url: 'https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/daytool_radio_ultra_40inst_24bit.rdpk',
+            bundled: false,
+          ),
+        ],
+        credits: [
+          RadioSampleCredit(
+            title: 'Salamander Grand Piano V3',
+            author: 'Alexander Holm',
+            license: 'CC-BY-3.0',
+            url: 'https://github.com/sfzinstruments/SalamanderGrandPiano',
+          ),
+          RadioSampleCredit(
+            title: 'VSCO 2 CE',
+            author: 'Versilian Studios LLC',
+            license: 'CC0-1.0',
+            url: 'https://github.com/sgossner/VSCO-2-CE',
+          ),
+        ],
+      );
+
+  @override
+  Future<bool> schedulePackDownload({
+    required String url,
+    required String fileName,
+    required String sha256,
+    required int estimatedBytes,
+  }) async =>
+      true;
+
+  @override
   Future<bool> openBatterySettings() async {
     batterySettingsOpened = true;
     return true;
