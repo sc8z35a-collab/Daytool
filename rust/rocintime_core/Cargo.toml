@@ -1,0 +1,60 @@
+[package]
+name = "rocintime_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "Rocin'Time v1.0 native core: 10-year fixed digital time capsule with Chrono-PQ 3-layer crypto, drand quicknet BLS12-381 IBE, zero-oracle 2-factor Argon2id, 100% RS-FEC with 4-stripe interleaving, Store-only pure-Rust ZIP64, carving & multi-copy merge rescue, and ML-DSA-65 + SLH-DSA dual PQC signatures."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rocintime-cli"
+path = "src/bin/rocintime_cli.rs"
+
+[[bin]]
+name = "rocintime_wasm"
+path = "src/bin/rocintime_wasm.rs"
+
+[features]
+default = ["parallel"]
+# Multi-core rayon parallelism (enabled on Android / native CLI; disabled for wasm32-wasip2).
+parallel = ["dep:rayon", "argon2/parallel"]
+# Android JNI cdylib entry points (enabled by scripts/build_rocintime_core.sh).
+android-jni = ["dep:jni"]
+# Test-only isolated feature allowing short lock durations under a completely separate
+# cryptographic domain (`ROCINTIME-TESTONLY/v1`). MUST NEVER be enabled in release builds.
+test-short-lock = []
+
+# Every dependency is MIT, Apache-2.0, or BSD-3-Clause (GPL-3.0 compatible).
+[dependencies]
+daytool_crypto_common = { path = "../daytool_crypto_common" }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+sha2 = "0.11"
+blsful = { version = "4.2", default-features = false, features = ["rust"] }
+reed-solomon-simd = "3.1"
+ml-dsa = { version = "0.1", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+slh-dsa = { version = "=0.2.0-rc.5", features = ["zeroize"] }
+crc32fast = "1.5"
+rayon = { version = "1.12", optional = true }
+jni = { version = "0.21", optional = true }
+zeroize = { version = "1.9", features = ["derive"] }
+subtle = "2.6"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+rand_core = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 3
