@@ -1,0 +1,43 @@
+MUSE Browser plugin — Copyright & Third-Party License Notice
+=============================================================
+
+1. MUSE Browser plugin Core (First-Party Code)
+----------------------------------------------
+Copyright (c) 2026 DAYTOOL Contributors
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+
+All files bundled inside this DAYTOOL Cash Drive package (`muse_browser_plugin/*.py`,
+`install.sh`, `SKILL.md`, `searxng_settings.yml.tmpl`, `requirements-lock.txt`) are
+original works licensed under GNU GPL v3.0 or later.
+
+2. Optional User-Space Third-Party Components Installed Inside Muse Secure VM
+-----------------------------------------------------------------------------
+When `install.sh` runs inside the user's Meta Muse Secure VM (NOT bundled inside the
+DAYTOOL Android APK), it can automatically install the following version-pinned
+open-source components into isolated user-space virtual environments under
+`/home/hatch/workspace/muse-browser-plugin/`:
+
+(a) SearXNG (Privacy-respecting Metasearch Engine)
+    - Version / Snapshot: 2026.11.30+ac80ddb03 (261 engines)
+    - Repository: https://github.com/searxng/searxng
+    - License: GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+    - License URL: https://www.gnu.org/licenses/agpl-3.0.en.html
+    - Runtime Isolation: Runs locally on loopback `127.0.0.1:18888` only (`valkey.url: false`,
+      `server.limiter: false`, no inbound ports). If you expose a modified SearXNG instance
+      over a network to other users, you must comply with AGPL-3.0 Section 13 source offer
+      obligations.
+
+(b) Playwright for Python
+    - Version: 1.65.2 (Released 2026-11-13, PyPI Trusted Publishing verified)
+    - Repository: https://github.com/microsoft/playwright-python
+    - License: Apache License 2.0 (Apache-2.0)
+    - License URL: https://www.apache.org/licenses/LICENSE-2.0
+    - Uses Muse Secure VM's preinstalled `/opt/meta-chromium/chrome` by preference to save
+      disk and RAM on the 2 vCPU / 8 GiB (no-swap) VM.
+
+3. Security & Policy Notice
+---------------------------
+This plugin operates strictly inside Muse Secure VM's user-space runtime container
+(`/home/hatch/workspace/`), respects Sentinel (`198.19.0.1:3128`) egress and approval
+policies, never touches `hatch-authd` or `/run/hatch/privsep/*`, and never attempts to
+bypass CAPTCHAs, anti-bot challenges, or authentication gates.

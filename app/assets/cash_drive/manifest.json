@@ -1,5 +1,41 @@
 {
   "schemaVersion": 1,
-  "entryCount": 0,
-  "entries": []
+  "entryCount": 1,
+  "entries": [
+    {
+      "id": "muse_browser_plugin",
+      "title": "MUSE Browser plugin",
+      "version": "1.0.0",
+      "category": "prototype",
+      "runtime": "flutter_module",
+      "status": "experimental",
+      "license": "GPL-3.0-or-later",
+      "thirdPartyNotices": "Optional Muse VM user-space components: SearXNG 2026.11.30+ac80ddb03 (AGPL-3.0-or-later) & Playwright for Python 1.65.2 (Apache-2.0). See THIRD_PARTY_NOTICES.md and payload/NOTICE.",
+      "entrypoint": "muse_browser_plugin",
+      "postMortem": {
+        "summary": "Meta Muse（muse.ai / Muse Secure VM）の標準リモートブラウザ枠は共有IP・アクセシビリティツリー制約・単発スナップショット上限があるため、2026年12月1日時点の Muse Secure VM 実機構成（AMD EPYC 9D25 2 vCPU / 8 GiB RAM スワップなし / 100 GiB /home/hatch / 同梱 /opt/meta-chromium/chrome / Sentinel 198.19.0.1:3128）へ完全適合させた本物の検索エンジン＋フルブラウザプラグインを Cash Drive APP からオフライン出力する。",
+        "knownIssues": [
+          "Sentinel の送信バジェット（60分あたり単一オリジネータ 2 MiB / ドメイン 5 MiB）や新規ドメイン承認ダイアログは正規仕様として尊重し、回避は行わない。",
+          "サイト側の CAPTCHA・Cloudflare Challenge・認証壁は自動突破せず HUMAN_HANDOFF_REQUIRED としてユーザー操作へ引き継ぐ。",
+          "Muse VM にスワップが無いため、空きメモリ 1 GiB 未満時は Chromium 起動を抑止し高速 HTTP 抽出へ自動縮退する。"
+        ],
+        "shelvedYear": 2026
+      },
+      "capabilities": {
+        "wasm": false,
+        "failureCapsule": false,
+        "targetFps": 60,
+        "orientation": "adaptive",
+        "maxMemoryMb": 256,
+        "maxSaveMb": 16
+      },
+      "package": {
+        "assetPath": "assets/cash_drive/entries/muse_browser_plugin.cdpak",
+        "sizeBytes": 52175,
+        "uncompressedBytes": 159572,
+        "fileCount": 17,
+        "sha256": "d1943004daf7dfb29355f7bf3ca691ab665cc375e2c4e8329e6df5a6d9747304"
+      }
+    }
+  ]
 }

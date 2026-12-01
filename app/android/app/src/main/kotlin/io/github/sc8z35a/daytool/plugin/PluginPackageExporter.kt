@@ -32,11 +32,26 @@ class PluginPackageExporter(private val context: Context) {
     companion object {
         const val EXPORT_DIR = "plugin_exports"
         const val MIME_ZIP = "application/zip"
+        const val MIME_MARKDOWN = "text/markdown"
         private const val MAX_BYTES = 32 * 1024 * 1024
         private const val STALE_EXPORT_MS = 24L * 60 * 60 * 1000
-        private val SAFE_NAME = Regex("^[A-Za-z0-9._-]{1,120}\\.zip$")
+        private val SAFE_NAME = Regex("^[A-Za-z0-9._-]{1,120}\\.(zip|md)$")
 
         fun authority(context: Context): String = "${context.packageName}.fileprovider"
+
+        /** Pure sanitizer for plugin export file names (.zip / .md allowlist, no path traversal). */
+        fun sanitizeFileName(fileName: String): String {
+            val trimmed = fileName.trim()
+            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || !SAFE_NAME.matches(trimmed)) {
+                return "android-play-forge.zip"
+            }
+            return trimmed
+        }
+
+        /** Maps a sanitized plugin artifact filename to its exact MIME type. */
+        fun mimeTypeFor(fileName: String): String {
+            return if (fileName.endsWith(".md", ignoreCase = true)) MIME_MARKDOWN else MIME_ZIP
+        }
     }
 
     /** API 24-28 write to the public Download folder, which needs WRITE_EXTERNAL_STORAGE. */
@@ -44,7 +59,8 @@ class PluginPackageExporter(private val context: Context) {
 
     fun saveZipToDownloads(bytes: ByteArray, fileName: String): Map<String, Any> {
         val name = sanitize(fileName)
-        require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ZIP サイズが不正です (${bytes.size} bytes)" }
+        val mime = mimeTypeFor(name)
+        require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ファイルサイズが不正です (${bytes.size} bytes)" }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
@@ -53,7 +69,7 @@ class PluginPackageExporter(private val context: Context) {
 
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, MIME_ZIP)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -88,7 +104,7 @@ class PluginPackageExporter(private val context: Context) {
                 throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
             }
         }
-        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(MIME_ZIP), null)
+        MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
         return mapOf(
             "uri" to dest.toURI().toString(),
             "displayName" to name,
@@ -105,7 +121,8 @@ class PluginPackageExporter(private val context: Context) {
     /** Disk work only (call off the main thread); returns the chooser intent to start on the UI thread. */
     fun prepareShareIntent(bytes: ByteArray, fileName: String, subject: String, text: String?): Intent {
         val name = sanitize(fileName)
-        require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ZIP サイズが不正です (${bytes.size} bytes)" }
+        val mime = mimeTypeFor(name)
+        require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ファイルサイズが不正です (${bytes.size} bytes)" }
         val dir = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
         sweepStaleExports(dir)
         val file = File(dir, name)
@@ -113,7 +130,7 @@ class PluginPackageExporter(private val context: Context) {
 
         val uri = FileProvider.getUriForFile(context, authority(context), file)
         val send = Intent(Intent.ACTION_SEND).apply {
-            type = MIME_ZIP
+            type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, subject)
             if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
@@ -125,10 +142,7 @@ class PluginPackageExporter(private val context: Context) {
         }
     }
 
-    private fun sanitize(fileName: String): String {
-        val trimmed = fileName.substringAfterLast('/').trim()
-        return if (SAFE_NAME.matches(trimmed)) trimmed else "android-play-forge.zip"
-    }
+    private fun sanitize(fileName: String): String = sanitizeFileName(fileName)
 
     /** Re-saving replaces DAYTOOL's own previous copy instead of piling up "name (1).zip" files. */
     private fun deleteOwnPreviousCopy(name: String) {
