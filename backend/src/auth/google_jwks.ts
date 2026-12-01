@@ -38,15 +38,18 @@ const VALID_ISSUERS = new Set([
 const DEFAULT_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
 const CLOCK_SKEW_SECONDS = 60;
+const FORCED_REFRESH_COOLDOWN_MS = 30 * 1000;
 
 // Per-isolate memory cache keyed by JWKS URL
 const memoryJwksCache = new Map<string, CachedJwks>();
+const lastForcedRefreshMs = new Map<string, number>();
 
 export async function clearJwksCacheForTesting(
   jwksUrl: string = DEFAULT_JWKS_URL,
 ): Promise<void> {
   const urls = new Set<string>([jwksUrl, ...memoryJwksCache.keys()]);
   memoryJwksCache.clear();
+  lastForcedRefreshMs.clear();
   const cfCache =
     typeof caches !== 'undefined' && 'default' in caches
       ? (caches as CacheStorage & { default?: Cache }).default
@@ -208,9 +211,15 @@ export async function verifyGoogleIdToken(
   let keys = await fetchJwks(jwksUrl, false, fetcher);
   let jwk = keys.get(header.kid);
   if (!jwk) {
-    // Handle key rotation by forcing a single refresh
-    keys = await fetchJwks(jwksUrl, true, fetcher);
-    jwk = keys.get(header.kid);
+    // Handle key rotation by forcing a refresh, bounded by a per-isolate cooldown so
+    // an attacker flooding unknown kids cannot amplify outbound JWKS fetches.
+    const nowMs = Date.now();
+    const lastForced = lastForcedRefreshMs.get(jwksUrl) ?? 0;
+    if (nowMs - lastForced >= FORCED_REFRESH_COOLDOWN_MS) {
+      lastForcedRefreshMs.set(jwksUrl, nowMs);
+      keys = await fetchJwks(jwksUrl, true, fetcher);
+      jwk = keys.get(header.kid);
+    }
   }
   if (!jwk) {
     throw new HttpError(401, 'UNKNOWN_KID', `Google signing key ${header.kid} not found.`);
@@ -230,7 +239,12 @@ export async function verifyGoogleIdToken(
   }
 
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
-  const signature = base64UrlToUint8Array(signatureB64);
+  let signature: Uint8Array;
+  try {
+    signature = base64UrlToUint8Array(signatureB64);
+  } catch {
+    throw new HttpError(401, 'INVALID_SIGNATURE', 'Malformed Google ID token signature.');
+  }
 
   const valid = await crypto.subtle.verify(
     'RSASSA-PKCS1-v1_5',
@@ -264,6 +278,9 @@ export async function verifyGoogleIdToken(
   }
   if (!email) {
     throw new HttpError(401, 'MISSING_EMAIL', 'Google ID token missing email claim.');
+  }
+  if (!emailVerified) {
+    throw new HttpError(401, 'EMAIL_NOT_VERIFIED', 'Google account email address is not verified.');
   }
   if (exp <= nowSeconds - CLOCK_SKEW_SECONDS) {
     throw new HttpError(401, 'TOKEN_EXPIRED', 'Google ID token has expired.');

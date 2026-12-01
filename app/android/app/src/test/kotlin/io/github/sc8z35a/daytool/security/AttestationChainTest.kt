@@ -139,9 +139,26 @@ Lx+wRQ==
         // The leaf was not signed by these roots
         assertEquals(TeppekiCrypto.ChainStatus.INVALID, TeppekiCrypto.verifyAttestationChain(listOf(testLeaf, otherRoot), anyPin))
         assertEquals(TeppekiCrypto.ChainStatus.INVALID, TeppekiCrypto.verifyAttestationChain(listOf(testLeaf, googleEcRoot), anyPin))
-        // A leaf alone is not self-signed
+        // A leaf alone is not self-signed (and is not a CA)
         assertEquals(TeppekiCrypto.ChainStatus.INVALID, TeppekiCrypto.verifyAttestationChain(listOf(testLeaf), anyPin))
         assertEquals(TeppekiCrypto.ChainStatus.INVALID, TeppekiCrypto.verifyAttestationChain(emptyList(), anyPin))
         assertTrue(TeppekiCrypto.GOOGLE_ATTESTATION_ROOTS.all { it.matches(Regex("[0-9a-f]{64}")) })
+    }
+
+    @Test
+    fun rkpChainsEnforceValidityDatesWhileFactoryRootsTolerateOldDates() {
+        // Year 2040: past googleEcRoot's notAfter (2035-07-15), within googleRsaRoot's (2042)
+        // Year 2050: past BOTH roots' notAfter
+        val year2050 = java.util.Date(2524608000000L) // 2050-01-01T00:00:00Z
+        // RKP EC root MUST fail validity check when expired (Google 2026-11 spec)
+        assertEquals(
+            TeppekiCrypto.ChainStatus.INVALID,
+            TeppekiCrypto.verifyAttestationChain(listOf(googleEcRoot), now = year2050),
+        )
+        // Legacy factory RSA root still validates signature when date is expired
+        assertEquals(
+            TeppekiCrypto.ChainStatus.GOOGLE_ROOT,
+            TeppekiCrypto.verifyAttestationChain(listOf(googleRsaRoot), now = year2050),
+        )
     }
 }

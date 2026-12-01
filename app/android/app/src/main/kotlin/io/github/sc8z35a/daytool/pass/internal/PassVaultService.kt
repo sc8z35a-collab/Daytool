@@ -112,30 +112,71 @@ class PassVaultService(private val context: Context, private val securityEngine:
     private fun saveState(st: PassState) = stateStore.write(st)
 
     // ---------------------------------------------------------------------------------
-    // gate & status
+    // gate & status (Secua Z2 / TEPPEKI L21 native enforcement)
     // ---------------------------------------------------------------------------------
+
+    @Volatile
+    private var lastGateAllowed = false
+
+    @Volatile
+    private var lastGateElapsedMs = 0L
+
+    @Volatile
+    private var lastGateReasons: List<String> = emptyList()
+
+    private val gateTtlMs = 120_000L
+
+    /**
+     * Native control-plane gate enforcement: even if the Dart UI is bypassed or hooked,
+     * [createVault] and [unlock] refuse to execute unless [runGate] succeeded recently.
+     */
+    private fun requireGatePassed() {
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        if (!lastGateAllowed || nowElapsed - lastGateElapsedMs > gateTtlMs) {
+            runGate()
+        }
+        if (!lastGateAllowed) {
+            val detail = lastGateReasons.firstOrNull() ?: "PASS 厳格ゲートを通過していません"
+            throw PassNativeException("gate_blocked", detail)
+        }
+    }
 
     fun runGate(): Map<String, Any> {
         val snap = securityEngine.inspectDetailedSnapshot()
+        val nativeErrors = mutableListOf<String>()
         val native = if (nativeAvailable()) {
             try {
-                JSONObject(PassNativeBridge.nativeRunAntiTamper(context.applicationInfo.sourceDir ?: "", !BuildConfig.DEBUG))
-            } catch (_: Throwable) {
+                val raw = PassNativeBridge.nativeRunAntiTamper(context.applicationInfo.sourceDir ?: "", !BuildConfig.DEBUG)
+                if (raw.isBlank()) {
+                    nativeErrors += "native_empty_response"
+                    JSONObject()
+                } else {
+                    JSONObject(raw)
+                }
+            } catch (t: Throwable) {
+                nativeErrors += "native_exception:${t.javaClass.simpleName}"
                 JSONObject()
             }
         } else {
             JSONObject()
         }
         fun list(key: String): List<String> = native.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+        nativeErrors += list("errors").filter { it.isNotBlank() }
+
         var fingerprintChanged = false
         val fp = native.optString("apkFingerprint", "")
         if (fp.isNotEmpty() && vaultExists() && stateStore.exists()) {
             val st = loadState()
             val vc = versionCode()
             when {
-                st.apkFingerprint.isEmpty() || st.apkVersionCode != vc ->
+                st.apkFingerprint.isEmpty() ->
                     saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc))
-                st.apkFingerprint != fp -> fingerprintChanged = true
+                // Only accept a new APK fingerprint on a strictly monotonic version upgrade
+                // that also passed L2/L3 signing-pin & APK integrity checks (prevents TOFU bypass).
+                vc > st.apkVersionCode && !snap.apkTampered ->
+                    saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc))
+                st.apkFingerprint != fp || vc < st.apkVersionCode ->
+                    fingerprintChanged = true
             }
         }
         val facts = GateFacts(
@@ -159,11 +200,17 @@ class PassVaultService(private val context: Context, private val securityEngine:
             bootloaderUnlocked = snap.bootloaderUnlocked,
             attestationAvailable = snap.attestationAvailable,
             attestedBootState = snap.attestedBootState,
-            attestationRevoked = PassStrictGate.isRevoked(snap.attestationSerials, revocations),
+            attestationRevoked = snap.attestationRevoked || PassStrictGate.isRevoked(snap.attestationSerials, revocations),
+            attestationTrustFailed = snap.attestationTrustFailed,
+            attestationTrustDetail = snap.attestationTrustDetail,
             deviceSecure = snap.deviceSecure,
             nativeAvailable = nativeAvailable(),
+            nativeAntiTamperErrors = nativeErrors,
         )
         val res = PassStrictGate.evaluate(facts)
+        lastGateAllowed = res.allowed
+        lastGateElapsedMs = if (res.allowed) android.os.SystemClock.elapsedRealtime() else 0L
+        lastGateReasons = res.reasons
         return mapOf(
             "allowed" to res.allowed,
             "reasons" to res.reasons,
@@ -323,7 +370,16 @@ class PassVaultService(private val context: Context, private val securityEngine:
 
     fun createVault(password: ByteArray, kdf: Map<*, *>?): Map<String, Any> {
         ensureInit()
-        if (vaultExists()) throw IllegalStateException("vault already exists")
+        if (vaultExists()) {
+            wipe(password)
+            throw IllegalStateException("vault already exists")
+        }
+        try {
+            requireGatePassed()
+        } catch (t: Throwable) {
+            wipe(password)
+            throw t
+        }
         val level = keys.ensureKeys()
         val hwSalt = randomBytes(32)
         var pepper: ByteArray? = null
@@ -365,9 +421,15 @@ class PassVaultService(private val context: Context, private val securityEngine:
     private fun hwSalt(header: ByteArray): ByteArray =
         PassNative.hexToBytes(PassNative.json("headerInfo", JSONObject(), header.copyOf()).getString("hwSaltHex"))
 
-    /** Password (or recovery code) sign-in with the monotonic lockout. */
+    /** Password (or recovery code) sign-in with native gate enforcement and monotonic lockout. */
     fun unlock(secret: ByteArray, recovery: Boolean): Map<String, Any?> {
         ensureInit()
+        try {
+            requireGatePassed()
+        } catch (e: PassNativeException) {
+            wipe(secret)
+            return mapOf("ok" to false, "error" to e.code, "message" to e.message)
+        }
         var st = loadState()
         val now = clock.now()
         val (remaining, anchored) = LockoutPolicy.remaining(st.lockout, now)
@@ -533,6 +595,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
     fun lock(): String {
         unlocked = false
         viaRecovery = false
+        lastGateAllowed = false
+        lastGateElapsedMs = 0L
         return if (nativeAvailable()) PassNativeBridge.nativeLockAndZeroize() else "{}"
     }
 }

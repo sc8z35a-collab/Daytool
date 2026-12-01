@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart';
 import 'package:uuid/uuid.dart';
@@ -103,12 +104,14 @@ class ApiClient {
     String Function()? clientIntegrityHeader,
     Future<String?> Function()? deviceBindingPublicKey,
     Future<String?> Function(String message)? signDeviceProof,
+    bool allowInsecureLocalhost = kDebugMode,
   }) : _baseUrl = (baseUrl ?? AppConfig.normalizedApiBaseUrl).trim(),
        _tlsCertPins = tlsCertPins ?? AppConfig.tlsCertPins,
        _isCloudBlockedBySecurity = isCloudBlockedBySecurity,
        _clientIntegrityHeader = clientIntegrityHeader,
        _deviceBindingPublicKey = deviceBindingPublicKey,
        _signDeviceProof = signDeviceProof,
+       _allowInsecureLocalhost = allowInsecureLocalhost,
        _http =
            httpClient ??
            _buildPinnedClient(tlsCertPins ?? AppConfig.tlsCertPins);
@@ -118,10 +121,11 @@ class ApiClient {
   final bool Function()? _isCloudBlockedBySecurity;
   final String Function()? _clientIntegrityHeader;
 
-  /// TEPPEKI L15: the hardware-held device key (public half as base64 SPKI) and
+  /// TEPPEKI L15 / L17: the hardware-held device key (public half as base64 SPKI) and
   /// its signer. Both null in tests and on devices without a usable key store.
   final Future<String?> Function()? _deviceBindingPublicKey;
   final Future<String?> Function(String message)? _signDeviceProof;
+  final bool _allowInsecureLocalhost;
   final http.Client _http;
   final Uuid _uuid = const Uuid();
 
@@ -173,10 +177,11 @@ class ApiClient {
         ? _baseUrl.substring(0, _baseUrl.length - 1)
         : _baseUrl;
     final parsed = Uri.parse('$normalized$path');
-    // Enterprise transport rule: strictly require HTTPS for non-localhost endpoints.
-    final isLocalhost =
-        parsed.host == 'localhost' || parsed.host == '127.0.0.1';
-    if (parsed.scheme != 'https' && !isLocalhost) {
+    // Secua Z2 L19: strictly require HTTPS in release builds (cleartext localhost only in debug).
+    final isDebugLocalhost =
+        _allowInsecureLocalhost &&
+        (parsed.host == 'localhost' || parsed.host == '127.0.0.1');
+    if (parsed.scheme != 'https' && !isDebugLocalhost) {
       throw const ApiException(
         statusCode: 0,
         code: 'INSECURE_TRANSPORT',

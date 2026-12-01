@@ -42,6 +42,14 @@ interface ExportLogRow {
 /** Maximum rows returned per table in one delta page. */
 export const DELTA_PAGE_LIMIT = 500;
 
+/** Bound client clock skew ahead of server time to prevent cursor/LWW poisoning. */
+export const MAX_CLIENT_FUTURE_SKEW_MS = 60_000;
+
+function clampSyncTimestamp(clientUpdatedAt: number, serverTimeMs: number): number {
+  const upperBound = serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS;
+  return Math.min(Math.max(clientUpdatedAt, serverTimeMs), upperBound);
+}
+
 export async function handleSync(request: Request, env: Env): Promise<Response> {
   const auth = await authenticateRequest(request, env);
   const body = validateSyncRequest(await parseJsonBody(request));
@@ -90,7 +98,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
           dp.totalRamBytes,
           dp.codecCapabilitiesJson,
           dp.specHash,
-          Math.max(dp.updatedAt, serverTimeMs),
+          clampSyncTimestamp(dp.updatedAt, serverTimeMs),
         ),
       );
     }
@@ -98,7 +106,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
 
   // 2. LWW upsert for user settings (only overwrites when incoming updated_at >= stored updated_at)
   for (const s of body.settings) {
-    const effectiveUpdatedAt = Math.max(s.updatedAt, serverTimeMs);
+    const effectiveUpdatedAt = clampSyncTimestamp(s.updatedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
@@ -114,7 +122,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
 
   // 3. Idempotent upsert for export logs (owned strictly by authenticated user)
   for (const log of body.exportLogs) {
-    const effectiveUpdatedAt = Math.max(log.updatedAt, serverTimeMs);
+    const effectiveUpdatedAt = clampSyncTimestamp(log.updatedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO export_logs (

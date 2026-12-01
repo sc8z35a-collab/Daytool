@@ -35,10 +35,15 @@ data class GateFacts(
     /** RootOfTrust verifiedBootState as attested ("VERIFIED", "SELF_SIGNED", ... "UNKNOWN"). */
     val attestedBootState: String = "UNKNOWN",
     val attestationRevoked: Boolean = false,
-    // L8
+    /** L8: attestation certificate chain, challenge, or Tag 709 app ID failed verification. */
+    val attestationTrustFailed: Boolean = false,
+    val attestationTrustDetail: String = "",
+    // L8 / L12
     val deviceSecure: Boolean = true,
     /** Native core missing (libpass_core.so not packaged / not loadable). */
     val nativeAvailable: Boolean = true,
+    /** Non-empty when native direct-syscall anti-tamper probe errored (Fail-Close). */
+    val nativeAntiTamperErrors: List<String> = emptyList(),
 )
 
 data class GateResult(
@@ -64,6 +69,9 @@ object PassStrictGate {
         if (!f.nativeAvailable) {
             reasons += "PASS の暗号コア（libpass_core.so）を読み込めません"
         }
+        if (release && f.nativeAntiTamperErrors.isNotEmpty()) {
+            reasons += "ネイティブ改ざん検査に失敗しました（Fail-Close: ${f.nativeAntiTamperErrors.joinToString(" / ")}）"
+        }
         // L1-L3: tampering with the app itself
         if (f.apkTampered) {
             reasons += "アプリの署名・パッケージ・APK 構造の改ざんを検知しました" +
@@ -72,7 +80,7 @@ object PassStrictGate {
         if (f.apkFingerprintChanged && release) {
             reasons += "アプリ本体（DEX・署名ブロック）が初回利用時から変更されています"
         }
-        // L4: debugging (release builds only, so development stays possible)
+        // L4 / L5: debugging (release builds only, so development stays possible)
         if (release && (f.debuggerAttached || f.tracerPid != 0L)) {
             reasons += "デバッガ・ptrace による監視を検知しました"
         }
@@ -82,7 +90,7 @@ object PassStrictGate {
         if (release && f.wirelessDebugging) {
             reasons += "ワイヤレスデバッグが ON です（開発者向けオプションで OFF にしてください）"
         }
-        // L5: hooking / injection (Kotlin probes and the native direct-syscall scan)
+        // L5 / L6: hooking / injection (Kotlin probes and the native direct-syscall scan)
         if (f.hookDetected || f.nativeHookHits.isNotEmpty() || f.nativeSuspiciousThreads.isNotEmpty()) {
             val detail = (listOf(f.hookDetail) + f.nativeHookHits + f.nativeSuspiciousThreads)
                 .filter { it.isNotBlank() }
@@ -91,11 +99,11 @@ object PassStrictGate {
             reasons += "フック・コード注入（Frida / Xposed / LD_PRELOAD 等）を検知しました" +
                 (detail.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
         }
-        // L6: root
+        // L6 / L7: root
         if (f.rootDetected || f.nativeRootHits.isNotEmpty()) {
             reasons += "Root 化（Magisk / Zygisk / su 等）を検知しました"
         }
-        // L7 / L14: OS integrity
+        // L7 / L8: OS integrity & hardware attestation
         if (f.selinuxPermissive) {
             reasons += "SELinux が Permissive に緩和されています"
         }
@@ -105,16 +113,20 @@ object PassStrictGate {
         if (f.bootloaderUnlocked) {
             reasons += "ブートローダーのロック解除を検知しました"
         }
+        if (f.attestationTrustFailed) {
+            reasons += "ハードウェア証明の検証に失敗しました" +
+                (f.attestationTrustDetail.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
+        }
         if (f.attestationAvailable && f.attestedBootState != "VERIFIED" && f.attestedBootState != "UNKNOWN") {
             reasons += "ハードウェアが検証済みでない OS 起動を報告しています（${f.attestedBootState}）"
         }
         if (f.attestationRevoked) {
             reasons += "端末の証明書が Google により失効済みです（漏えい鍵の可能性）"
         }
-        if (!f.attestationAvailable) {
-            warnings += "この端末ではハードウェア証明（L14）を取得できません"
+        if (!f.attestationAvailable && !f.attestationTrustFailed) {
+            warnings += "この端末ではハードウェア証明（L8）を取得できません"
         }
-        // L8: the vault is only as safe as the phone's own lock screen
+        // L12: the vault is only as safe as the phone's own lock screen
         if (!f.deviceSecure) {
             reasons += "端末の画面ロック（PIN・パターン・パスワード）を設定してください"
         }
@@ -123,13 +135,9 @@ object PassStrictGate {
 
     /** Membership test against the bundled revocation snapshot (lowercase hex, no leading zeros). */
     fun isRevoked(serials: List<String>, revoked: Set<String>): Boolean =
-        serials.any { s -> s.lowercase().trimStart('0').ifEmpty { "0" } in revoked }
+        io.github.sc8z35a.daytool.security.TeppekiCrypto.isCertificateRevoked(serials, revoked)
 
     /** Parses the bundled snapshot text (comments start with '#'). */
     fun parseRevocationSnapshot(text: String): Set<String> =
-        text.lineSequence()
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { it.trimStart('0').ifEmpty { "0" } }
-            .toHashSet()
+        io.github.sc8z35a.daytool.security.TeppekiCrypto.parseRevocationSnapshot(text)
 }

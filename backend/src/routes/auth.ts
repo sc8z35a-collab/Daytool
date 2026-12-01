@@ -106,19 +106,27 @@ export async function handleGoogleAuth(
   const refreshHash = await sha256Hex(refreshToken);
   const refreshExpiresAt = nowMs + refreshTtl * 1000;
 
-  // TEPPEKI L15: bind the new session to the device key when the client proves it
-  // holds it. Without a valid proof the session is unbound, and any earlier binding
-  // of this device goes: the sign-in itself is authenticated by Google.
+  // TEPPEKI L17: bind the new session to the device key when the client proves it
+  // holds it. An already-bound deviceId must not be silently downgraded to unbound;
+  // callers must prove possession of a hardware key (or pass explicit allowUnbind for recovery).
   await ensureDeviceKeysTable(env);
+  const existingBoundKey = await boundDeviceKey(env, userId, body.deviceId);
   const deviceKey = await provenPresentedKey(
     body.devicePublicKey,
     body.deviceProof,
     signInProofMessage(body.deviceId, await sha256Hex(body.idToken)),
   );
+  if (existingBoundKey !== null && deviceKey === null && !body.allowUnbind) {
+    throw new HttpError(
+      403,
+      'DEVICE_BINDING_DOWNGRADE_DENIED',
+      'This device is already bound to a hardware key; signing in without a valid device proof is refused.',
+    );
+  }
 
   // Revoke previous active tokens for the same user+device, insert the fresh token
-  // and set the device binding atomically
-  await env.DB.batch([
+  // and update the device binding atomically
+  const authStatements: D1PreparedStatement[] = [
     env.DB.prepare(
       `UPDATE refresh_tokens
        SET revoked_at = ?1
@@ -128,19 +136,26 @@ export async function handleGoogleAuth(
       `INSERT INTO refresh_tokens (token_hash, user_id, device_id, expires_at, revoked_at, created_at)
        VALUES (?1, ?2, ?3, ?4, NULL, ?5)`,
     ).bind(refreshHash, userId, body.deviceId, refreshExpiresAt, nowMs),
-    deviceKey
-      ? env.DB.prepare(
-          `INSERT INTO device_keys (user_id, device_id, public_key_spki, created_at)
-           VALUES (?1, ?2, ?3, ?4)
-           ON CONFLICT(user_id, device_id) DO UPDATE SET
-             public_key_spki = excluded.public_key_spki,
-             created_at = excluded.created_at`,
-        ).bind(userId, body.deviceId, deviceKey, nowMs)
-      : env.DB.prepare('DELETE FROM device_keys WHERE user_id = ?1 AND device_id = ?2').bind(
-          userId,
-          body.deviceId,
-        ),
-  ]);
+  ];
+  if (deviceKey) {
+    authStatements.push(
+      env.DB.prepare(
+        `INSERT INTO device_keys (user_id, device_id, public_key_spki, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(user_id, device_id) DO UPDATE SET
+           public_key_spki = excluded.public_key_spki,
+           created_at = excluded.created_at`,
+      ).bind(userId, body.deviceId, deviceKey, nowMs),
+    );
+  } else if (existingBoundKey !== null && body.allowUnbind) {
+    authStatements.push(
+      env.DB.prepare('DELETE FROM device_keys WHERE user_id = ?1 AND device_id = ?2').bind(
+        userId,
+        body.deviceId,
+      ),
+    );
+  }
+  await env.DB.batch(authStatements);
 
   return jsonResponse({
     accessToken,
@@ -196,7 +211,7 @@ export async function handleRefreshAuth(
     throw new HttpError(401, 'REFRESH_TOKEN_EXPIRED', 'Refresh token has expired.');
   }
 
-  // TEPPEKI L15: a bound session is only refreshed with a signature from its device
+  // TEPPEKI L17: a bound session is only refreshed with a signature from its device
   // key. A missing or wrong proof means the token is being used somewhere else: the
   // device's sessions are revoked (like reuse detection) and a new sign-in is needed.
   const proofMessage = refreshProofMessage(body.deviceId, tokenHash);
@@ -222,8 +237,9 @@ export async function handleRefreshAuth(
         'This session is bound to its device key and the proof is missing or wrong (device sessions revoked).',
       );
     }
-  } else {
-    // Sessions from before device binding bind themselves on their next refresh
+  } else if (env.ALLOW_LEGACY_REFRESH_BINDING === 'true') {
+    // Disabled by default (prevents an attacker holding a stolen unbound refresh token
+    // from registering their own key). Only enabled when explicitly configured for migration.
     newDeviceKey = await provenPresentedKey(body.devicePublicKey, body.deviceProof, proofMessage);
   }
 

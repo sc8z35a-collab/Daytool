@@ -238,4 +238,40 @@ describe('DAYTOOL Delta Sync (POST /v1/sync on Miniflare D1)', () => {
     expect(row?.user_id).toBe('user-sync-1');
     expect(row?.status).toBe('success');
   });
+
+  it('clamps far-future client updatedAt to prevent sync cursor and LWW poisoning', async () => {
+    const auth = await makeBearer('user-sync-2', 'device-skew', 'sync2@example.com');
+    const beforeMs = Date.now();
+    const farFutureMs = beforeMs + 365 * 24 * 60 * 60 * 1000; // +1 year attack
+
+    const res = await routeRequest(
+      new Request('https://api.daytool.test/v1/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: auth },
+        body: JSON.stringify({
+          lastSyncedAt: 0,
+          settings: [
+            {
+              settingKey: 'skew.test',
+              settingValue: 'poisoned',
+              updatedAt: farFutureMs,
+              deletedAt: null,
+            },
+          ],
+          exportLogs: [],
+        }),
+      }),
+      env,
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      serverTimeMs: number;
+      settings: Array<{ settingKey: string; updatedAt: number }>;
+    };
+    const afterMs = Date.now();
+    const stored = body.settings.find((s) => s.settingKey === 'skew.test');
+    expect(stored).toBeDefined();
+    expect(stored!.updatedAt).toBeLessThanOrEqual(afterMs + 60_000);
+    expect(body.serverTimeMs).toBeLessThanOrEqual(afterMs + 60_000);
+  });
 });

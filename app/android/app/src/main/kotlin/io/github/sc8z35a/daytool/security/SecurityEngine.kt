@@ -58,24 +58,61 @@ class SecurityEngine(private val context: Context) {
     @Volatile
     private var hmacKeyCreatedThisProcess = false
 
-    /** TEPPEKI L15: hardware key that binds this device's sign-in. */
+    /** TEPPEKI L15 / L17: hardware key that binds this device's sign-in. */
     val deviceBinding = DeviceBindingKeys()
 
     /**
-     * TEPPEKI L14: what the secure hardware itself attests about the boot (bootloader lock,
-     * verified boot state). It cannot change without a reboot: probed once per process.
+     * L21 native control-plane hook: invoked synchronously whenever [runAudit] reaches
+     * `critical` severity so Kotlin can immediately lock PASS and apply FLAG_SECURE even
+     * if the Dart layer is delayed or hooked.
      */
-    /** What the secure hardware attested once per process: the record and whose root signed it. */
+    @Volatile
+    var onCriticalDetected: ((String) -> Unit)? = null
+
+    /** Bundled Google Key Attestation revocation snapshot, shared across L8 and PASS. */
+    private val revokedAttestationSerials: Set<String> by lazy {
+        try {
+            context.assets.open("pass/attestation_revoked_serials.txt").use {
+                TeppekiCrypto.parseRevocationSnapshot(it.readBytes().toString(Charsets.UTF_8))
+            }
+        } catch (_: Throwable) {
+            emptySet()
+        }
+    }
+
+    /**
+     * TEPPEKI L8 (formerly L14): what the secure hardware itself attests about the boot
+     * (bootloader lock, verified boot state, challenge, application ID) plus full chain
+     * verification against Google's roots and the revocation snapshot.
+     */
     private class AttestationProbe(
         val record: TeppekiCrypto.AttestationRecord?,
         /** null when there is no attestation chain (the key only has a self-signed certificate). */
         val chain: TeppekiCrypto.ChainStatus?,
         /** Serial numbers of the chain certificates (lowercase hex), for the revocation list. */
         val serials: List<String> = emptyList(),
+        val challengeMatched: Boolean = false,
+        val appIdMatched: Boolean = false,
+        val revoked: Boolean = false,
+        val verdict: TeppekiCrypto.AttestationTrustVerdict = TeppekiCrypto.evaluateAttestationTrust(
+            record = record,
+            chain = chain,
+            challengeMatched = challengeMatched,
+            appIdMatched = appIdMatched,
+            revoked = revoked,
+        ),
     )
 
     private val attestationProbe: AttestationProbe by lazy { probeAttestation() }
     private val attestation: TeppekiCrypto.AttestationRecord? get() = attestationProbe.record
+
+    /**
+     * Only returns the hardware attestation record when the full Google root chain,
+     * fresh challenge, Tag 709 application ID, and revocation check ALL succeeded.
+     * Forged or self-signed chains can never influence RootOfTrust decisions.
+     */
+    private val trustedHardwareAttestation: TeppekiCrypto.AttestationRecord?
+        get() = attestationProbe.record?.takeIf { attestationProbe.verdict.hardwareTrusted }
 
     /** Boot-time properties cannot change while the process runs: read them once. */
     private val bootProperties: Map<String, String> by lazy {
@@ -104,6 +141,8 @@ class SecurityEngine(private val context: Context) {
         // v2 seal: package | signing certificate only. v1 also bound Build.FINGERPRINT,
         // so every OS update looked like "tampering" and locked the app down.
         private const val SEAL_FILE_NAME = "daytool_integrity_seal.v2"
+        private const val SEAL_INIT_MARKER_NAME = "daytool_integrity_seal.init"
+        private const val SEAL_TAMPER_FLAG_NAME = "daytool_integrity_tamper.flag"
         private const val LEGACY_SEAL_FILE_NAME = "daytool_integrity_seal.v1"
 
         /** Active instrumentation frameworks injected into our process: confirmed tampering. */
@@ -302,7 +341,7 @@ class SecurityEngine(private val context: Context) {
                 )
             },
             TeppekiLayer(3, "teppeki_l3_apk_structure", "APK 構造", "APK の中身の改ざんを検査中...") {
-                listOf(checkApkDexIntegrity())
+                listOf(checkApkDexIntegrity(isDebugBuild))
             },
             TeppekiLayer(4, "teppeki_l4_debugger", "デバッガ遮断", "デバッガと ptrace を検査中...") {
                 listOf(
@@ -393,9 +432,15 @@ class SecurityEngine(private val context: Context) {
             )
             val findings = try {
                 layer.run()
-            } catch (_: Throwable) {
-                // An OEM quirk must not lock anyone out; say honestly that it was not checked.
-                listOf(Finding(passed = true, severity = "safe", detail = "この端末では確認できませんでした"))
+            } catch (t: Throwable) {
+                // Secua Z2 Fail-Close: an unexpected error must never silently report "safe".
+                listOf(
+                    Finding(
+                        passed = false,
+                        severity = "warning",
+                        detail = "検査中にエラーが発生しました（Fail-Close: ${t.javaClass.simpleName}）",
+                    ),
+                )
             }
             if (stepDelayMs > 0L) {
                 try {
@@ -410,6 +455,15 @@ class SecurityEngine(private val context: Context) {
             if (severityRank(result.severity) > severityRank(overallSeverity)) {
                 overallSeverity = result.severity
             }
+        }
+
+        if (overallSeverity == "critical") {
+            val criticalReason = stepMaps
+                .firstOrNull { it["severity"] == "critical" }
+                ?.get("id")?.toString() ?: "critical_finding"
+            try {
+                onCriticalDetected?.invoke(criticalReason)
+            } catch (_: Throwable) {}
         }
 
         val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -444,31 +498,34 @@ class SecurityEngine(private val context: Context) {
         /** L1-L3: failed signature pin / package / APK structure checks (critical in DAYTOOL). */
         val apkTampered: Boolean,
         val apkTamperDetail: String,
-        /** L4 */
+        /** L4 / L5 */
         val debuggerAttached: Boolean,
         val tracerPid: Int,
         val usbDebugging: Boolean,
         val wirelessDebugging: Boolean,
-        /** L5 */
+        /** L5 / L6 */
         val hookDetected: Boolean,
         val hookDetail: String,
-        /** L6 */
+        /** L6 / L7 */
         val rootDetected: Boolean,
         val rootDetail: String,
         /** L7 */
         val selinuxPermissive: Boolean,
         val bootloaderUnlocked: Boolean,
         val emulator: Boolean,
-        /** L8 */
+        /** L8 / L12 */
         val deviceSecure: Boolean,
-        /** L14 hardware attestation (null fields when unavailable). */
+        /** L8 (formerly L14) hardware attestation (null/untrusted fields when verification fails). */
         val attestationAvailable: Boolean,
         val attestationHardwareBacked: Boolean,
         val attestationStrongBox: Boolean,
         val attestedDeviceLocked: Boolean?,
         val attestedBootState: String,
         val attestationChain: String,
-        /** SHA-256 of the attested RootOfTrust facts, 32 zero bytes when unavailable. */
+        val attestationRevoked: Boolean,
+        val attestationTrustFailed: Boolean,
+        val attestationTrustDetail: String,
+        /** SHA-256 of the verified RootOfTrust facts, 32 zero bytes when unavailable or untrusted. */
         val rootOfTrustHash: ByteArray,
         /** Attestation chain certificate serials (checked against the revocation snapshot). */
         val attestationSerials: List<String>,
@@ -487,7 +544,7 @@ class SecurityEngine(private val context: Context) {
             listOf(
                 checkApkSignature(signing, isDebugBuild),
                 checkPackageAndDistribution(installer, signing, isDebugBuild),
-                checkApkDexIntegrity(),
+                checkApkDexIntegrity(isDebugBuild),
             ),
             "warning",
         )
@@ -519,8 +576,9 @@ class SecurityEngine(private val context: Context) {
                     ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
             }
         } catch (_: Throwable) {}
-        val record = attestation
-        val hw = record?.takeIf { it.isHardwareBacked }
+        val probe = attestationProbe
+        val hw = trustedHardwareAttestation
+        val trustFailed = probe.record != null && !probe.verdict.chainTrusted
         val bootUnlocked = !checkVerifiedBoot().passed || hw?.deviceLocked == false
         val rotHash = if (hw != null) {
             MessageDigest.getInstance("SHA-256").digest(
@@ -545,14 +603,17 @@ class SecurityEngine(private val context: Context) {
             bootloaderUnlocked = bootUnlocked,
             emulator = checkEmulator().detail.contains("エミュレータ"),
             deviceSecure = isDeviceLockSecured(),
-            attestationAvailable = record != null,
-            attestationHardwareBacked = record?.isHardwareBacked == true,
-            attestationStrongBox = record?.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX,
+            attestationAvailable = hw != null,
+            attestationHardwareBacked = hw != null,
+            attestationStrongBox = hw?.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX,
             attestedDeviceLocked = hw?.deviceLocked,
             attestedBootState = hw?.bootState?.name ?: "UNKNOWN",
-            attestationChain = attestationProbe.chain?.name ?: "NONE",
+            attestationChain = probe.chain?.name ?: "NONE",
+            attestationRevoked = probe.revoked,
+            attestationTrustFailed = trustFailed,
+            attestationTrustDetail = if (trustFailed) probe.verdict.detail else "",
             rootOfTrustHash = rotHash,
-            attestationSerials = attestationProbe.serials,
+            attestationSerials = probe.serials,
         )
     }
 
@@ -626,7 +687,7 @@ class SecurityEngine(private val context: Context) {
         }
     }
 
-    // --- L1: signature pin ---
+    // --- L1 / L2: signature pin ---
 
     private fun checkApkSignature(
         summary: SigningInfoSummary,
@@ -648,19 +709,22 @@ class SecurityEngine(private val context: Context) {
             )
         }
 
-        if (!isDebugBuild && summary.hasExpectedPinsConfigured && !summary.matchesExpectedPin) {
-            // Installed by Google Play: the APK is re-signed with the Play App Signing key.
-            // A mismatch there almost always means that key's SHA-256 was not configured,
-            // so restrict cloud traffic (warning) instead of locking every Play user out.
-            val installedByPlay = installerPackage() == "com.android.vending"
+        if (!isDebugBuild && !summary.hasExpectedPinsConfigured) {
             return Finding(
                 passed = false,
-                severity = if (installedByPlay) "warning" else "critical",
-                detail = if (installedByPlay) {
-                    "Play 配信版の署名が登録済みの証明書と不一致（Play アプリ署名鍵の SHA-256 が未登録の可能性）"
-                } else {
-                    "公式署名証明書と不一致（再署名・改ざんの可能性）"
-                },
+                severity = "warning",
+                detail = "公式リリース署名ピンが未構成です（リリースビルドのピン設定が必要です）",
+            )
+        }
+
+        if (!isDebugBuild && summary.hasExpectedPinsConfigured && !summary.matchesExpectedPin) {
+            // Secua Z2 L2: never downgrade a signature mismatch based on installingPackageName
+            // (spoofable via `adb install -i com.android.vending`). Play AAB builds pin the
+            // Play App Signing SHA-256 at CI build time.
+            return Finding(
+                passed = false,
+                severity = "critical",
+                detail = "公式署名証明書と不一致（再署名・改ざんの可能性）",
             )
         }
 
@@ -722,14 +786,20 @@ class SecurityEngine(private val context: Context) {
 
     // --- L3: APK structure ---
 
-    private fun checkApkDexIntegrity(): Finding {
+    private fun checkApkDexIntegrity(isDebugBuild: Boolean = BuildConfig.DEBUG): Finding {
         val sourceDir = context.applicationInfo.sourceDir
         if (sourceDir.isNullOrBlank()) {
-            return Finding(passed = true, severity = "safe", detail = "APK 構造検証完了")
+            return Finding(
+                passed = isDebugBuild,
+                severity = if (isDebugBuild) "safe" else "critical",
+                detail = "APK パスを取得できませんでした（Fail-Close）",
+            )
         }
 
         var hasManifest = false
-        var hasDex = false
+        var dexCount = 0
+        var brokenDex = false
+        var nativeLibCount = 0
         var suspiciousEntry: String? = null
 
         try {
@@ -740,17 +810,31 @@ class SecurityEngine(private val context: Context) {
                     val name = entry.name
                     val lower = name.lowercase()
                     if (name == "AndroidManifest.xml" && entry.crc != 0L) hasManifest = true
-                    if (name == "classes.dex" && entry.crc != 0L) hasDex = true
+                    if (name.startsWith("classes") && name.endsWith(".dex")) {
+                        dexCount++
+                        if (entry.crc == 0L || entry.size <= 0L) brokenDex = true
+                    }
+                    if (name.startsWith("lib/") && name.endsWith(".so")) {
+                        nativeLibCount++
+                        if (entry.crc == 0L || entry.size <= 0L) brokenDex = true
+                    }
                     if (lower.contains("frida-gadget") ||
                         lower.contains("libgadget.so") ||
-                        lower.contains("xposed_init")
+                        lower.contains("xposed_init") ||
+                        lower.contains("lsposed") ||
+                        lower.contains("libsubstrate") ||
+                        lower.contains("dexposed")
                     ) {
                         suspiciousEntry = name
                     }
                 }
             }
-        } catch (_: Throwable) {
-            return Finding(passed = true, severity = "safe", detail = "サンドボックス保護下")
+        } catch (t: Throwable) {
+            return Finding(
+                passed = false,
+                severity = if (isDebugBuild) "warning" else "critical",
+                detail = "APK 構造検証に失敗しました（Fail-Close: ${t.javaClass.simpleName}）",
+            )
         }
 
         if (suspiciousEntry != null) {
@@ -761,11 +845,15 @@ class SecurityEngine(private val context: Context) {
             )
         }
 
-        val ok = hasManifest && hasDex
+        val ok = hasManifest && dexCount > 0 && !brokenDex
         return Finding(
             passed = ok,
             severity = if (ok) "safe" else "critical",
-            detail = if (ok) "AndroidManifest・DEX CRC 正常" else "APK バイナリ構造異常",
+            detail = if (ok) {
+                "AndroidManifest・全DEX($dexCount)・ネイティブSO($nativeLibCount) CRC 正常"
+            } else {
+                "APK バイナリ構造異常"
+            },
         )
     }
 
@@ -1152,14 +1240,18 @@ class SecurityEngine(private val context: Context) {
         )
     }
 
-    // --- L8: device lock ---
+    // --- L8 / L12: device lock ---
 
     private fun checkDeviceLockPosture(): Finding {
         val secured = isDeviceLockSecured()
         return Finding(
-            passed = true,
-            severity = "safe",
-            detail = if (secured) "画面ロック認証保護 有効" else "端末ロック未設定（ローカル保護稼働中）",
+            passed = secured,
+            severity = if (secured) "safe" else "warning",
+            detail = if (secured) {
+                "画面ロック認証保護 有効"
+            } else {
+                "端末の画面ロック（PIN/パスワード/生体認証）が未設定です（クラウド同期を制限）"
+            },
         )
     }
 
@@ -1229,7 +1321,7 @@ class SecurityEngine(private val context: Context) {
         detail = if (facts.tlsPinningEnabled) "証明書ピン留め 有効" else "証明書ピン留めなし（システム CA で検証）",
     )
 
-    // --- L10: hardware key ---
+    // --- L10 / L9: hardware key ---
 
     private fun checkKeystoreHardware(): Finding {
         return try {
@@ -1248,37 +1340,66 @@ class SecurityEngine(private val context: Context) {
         }
     }
 
-    // --- L11: tamper seal ---
+    // --- L11 / L10: tamper seal ---
 
     private fun checkLocalHmacSeal(signingSha256: String): Finding {
         val sealFile = File(context.filesDir, SEAL_FILE_NAME)
+        val initMarker = File(context.filesDir, SEAL_INIT_MARKER_NAME)
+        val tamperFlag = File(context.filesDir, SEAL_TAMPER_FLAG_NAME)
         val canonical = "${context.packageName}|$signingSha256"
+        val isDebugBuild = BuildConfig.DEBUG
         return try {
             File(context.filesDir, LEGACY_SEAL_FILE_NAME).delete()
             val mac = computeIntegrityHmac(canonical)
-            if (!sealFile.exists() || hmacKeyCreatedThisProcess) {
-                // First run, or the Keystore key was regenerated (cleared credentials,
-                // restored data): an old seal cannot be verified, so start a new one.
+            if (hmacKeyCreatedThisProcess) {
+                // Keystore key was freshly generated (clean install or OS credential clear):
+                // establish a fresh baseline and clear stale flags.
                 sealFile.writeText(mac, Charsets.UTF_8)
+                initMarker.writeText("v2", Charsets.UTF_8)
+                tamperFlag.delete()
                 hmacKeyCreatedThisProcess = false
-                Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
-            } else {
-                val stored = sealFile.readText(Charsets.UTF_8).trim()
-                if (!verifyIntegrityHmac(canonical, stored)) {
-                    // Re-seal so a one-off mismatch does not persist; a re-signed APK is
-                    // still caught by the signature check on every run.
-                    sealFile.writeText(mac, Charsets.UTF_8)
-                    Finding(
-                        passed = false,
-                        severity = "warning",
-                        detail = "ローカル完全性シールの不一致を検知（再封印しました）",
-                    )
-                } else {
-                    Finding(passed = true, severity = "safe", detail = "ローカル HMAC シール完全一致")
-                }
+                return Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
             }
-        } catch (_: Throwable) {
-            Finding(passed = true, severity = "safe", detail = "保護ストレージ確認済")
+            if (!sealFile.exists()) {
+                if (initMarker.exists()) {
+                    // Seal was deleted after initialization -> tamper evidence, do NOT self-heal.
+                    tamperFlag.writeText("seal_deleted:${System.currentTimeMillis()}", Charsets.UTF_8)
+                    return Finding(
+                        passed = false,
+                        severity = if (isDebugBuild) "warning" else "critical",
+                        detail = "ローカル完全性シールの不正削除を検知しました（証拠保全のため再封印しません）",
+                    )
+                }
+                sealFile.writeText(mac, Charsets.UTF_8)
+                initMarker.writeText("v2", Charsets.UTF_8)
+                return Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
+            }
+            if (tamperFlag.exists()) {
+                return Finding(
+                    passed = false,
+                    severity = if (isDebugBuild) "warning" else "critical",
+                    detail = "過去のローカル完全性シール改ざん痕跡が残存しています（Fail-Close）",
+                )
+            }
+            val stored = sealFile.readText(Charsets.UTF_8).trim()
+            if (!verifyIntegrityHmac(canonical, stored)) {
+                // Secua Z2 L10: NEVER overwrite a mismatched seal (self-healing destroys evidence).
+                tamperFlag.writeText("seal_mismatch:${System.currentTimeMillis()}", Charsets.UTF_8)
+                Finding(
+                    passed = false,
+                    severity = if (isDebugBuild) "warning" else "critical",
+                    detail = "ローカル完全性シールの不一致を検知しました（改ざん証拠を保全中）",
+                )
+            } else {
+                if (!initMarker.exists()) initMarker.writeText("v2", Charsets.UTF_8)
+                Finding(passed = true, severity = "safe", detail = "ローカル HMAC シール完全一致")
+            }
+        } catch (t: Throwable) {
+            Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ローカル完全性シールの検証に失敗しました（Fail-Close: ${t.javaClass.simpleName}）",
+            )
         }
     }
 
@@ -1338,17 +1459,18 @@ class SecurityEngine(private val context: Context) {
         else -> Finding(passed = false, severity = "safe", detail = "Dart コード難読化が無効のビルドです")
     }
 
-    // --- L14: hardware attestation ---
+    // --- L8 (formerly L14): hardware attestation ---
 
     /**
-     * Creates a throwaway key with an attestation challenge and reads the attestation
-     * record that the secure hardware (TEE / StrongBox) signs into its certificate.
-     * Root-hiding modules can fake system properties, but not this record without a
-     * leaked hardware key.
+     * Creates a throwaway key with a fresh 32-byte attestation challenge and validates
+     * the hardware attestation certificate chain up to Google's pinned roots (including
+     * BasicConstraints/KeyUsage, RKP validity dates, challenge match, Tag 709 application
+     * ID, and bundled Google revocation list). RootOfTrust fields are NEVER trusted unless
+     * every one of these checks passes.
      */
     private fun probeAttestation(): AttestationProbe {
         return try {
-            val challenge = ByteArray(16).also { SecureRandom().nextBytes(it) }
+            val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
             generator.initialize(
                 KeyGenParameterSpec.Builder(ATTESTATION_PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
@@ -1366,10 +1488,25 @@ class SecurityEngine(private val context: Context) {
             try {
                 ks.deleteEntry(ATTESTATION_PROBE_ALIAS)
             } catch (_: Throwable) {}
+            val record = extension?.let { TeppekiCrypto.parseAttestation(it) }
+            val chainStatus = if (chain.size >= 2) TeppekiCrypto.verifyAttestationChain(chain) else null
+            val serials = chain.map { it.serialNumber.toString(16).lowercase() }
+            val signingSha256 = inspectSigningCertificates().sha256Hex
+            val challengeOk = record != null && TeppekiCrypto.matchesChallenge(record, challenge)
+            val appIdOk = record != null && TeppekiCrypto.matchesApplicationId(
+                record = record,
+                expectedPackage = context.packageName,
+                expectedSigningSha256 = signingSha256,
+                requirePresent = false,
+            )
+            val revoked = TeppekiCrypto.isCertificateRevoked(serials, revokedAttestationSerials)
             AttestationProbe(
-                record = extension?.let { TeppekiCrypto.parseAttestation(it) },
-                chain = if (chain.size > 1) TeppekiCrypto.verifyAttestationChain(chain) else null,
-                serials = chain.map { it.serialNumber.toString(16).lowercase() },
+                record = record,
+                chain = chainStatus,
+                serials = serials,
+                challengeMatched = challengeOk,
+                appIdMatched = appIdOk,
+                revoked = revoked,
             )
         } catch (_: Throwable) {
             AttestationProbe(record = null, chain = null)
@@ -1377,33 +1514,36 @@ class SecurityEngine(private val context: Context) {
     }
 
     /**
-     * A record is only as good as its signatures: with every certificate checked up to
-     * one of Google's root keys, an app-level hook cannot simply make one up. Other
-     * roots (some manufacturers) or a broken chain are reported, not punished.
+     * Full L8 attestation trust gate: broken chains, revoked serials, challenge replays,
+     * and Tag 709 application ID mismatches escalate to `critical`; non-Google roots
+     * escalate to `warning` and never populate trusted RootOfTrust state.
      */
     private fun checkAttestationChain(): Finding {
         val probe = attestationProbe
-        return when {
-            probe.record == null || probe.chain == null ->
-                Finding(passed = true, severity = "safe", detail = "証明書チェーンなし（ハードウェア証明に非対応）")
-            probe.chain == TeppekiCrypto.ChainStatus.GOOGLE_ROOT ->
-                Finding(passed = true, severity = "safe", detail = "証明書の署名を Google のルート鍵まで検証済み")
-            probe.chain == TeppekiCrypto.ChainStatus.OTHER_ROOT -> Finding(
-                passed = false,
-                severity = "safe",
-                detail = "Google 以外のルートの証明書（メーカー独自、または偽装）",
-            )
-            else -> Finding(passed = false, severity = "safe", detail = "証明書チェーンの署名が一致しません（偽装の可能性）")
+        val v = probe.verdict
+        if (probe.record == null || probe.chain == null) {
+            return Finding(passed = true, severity = "safe", detail = v.detail)
         }
+        return Finding(
+            passed = v.chainTrusted,
+            severity = if (v.chainTrusted) "safe" else v.severity,
+            detail = v.detail,
+        )
     }
 
     private fun checkAttestationLevel(): Finding {
-        val record = attestation
+        val probe = attestationProbe
+        val record = probe.record
         return when {
             record == null -> Finding(passed = true, severity = "safe", detail = "この端末ではハードウェア証明を取得できません")
+            !probe.verdict.chainTrusted -> Finding(
+                passed = false,
+                severity = probe.verdict.severity,
+                detail = "証明書チェーン検証に失敗したため証明レベルを信頼しません",
+            )
             !record.isHardwareBacked -> Finding(
                 passed = false,
-                severity = "safe",
+                severity = "warning",
                 detail = "証明がソフトウェアのみ（ハードウェアの裏付けなし）",
             )
             record.securityLevel == TeppekiCrypto.SecurityLevel.STRONG_BOX ->
@@ -1412,9 +1552,17 @@ class SecurityEngine(private val context: Context) {
         }
     }
 
-    /** Same risk class as L7's bootloader check, but reported by the secure hardware. */
+    /** Same risk class as L7's bootloader check, trusted ONLY after full chain verification. */
     private fun checkAttestedBootloader(): Finding {
-        val record = attestation?.takeIf { it.isHardwareBacked }
+        val probe = attestationProbe
+        if (probe.record != null && !probe.verdict.chainTrusted) {
+            return Finding(
+                passed = false,
+                severity = probe.verdict.severity,
+                detail = "未検証の証明チェーンのためブートローダー証明を拒否しました",
+            )
+        }
+        val record = trustedHardwareAttestation
         return when (record?.deviceLocked) {
             null -> Finding(passed = true, severity = "safe", detail = "ブートローダーの証明なし")
             false -> Finding(
@@ -1427,7 +1575,15 @@ class SecurityEngine(private val context: Context) {
     }
 
     private fun checkAttestedBootState(): Finding {
-        val record = attestation?.takeIf { it.isHardwareBacked }
+        val probe = attestationProbe
+        if (probe.record != null && !probe.verdict.chainTrusted) {
+            return Finding(
+                passed = false,
+                severity = probe.verdict.severity,
+                detail = "未検証の証明チェーンのため起動状態証明を拒否しました",
+            )
+        }
+        val record = trustedHardwareAttestation
         return when (record?.bootState) {
             null, TeppekiCrypto.BootState.UNKNOWN ->
                 Finding(passed = true, severity = "safe", detail = "起動状態の証明なし")
@@ -1619,23 +1775,35 @@ class SecurityEngine(private val context: Context) {
     }
 
     private fun resolveInstallerChannel(): Pair<String, String> {
-        val installer = try {
+        var installing = ""
+        var verifiedPlayOrigin = false
+        try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                context.packageManager.getInstallSourceInfo(context.packageName).installingPackageName ?: ""
+                val src = context.packageManager.getInstallSourceInfo(context.packageName)
+                installing = src.installingPackageName ?: ""
+                val initiating = src.initiatingPackageName ?: ""
+                val originating = src.originatingPackageName ?: ""
+                // On Android 11+, `adb install -i com.android.vending` can spoof installingPackageName
+                // while initiatingPackageName remains com.android.shell (or empty). Require Play as
+                // initiator or originator alongside installer.
+                verifiedPlayOrigin = installing == "com.android.vending" &&
+                    (initiating == "com.android.vending" || originating == "com.android.vending")
             } else {
                 @Suppress("DEPRECATION")
-                context.packageManager.getInstallerPackageName(context.packageName) ?: ""
+                installing = context.packageManager.getInstallerPackageName(context.packageName) ?: ""
+                verifiedPlayOrigin = installing == "com.android.vending"
             }
         } catch (_: Throwable) {
-            ""
+            installing = ""
+            verifiedPlayOrigin = false
         }
 
         val channel = when {
-            installer == "com.android.vending" -> "google_play"
+            verifiedPlayOrigin -> "google_play"
             BuildConfig.DEBUG -> "debug_build"
             else -> "owner_direct"
         }
-        return channel to installer
+        return channel to installing
     }
 
     private fun installerPackage(): String = resolveInstallerChannel().second

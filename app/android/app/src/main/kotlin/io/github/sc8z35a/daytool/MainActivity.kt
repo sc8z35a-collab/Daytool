@@ -133,6 +133,12 @@ class MainActivity : FlutterActivity() {
         // 0. Bucket PASS 2026 (vault, strict gate, instant lock)
         passHandler?.dispose()
         passHandler = PassVaultChannelHandler(this, messenger, flutterEngine.renderer, securityEngine)
+        securityEngine.onCriticalDetected = { reason ->
+            runOnUiThread {
+                SecurityEngine.setScreenProtection(this, true)
+                passHandler?.forceLockNow("security_lockdown:$reason")
+            }
+        }
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->

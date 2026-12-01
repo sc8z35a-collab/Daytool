@@ -26,6 +26,8 @@ import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../support/pass_fakes.dart';
+
 // Every screen, sheet and dialog below used to overflow (content cut off, buttons pushed
 // off screen) on 360dp phones, in landscape, or with Android's large font sizes, several
 // of them already at the default font size. Any overflow fails these tests.
@@ -260,6 +262,7 @@ void main() {
           sessionStoreProvider.overrideWithValue(store),
           apiClientProvider.overrideWithValue(api),
           syncServiceProvider.overrideWithValue(sync),
+          securityChannelProvider.overrideWithValue(SafeSecurityChannel()),
           mediaPickerChannelProvider.overrideWithValue(_Picker()),
           deviceSpecProvider.overrideWith((_) async => _spec()),
           syncStatusProvider.overrideWith(

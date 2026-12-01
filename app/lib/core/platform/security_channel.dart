@@ -13,7 +13,7 @@ enum SecurityThreatLevel {
   final String labelJa;
 
   static SecurityThreatLevel fromId(String? id) => SecurityThreatLevel.values
-      .firstWhere((e) => e.id == id, orElse: () => SecurityThreatLevel.safe);
+      .firstWhere((e) => e.id == id, orElse: () => SecurityThreatLevel.warning);
 }
 
 class SecurityCheckStep {
@@ -44,7 +44,7 @@ class SecurityCheckStep {
       id: (raw['id'] as String?) ?? '',
       layer: (raw['layer'] as String?) ?? '',
       labelJa: (raw['labelJa'] as String?) ?? '',
-      passed: (raw['passed'] as bool?) ?? true,
+      passed: (raw['passed'] as bool?) ?? false,
       severity: SecurityThreatLevel.fromId(raw['severity'] as String?),
       detail: (raw['detail'] as String?) ?? '',
     );
@@ -260,12 +260,14 @@ class SecurityChannel {
         'runFullAudit',
         {'stepDelayMs': stepDelayMs, ..._clientFacts(session)},
       );
-      if (raw == null) return _fallbackSafeReport();
+      if (raw == null) {
+        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
+      }
       return SecurityAuditReport.fromMap(raw);
     } on MissingPluginException {
-      return _fallbackSafeReport();
-    } catch (_) {
-      return _fallbackSafeReport();
+      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
+    } catch (e) {
+      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
     }
   }
 
@@ -277,12 +279,14 @@ class SecurityChannel {
         'runQuickSilentAudit',
         _clientFacts(session),
       );
-      if (raw == null) return _fallbackSafeReport();
+      if (raw == null) {
+        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
+      }
       return SecurityAuditReport.fromMap(raw);
     } on MissingPluginException {
-      return _fallbackSafeReport();
-    } catch (_) {
-      return _fallbackSafeReport();
+      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
+    } catch (e) {
+      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
     }
   }
 
@@ -298,7 +302,7 @@ class SecurityChannel {
     }
   }
 
-  /// TEPPEKI L15: base64 SPKI of this device's hardware key (created on first use);
+  /// TEPPEKI L15 / L17: base64 SPKI of this device's hardware key (created on first use);
   /// null when the key cannot be created (the sign-in then stays unbound).
   Future<String?> getDeviceBindingPublicKey() async {
     try {
@@ -361,15 +365,17 @@ class SecurityChannel {
     }
   }
 
+  /// Constant-time hardware HMAC check: always fails closed (`false`) on null or error.
   Future<bool> verifyIntegrityHmac(String payload, String expectedHex) async {
+    if (expectedHex.isEmpty) return false;
     try {
       final ok = await _methodChannel.invokeMethod<bool>(
         'verifyIntegrityHmac',
         {'payload': payload, 'expectedHex': expectedHex},
       );
-      return ok ?? true;
+      return ok ?? false;
     } catch (_) {
-      return true;
+      return false;
     }
   }
 
@@ -382,21 +388,32 @@ class SecurityChannel {
         'sessionDeviceBound': session.deviceBound,
       };
 
-  static SecurityAuditReport _fallbackSafeReport() {
+  static SecurityAuditReport _fallbackFailClosedReport(String reason) {
     return SecurityAuditReport(
-      overallStatus: SecurityThreatLevel.safe,
-      isDebugBuild: true,
+      overallStatus: SecurityThreatLevel.critical,
+      isDebugBuild: false,
       totalChecks: SecuaZ1.layerCount,
-      passedChecks: SecuaZ1.layerCount,
+      passedChecks: 0,
       elapsedMs: 1,
       checkedAtMs: DateTime.now().millisecondsSinceEpoch,
       distributionChannel: 'owner_direct',
       installerPackage: '',
       signingFingerprintShort: '—',
-      keystoreHardwareLevel: 'AndroidKeyStore',
+      keystoreHardwareLevel: 'Unavailable',
       cleartextBlocked: true,
       playIntegrityConfigured: false,
-      steps: const [],
+      steps: [
+        SecurityCheckStep(
+          index: 1,
+          total: SecuaZ1.layerCount,
+          id: 'teppeki_channel_fail_close',
+          layer: SecuaZ1.defenseName,
+          labelJa: 'ネイティブ監査チャネル',
+          passed: false,
+          severity: SecurityThreatLevel.critical,
+          detail: reason,
+        ),
+      ],
     );
   }
 }

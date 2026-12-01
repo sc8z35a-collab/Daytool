@@ -7,9 +7,13 @@ export interface AccessTokenPayload {
   iss: string;
   iat: number;
   exp: number;
+  jti?: string;
+  epoch?: number;
+  cnf?: { jkt: string };
 }
 
 const TOKEN_ISSUER = 'daytool-api';
+const MIN_JWT_SECRET_BYTES = 32;
 
 function uint8ArrayToBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -39,12 +43,17 @@ async function importHmacKey(
   secret: string,
   usages: ('sign' | 'verify')[],
 ): Promise<CryptoKey> {
-  if (!secret || secret.length < 16) {
-    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'JWT_SECRET is missing or too short.');
+  const encoded = new TextEncoder().encode(secret ?? '');
+  if (!secret || encoded.byteLength < MIN_JWT_SECRET_BYTES) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      `JWT_SECRET is missing or shorter than ${MIN_JWT_SECRET_BYTES} bytes.`,
+    );
   }
   return crypto.subtle.importKey(
     'raw',
-    new TextEncoder().encode(secret),
+    encoded,
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     usages,
@@ -58,6 +67,8 @@ export async function signAccessToken(
     email: string;
     ttlSeconds: number;
     nowSeconds?: number;
+    epoch?: number;
+    jkt?: string;
   },
   secret: string,
 ): Promise<{ token: string; expiresAtMs: number }> {
@@ -72,6 +83,9 @@ export async function signAccessToken(
     iss: TOKEN_ISSUER,
     iat: nowSec,
     exp: expSec,
+    jti: crypto.randomUUID(),
+    ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
+    ...(params.jkt ? { cnf: { jkt: params.jkt } } : {}),
   };
   const payloadB64 = encodeJsonBase64Url(payload);
   const signingInput = `${header}.${payloadB64}`;

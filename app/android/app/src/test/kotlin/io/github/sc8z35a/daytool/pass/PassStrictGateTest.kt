@@ -37,8 +37,10 @@ class PassStrictGateTest {
             clean.copy(attestedBootState = "UNVERIFIED"),
             clean.copy(attestedBootState = "SELF_SIGNED"),
             clean.copy(attestationRevoked = true),
+            clean.copy(attestationTrustFailed = true, attestationTrustDetail = "forged chain"),
             clean.copy(deviceSecure = false),
             clean.copy(nativeAvailable = false),
+            clean.copy(nativeAntiTamperErrors = listOf("native_empty_response")),
         )
         for (c in cases) {
             val r = PassStrictGate.evaluate(c)

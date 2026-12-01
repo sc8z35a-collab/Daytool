@@ -9,6 +9,7 @@ export interface DeviceBindingFields {
 export interface GoogleAuthRequest extends DeviceBindingFields {
   idToken: string;
   deviceId: string;
+  allowUnbind?: boolean;
 }
 
 export interface RefreshAuthRequest extends DeviceBindingFields {
@@ -213,9 +214,14 @@ export async function parseJsonBody(request: Request): Promise<Record<string, un
 }
 
 export function validateGoogleAuthRequest(body: Record<string, unknown>): GoogleAuthRequest {
+  const allowUnbind = body.allowUnbind === true;
+  if (body.allowUnbind !== undefined && typeof body.allowUnbind !== 'boolean') {
+    throw new HttpError(400, 'VALIDATION_ERROR', "Field 'allowUnbind' must be a boolean.");
+  }
   return {
     idToken: requireString(body, 'idToken', 8192),
     deviceId: requireString(body, 'deviceId', 128),
+    allowUnbind,
     ...deviceBindingFields(body),
   };
 }
@@ -229,15 +235,10 @@ export function validateRefreshAuthRequest(body: Record<string, unknown>): Refre
 }
 
 export function validateLogoutAuthRequest(body: Record<string, unknown>): LogoutAuthRequest {
-  const refreshToken =
-    typeof body.refreshToken === 'string' && body.refreshToken.length > 0
-      ? body.refreshToken
-      : undefined;
-  const deviceId =
-    typeof body.deviceId === 'string' && body.deviceId.length > 0
-      ? body.deviceId
-      : undefined;
-  return { refreshToken, deviceId };
+  return {
+    refreshToken: optionalString(body, 'refreshToken', 512),
+    deviceId: optionalString(body, 'deviceId', 128),
+  };
 }
 
 const FIT_MODES = ['fit', 'fill', 'blur'] as const;

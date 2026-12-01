@@ -39,6 +39,7 @@ async function googleIdToken(sub: string): Promise<string> {
         aud: 'test-web-client.apps.googleusercontent.com',
         sub,
         email: `${sub}@example.com`,
+        email_verified: true,
         iat: nowSec - 10,
         exp: nowSec + 3600,
         // Each token differs, like real ones (nonce-free tokens would repeat within a second)
@@ -243,28 +244,64 @@ describe('Secua Z1 / TEPPEKI L15: device-bound sessions', () => {
     }
   });
 
-  it('removes an old binding when the device signs in again without a key', async () => {
+  it('refuses silent downgrade when an already-bound device signs in again without a valid proof', async () => {
     const phone = await deviceKey();
     expect((await signIn('bind-5', 'dev-b5', phone)).deviceBound).toBe(true);
-    const unbound = await signIn('bind-5', 'dev-b5');
-    expect(unbound.deviceBound).toBe(false);
-    expect((await refresh(unbound.refreshToken, 'dev-b5')).status).toBe(200);
+
+    // Silent downgrade without proof is rejected with 403
+    const idToken = await googleIdToken('bind-5');
+    const denied = await post('/v1/auth/google', { idToken, deviceId: 'dev-b5' });
+    expect(denied.status).toBe(403);
+    expect(await errorCode(denied)).toBe('DEVICE_BINDING_DOWNGRADE_DENIED');
+
+    // Explicit allowUnbind opt-in permits controlled recovery
+    const recovered = await post('/v1/auth/google', {
+      idToken: await googleIdToken('bind-5'),
+      deviceId: 'dev-b5',
+      allowUnbind: true,
+    });
+    expect(recovered.status).toBe(200);
+    const body = (await recovered.json()) as AuthBody;
+    expect(body.deviceBound).toBe(false);
+    expect((await refresh(body.refreshToken, 'dev-b5')).status).toBe(200);
   });
 
-  it('binds a session from before device binding at its next refresh', async () => {
-    const phone = await deviceKey();
+  it('prevents an attacker from hijacking an unbound refresh token by attaching their own key', async () => {
+    const attacker = await deviceKey();
     const legacy = await signIn('bind-6', 'dev-b6');
     expect(legacy.deviceBound).toBe(false);
 
-    const upgraded = await refresh(legacy.refreshToken, 'dev-b6', phone);
-    expect(upgraded.status).toBe(200);
-    const body = (await upgraded.json()) as AuthBody;
-    expect(body.deviceBound).toBe(true);
+    // Default policy refuses silent key registration during refresh
+    const attempt = await refresh(legacy.refreshToken, 'dev-b6', attacker);
+    expect(attempt.status).toBe(200);
+    const body = (await attempt.json()) as AuthBody;
+    expect(body.deviceBound).toBe(false);
 
-    // From now on the proof is required
-    const noProof = await refresh(body.refreshToken, 'dev-b6');
-    expect(noProof.status).toBe(401);
-    expect(await errorCode(noProof)).toBe('DEVICE_PROOF_INVALID');
+    // Victim's next refresh still works (attacker did not hijack the binding)
+    const victimRefresh = await refresh(body.refreshToken, 'dev-b6');
+    expect(victimRefresh.status).toBe(200);
+    const current = (await victimRefresh.json()) as AuthBody;
+    expect(current.deviceBound).toBe(false);
+
+    // Explicit migration flag ALLOW_LEGACY_REFRESH_BINDING='true' still supports bounded migration if opted in
+    const migrated = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          refreshToken: current.refreshToken,
+          deviceId: 'dev-b6',
+          devicePublicKey: attacker.publicKey,
+          deviceProof: await attacker.sign(
+            refreshProofMessage('dev-b6', await sha256Hex(current.refreshToken)),
+          ),
+        }),
+      }),
+      { ...env, ALLOW_LEGACY_REFRESH_BINDING: 'true' },
+      fetcher,
+    );
+    expect(migrated.status).toBe(200);
+    expect(((await migrated.json()) as AuthBody).deviceBound).toBe(true);
   });
 
   it('validates the binding fields', async () => {
