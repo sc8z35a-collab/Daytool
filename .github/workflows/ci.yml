@@ -49,6 +49,8 @@ jobs:
         run: |
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
+          python3 tools/muse_browser_plugin/gen_manifest.py --verify
+          PYTHONDONTWRITEBYTECODE=1 python3 -W error::ResourceWarning tools/muse_browser_plugin/test_muse_browser_plugin.py
           python3 scripts/package_cash_drive.py --verify
 
       - name: Verify Country Itizu Aichi spot pin & offline pack self-test
@@ -63,7 +65,11 @@ jobs:
 
       - name: Test
         working-directory: app
-        run: flutter test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Retry once to survive transient GitHub Releases CDN 618 jwt:expired during sqlite3 native-asset fetch.
+          flutter test || (echo "Retrying flutter test after transient failure..." && sleep 5 && flutter test)
 
   pass_core:
     name: PASS core (Rust) lint, SCA, test & Android cross-build
@@ -207,9 +213,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-deny
             rust/rocintime_core/target
           key: rocintime-core-${{ runner.os }}-${{ hashFiles('rust/rocintime_core/Cargo.lock') }}
           restore-keys: rocintime-core-${{ runner.os }}-
+
+      - name: Supply-chain & license check (cargo-deny)
+        working-directory: rust/rocintime_core
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+          cargo deny check advisories bans licenses sources
 
       - name: Format & Clippy (daytool_crypto_common + rocintime_core)
         shell: bash
@@ -241,11 +256,18 @@ jobs:
       - name: Build 2036 standalone WASI decryptor (wasm32-wasip2)
         run: scripts/build_rocintime_core.sh --wasm
 
-      - name: Install Wasmtime for 3-way 2036 cross-decryption gate
+      - name: Install pinned Wasmtime v51.0.0 (SHA-256 verified) for 3-way 2036 cross-decryption gate
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://wasmtime.dev/install.sh | bash
+          WT_VER="51.0.0"
+          WT_SHA="a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32"
+          WT_TAR="${RUNNER_TEMP}/wasmtime-v${WT_VER}-x86_64-linux.tar.xz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${WT_TAR}" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v${WT_VER}/wasmtime-v${WT_VER}-x86_64-linux.tar.xz"
+          echo "${WT_SHA}  ${WT_TAR}" | sha256sum -c -
+          mkdir -p "${HOME}/.wasmtime/bin"
+          tar -xJf "${WT_TAR}" --strip-components=1 -C "${HOME}/.wasmtime/bin" "wasmtime-v${WT_VER}-x86_64-linux/wasmtime"
           echo "${HOME}/.wasmtime/bin" >> "${GITHUB_PATH}"
 
       - name: 3-way independent 2036 cross-decryption (CLI + Wasmtime WASI + Python ref) & Dual PQC ceremony
@@ -345,50 +367,79 @@ jobs:
           scripts/build_rocintime_core.sh
 
   radio_core:
-    name: Radio core (C++20 ASan/UBSan + 1h Audit + FLAC + Android 16 KB)
+    name: Radio core (C++20 ORT 1.32 + ASan/UBSan + LibFuzzer + 1h Audit + Android 16 KB)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install native build & FLAC verification tools
+      - name: Install native build, Clang LibFuzzer & FLAC verification tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cmake ninja-build flac libflac-dev
+          sudo apt-get install -y -qq cmake ninja-build flac libflac-dev clang libclang-rt-18-dev
+
+      - name: Fetch pinned SHA-256 verified ONNX Runtime 1.32.0 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORT_DIR="$(scripts/fetch_onnxruntime.sh --print-dir)"
+          echo "RADIO_ONNXRUNTIME_DIR=${ORT_DIR}" >> "${GITHUB_ENV}"
 
       - name: Verify offline .rdpk pack builder (16-bit & 24-bit, 16 KB alignment)
         run: python3 tools/rdpk_builder/test_rdpk_builder.py
 
-      - name: Build & test radio_core with ASan/UBSan + RT zero-allocation hook
+      - name: Build & test radio_core with ASan/UBSan + ONNX Runtime 1.32.0 INT8 + RT zero-alloc hook
         shell: bash
         run: |
           set -euo pipefail
           cmake -S cpp/radio_core -B cpp/radio_core/build_ci_asan -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRADIO_ENABLE_SANITIZERS=ON
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DRADIO_ENABLE_SANITIZERS=ON \
+            -DRADIO_ONNXRUNTIME_DIR="${RADIO_ONNXRUNTIME_DIR}"
           cmake --build cpp/radio_core/build_ci_asan --parallel
-          ctest --test-dir cpp/radio_core/build_ci_asan --output-on-failure
+          RADIO_TEST_ONNX_DIR="${GITHUB_WORKSPACE}/app/android/app/src/main/assets/radio" \
+            ASAN_OPTIONS=detect_leaks=0 \
+            ctest --test-dir cpp/radio_core/build_ci_asan --output-on-failure
 
-      - name: Idea #C 1-hour headless music quality, DSP & 24-bit FLAC chapter smoke audit
+      - name: Coverage-guided Clang-18 LibFuzzer smoke test on .rdpk parser
         shell: bash
         run: |
           set -euo pipefail
-          cmake -S cpp/radio_core -B cpp/radio_core/build_ci_rel -G Ninja -DCMAKE_BUILD_TYPE=Release
+          CXX=clang++ CC=clang cmake -S cpp/radio_core -B cpp/radio_core/build_ci_fuzz -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DRADIO_ENABLE_FUZZER=ON \
+            -DRADIO_ONNXRUNTIME_DIR="${RADIO_ONNXRUNTIME_DIR}"
+          cmake --build cpp/radio_core/build_ci_fuzz --target fuzz_rdpk_loader --parallel
+          CORP="${RUNNER_TEMP}/rdpk_fuzz_corpus"
+          mkdir -p "${CORP}"
+          python3 tools/rdpk_builder/rdpk_builder.py --out "${CORP}/seed16.rdpk" --bits 16 --synthetic >/dev/null
+          ASAN_OPTIONS=detect_leaks=0 \
+            cpp/radio_core/build_ci_fuzz/fuzz_rdpk_loader "${CORP}" -max_total_time=10 -max_len=65536 -print_final_stats=1
+
+      - name: Idea C - 1-hour headless music quality, ORT 1.32 + 40-inst .rdpk & 24-bit FLAC audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S cpp/radio_core -B cpp/radio_core/build_ci_rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRADIO_ONNXRUNTIME_DIR="${RADIO_ONNXRUNTIME_DIR}"
           cmake --build cpp/radio_core/build_ci_rel --target radio_headless_auditor --parallel
           cpp/radio_core/build_ci_rel/radio_headless_auditor \
             --hours 1 --audio-minutes 1.5 --quality ultra \
+            --pack-dir app/android/app/src/main/assets/radio \
             --verify-flac "${RUNNER_TEMP}/radio_ci_aircheck.flac" \
             --verify-chapters \
             --json-out "${RUNNER_TEMP}/radio_ci_audit.json"
           flac -t "${RUNNER_TEMP}/radio_ci_aircheck.flac"
           metaflac --list "${RUNNER_TEMP}/radio_ci_aircheck.flac" | grep -q "CHAPTER001="
 
-      - name: Android 64-bit cross-build (Oboe 1.11.2 + libFLAC 1.5.0) & 16 KB ELF alignment check
+      - name: Android 64-bit cross-build (Oboe 1.11.2 + libFLAC 1.5.0 + ORT 1.32.0) & 16 KB ELF check
         run: scripts/build_radio_core.sh
 
   android_unit:
-    name: Kotlin unit tests
+    name: Kotlin unit tests & Android Debug APK packaging check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -406,15 +457,58 @@ jobs:
           channel: 'stable'
           cache: true
 
-      # Writes the Gradle wrapper and android/local.properties without building an APK.
-      - name: Generate Android build files
+      - name: Build Radio native libraries for APK packaging check
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build
+          scripts/build_radio_core.sh
+
+      - name: Install Flutter deps & build Debug APK (verifies JNI + ONNX + .rdpk packaging)
         working-directory: app
         run: |
           flutter pub get
           dart run build_runner build
-          flutter build apk --debug --config-only
+          flutter build apk --debug
 
-      - name: Kotlin unit tests (TEPPEKI + PASS policies)
+      - name: Verify APK contains 16 KB aligned Radio/ORT .so & bundled models/starter pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/app/outputs/flutter-apk/app-debug.apk"
+          test -f "${APK}"
+          listing="$(unzip -l "${APK}")"
+          for entry in \
+            'lib/arm64-v8a/libradio_core\.so$' \
+            'lib/arm64-v8a/libonnxruntime\.so$' \
+            'lib/x86_64/libradio_core\.so$' \
+            'lib/x86_64/libonnxruntime\.so$' \
+            'assets/radio/radio_standard_int8\.onnx$' \
+            'assets/radio/radio_ultra_int8\.onnx$' \
+            'assets/radio/daytool_radio_starter_40inst_16bit\.rdpk$' \
+            'assets/flutter_assets/assets/radio/pack_manifest\.json$'; do
+            if ! grep -Eq "${entry}" <<< "${listing}"; then
+              echo "::error::APK missing required Radio artifact: ${entry}"
+              exit 1
+            fi
+          done
+          NDK="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -1)"
+          OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump | head -1)"
+          TMP_SO="${RUNNER_TEMP}/apk_so_check"
+          rm -rf "${TMP_SO}" && mkdir -p "${TMP_SO}"
+          unzip -q -o "${APK}" "lib/arm64-v8a/libradio_core.so" "lib/arm64-v8a/libonnxruntime.so" \
+            "lib/x86_64/libradio_core.so" "lib/x86_64/libonnxruntime.so" -d "${TMP_SO}"
+          for so in "${TMP_SO}"/lib/*/*.so; do
+            bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+            if [[ -n "${bad}" ]]; then
+              echo "::error::${so} is not 16 KB aligned!"
+              exit 1
+            fi
+            echo "APK 16 KB ELF OK: ${so#${TMP_SO}/}"
+          done
+
+      - name: Kotlin unit tests (TEPPEKI + PASS + Radio policies)
         working-directory: app/android
         run: ./gradlew :app:testDebugUnitTest --no-daemon
 

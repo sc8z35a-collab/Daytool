@@ -131,6 +131,18 @@ class _RadioShellScreenState extends ConsumerState<RadioShellScreen> {
 
             // 8. Saved 24-bit Lossless FLAC Airchecks
             _SavedAirchecksSection(airchecks: st.airchecks),
+            const SizedBox(height: 14),
+
+            // 9. Studio Instrument Packs (.rdpk, GitHub Releases SHA-256 verified)
+            _StudioPacksCard(
+              manifest: st.manifest,
+              installedPacks: st.installedPacks,
+              onDownload: ctrl.scheduleStudioPackDownload,
+            ),
+            const SizedBox(height: 14),
+
+            // 10. CC-BY 3.0 & CC0 1.0 Audio Sample Credits
+            _SampleCreditsCard(credits: st.manifest.credits),
           ],
         ),
       ),
@@ -730,6 +742,140 @@ class _SavedAirchecksSection extends StatelessWidget {
                   ],
                 ),
               ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StudioPacksCard extends StatelessWidget {
+  const _StudioPacksCard({
+    required this.manifest,
+    required this.installedPacks,
+    required this.onDownload,
+  });
+
+  final RadioPackManifest manifest;
+  final List<InstalledRadioPack> installedPacks;
+  final ValueChanged<RadioPackCatalogEntry> onDownload;
+
+  @override
+  Widget build(BuildContext context) {
+    final installedNames = installedPacks.map((e) => e.name).toSet();
+
+    return Container(
+      key: const ValueKey('radio_studio_packs_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: DaytoolColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: DaytoolColors.border, width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            'スタジオ実録 40 楽器パック (.rdpk / SHA-256 検証)',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: DaytoolColors.ink),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            '同梱の軽量40楽器スターターに加え、高精細マルチベロシティ版（Standard 16-bit / Ultra 24-bit）を GitHub Releases から取得できます。',
+            style: TextStyle(fontSize: 11.5, color: DaytoolColors.inkSecondary, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          if (manifest.packs.isEmpty)
+            const Text(
+              'パックカタログ読込中または未同梱（内蔵40楽器バンク使用）',
+              style: TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+            )
+          else
+            for (final pack in manifest.packs) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      '${pack.tier.toUpperCase()} (${pack.format.toUpperCase()} · ${pack.instruments}楽器 · ${(pack.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)',
+                      style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
+                    ),
+                    if (pack.bundled || installedNames.contains(pack.file))
+                      const Text(
+                        '導入済',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: DaytoolColors.inkSecondary,
+                        ),
+                      )
+                    else
+                      OutlinedButton(
+                        onPressed: () => onDownload(pack),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          minimumSize: const Size(0, 30),
+                        ),
+                        child: const Text('取得 (UIDT)', style: TextStyle(fontSize: 11)),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+        ],
+      ),
+    );
+  }
+}
+
+class _SampleCreditsCard extends StatelessWidget {
+  const _SampleCreditsCard({required this.credits});
+
+  final List<RadioSampleCredit> credits;
+
+  @override
+  Widget build(BuildContext context) {
+    final ccBy = credits.where((c) => c.license.toUpperCase().contains('CC-BY')).toList();
+    final cc0Count = credits.where((c) => c.license.toUpperCase().contains('CC0')).length;
+
+    return Container(
+      key: const ValueKey('radio_sample_credits_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: DaytoolColors.surface,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: DaytoolColors.border, width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '音源ライセンス・クレジット (CC-BY 3.0 / CC0 1.0)',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: DaytoolColors.ink),
+          ),
+          const SizedBox(height: 6),
+          if (ccBy.isEmpty)
+            const Text(
+              'Salamander Grand Piano V3 — Alexander Holm (CC-BY 3.0) / Wurlitzer EP200 — Greg Sullivan (CC-BY 3.0) / VSCO 2 CE, VCSL, Virtuosity Drums, Karoryfer Samples, FreePats (CC0 1.0)',
+              style: TextStyle(fontSize: 11, color: DaytoolColors.inkSecondary, height: 1.4),
+            )
+          else ...[
+            for (final c in ccBy)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Text(
+                  '• ${c.title} — ${c.author} (${c.license})',
+                  style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkSecondary, height: 1.35),
+                ),
+              ),
+            if (cc0Count > 0)
+              Text(
+                '• その他 $cc0Count 件の実録オーケストラ・民族・打楽器ライブラリ（CC0 1.0 Public Domain: VSCO 2 CE / VCSL / Virtuosity Drums / Karoryfer / FreePats）',
+                style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted, height: 1.35),
+              ),
+          ],
         ],
       ),
     );

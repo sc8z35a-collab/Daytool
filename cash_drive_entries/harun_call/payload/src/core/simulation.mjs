@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Headless 120Hz Fixed-Timestep Deterministic Game Simulation Core (Q27:A)
+// Zero DOM / Canvas / WebGL / WebAudio references. Fully testable in Node.js.
+// Integrates:
+//   - Q28:A Syllable Pad + End-of-Phrase Flick Inflection Input
+//   - Q29:A Overheat <-> Haruyo Netsusama-sheet Rapid Cool-Down Counter Dual Rule
+//   - Novel Idea #1: Headless 24x24 Thermal Cellular Automaton PDE (alpha = 0.18 < 0.25)
+//   - Novel Idea #2: 2D Phonetic Drift Continuous Hybrid Summoning Matrix
+//   - Novel Idea #3: Compact <= 64 KiB Deterministic Chaos Replay Recorder & Player
+
+import { CHARACTERS, DIFFICULTIES, STAGES, TITLES, computeRank } from "./catalog.mjs";
+import { generateStageChart } from "./charts.mjs";
+import { resolvePhoneticDrift } from "./drift.mjs";
+import { Xoshiro128StarStar, fnv1a32 } from "./prng.mjs";
+
+export const FIXED_HZ = 120;
+export const FIXED_DT = 1 / FIXED_HZ;
+export const THERMAL_GRID_SIZE = 24;
+export const MAX_REPLAY_BYTES = 64 * 1024;
+
+/** Novel Idea #1: Stable 2D Heat/Cryo PDE Cellular Automaton mirror (average temp in [-1, 1]). */
+export class ThermalAutomaton2D {
+  constructor(size = THERMAL_GRID_SIZE) {
+    this.size = size;
+    this.front = new Float32Array(size * size);
+    this.back = new Float32Array(size * size);
+    this.avgTemperature = 0;
+  }
+
+  reset(initialTemp = 0.12) {
+    this.front.fill(initialTemp);
+    this.back.fill(initialTemp);
+    this.avgTemperature = initialTemp;
+  }
+
+  inject(gx, gy, radius, delta) {
+    const n = this.size;
+    const r2 = radius * radius;
+    for (let y = Math.max(0, gy - radius); y <= Math.min(n - 1, gy + radius); y++) {
+      for (let x = Math.max(0, gx - radius); x <= Math.min(n - 1, gx + radius); x++) {
+        const d2 = (x - gx) * (x - gx) + (y - gy) * (y - gy);
+        if (d2 <= r2) {
+          const w = 1 - Math.sqrt(d2) / (radius + 0.001);
+          const idx = y * n + x;
+          this.front[idx] = Math.max(-1, Math.min(1, this.front[idx] + delta * w));
+        }
+      }
+    }
+  }
+
+  step(alpha = 0.18, decay = 0.996) {
+    // Explicit 5-point stencil: strictly stable for alpha <= 0.25
+    const a = Math.min(0.24, Math.max(0.01, alpha));
+    const n = this.size;
+    const src = this.front;
+    const dst = this.back;
+    let sum = 0;
+    for (let y = 0; y < n; y++) {
+      const ym = y > 0 ? y - 1 : 0;
+      const yp = y < n - 1 ? y + 1 : n - 1;
+      for (let x = 0; x < n; x++) {
+        const xm = x > 0 ? x - 1 : 0;
+        const xp = x < n - 1 ? x + 1 : n - 1;
+        const c = src[y * n + x];
+        const lap = src[y * n + xm] + src[y * n + xp] + src[ym * n + x] + src[yp * n + x] - 4 * c;
+        const next = Math.max(-1, Math.min(1, (c + a * lap) * decay));
+        dst[y * n + x] = next;
+        sum += next;
+      }
+    }
+    this.front = dst;
+    this.back = src;
+    this.avgTemperature = sum / (n * n);
+    return this.avgTemperature;
+  }
+}
+
+/** Novel Idea #3: Compact deterministic input replay recorder (bounded strictly <= 64 KiB). */
+export class ChaosReplayRecorder {
+  constructor(meta) {
+    this.meta = {
+      v: 1,
+      stageId: meta.stageId,
+      difficultyId: meta.difficultyId,
+      seedHex: meta.seedHex,
+      createdAt: meta.createdAt || 0,
+    };
+    this.events = []; // [tick, pad, flickCode]
+  }
+
+  record(tick, pad, flick) {
+    if (this.events.length >= 4096) return;
+    const fc = flick === "down" ? 1 : flick === "up" ? 2 : 0;
+    this.events.push([tick | 0, pad | 0, fc]);
+  }
+
+  serializeCapped(summary = {}) {
+    const obj = {
+      ...this.meta,
+      score: summary.score || 0,
+      rank: summary.rank || "C",
+      maxCombo: summary.maxCombo || 0,
+      checksum: 0,
+      events: this.events,
+    };
+    let json = JSON.stringify(obj);
+    while (json.length > MAX_REPLAY_BYTES - 128 && obj.events.length > 0) {
+      obj.events.pop();
+      json = JSON.stringify(obj);
+    }
+    obj.checksum = fnv1a32(JSON.stringify(obj.events) + obj.seedHex + obj.stageId);
+    return JSON.stringify(obj);
+  }
+
+  static parseVerified(rawJson) {
+    const obj = JSON.parse(rawJson);
+    if (!obj || obj.v !== 1 || !Array.isArray(obj.events)) {
+      throw new Error("INVALID_REPLAY_FORMAT");
+    }
+    const expected = fnv1a32(JSON.stringify(obj.events) + obj.seedHex + obj.stageId);
+    if (obj.checksum !== expected) {
+      throw new Error("REPLAY_CHECKSUM_MISMATCH");
+    }
+    return obj;
+  }
+}
+
+const FLICK_FROM_CODE = ["none", "down", "up"];
+
+/** Main 120Hz headless deterministic simulation engine. */
+export class HarunCallSimulation {
+  constructor({ stageId = "stage1", difficultyId = "normal", seedHex = "0123456789abcdef0123456789abcdef" } = {}) {
+    this.stage = STAGES.find((s) => s.id === stageId) || STAGES[0];
+    this.difficulty = DIFFICULTIES[difficultyId] || DIFFICULTIES.normal;
+    this.seedHex = seedHex;
+    this.prng = new Xoshiro128StarStar(seedHex);
+    this.thermal = new ThermalAutomaton2D(THERMAL_GRID_SIZE);
+    this.recorder = new ChaosReplayRecorder({
+      stageId: this.stage.id,
+      difficultyId: this.difficulty.id,
+      seedHex: this.seedHex,
+    });
+    this.reset();
+  }
+
+  reset() {
+    this.prng.reseedHex(this.seedHex);
+    this.thermal.reset(0.15);
+    this.tick = 0;
+    this.songSec = 0;
+    this.finished = false;
+    this.score = 0;
+    this.combo = 0;
+    this.maxCombo = 0;
+    this.heat = 15; // 0..100; 75..99 = High Heat Cool-Down Counter Window!
+    this.feverTicks = 0;
+    this.overheatLockTicks = 0;
+    this.coolDownCounters = 0;
+    this.perfectCount = 0;
+    this.goodCount = 0;
+    this.missCount = 0;
+    this.misSummonActive = null; // { charId, expireTick }
+    this.activeSummon = {
+      isHybrid: false,
+      charId: "harun",
+      parts: { body: "harun", head: "harun", accessory: "harun", prop: "harun", jaw: "harun" },
+      nameJa: CHARACTERS.harun.nameJa,
+      lineJa: "呼んだ？",
+      element: "gold",
+      spawnTick: 0,
+    };
+    this.discoveredChars = new Set(["player", "harun"]);
+    this.discoveredHybrids = new Map();
+    this.pendingEvents = [];
+    this.phraseDriftAcc = { sumDx: 0, count: 0 };
+    this.endlessChunkIndex = 0;
+    this.chart = generateStageChart(this.stage.id, this.difficulty.id, this.prng, 0, 16);
+    this.nextNoteCursor = 0;
+  }
+
+  consumeEvents() {
+    const out = this.pendingEvents;
+    this.pendingEvents = [];
+    return out;
+  }
+
+  _emit(type, payload) {
+    this.pendingEvents.push({ type, tick: this.tick, songSec: this.songSec, ...payload });
+  }
+
+  /** Executes exactly one 120Hz fixed simulation tick (dt = 1/120s). */
+  stepFixed(externalSongSec = null) {
+    if (this.finished) return;
+    this.tick += 1;
+    this.songSec = externalSongSec !== null ? externalSongSec : this.tick * FIXED_DT;
+
+    if (this.feverTicks > 0) this.feverTicks -= 1;
+    if (this.overheatLockTicks > 0) this.overheatLockTicks -= 1;
+
+    // Passive heat decay (~0.54%/sec) and 2D Thermal Automaton diffusion every 4 ticks (30Hz PDE)
+    this.heat = Math.max(0, this.heat - 0.0045);
+    if (this.tick % 4 === 0) {
+      this.thermal.step(0.18, 0.996);
+    }
+
+    // Expire active mis-summon tsukkomi window
+    if (this.misSummonActive && this.tick >= this.misSummonActive.expireTick) {
+      this.misSummonActive = null;
+    }
+
+    // Check missed notes past the good judgment window
+    const goodSec = this.difficulty.goodMs / 1000;
+    while (this.nextNoteCursor < this.chart.notes.length) {
+      const note = this.chart.notes[this.nextNoteCursor];
+      if (note.judged) {
+        this.nextNoteCursor++;
+        continue;
+      }
+      if (this.songSec > note.targetSec + goodSec) {
+        note.judged = true;
+        note.judgment = "miss";
+        this.nextNoteCursor++;
+        this._handleMiss(note);
+      } else {
+        break;
+      }
+    }
+
+    // Endless chunk append
+    if (this.stage.endless && this.songSec >= this.chart.totalDurationSec - 4.0) {
+      this.endlessChunkIndex++;
+      const startBar = this.endlessChunkIndex * 16;
+      const more = generateStageChart(this.stage.id, this.difficulty.id, this.prng, startBar, 16);
+      const offsetSec = this.chart.totalDurationSec;
+      for (const n of more.notes) {
+        n.targetSec += offsetSec;
+        n.responseSec += offsetSec;
+        this.chart.notes.push(n);
+      }
+      this.chart.totalDurationSec += more.totalDurationSec;
+      this.chart.bpm = more.bpm;
+      this._emit("endless_speedup", { bpm: more.bpm });
+    }
+
+    // Non-endless stage completion
+    if (!this.stage.endless && this.songSec >= this.chart.totalDurationSec) {
+      this.finished = true;
+      this._emit("stage_complete", this.getSummary());
+    }
+  }
+
+  /** Handles player pad tap (0..3) + optional flick ('none'|'down'|'up'). */
+  handleInput(pad, flick = "none", record = true) {
+    if (this.finished) return null;
+    if (record) this.recorder.record(this.tick, pad, flick);
+
+    // Quick Tsukkomi recovery when a comedic mis-summon is lingering on stage
+    if (flick === "up" && this.misSummonActive) {
+      const targetId = this.misSummonActive.charId;
+      this.misSummonActive = null;
+      this.score += Math.round(350 * this.difficulty.scoreMult);
+      this._emit("tsukkomi_shatter", { charId: targetId, lineJa: "ちがう！" });
+    }
+
+    const perfSec = this.difficulty.perfectMs / 1000;
+    const goodSec = this.difficulty.goodMs / 1000;
+
+    // Find closest unjudged note within +/- goodSec
+    let bestNote = null;
+    let bestDelta = Infinity;
+    for (let i = this.nextNoteCursor; i < Math.min(this.chart.notes.length, this.nextNoteCursor + 8); i++) {
+      const n = this.chart.notes[i];
+      if (n.judged) continue;
+      const dt = this.songSec - n.targetSec;
+      if (Math.abs(dt) <= goodSec && Math.abs(dt) < Math.abs(bestDelta)) {
+        bestDelta = dt;
+        bestNote = n;
+      }
+    }
+
+    this._emit("pad_tap", { pad, flick, syllable: bestNote?.syllable || ["あっ", "らー", "や", "な"][pad % 4] });
+
+    if (!bestNote) {
+      return { judgment: "empty", pad, flick };
+    }
+
+    const padMatched = bestNote.pad === pad || this.difficulty.flickAssist;
+    const absDt = Math.abs(bestDelta);
+    const dx = Math.max(-1, Math.min(1, bestDelta / goodSec));
+
+    let judgment = "good";
+    if (padMatched && absDt <= perfSec) {
+      judgment = "perfect";
+      this.perfectCount++;
+    } else if (padMatched) {
+      judgment = "good";
+      this.goodCount++;
+    } else {
+      judgment = "good"; // Wrong syllable pad shifts Phonetic Drift rather than hard-killing fun!
+      this.goodCount++;
+    }
+
+    bestNote.judged = true;
+    bestNote.judgment = judgment;
+    this.combo += 1;
+    if (this.combo > this.maxCombo) this.maxCombo = this.combo;
+
+    const heatMult = 1 + Math.min(1.5, (this.heat / 100) * 1.5);
+    const feverMult = this.feverTicks > 0 ? 3.0 : 1.0;
+    const basePts = judgment === "perfect" ? 180 : 110;
+    this.score += Math.round(basePts * heatMult * feverMult * this.difficulty.scoreMult);
+
+    this.phraseDriftAcc.sumDx += padMatched ? dx : dx + (pad > bestNote.pad ? 0.55 : -0.55);
+    this.phraseDriftAcc.count += 1;
+
+    this._emit("note_judge", {
+      noteId: bestNote.id,
+      pad,
+      judgment,
+      deltaMs: Math.round(bestDelta * 1000),
+      combo: this.combo,
+      syllable: bestNote.syllable,
+    });
+
+    if (bestNote.isPhraseEnd) {
+      const avgDx = this.phraseDriftAcc.count > 0 ? this.phraseDriftAcc.sumDx / this.phraseDriftAcc.count : dx;
+      this.phraseDriftAcc = { sumDx: 0, count: 0 };
+      const effectiveFlick = this.difficulty.flickAssist && flick === "none" ? bestNote.requiredFlick : flick;
+      let dy = 0;
+      if (bestNote.requiredFlick === "down" && effectiveFlick !== "down") dy = 0.65;
+      else if (bestNote.requiredFlick === "up" && effectiveFlick !== "up") dy = -0.65;
+      else if (bestNote.requiredFlick === "none" && effectiveFlick === "down") dy = -0.5;
+      else if (bestNote.requiredFlick === "none" && effectiveFlick === "up") dy = 0.5;
+      this._triggerSummon(bestNote.intent, effectiveFlick, avgDx, dy);
+    }
+
+    return { judgment, deltaMs: Math.round(bestDelta * 1000), combo: this.combo };
+  }
+
+  _triggerSummon(targetIntent, actualFlick, dx, dy) {
+    const summon = resolvePhoneticDrift({
+      dx,
+      dy,
+      targetIntent,
+      actualFlick,
+      heat: this.heat,
+      combo: this.combo,
+      prng: this.prng,
+    });
+
+    this.activeSummon = { ...summon, spawnTick: this.tick };
+    this.discoveredChars.add(summon.charId);
+    if (summon.isHybrid && summon.hybridId) {
+      this.discoveredHybrids.set(summon.hybridId, {
+        hybridId: summon.hybridId,
+        nameJa: summon.nameJa,
+        lineJa: summon.lineJa,
+        parts: summon.parts,
+      });
+    }
+
+    // Q29:A Strategic Dual Rule — High-Heat Rapid Cool-Down Counter!
+    let coolDownTriggered = false;
+    if ((summon.charId === "netsusama" || summon.element === "cryo") && this.heat >= 75) {
+      coolDownTriggered = true;
+      this.coolDownCounters += 1;
+      this.feverTicks = FIXED_HZ * 6; // 6 seconds x3.0 Cryo Fever!
+      this.heat = Math.max(8, this.heat - 52);
+      this.score += Math.round(1600 * this.difficulty.scoreMult);
+      this.thermal.inject(12, 12, 10, -1.35);
+      this._emit("cooldown_counter", {
+        charId: summon.charId,
+        nameJa: summon.nameJa,
+        lineJa: "急速冷却！こんにちは！",
+        heat: this.heat,
+      });
+    } else {
+      this.heat = Math.max(0, Math.min(100, this.heat + summon.heatDelta));
+      const feverMult = this.feverTicks > 0 ? 3.0 : 1.0;
+      this.score += Math.round(summon.scoreBonus * feverMult * this.difficulty.scoreMult);
+      if (summon.element === "cryo") {
+        this.thermal.inject(12, 12, 7, -0.85);
+      } else if (summon.element === "gold" || summon.element === "heat") {
+        this.thermal.inject(12, 12, 7, 0.85);
+      }
+    }
+
+    // Overheat 100% penalty
+    if (this.heat >= 100) {
+      this.heat = 55;
+      this.combo = Math.floor(this.combo / 2);
+      this.overheatLockTicks = FIXED_HZ * 2;
+      this.thermal.inject(12, 12, 11, 1.0);
+      this._emit("overheat_burst", { heat: this.heat, combo: this.combo });
+    }
+
+    if (summon.kind === "mis_summon" || summon.kind === "hybrid_drift") {
+      this.misSummonActive = { charId: summon.charId, expireTick: this.tick + FIXED_HZ * 2 };
+    }
+
+    this._emit("summon", {
+      summon,
+      coolDownTriggered,
+      heat: this.heat,
+      avgTemperature: this.thermal.avgTemperature,
+      score: this.score,
+      combo: this.combo,
+    });
+  }
+
+  _handleMiss(note) {
+    this.missCount += 1;
+    this.combo = 0;
+    this.phraseDriftAcc = { sumDx: 0, count: 0 };
+    this._emit("note_miss", { noteId: note.id, pad: note.pad });
+
+    if (note.isPhraseEnd) {
+      // Missed end of call triggers comedic mis-summon!
+      this._triggerSummon(note.intent, "none", 0.92, 0.5);
+    }
+  }
+
+  getAccuracy() {
+    const total = this.perfectCount + this.goodCount + this.missCount;
+    if (total === 0) return 1.0;
+    return (this.perfectCount + this.goodCount * 0.65) / total;
+  }
+
+  getSummary() {
+    const accuracy = this.getAccuracy();
+    const rank = computeRank(this.score, accuracy, this.maxCombo);
+    const unlockedTitles = [];
+    if (!this.stage.endless && this.finished) unlockedTitles.push("first_call");
+    if (this.coolDownCounters >= 3) unlockedTitles.push("cryo_master");
+    if (this.maxCombo >= 50) unlockedTitles.push("combo_50");
+    if (this.discoveredHybrids.size >= 5) unlockedTitles.push("hybrid_collector");
+    if (this.discoveredChars.size >= 10) unlockedTitles.push("bestiary_all");
+    if (rank === "S+") unlockedTitles.push("rank_s_plus");
+
+    return {
+      stageId: this.stage.id,
+      difficultyId: this.difficulty.id,
+      score: this.score,
+      rank,
+      accuracy: Number(accuracy.toFixed(4)),
+      maxCombo: this.maxCombo,
+      perfectCount: this.perfectCount,
+      goodCount: this.goodCount,
+      missCount: this.missCount,
+      coolDownCounters: this.coolDownCounters,
+      discoveredChars: Array.from(this.discoveredChars).sort(),
+      discoveredHybrids: Array.from(this.discoveredHybrids.values()),
+      unlockedTitles: unlockedTitles.filter((t) => TITLES.some((x) => x.id === t)),
+      replayJson: this.recorder.serializeCapped({
+        score: this.score,
+        rank,
+        maxCombo: this.maxCombo,
+      }),
+    };
+  }
+}
+
+/** Replays a recorded Chaos Replay deterministically on the headless core. */
+export function simulateChaosReplay(rawReplayJson) {
+  const data = ChaosReplayRecorder.parseVerified(rawReplayJson);
+  const sim = new HarunCallSimulation({
+    stageId: data.stageId,
+    difficultyId: data.difficultyId,
+    seedHex: data.seedHex,
+  });
+  let evIdx = 0;
+  const maxTicks = Math.ceil((sim.chart.totalDurationSec + 1) * FIXED_HZ);
+  for (let t = 1; t <= maxTicks && !sim.finished; t++) {
+    sim.stepFixed(null);
+    while (evIdx < data.events.length && data.events[evIdx][0] <= sim.tick) {
+      const [, pad, flickCode] = data.events[evIdx++];
+      sim.handleInput(pad, FLICK_FROM_CODE[flickCode] || "none", false);
+    }
+  }
+  return sim.getSummary();
+}

@@ -38,9 +38,94 @@ class RadioPackTransferService : JobService() {
 
         private const val CHANNEL_ID = "daytool_radio_pack_transfer"
         private const val NOTIF_ID = 46199
+        private const val MAX_REDIRECTS = 3
+        private val DEFAULT_BUNDLED_ASSETS = arrayOf(
+            "radio_standard_int8.onnx",
+            "radio_ultra_int8.onnx",
+            "daytool_radio_starter_40inst_16bit.rdpk",
+        )
+        private val extractLock = Any()
 
         fun packDirectory(context: Context): File =
             File(context.applicationContext.filesDir, "radio_packs").apply { mkdirs() }
+
+        /**
+         * Discovers all safe `.onnx` and `.rdpk` assets bundled under APK `assets/radio/`
+         * (e.g. Starter 3.3 MB in slim Play AABs, or Starter + Standard 132 MB + Ultra 463 MB
+         * in full offline standalone APKs).
+         */
+        fun discoverBundledAssetNames(context: Context): List<String> {
+            val assets = context.applicationContext.assets
+            val listed = runCatching { assets.list("radio")?.toList() }.getOrNull().orEmpty()
+            val safe = listed
+                .filter { RadioGatePolicy.isSafePackFileName(it) }
+                .distinct()
+                .sorted()
+            return if (safe.isNotEmpty()) safe else DEFAULT_BUNDLED_ASSETS.toList()
+        }
+
+        /**
+         * Returns the union of already-extracted packs in `filesDir/radio_packs/` and any
+         * bundled `.rdpk`/`.onnx` assets inside APK `assets/radio/` so the UI accurately
+         * reports bundled offline studio packs as installed even before first playback.
+         */
+        fun listAvailablePacks(context: Context): List<Pair<String, Long>> {
+            val merged = LinkedHashMap<String, Long>()
+            val dir = packDirectory(context)
+            dir.listFiles()
+                ?.filter { it.isFile && RadioGatePolicy.isSafePackFileName(it.name) && it.length() > 0L }
+                ?.sortedBy { it.name }
+                ?.forEach { merged[it.name] = it.length() }
+
+            val assets = context.applicationContext.assets
+            for (name in discoverBundledAssetNames(context)) {
+                if (!merged.containsKey(name)) {
+                    val assetLen = runCatching {
+                        assets.openFd("radio/$name").use { it.length }
+                    }.getOrDefault(0L)
+                    merged[name] = assetLen.coerceAtLeast(0L)
+                }
+            }
+            return merged.entries.sortedBy { it.key }.map { it.key to it.value }
+        }
+
+        /**
+         * Thread-safely and idempotently extracts all bundled INT8 ONNX models and `.rdpk`
+         * instrument packs from APK `assets/radio/` into `filesDir/radio_packs/` so ONNX Runtime
+         * and real studio mmap playback are active immediately on first launch without overwriting
+         * newer user-downloaded packs.
+         */
+        fun ensureBundledAssetsExtracted(context: Context): File = synchronized(extractLock) {
+            val dir = packDirectory(context)
+            val assets = context.applicationContext.assets
+            for (name in discoverBundledAssetNames(context)) {
+                val dest = File(dir, name)
+                val expectedLen = runCatching {
+                    assets.openFd("radio/$name").use { it.length }
+                }.getOrDefault(-1L)
+                if (dest.isFile && dest.length() > 0L) {
+                    if (expectedLen <= 0L || dest.length() == expectedLen) continue
+                }
+                val tmp = File(dir, "$name.extract.tmp")
+                runCatching {
+                    assets.open("radio/$name").use { input ->
+                        FileOutputStream(tmp).use { output ->
+                            input.copyTo(output, bufferSize = 256 * 1024)
+                            output.flush()
+                        }
+                    }
+                    if (tmp.length() > 0L && (expectedLen <= 0L || tmp.length() == expectedLen)) {
+                        if (dest.exists()) dest.delete()
+                        tmp.renameTo(dest)
+                    } else {
+                        tmp.delete()
+                    }
+                }.onFailure {
+                    runCatching { tmp.delete() }
+                }
+            }
+            return dir
+        }
 
         /**
          * Schedules a User-Initiated Data Transfer job on Android 14+ (API 34+)
@@ -138,6 +223,40 @@ class RadioPackTransferService : JobService() {
         super.onDestroy()
     }
 
+    private fun openWithSafeRedirects(initialUrl: String): HttpURLConnection? {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!RadioGatePolicy.isAllowedPackUrl(currentUrl)) return null
+            val parsed = URL(currentUrl)
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = false
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                requestMethod = "GET"
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                return conn
+            }
+            if (code in setOf(301, 302, 303, 307, 308) && hop < MAX_REDIRECTS) {
+                val loc = conn.getHeaderField("Location")?.trim()
+                conn.disconnect()
+                if (loc.isNullOrEmpty() || !RadioGatePolicy.isAllowedPackUrl(loc)) {
+                    return null
+                }
+                val nextHost = runCatching { URL(loc).host }.getOrDefault("")
+                if (!RadioGatePolicy.isAllowedRedirectHost(nextHost)) {
+                    return null
+                }
+                currentUrl = loc
+                continue
+            }
+            conn.disconnect()
+            return null
+        }
+        return null
+    }
+
     private fun downloadAndVerify(
         params: JobParameters,
         urlString: String,
@@ -149,15 +268,7 @@ class RadioPackTransferService : JobService() {
         val targetFile = File(dir, fileName)
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                requestMethod = "GET"
-            }
-            if (conn.responseCode !in 200..299) {
-                return false
-            }
+            conn = openWithSafeRedirects(urlString) ?: return false
             val totalLen = conn.contentLengthLong.coerceAtLeast(1L)
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L

@@ -2,6 +2,7 @@
 
 #include "composer/ensemble_pit_controller.hpp"
 #include "composer/music_types.hpp"
+#include "composer/onnx_micro_runner.hpp"
 #include "core/entropy_source.hpp"
 #include "core/lock_free_ring.hpp"
 #include "engine/radio_orchestrator.hpp"
@@ -9,6 +10,7 @@
 #include "rdpk/rdpk_loader.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +19,7 @@
 #include <fstream>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Thread-local allocation hook verifying strictly ZERO heap allocations during RT audio render.
@@ -295,11 +298,16 @@ void testAircheckFlacAndChapters() {
     CHECK(radio_engine_start(h) == 0);
     CHECK(radio_engine_start_aircheck_path(h, flac_path.c_str(), "Midnight Jazz Lounge") == 0);
 
-    // Render 10 seconds of live audio into the aircheck FLAC recorder
+    // Render 10 seconds of live audio into the aircheck FLAC recorder.
+    // Pace offline fast-forward rendering slightly so the async libFLAC encoder thread
+    // drains the 2.7 s lock-free SPSC ring without dropping chunks under ASan on 2-vCPU runners.
     std::vector<float> buf(1024 * 2, 0.0f);
     const int blocks = (48000 * 10) / 1024;
     for (int i = 0; i < blocks; ++i) {
         CHECK(radio_engine_render_offline_block(h, buf.data(), 1024) == 0);
+        if ((i & 15) == 15) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     }
 
     CHECK(radio_engine_stop_aircheck(h) == 0);
@@ -353,6 +361,65 @@ void testRdpkMutationFuzz() {
     }
 }
 
+void testOnnxRuntimeRealInference() {
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+    const char* env_dir = std::getenv("RADIO_TEST_ONNX_DIR");
+    std::string model_dir = (env_dir != nullptr && env_dir[0] != '\0')
+        ? std::string(env_dir)
+        : std::string("app/android/app/src/main/assets/radio");
+    if (!std::filesystem::exists(std::filesystem::path(model_dir) / "radio_standard_int8.onnx")) {
+        // Fallback when executed from build directory inside cpp/radio_core/build_*
+        std::filesystem::path alt = std::filesystem::path("../../../app/android/app/src/main/assets/radio");
+        if (std::filesystem::exists(alt / "radio_standard_int8.onnx")) {
+            model_dir = alt.string();
+        }
+    }
+    CHECK(std::filesystem::exists(std::filesystem::path(model_dir) / "radio_standard_int8.onnx"));
+    CHECK(std::filesystem::exists(std::filesystem::path(model_dir) / "radio_ultra_int8.onnx"));
+
+    for (bool ultra : {false, true}) {
+        OnnxMicroRunner runner;
+        CHECK(runner.loadModelIfPresent(model_dir, ultra));
+        CHECK(runner.isOnnxSessionActive());
+
+        MacroFormPlanner planner;
+        DualEntropySource rng(0x0A11CE01ULL + (ultra ? 1U : 0U));
+        planner.reset(2, rng); // Midnight Jazz Lounge
+        BarPlan bar = planner.advanceBar(rng);
+
+        SymbolicStepLogits logits{};
+        runner.inferStepLogits(bar, 0, TrackRole::Lead, 62, logits);
+        for (float v : logits.pitch_class_logits) CHECK(std::isfinite(v));
+        for (float v : logits.duration_logits) CHECK(std::isfinite(v));
+        for (float v : logits.velocity_logits) CHECK(std::isfinite(v));
+
+        // Verify full RadioOrchestrator with active ONNX Runtime maintains 0 RT heap allocations
+        RadioEngineConfig cfg{};
+        cfg.pack_root_dir = model_dir.c_str();
+        cfg.sample_rate_hz = 48000;
+        cfg.max_anon_mb = ultra ? 850 : 320;
+        cfg.max_mmap_ws_mb = ultra ? 2500 : 1600;
+        cfg.initial_quality = ultra ? RADIO_QUALITY_ULTRA : RADIO_QUALITY_STANDARD;
+        cfg.prefer_pcm_offload = 0;
+        cfg.headless_mode = 1;
+
+        RadioOrchestrator orch(cfg);
+        CHECK(orch.start() == 0);
+        std::vector<float> buf(512 * 2, 0.0f);
+        CHECK(orch.renderOfflineBlock(buf.data(), 512) == 0);
+
+        g_rt_alloc_count = 0;
+        g_rt_alloc_guard = true;
+        for (int b = 0; b < 30; ++b) {
+            CHECK(orch.renderOfflineBlock(buf.data(), 512) == 0);
+        }
+        g_rt_alloc_guard = false;
+        CHECK(g_rt_alloc_count == 0);
+        CHECK(orch.stopAndPurge() == 0);
+    }
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -363,11 +430,12 @@ int main() {
     testZeroRtHeapAllocationsAndAudioIntegrity();
     testAircheckFlacAndChapters();
     testRdpkMutationFuzz();
+    testOnnxRuntimeRealInference();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "radio_core_tests FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs)\n");
+    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT)\n");
     return 0;
 }

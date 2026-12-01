@@ -54,6 +54,25 @@ Statically linked Rust crates (exact versions in `rust/pass_core/Cargo.lock`), a
 - **maplibre** (`maplibre` / `maplibre_native` / `maplibre_native_ffi` — MapLibre Native) — BSD 2-Clause / BSD 3-Clause License (GPL-3.0 compatible).
 - **GeographicLib-Java** (`net.sf.geographiclib:GeographicLib-Java:2.1`) — MIT License (WGS84 Karney geodesic distance/azimuth).
 - **OpenStreetMap Offline Map Data** (user-imported on-demand offline packs, not bundled in APK) — © OpenStreetMap contributors, licensed under the **Open Database License (ODbL 1.0)** (`https://www.openstreetmap.org/copyright`).
+- **go-pmtiles** (build-time offline vector tile extraction tool) — BSD 3-Clause License.
+
+## Rocin'Time v1.0 native core (`rust/rocintime_core`, shipped as `librocintime_core.so` & `decryptor.wasm`)
+Statically linked Rust crates (exact versions in `rust/rocintime_core/Cargo.lock`), verified via `cargo-deny`:
+- **blsful / bls12_381_plus** — Apache-2.0 OR MIT
+- **reed-solomon-simd** — MIT OR Apache-2.0
+- **slh-dsa / ml-dsa / argon2 / hkdf / sha2 / aes-gcm / chacha20poly1305** — MIT OR Apache-2.0
+- **Wasmtime** (CI/local 3-way 2036 WASI verification runtime, not bundled in APK) — Apache-2.0 WITH LLVM-exception.
+
+## DAYTOOL Radio native core (`cpp/radio_core`, shipped as `libradio_core.so` & `libonnxruntime.so`)
+- **Google Oboe** (`v1.11.2`) — Apache License 2.0.
+- **Xiph.Org libFLAC** (`1.5.0`) — BSD 3-Clause License.
+- **Microsoft ONNX Runtime** (`1.32.0`, fetched from Maven Central with SHA-256 verification) — MIT License.
+- **AndroidX Media3 Session** (`1.11.1`) — Apache License 2.0.
+- **40-Instrument Real-Recorded CC0-1.0 & CC-BY-3.0 Studio Packs (`.rdpk`)** — Full per-library commit pins, authors, and CC-BY 3.0 attributions are listed in [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md).
+
+## Cash Drive APP v1.0 (`app/android/.../cashdrive`)
+- **AndroidX WebKit** (`androidx.webkit:webkit:1.18.0`) — Apache License 2.0.
+
 
 ## SS Mangan native core (`rust/mangan_core`, shipped as `libmangan_core.so`)
 Statically linked Rust crates (exact versions in `rust/mangan_core/Cargo.lock`), isolated from `rust/pass_core` and GPL-3.0 compatible:

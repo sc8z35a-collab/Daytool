@@ -17,6 +17,11 @@ on:
         type: boolean
         required: true
         default: false
+      bundle_radio_studio_packs:
+        description: 'true: APK に DAYTOOL Radio 40楽器スタジオ実録パック Standard (132MB) + Ultra 24-bit (463MB) を完全オフライン同梱（Play ストア AAB は 200MB 制限保護のため自動でスターターのみ）'
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: read
@@ -152,7 +157,7 @@ jobs:
           (cd rust/daytool_crypto_common && cargo test --release)
           (cd rust/pass_core && cargo deny check advisories bans licenses sources && cargo test --locked --release)
           (cd rust/mangan_core && cargo deny check advisories bans licenses sources && cargo test --locked --release)
-          (cd rust/rocintime_core && cargo test --release)
+          (cd rust/rocintime_core && cargo deny check advisories bans licenses sources && cargo test --release)
 
       - name: Prepare Release Keystore (Decode Secret or First-Time Generate)
         id: keystore
@@ -309,8 +314,14 @@ jobs:
           PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ secrets.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
           DAYTOOL_TLS_CERT_PINS: ${{ secrets.DAYTOOL_TLS_CERT_PINS }}
           ITIZU_PACK_ED25519_PUBKEY_HEX: ${{ vars.ITIZU_PACK_ED25519_PUBKEY_HEX }}
+          BUNDLE_RADIO_STUDIO_PACKS: ${{ inputs.bundle_radio_studio_packs }}
         run: |
           set -euo pipefail
+          if [[ "${BUNDLE_RADIO_STUDIO_PACKS}" == "true" ]]; then
+            ../scripts/fetch_radio_studio_packs.sh
+          else
+            ../scripts/fetch_radio_studio_packs.sh --clean
+          fi
           # Secua Z2 / TEPPEKI L4: obfuscate Dart code; the symbol files (needed to read
           # obfuscated crash stacks with `flutter symbolize`) are kept as an artifact.
           EXTRA_DEFINES=()
@@ -344,6 +355,8 @@ jobs:
           ITIZU_PACK_ED25519_PUBKEY_HEX: ${{ vars.ITIZU_PACK_ED25519_PUBKEY_HEX }}
         run: |
           set -euo pipefail
+          # Always keep Play Store AAB slim (Starter 3.25 MB + UIDT download) to stay under Google Play's 200 MB base-module cap.
+          ../scripts/fetch_radio_studio_packs.sh --clean
           # Secua Z2 L2 (Fail-Close): Google Play re-signs AABs with the Play App Signing key.
           # Never publish an AAB with an empty signature pin; fail the release build until
           # GOOGLE_PLAY_APP_SIGNING_SHA256 is configured in GitHub Secrets.
@@ -418,25 +431,51 @@ jobs:
             fi
           done
 
-      - name: Check the release contains Radio core (64-bit 16 KB) & Cash Drive manifest
+      - name: Check the release contains Radio core + ONNX Runtime (64-bit 16 KB), bundled models & Cash Drive manifest
         shell: bash
+        env:
+          BUNDLE_RADIO_STUDIO_PACKS: ${{ inputs.bundle_radio_studio_packs }}
         run: |
           set -euo pipefail
           scripts/build_radio_core.sh --verify-only
           for f in app/build/app/outputs/flutter-apk/app-release.apk app/build/app/outputs/bundle/release/app-release.aab; do
             [[ -f "${f}" ]] || continue
+            size_mb="$(( $(stat -c %s "${f}") / 1048576 ))"
             listing="$(unzip -l "${f}")"
-            arm64="$(printf '%s\n' "${listing}" | grep -c 'arm64-v8a/libradio_core\.so$' || true)"
-            x64="$(printf '%s\n' "${listing}" | grep -c 'x86_64/libradio_core\.so$' || true)"
-            cd_manifest="$(printf '%s\n' "${listing}" | grep -c 'assets/cash_drive/manifest\.json$' || true)"
-            echo "${f}: radio arm64=${arm64} x86_64=${x64} cash_drive_manifest=${cd_manifest}"
-            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 ]]; then
-              echo "::error::${f} does not contain 64-bit libradio_core.so for arm64-v8a and x86_64"
+            arm64="$(grep -c 'arm64-v8a/libradio_core\.so$' <<< "${listing}" || true)"
+            x64="$(grep -c 'x86_64/libradio_core\.so$' <<< "${listing}" || true)"
+            ort_arm64="$(grep -c 'arm64-v8a/libonnxruntime\.so$' <<< "${listing}" || true)"
+            ort_x64="$(grep -c 'x86_64/libonnxruntime\.so$' <<< "${listing}" || true)"
+            onnx_std="$(grep -c 'assets/radio/radio_standard_int8\.onnx$' <<< "${listing}" || true)"
+            onnx_ult="$(grep -c 'assets/radio/radio_ultra_int8\.onnx$' <<< "${listing}" || true)"
+            cd_manifest="$(grep -c 'assets/cash_drive/manifest\.json$' <<< "${listing}" || true)"
+            echo "${f} (${size_mb} MiB): radio arm64=${arm64} x86_64=${x64} ort=${ort_arm64}/${ort_x64} onnx=${onnx_std}/${onnx_ult} cash_drive_manifest=${cd_manifest}"
+            if [[ "${arm64}" -lt 1 || "${x64}" -lt 1 || "${ort_arm64}" -lt 1 || "${ort_x64}" -lt 1 ]]; then
+              echo "::error::${f} missing 64-bit libradio_core.so or libonnxruntime.so"
+              exit 1
+            fi
+            if [[ "${onnx_std}" -lt 1 || "${onnx_ult}" -lt 1 ]]; then
+              echo "::error::${f} missing bundled INT8 ONNX composer models"
               exit 1
             fi
             if [[ "${cd_manifest}" -lt 1 ]]; then
               echo "::error::${f} does not contain bundled assets/cash_drive/manifest.json"
               exit 1
+            fi
+            if [[ "${f}" == *.apk ]]; then
+              if [[ "${size_mb}" -gt 4096 ]]; then
+                echo "::error::${f} exceeds 4096 MiB APK ceiling (${size_mb} MiB)"
+                exit 1
+              fi
+              if [[ "${BUNDLE_RADIO_STUDIO_PACKS}" == "true" ]]; then
+                std_pk="$(grep -c 'assets/radio/daytool_radio_standard_40inst_16bit\.rdpk$' <<< "${listing}" || true)"
+                ult_pk="$(grep -c 'assets/radio/daytool_radio_ultra_40inst_24bit\.rdpk$' <<< "${listing}" || true)"
+                if [[ "${std_pk}" -lt 1 || "${ult_pk}" -lt 1 ]]; then
+                  echo "::error::${f} missing bundled Standard/Ultra 40-instrument studio .rdpk packs"
+                  exit 1
+                fi
+                echo "Verified full offline studio .rdpk packs bundled in ${f} (${size_mb} MiB <= 4096 MiB)"
+              fi
             fi
           done
 

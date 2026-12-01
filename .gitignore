@@ -68,3 +68,6 @@ aichi_offline_pack*.zip
 app/android/app/src/main/jniLibs/
 app/android/app/src/main/assets/rocintime/
 cpp/radio_core/build*/
+# Large DAYTOOL Radio studio .rdpk packs (Standard 132 MB / Ultra 463 MB) fetched from GitHub Release radio-packs-v1 for full offline APK builds
+app/android/app/src/main/assets/radio/daytool_radio_standard_*.rdpk
+app/android/app/src/main/assets/radio/daytool_radio_ultra_*.rdpk

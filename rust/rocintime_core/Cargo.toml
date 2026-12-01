@@ -30,7 +30,7 @@ test-short-lock = []
 
 # Every dependency is MIT, Apache-2.0, or BSD-3-Clause (GPL-3.0 compatible).
 [dependencies]
-daytool_crypto_common = { path = "../daytool_crypto_common" }
+daytool_crypto_common = { version = "0.1.0", path = "../daytool_crypto_common" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 hkdf = "0.13"
 sha2 = "0.11"

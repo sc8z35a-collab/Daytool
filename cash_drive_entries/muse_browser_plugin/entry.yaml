@@ -1,0 +1,31 @@
+# Cash Drive APP — 第 1 号公式収容エントリ: MUSE Browser plugin
+# 検証ビルド: python3 scripts/package_cash_drive.py && python3 scripts/package_cash_drive.py --verify
+#
+# - 本エントリ自体のソースは GPL-3.0-or-later（DAYTOOL 本体互換・禁止バイナリ不在）
+# - DAYTOOL 側は完全オフライン（通信 0 バイト）で静的バンドルを検証・出力する（Q6:A）
+# - Muse Secure VM 導入時に任意・バージョン固定の外部 OSS（SearXNG AGPL-3.0-or-later /
+#   Playwright 1.65.2 Apache-2.0）をユーザー空間 venv へ自動導入可能（Q5:A, Q7:B）
+
+id: muse_browser_plugin
+title: "MUSE Browser plugin"
+version: "1.0.0"
+category: prototype
+runtime: flutter_module
+status: experimental
+license: GPL-3.0-or-later
+third_party_notices: "Optional Muse VM user-space components: SearXNG 2026.11.30+ac80ddb03 (AGPL-3.0-or-later) & Playwright for Python 1.65.2 (Apache-2.0). See THIRD_PARTY_NOTICES.md and payload/NOTICE."
+entrypoint: "muse_browser_plugin"
+post_mortem:
+  summary: "Meta Muse（muse.ai / Muse Secure VM）の標準リモートブラウザ枠は共有IP・アクセシビリティツリー制約・単発スナップショット上限があるため、2026年12月1日時点の Muse Secure VM 実機構成（AMD EPYC 9D25 2 vCPU / 8 GiB RAM スワップなし / 100 GiB /home/hatch / 同梱 /opt/meta-chromium/chrome / Sentinel 198.19.0.1:3128）へ完全適合させた本物の検索エンジン＋フルブラウザプラグインを Cash Drive APP からオフライン出力する。"
+  known_issues:
+    - "Sentinel の送信バジェット（60分あたり単一オリジネータ 2 MiB / ドメイン 5 MiB）や新規ドメイン承認ダイアログは正規仕様として尊重し、回避は行わない。"
+    - "サイト側の CAPTCHA・Cloudflare Challenge・認証壁は自動突破せず HUMAN_HANDOFF_REQUIRED としてユーザー操作へ引き継ぐ。"
+    - "Muse VM にスワップが無いため、空きメモリ 1 GiB 未満時は Chromium 起動を抑止し高速 HTTP 抽出へ自動縮退する。"
+  shelved_year: 2026
+capabilities:
+  wasm: false
+  failure_capsule: false
+  target_fps: 60
+  orientation: adaptive
+  max_memory_mb: 256
+  max_save_mb: 16

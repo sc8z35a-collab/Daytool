@@ -118,14 +118,25 @@ class RadioGatePolicyTest {
     @Test
     fun packValidation_rejectsTraversalAndInsecureUrls() {
         assertTrue(RadioGatePolicy.isSafePackFileName("station0_nocturne.rdpk"))
-        assertTrue(RadioGatePolicy.isSafePackFileName("radio_ultra_int4.onnx"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_starter_40inst_16bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_standard_40inst_16bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_ultra_40inst_24bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("radio_ultra_int8.onnx"))
+        assertFalse(RadioGatePolicy.isSafePackFileName("pack_manifest.json"))
         assertFalse(RadioGatePolicy.isSafePackFileName("../evil.rdpk"))
         assertFalse(RadioGatePolicy.isSafePackFileName("dir/station0.rdpk"))
         assertFalse(RadioGatePolicy.isSafePackFileName("script.sh"))
 
-        assertTrue(RadioGatePolicy.isAllowedPackUrl("https://cdn.example.com/packs/s0.rdpk"))
+        assertTrue(RadioGatePolicy.isAllowedPackUrl("https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1/pack.rdpk"))
+        assertFalse(RadioGatePolicy.isAllowedPackUrl("https://user@github.com/pack.rdpk"))
         assertFalse(RadioGatePolicy.isAllowedPackUrl("http://cdn.example.com/packs/s0.rdpk"))
         assertFalse(RadioGatePolicy.isAllowedPackUrl("file:///etc/passwd"))
+
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("github.com"))
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("objects.githubusercontent.com"))
+        assertTrue(RadioGatePolicy.isAllowedRedirectHost("release-assets.githubusercontent.com"))
+        assertFalse(RadioGatePolicy.isAllowedRedirectHost("evil.example.com"))
+        assertFalse(RadioGatePolicy.isAllowedRedirectHost("github.com.evil.test"))
 
         assertTrue(RadioGatePolicy.isValidSha256Hex("a".repeat(64)))
         assertFalse(RadioGatePolicy.isValidSha256Hex("a".repeat(63)))

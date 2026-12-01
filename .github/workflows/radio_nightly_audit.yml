@@ -30,12 +30,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build flac libflac-dev
 
-      - name: Build Release radio_headless_auditor
+      - name: Fetch verified ONNX Runtime 1.32.0 & build Release radio_headless_auditor
+        shell: bash
         run: |
-          cmake -S cpp/radio_core -B cpp/radio_core/build_nightly -G Ninja -DCMAKE_BUILD_TYPE=Release
+          set -euo pipefail
+          ORT_DIR="$(scripts/fetch_onnxruntime.sh --print-dir)"
+          cmake -S cpp/radio_core -B cpp/radio_core/build_nightly -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRADIO_ONNXRUNTIME_DIR="${ORT_DIR}"
           cmake --build cpp/radio_core/build_nightly --target radio_headless_auditor --parallel
 
-      - name: Run 24-hour Standard & Ultra multi-station audits
+      - name: Run 24-hour Standard & Ultra multi-station audits (ORT 1.32.0 + 40-inst .rdpk)
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +54,7 @@ jobs:
               --hours "${HOURS}" \
               --audio-minutes "${AUDIO_MIN}" \
               --quality "${tier}" \
+              --pack-dir app/android/app/src/main/assets/radio \
               --verify-flac "${RUNNER_TEMP}/radio_nightly/aircheck_${tier}.flac" \
               --verify-chapters \
               --json-out "${RUNNER_TEMP}/radio_nightly/report_${tier}.json"
