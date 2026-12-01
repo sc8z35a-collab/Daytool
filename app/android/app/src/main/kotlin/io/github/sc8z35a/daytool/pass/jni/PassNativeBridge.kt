@@ -97,6 +97,20 @@ object PassNativeBridge {
         minSeq: Long,
         expectedPassAnchor: String,
     ): String
+
+    /** Cash Drive APP (Q21:A / Q28:A): stateless Argon2id + Dual-AEAD `.cdsave` snapshot seal. */
+    @JvmStatic external fun nativeCashDriveSealSnapshot(
+        entryId: String,
+        passphrase: ByteArray,
+        plaintext: ByteArray,
+    ): ByteArray?
+
+    /** Cash Drive APP (Q21:A / Q28:A): stateless Argon2id + Dual-AEAD `.cdsave` snapshot open. */
+    @JvmStatic external fun nativeCashDriveOpenSnapshot(
+        expectedEntryId: String,
+        passphrase: ByteArray,
+        container: ByteArray,
+    ): ByteArray?
 }
 
 class PassNativeException(val code: String, message: String) : Exception(message)

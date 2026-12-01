@@ -1,0 +1,31 @@
+# Cash Drive APP — 将来作品登録テンプレート（ビルド対象外: _template 配下）
+# 新規作品を追加する際は `cash_drive_entries/<entry_id>/entry.yaml` へコピーし、
+# `python3 scripts/package_cash_drive.py` を実行して .cdpak と SHA-256 ルートピンを再生成してください。
+#
+# 厳守事項:
+# - id は小文字英数字・ハイフン・アンダースコア（2〜32文字、先頭は英数字）
+# - 作品個別 .so / .dex / .jar / .apk の同梱は全面禁止（Q18:A / Secua Z2 L3）
+# - 外部ネットワーク URL（http:// / https://）への通信は実行時全遮断（Q3:A）
+# - license は GPL-3.0 互換ライセンスのみ許可（Q6:A）
+
+id: example_entry_id
+title: "サンプル作品名（未登録テンプレート）"
+version: "0.1.0"
+category: homemade_game          # homemade_game | shelved_app | prototype
+runtime: web_sandbox             # web_sandbox | flutter_module
+status: frozen                   # alpha | incomplete | frozen | known_broken | experimental
+license: GPL-3.0-or-later        # GPL-3.0-or-later | GPL-3.0-only | MIT | BSD-3-Clause | BSD-2-Clause | Apache-2.0 | ISC | CC0-1.0
+third_party_notices: ""
+entrypoint: "index.html"         # web_sandbox: 相対HTMLパス / flutter_module: 登録モジュールキー
+post_mortem:
+  summary: "お蔵入り理由や未完成の経緯をここに記録します。"
+  known_issues:
+    - "例: 60Hz 前提の物理演算で 120Hz 端末だと倍速になる"
+  shelved_year: 2026
+capabilities:
+  wasm: false                    # true 時のみ CSP に 'wasm-unsafe-eval' を限定許可（Q18:A）
+  failure_capsule: false         # true 時のみ案1「壊れ方標本箱」（座標/フレーム時間のみ・文字入力除外）を有効化（Q25:A）
+  target_fps: 60                 # 30 | 60 | 120（案4 年代別ペース補正の既定値）
+  orientation: adaptive          # adaptive | portrait | landscape
+  max_memory_mb: 256             # ランタイム監視ソフト上限目安（MB）
+  max_save_mb: 16                # 作品別暗号化セーブ上限（MB）

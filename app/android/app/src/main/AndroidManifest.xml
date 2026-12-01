@@ -124,6 +124,27 @@
             </intent-filter>
         </receiver>
 
+        <!-- Cash Drive APP (Q2:A / Q15:A): unified isolated runner process (:cash_drive, non-exported) -->
+        <activity
+            android:name=".cashdrive.CashDriveRunnerActivity"
+            android:exported="false"
+            android:process=":cash_drive"
+            android:excludeFromRecents="true"
+            android:hardwareAccelerated="true"
+            android:theme="@style/NormalTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
+
+        <!-- Cash Drive APP: minimal schema-validated IPC broker in main process (non-exported) -->
+        <service
+            android:name=".cashdrive.CashDriveBrokerService"
+            android:exported="false" />
+
+        <!-- Cash Drive APP (Idea #2 / Q26:A): zero-privilege isolatedProcess pre-quarantine for .cdsave parsing -->
+        <service
+            android:name=".cashdrive.CashDriveQuarantineService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
         <receiver
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />

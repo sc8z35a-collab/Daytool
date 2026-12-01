@@ -177,6 +177,9 @@ dependencies {
     implementation("com.google.android.play:integrity:1.6.0")
     // Country Itizu: Karney (2013) WGS84 ellipsoidal geodesic solver (MIT, pure Java, 0 native .so).
     implementation("net.sf.geographiclib:GeographicLib-Java:2.1")
+    // Cash Drive APP: hardened offline WebView container (WebViewAssetLoader,
+    // WebMessageListener, ProfileStore ephemeral isolation, addDocumentStartJavaScript).
+    implementation("androidx.webkit:webkit:1.18.0")
 
     // JVM unit tests for the pure-Kotlin TEPPEKI / PASS / Country Itizu helpers
     testImplementation("junit:junit:4.13.2")

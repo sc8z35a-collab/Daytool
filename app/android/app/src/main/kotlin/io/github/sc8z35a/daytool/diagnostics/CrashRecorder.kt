@@ -30,9 +30,70 @@ object CrashRecorder {
     private const val EXPORT_STAGE_FILE = "export_stage.txt"
     private const val NON_FATAL_FILE = "non_fatal_log.txt"
     private const val LAST_EXIT_TS_FILE = "last_exit_info_ts.txt"
+    private const val CASH_DRIVE_CRASH_DIR = "cash_drive/runtime_crash"
+    private const val CASH_DRIVE_PENDING_EXITS_FILE = "pending_exits.jsonl"
     private const val MAX_EXIT_TRACE_BYTES = 8192
 
+    /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
+    const val REASON_MEMORY_LIMITER_API37 = 16
+
+    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, IGNORE }
+
+    data class ClassifiedExit(
+        val bucket: ProcessExitBucket,
+        val abnormal: Boolean,
+        val reasonLabel: String,
+        val isMemoryLimiter: Boolean,
+    )
+
+    /**
+     * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`
+     * exits and recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
+     */
+    fun classifyProcessExit(
+        processName: String,
+        mainPackage: String,
+        reason: Int,
+        importance: Int,
+        description: String?,
+    ): ClassifiedExit {
+        val desc = description.orEmpty()
+        val isMemLimiter = reason == REASON_MEMORY_LIMITER_API37 ||
+            desc.contains("MemoryLimiter:AnonSwap", ignoreCase = true) ||
+            desc.contains("MemoryLimiter", ignoreCase = true)
+
+        val bucket = when {
+            processName == "$mainPackage:cash_drive" -> ProcessExitBucket.CASH_DRIVE_RUNNER
+            processName == mainPackage || processName == "$mainPackage:media_worker" -> ProcessExitBucket.MAIN_APP
+            else -> ProcessExitBucket.IGNORE
+        }
+
+        val abnormal = when {
+            isMemLimiter -> true
+            reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                reason == ApplicationExitInfo.REASON_CRASH ||
+                reason == ApplicationExitInfo.REASON_ANR ||
+                reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> true
+            reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+                reason == ApplicationExitInfo.REASON_SIGNALED ->
+                importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+            else -> false
+        }
+
+        val label = when {
+            isMemLimiter -> "REASON_MEMORY_LIMITER"
+            else -> exitReasonName(reason)
+        }
+        return ClassifiedExit(
+            bucket = bucket,
+            abnormal = abnormal,
+            reasonLabel = label,
+            isMemoryLimiter = isMemLimiter,
+        )
+    }
+
     private val installed = AtomicBoolean(false)
+    private val cashDriveInstalled = AtomicBoolean(false)
     private val fileLock = Any()
 
     fun installUncaughtExceptionHandler(context: Context) {
@@ -52,10 +113,39 @@ object CrashRecorder {
     }
 
     /**
+     * Scoped uncaught exception handler for `:cash_drive` so runner crashes write only to
+     * `files/cash_drive/runtime_crash/` and never race on or pollute main `last_crash.txt`.
+     */
+    fun installCashDriveUncaughtExceptionHandler(context: Context) {
+        if (!cashDriveInstalled.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val crashDir = File(appContext.filesDir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
+                val outFile = File(crashDir, "uncaught_${System.currentTimeMillis()}.txt")
+                val report = buildString {
+                    appendLine("=== CASH DRIVE RUNNER CRASH (:cash_drive) ===")
+                    appendLine("Time: ${timestamp()}")
+                    appendLine("Thread: ${thread.name} (id=${thread.id})")
+                    appendLine("Exception: ${throwable::class.java.name}: ${throwable.message}")
+                    appendLine(stackTraceOf(throwable))
+                }
+                writeSync(outFile, report, append = false)
+            } catch (_: Throwable) {
+                // Never interfere with default crash propagation
+            } finally {
+                previous?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    /**
      * Checks Android 11+ `ActivityManager.getHistoricalProcessExitReasons` for recent
-     * abnormal process terminations (native SIGSEGV/SIGABRT, LMK/OOM, ANR, signaled)
-     * that bypass JVM/Dart exception handlers, and persists any unseen exit to
-     * `last_crash.txt` + `last_crash_unread.flag`.
+     * abnormal process terminations (native SIGSEGV/SIGABRT, LMK/OOM, ANR, signaled,
+     * Android 17 MemoryLimiter) and routes main-process exits to `last_crash.txt` while
+     * isolating `:cash_drive` exits to Cash Drive's own quarantine/epitaph intake queue.
      */
     fun captureHistoricalExitIfNeeded(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
@@ -64,7 +154,7 @@ object CrashRecorder {
                 val appContext = context.applicationContext
                 val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                     ?: return
-                val reasons = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
+                val reasons = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 12)
                 if (reasons.isEmpty()) return
 
                 val dir = appContext.filesDir
@@ -72,21 +162,75 @@ object CrashRecorder {
                 val lastRecordedTs = readSafe(tsFile).trim().toLongOrNull() ?: 0L
                 val maxTs = reasons.maxOf { it.timestamp }
 
-                val newestAbnormal = reasons
-                    .filter { it.timestamp > lastRecordedTs && isAbnormalExit(it) }
-                    .maxByOrNull { it.timestamp }
-
+                val unseen = reasons.filter { it.timestamp > lastRecordedTs }
                 if (maxTs > lastRecordedTs) {
                     writeSync(tsFile, maxTs.toString(), append = false)
                 }
 
-                if (newestAbnormal == null) return
+                // Route `:cash_drive` exits to Cash Drive's isolated intake file (zero main-app false alarms).
+                val cashDriveExits = unseen.mapNotNull { info ->
+                    val cls = classifyProcessExit(
+                        processName = info.processName.orEmpty(),
+                        mainPackage = appContext.packageName,
+                        reason = info.reason,
+                        importance = info.importance,
+                        description = info.description,
+                    )
+                    if (cls.bucket == ProcessExitBucket.CASH_DRIVE_RUNNER && cls.abnormal) {
+                        info to cls
+                    } else {
+                        null
+                    }
+                }
+                if (cashDriveExits.isNotEmpty()) {
+                    val cdDir = File(dir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
+                    val queueFile = File(cdDir, CASH_DRIVE_PENDING_EXITS_FILE)
+                    val lines = buildString {
+                        for ((info, cls) in cashDriveExits) {
+                            val entryTag = try {
+                                info.processStateSummary?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                            } catch (_: Throwable) {
+                                ""
+                            }
+                            val json = org.json.JSONObject()
+                                .put("timestampMs", info.timestamp)
+                                .put("entryId", entryTag)
+                                .put("reason", cls.reasonLabel)
+                                .put("reasonCode", info.reason)
+                                .put("isMemoryLimiter", cls.isMemoryLimiter)
+                                .put("status", formatExitStatus(info.reason, info.status))
+                                .put("pssKb", info.pss)
+                                .put("rssKb", info.rss)
+                                .put("importance", info.importance)
+                                .put("description", CrashRedactor.redact(info.description.orEmpty()).take(200))
+                            appendLine(json.toString())
+                        }
+                    }
+                    writeSync(queueFile, lines, append = true)
+                }
+
+                val newestAbnormal = unseen
+                    .mapNotNull { info ->
+                        val cls = classifyProcessExit(
+                            processName = info.processName.orEmpty(),
+                            mainPackage = appContext.packageName,
+                            reason = info.reason,
+                            importance = info.importance,
+                            description = info.description,
+                        )
+                        if (cls.bucket == ProcessExitBucket.MAIN_APP && cls.abnormal) info to cls else null
+                    }
+                    .maxByOrNull { it.first.timestamp }
+                    ?: return
+
+                val abnormalInfo = newestAbnormal.first
+                val abnormalCls = newestAbnormal.second
 
                 val crashFile = File(dir, CRASH_FILE)
                 val unreadFile = File(dir, CRASH_UNREAD_FLAG)
 
                 // Preserve richer JVM/Dart stack trace if UncaughtExceptionHandler already recorded this JVM crash
-                if (newestAbnormal.reason == ApplicationExitInfo.REASON_CRASH &&
+                if (abnormalInfo.reason == ApplicationExitInfo.REASON_CRASH &&
                     unreadFile.exists() &&
                     crashFile.exists() &&
                     crashFile.length() > 0L
@@ -97,23 +241,24 @@ object CrashRecorder {
                 val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
                 val nonFatalText = readSafe(File(dir, NON_FATAL_FILE))
                 val traceSnippet = try {
-                    newestAbnormal.traceInputStream?.use { readTraceSnippetSafe(it) } ?: ""
+                    abnormalInfo.traceInputStream?.use { readTraceSnippetSafe(it) } ?: ""
                 } catch (_: Throwable) {
                     ""
                 }
 
                 val report = buildString {
                     appendLine("=== DAYTOOL PROCESS EXIT REPORT (ApplicationExitInfo) ===")
-                    appendLine("ExitTime: ${formatTimestamp(newestAbnormal.timestamp)}")
+                    appendLine("ExitTime: ${formatTimestamp(abnormalInfo.timestamp)}")
                     appendLine("DetectedAt: ${timestamp()}")
+                    appendLine("Process: ${abnormalInfo.processName.ifEmpty { appContext.packageName }}")
                     appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
                     appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
                     appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
-                    appendLine("Reason: ${exitReasonName(newestAbnormal.reason)} (${newestAbnormal.reason})")
-                    appendLine("Status/Signal: ${formatExitStatus(newestAbnormal.reason, newestAbnormal.status)}")
-                    appendLine("Importance: ${newestAbnormal.importance}")
-                    appendLine("Memory: PSS=${newestAbnormal.pss} KB, RSS=${newestAbnormal.rss} KB")
-                    appendLine("Description: ${newestAbnormal.description ?: "(none)"}")
+                    appendLine("Reason: ${abnormalCls.reasonLabel} (${abnormalInfo.reason})")
+                    appendLine("Status/Signal: ${formatExitStatus(abnormalInfo.reason, abnormalInfo.status)}")
+                    appendLine("Importance: ${abnormalInfo.importance}")
+                    appendLine("Memory: PSS=${abnormalInfo.pss} KB, RSS=${abnormalInfo.rss} KB")
+                    appendLine("Description: ${abnormalInfo.description ?: "(none)"}")
                     if (traceSnippet.isNotBlank()) {
                         appendLine()
                         appendLine("--- Trace Snippet ---")
@@ -136,6 +281,25 @@ object CrashRecorder {
             } catch (_: Throwable) {
                 // Never break app startup if OEM ActivityManager throws
             }
+        }
+    }
+
+    /** Drains queued `:cash_drive` abnormal exits for Cash Drive's auto-quarantine & Auto-Epitaph. */
+    fun drainCashDrivePendingExits(context: Context): List<org.json.JSONObject> {
+        synchronized(fileLock) {
+            val f = File(File(context.applicationContext.filesDir, CASH_DRIVE_CRASH_DIR), CASH_DRIVE_PENDING_EXITS_FILE)
+            if (!f.exists()) return emptyList()
+            val out = mutableListOf<org.json.JSONObject>()
+            try {
+                f.readLines(Charsets.UTF_8).forEach { line ->
+                    val trimmed = line.trim()
+                    if (trimmed.isNotEmpty()) {
+                        runCatching { org.json.JSONObject(trimmed) }.getOrNull()?.let(out::add)
+                    }
+                }
+                f.delete()
+            } catch (_: Throwable) {}
+            return out
         }
     }
 
@@ -250,29 +414,6 @@ object CrashRecorder {
                     File(dir, it).delete()
                 } catch (_: Throwable) {}
             }
-        }
-    }
-
-    /**
-     * Crashes and ANRs always count. Low-memory and signal kills count only when the
-     * user was in the app or an export (foreground service) was running: Android kills
-     * cached background processes all the time, and reporting that as a "forced exit"
-     * at the next launch was a false alarm.
-     */
-    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
-    private fun isAbnormalExit(info: ApplicationExitInfo): Boolean {
-        return when (info.reason) {
-            ApplicationExitInfo.REASON_CRASH_NATIVE,
-            ApplicationExitInfo.REASON_CRASH,
-            ApplicationExitInfo.REASON_ANR,
-            ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE,
-            -> true
-            ApplicationExitInfo.REASON_LOW_MEMORY,
-            ApplicationExitInfo.REASON_SIGNALED,
-            -> info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
-            ApplicationExitInfo.REASON_OTHER,
-            -> info.description?.contains("MemoryLimiter:AnonSwap", ignoreCase = true) == true
-            else -> false
         }
     }
 
