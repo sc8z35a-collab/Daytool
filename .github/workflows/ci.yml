@@ -155,7 +155,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -E "test-short-lock" scripts/build_rocintime_core.sh | grep -vq "^#"; then
+          if grep -Eq '^[[:space:]]*[^#[:space:]].*test-short-lock' scripts/build_rocintime_core.sh; then
             echo "::error::test-short-lock MUST NOT appear in scripts/build_rocintime_core.sh" >&2
             exit 1
           fi
