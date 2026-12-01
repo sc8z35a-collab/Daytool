@@ -1,0 +1,804 @@
+//! Lossless metadata stripping at import time (idea 切り口1) and container pre-checks.
+//!
+//! The source file on shared storage is never modified: the stripped byte stream is
+//! produced in memory and goes straight into the encryptor.
+//!
+//! - **JPEG**: APP1 (EXIF / XMP / extended XMP), APP2 FlashPix & MPF, APP3-APP13
+//!   (APP13 = IPTC / Photoshop), APP15, COM, JFXX thumbnails and anything after EOI
+//!   (motion-photo videos, appended files) are removed. Image data, tables, JFIF, the ICC
+//!   profile (APP2) and Adobe APP14 (colour transform) are kept. A non-default EXIF
+//!   Orientation is kept as a minimal EXIF block containing only that tag.
+//! - **PNG** (W3C PNG Third Edition): `eXIf`, `tEXt`, `zTXt`, `iTXt`, `tIME` are removed;
+//!   everything else (IHDR, PLTE, IDAT, IEND, tRNS, sRGB, iCCP, cHRM, gAMA, pHYs, APNG...)
+//!   is kept; data after IEND is dropped.
+//! - **MP4 / MOV** (ISOBMFF / QuickTime): `udta`, `meta` and XMP `uuid` boxes (GPS
+//!   `©xyz`, make / model / software, Apple location keys...) are turned into `free` boxes
+//!   of the same size filled with zeros: no offset changes, so `stco` / `co64` stay valid
+//!   for files of any size. Box sizes, nesting depth and chunk offsets are checked first;
+//!   anything inconsistent is reported as malformed instead of being rewritten.
+//! - **Text** (`.txt` / `.md`): strict UTF-8, no NUL bytes.
+
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+use serde::Serialize;
+
+use crate::error::{CommonError, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Jpeg,
+    Png,
+    Mp4,
+    Mov,
+    Text,
+}
+
+impl MediaKind {
+    pub fn category(self) -> &'static str {
+        match self {
+            MediaKind::Jpeg | MediaKind::Png => "image",
+            MediaKind::Mp4 | MediaKind::Mov => "video",
+            MediaKind::Text => "text",
+        }
+    }
+
+    pub fn mime(self) -> &'static str {
+        match self {
+            MediaKind::Jpeg => "image/jpeg",
+            MediaKind::Png => "image/png",
+            MediaKind::Mp4 => "video/mp4",
+            MediaKind::Mov => "video/quicktime",
+            MediaKind::Text => "text/plain",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "jpeg" => MediaKind::Jpeg,
+            "png" => MediaKind::Png,
+            "mp4" => MediaKind::Mp4,
+            "mov" => MediaKind::Mov,
+            "text" => MediaKind::Text,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovedItem {
+    pub kind: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizeReport {
+    pub stripped: bool,
+    pub removed: Vec<RemovedItem>,
+    pub orientation_kept: Option<u16>,
+    pub trailing_bytes_removed: u64,
+}
+
+impl SanitizeReport {
+    fn removed(&mut self, kind: &str, bytes: u64) {
+        if let Some(r) = self.removed.iter_mut().find(|r| r.kind == kind) {
+            r.bytes += bytes;
+        } else {
+            self.removed.push(RemovedItem {
+                kind: kind.to_string(),
+                bytes,
+            });
+        }
+    }
+}
+
+/// Byte sink fed by the sanitizers (the encryptor).
+pub trait Sink {
+    fn put(&mut self, data: &[u8]) -> Result<()>;
+}
+
+impl<F: FnMut(&[u8]) -> Result<()>> Sink for F {
+    fn put(&mut self, data: &[u8]) -> Result<()> {
+        self(data)
+    }
+}
+
+const HEIF_BRANDS: [&[u8; 4]; 8] = [
+    b"mif1", b"msf1", b"heic", b"heix", b"hevc", b"hevx", b"avif", b"avis",
+];
+
+/// Identifies a supported file from its first bytes (magic numbers, not extensions).
+/// Text needs the extension (`.txt` / `.md`) because it has no magic number.
+pub fn detect_kind(head: &[u8], file_name: &str) -> Option<MediaKind> {
+    if head.len() >= 3 && head[..3] == [0xFF, 0xD8, 0xFF] {
+        return Some(MediaKind::Jpeg);
+    }
+    if head.len() >= 8 && head[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some(MediaKind::Png);
+    }
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        let brand: [u8; 4] = head[8..12].try_into().ok()?;
+        if HEIF_BRANDS.iter().any(|b| **b == brand) {
+            return None; // HEIF / AVIF still images are not supported
+        }
+        return Some(if &brand == b"qt  " {
+            MediaKind::Mov
+        } else {
+            MediaKind::Mp4
+        });
+    }
+    // QuickTime files without ftyp start directly with one of these atoms.
+    if head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"
+        )
+    {
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".mov") || lower.ends_with(".qt") {
+            return Some(MediaKind::Mov);
+        }
+        if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+            return Some(MediaKind::Mp4);
+        }
+    }
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".markdown") {
+        return Some(MediaKind::Text);
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------
+// JPEG
+// ---------------------------------------------------------------------------------------
+
+fn read_u8<R: Read>(r: &mut R) -> Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    match r.read(&mut b)? {
+        0 => Ok(None),
+        _ => Ok(Some(b[0])),
+    }
+}
+
+fn need_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
+    read_u8(r)?.ok_or_else(|| CommonError::MalformedMedia(format!("JPEG truncated ({what})")))
+}
+
+/// EXIF Orientation (tag 0x0112) from an APP1 payload that starts with "Exif\0\0".
+pub fn exif_orientation(app1: &[u8]) -> Option<u16> {
+    let tiff = app1.get(6..)?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| -> Option<u16> {
+        let b = tiff.get(o..o + 2)?;
+        Some(if le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    };
+    let u32_at = |o: usize| -> Option<u32> {
+        let b = tiff.get(o..o + 4)?;
+        Some(if le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let count = u16_at(ifd)? as usize;
+    for i in 0..count.min(512) {
+        let e = ifd + 2 + i * 12;
+        if u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3 {
+            let v = u16_at(e + 8)?;
+            return if (1..=8).contains(&v) { Some(v) } else { None };
+        }
+    }
+    None
+}
+
+/// APP1 segment (marker included) carrying only the Orientation tag.
+fn minimal_orientation_app1(orientation: u16) -> Vec<u8> {
+    let mut s = vec![0xFF, 0xE1, 0x00, 34];
+    s.extend_from_slice(b"Exif\0\0");
+    s.extend_from_slice(b"MM\0\x2A\0\0\0\x08"); // big-endian TIFF, IFD0 at 8
+    s.extend_from_slice(&1u16.to_be_bytes()); // one entry
+    s.extend_from_slice(&0x0112u16.to_be_bytes());
+    s.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+    s.extend_from_slice(&1u32.to_be_bytes());
+    s.extend_from_slice(&orientation.to_be_bytes());
+    s.extend_from_slice(&[0, 0]);
+    s.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
+    s
+}
+
+/// Decision for one JPEG marker segment: `Some(label)` = remove it.
+fn jpeg_removal(marker: u8, payload: &[u8]) -> Option<&'static str> {
+    match marker {
+        0xE0 => {
+            if payload.starts_with(b"JFIF\0") {
+                None
+            } else {
+                Some("JFXX サムネイル (APP0)")
+            }
+        }
+        0xE1 => {
+            if payload.starts_with(b"Exif\0\0") {
+                Some("EXIF（位置情報・機種・日時・サムネイル）")
+            } else if payload.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                || payload.starts_with(b"http://ns.adobe.com/xmp/extension/\0")
+            {
+                Some("XMP メタデータ")
+            } else {
+                Some("APP1 メタデータ")
+            }
+        }
+        0xE2 => {
+            if payload.starts_with(b"ICC_PROFILE\0") {
+                None
+            } else if payload.starts_with(b"MPF\0") {
+                Some("MPF 付属画像の目次 (APP2)")
+            } else {
+                Some("APP2 メタデータ")
+            }
+        }
+        0xE3..=0xEC => Some("APP3〜APP12 メタデータ"),
+        0xED => Some("IPTC / Photoshop (APP13)"),
+        0xEE => {
+            if payload.starts_with(b"Adobe") {
+                None
+            } else {
+                Some("APP14 メタデータ")
+            }
+        }
+        0xEF => Some("APP15 メタデータ"),
+        0xFE => Some("コメント (COM)"),
+        _ => None,
+    }
+}
+
+struct Counter<'a, S: Sink + ?Sized> {
+    sink: &'a mut S,
+    written: u64,
+}
+
+impl<S: Sink + ?Sized> Counter<'_, S> {
+    fn put(&mut self, d: &[u8]) -> Result<()> {
+        self.written += d.len() as u64;
+        self.sink.put(d)
+    }
+}
+
+fn drain_count<R: Read>(r: &mut R) -> Result<u64> {
+    let mut trailing = 0u64;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(trailing);
+        }
+        trailing += n as u64;
+    }
+}
+
+/// Streams a JPEG to `sink` without its metadata (single pass, bounded memory: one
+/// marker segment of at most 64 KiB plus the read buffer). `keep_orientation` keeps a
+/// non-default EXIF Orientation as a minimal EXIF block so the photo is not shown rotated.
+pub fn sanitize_jpeg<R: Read, S: Sink + ?Sized>(
+    src: R,
+    sink: &mut S,
+    report: &mut SanitizeReport,
+    keep_orientation: bool,
+) -> Result<u64> {
+    let mut r = BufReader::with_capacity(256 * 1024, src);
+    let mut w = Counter { sink, written: 0 };
+    if need_u8(&mut r, "SOI")? != 0xFF || need_u8(&mut r, "SOI")? != 0xD8 {
+        return Err(CommonError::MalformedMedia("JPEG: SOI missing".into()));
+    }
+    w.put(&[0xFF, 0xD8])?;
+    report.stripped = true;
+    let mut orientation_written = false;
+    let mut seen_sos = false;
+    let mut segments = 0u32;
+    let mut pending_marker: Option<u8> = None;
+
+    loop {
+        let marker = match pending_marker.take() {
+            Some(m) => m,
+            None => {
+                let b = need_u8(&mut r, "marker")?;
+                if b != 0xFF {
+                    return Err(CommonError::MalformedMedia(format!(
+                        "JPEG: expected marker, found 0x{b:02x}"
+                    )));
+                }
+                let mut m = need_u8(&mut r, "marker")?;
+                while m == 0xFF {
+                    m = need_u8(&mut r, "marker")?;
+                }
+                m
+            }
+        };
+        segments += 1;
+        if segments > 200_000 {
+            return Err(CommonError::MalformedMedia(
+                "JPEG: too many segments".into(),
+            ));
+        }
+        match marker {
+            0xD9 => {
+                w.put(&[0xFF, 0xD9])?;
+                // Everything after EOI (motion-photo video, appended data) is dropped.
+                let trailing = drain_count(&mut r)?;
+                if trailing > 0 {
+                    report.trailing_bytes_removed = trailing;
+                    report.removed("画像終端以降のデータ（モーションフォト等）", trailing);
+                }
+                return Ok(w.written);
+            }
+            0x01 | 0xD0..=0xD7 => {
+                w.put(&[0xFF, marker])?;
+                continue;
+            }
+            0x00 | 0xD8 => {
+                return Err(CommonError::MalformedMedia(format!(
+                    "JPEG: unexpected marker 0x{marker:02x}"
+                )))
+            }
+            _ => {}
+        }
+        let len =
+            u16::from_be_bytes([need_u8(&mut r, "length")?, need_u8(&mut r, "length")?]) as usize;
+        if len < 2 {
+            return Err(CommonError::MalformedMedia(
+                "JPEG: segment length < 2".into(),
+            ));
+        }
+        let mut payload = vec![0u8; len - 2];
+        r.read_exact(&mut payload)
+            .map_err(|_| CommonError::MalformedMedia("JPEG truncated (segment)".into()))?;
+
+        if !seen_sos {
+            if let Some(label) = jpeg_removal(marker, &payload) {
+                report.removed(label, len as u64 + 2);
+                if marker == 0xE1 && keep_orientation && !orientation_written {
+                    if let Some(o) = exif_orientation(&payload).filter(|&o| o != 1) {
+                        w.put(&minimal_orientation_app1(o))?;
+                        report.orientation_kept = Some(o);
+                        orientation_written = true;
+                    }
+                }
+                continue;
+            }
+        } else if (0xE0..=0xEF).contains(&marker) || marker == 0xFE {
+            // Metadata between progressive scans is never needed for decoding.
+            report.removed("スキャン間のメタデータ", len as u64 + 2);
+            continue;
+        }
+        w.put(&[0xFF, marker, (len >> 8) as u8, len as u8])?;
+        w.put(&payload)?;
+
+        if marker == 0xDA {
+            seen_sos = true;
+            // Entropy-coded data: copy until a real marker (not FF00, RSTn or fill bytes).
+            loop {
+                let buf = r.fill_buf()?;
+                if buf.is_empty() {
+                    return Err(CommonError::MalformedMedia(
+                        "JPEG truncated (scan data)".into(),
+                    ));
+                }
+                match buf.iter().position(|&x| x == 0xFF) {
+                    None => {
+                        let n = buf.len();
+                        w.put(buf)?;
+                        r.consume(n);
+                    }
+                    Some(p) => {
+                        w.put(&buf[..p])?;
+                        r.consume(p + 1);
+                        let mut next = need_u8(&mut r, "scan")?;
+                        while next == 0xFF {
+                            next = need_u8(&mut r, "scan")?;
+                        }
+                        if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                            w.put(&[0xFF, next])?;
+                            continue;
+                        }
+                        pending_marker = Some(next);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// PNG
+// ---------------------------------------------------------------------------------------
+
+const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+/// Streams a PNG to `sink` without `eXIf` / `tEXt` / `zTXt` / `iTXt` / `tIME`.
+pub fn sanitize_png<R: Read, S: Sink + ?Sized>(
+    src: R,
+    sink: &mut S,
+    report: &mut SanitizeReport,
+) -> Result<u64> {
+    let mut r = BufReader::with_capacity(256 * 1024, src);
+    let mut w = Counter { sink, written: 0 };
+    let mut sig = [0u8; 8];
+    r.read_exact(&mut sig)
+        .map_err(|_| CommonError::MalformedMedia("PNG: signature missing".into()))?;
+    if sig != PNG_SIG {
+        return Err(CommonError::MalformedMedia("PNG: bad signature".into()));
+    }
+    w.put(&sig)?;
+    report.stripped = true;
+    let mut first = true;
+    let mut chunks = 0u32;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let mut hdr = [0u8; 8];
+        r.read_exact(&mut hdr)
+            .map_err(|_| CommonError::MalformedMedia("PNG truncated (no IEND)".into()))?;
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let ctype: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if len > 0x7FFF_FFFF || !ctype.iter().all(|c| c.is_ascii_alphabetic()) {
+            return Err(CommonError::MalformedMedia(
+                "PNG: invalid chunk header".into(),
+            ));
+        }
+        if first && &ctype != b"IHDR" {
+            return Err(CommonError::MalformedMedia(
+                "PNG: IHDR must come first".into(),
+            ));
+        }
+        first = false;
+        chunks += 1;
+        if chunks > 1_000_000 {
+            return Err(CommonError::MalformedMedia("PNG: too many chunks".into()));
+        }
+        let remove = match &ctype {
+            b"eXIf" => Some("EXIF (eXIf)"),
+            b"tEXt" => Some("テキスト (tEXt)"),
+            b"zTXt" => Some("圧縮テキスト (zTXt)"),
+            b"iTXt" => Some("国際テキスト・XMP (iTXt)"),
+            b"tIME" => Some("最終更新日時 (tIME)"),
+            _ => None,
+        };
+        let total = len + 4; // data + CRC
+        if let Some(label) = remove {
+            let mut left = total;
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                r.read_exact(&mut buf[..n])
+                    .map_err(|_| CommonError::MalformedMedia("PNG truncated".into()))?;
+                left -= n as u64;
+            }
+            report.removed(label, total + 8);
+            continue;
+        }
+        w.put(&hdr)?;
+        let mut left = total;
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            r.read_exact(&mut buf[..n])
+                .map_err(|_| CommonError::MalformedMedia("PNG truncated".into()))?;
+            w.put(&buf[..n])?;
+            left -= n as u64;
+        }
+        if &ctype == b"IEND" {
+            let trailing = drain_count(&mut r)?;
+            if trailing > 0 {
+                report.trailing_bytes_removed = trailing;
+                report.removed("画像終端以降のデータ", trailing);
+            }
+            return Ok(w.written);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// ISOBMFF (MP4 / MOV)
+// ---------------------------------------------------------------------------------------
+
+/// A same-length rewrite: the box at `offset` becomes `free` and its payload zeros.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreePatch {
+    pub offset: u64,
+    pub header_len: u64,
+    pub size: u64,
+    pub label: String,
+}
+
+const XMP_UUID: [u8; 16] = [
+    0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC,
+];
+const CONTAINERS: [&[u8; 4]; 12] = [
+    b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"mvex", b"moof", b"traf",
+    b"mfra", b"sinf",
+];
+const MAX_DEPTH: u32 = 16;
+const MAX_BOXES: u32 = 2_000_000;
+
+struct BoxScan {
+    patches: Vec<FreePatch>,
+    boxes: u32,
+    has_moov: bool,
+    has_mdat: bool,
+    /// (table offset, entries, entry width) of every stco / co64, checked after the scan.
+    chunk_offsets: Vec<(u64, u64, u64)>,
+}
+
+fn read_exact_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> Result<()> {
+    r.seek(SeekFrom::Start(offset))?;
+    r.read_exact(buf)
+        .map_err(|_| CommonError::MalformedMedia("ISOBMFF: unexpected end of file".into()))
+}
+
+fn scan_boxes<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    depth: u32,
+    file_len: u64,
+    scan: &mut BoxScan,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(CommonError::MalformedMedia(
+            "ISOBMFF: boxes nested too deeply".into(),
+        ));
+    }
+    let mut pos = start;
+    while pos < end {
+        if end - pos < 8 {
+            // QuickTime allows a 4-byte zero terminator at the end of some containers.
+            if end - pos == 4 {
+                let mut z = [0u8; 4];
+                read_exact_at(r, pos, &mut z)?;
+                if z == [0; 4] {
+                    break;
+                }
+            }
+            return Err(CommonError::MalformedMedia(
+                "ISOBMFF: trailing bytes inside a box".into(),
+            ));
+        }
+        scan.boxes += 1;
+        if scan.boxes > MAX_BOXES {
+            return Err(CommonError::MalformedMedia(
+                "ISOBMFF: too many boxes".into(),
+            ));
+        }
+        let mut hdr = [0u8; 8];
+        read_exact_at(r, pos, &mut hdr)?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let btype: [u8; 4] = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (size, header_len) = match size32 {
+            0 => {
+                if depth != 0 {
+                    return Err(CommonError::MalformedMedia(
+                        "ISOBMFF: open-ended box below top level".into(),
+                    ));
+                }
+                (end - pos, 8)
+            }
+            1 => {
+                let mut ls = [0u8; 8];
+                read_exact_at(r, pos + 8, &mut ls)?;
+                (u64::from_be_bytes(ls), 16)
+            }
+            n => (n, 8),
+        };
+        if size < header_len
+            || pos.checked_add(size).map(|e| e > end).unwrap_or(true)
+            || pos + size > file_len
+        {
+            return Err(CommonError::MalformedMedia(format!(
+                "ISOBMFF: box '{}' size {size} exceeds its parent",
+                String::from_utf8_lossy(&btype)
+            )));
+        }
+        let payload = pos + header_len;
+        let label = match &btype {
+            b"udta" => Some("ユーザーデータ (udta: 位置情報©xyz・機種・ソフト名)"),
+            b"meta" => Some("メタデータ (meta: 位置情報・機種・作成アプリ)"),
+            b"uuid" if size >= header_len + 16 => {
+                let mut u = [0u8; 16];
+                read_exact_at(r, payload, &mut u)?;
+                if u == XMP_UUID {
+                    Some("XMP (uuid)")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match (&btype, label) {
+            (_, Some(l)) => scan.patches.push(FreePatch {
+                offset: pos,
+                header_len,
+                size,
+                label: l.to_string(),
+            }),
+            (b"moov", None) => {
+                scan.has_moov = true;
+                scan_boxes(r, payload, pos + size, depth + 1, file_len, scan)?;
+            }
+            (b"mdat", None) => scan.has_mdat = true,
+            (t, None) if CONTAINERS.contains(&t) => {
+                scan_boxes(r, payload, pos + size, depth + 1, file_len, scan)?;
+            }
+            (b"stco", None) | (b"co64", None) => {
+                let mut fh = [0u8; 8];
+                if size < header_len + 8 {
+                    return Err(CommonError::MalformedMedia(
+                        "ISOBMFF: chunk offset table too short".into(),
+                    ));
+                }
+                read_exact_at(r, payload, &mut fh)?;
+                let entries = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]) as u64;
+                let width = if &btype == b"stco" { 4 } else { 8 };
+                if header_len + 8 + entries * width > size {
+                    return Err(CommonError::MalformedMedia(
+                        "ISOBMFF: chunk offset table overflows its box".into(),
+                    ));
+                }
+                scan.chunk_offsets.push((payload + 8, entries, width));
+            }
+            _ => {}
+        }
+        pos += size;
+    }
+    Ok(())
+}
+
+/// Plans the metadata rewrite of an MP4 / MOV and validates its structure.
+pub fn plan_isobmff<R: Read + Seek>(r: &mut R) -> Result<Vec<FreePatch>> {
+    let file_len = r.seek(SeekFrom::End(0))?;
+    let mut scan = BoxScan {
+        patches: Vec::new(),
+        boxes: 0,
+        has_moov: false,
+        has_mdat: false,
+        chunk_offsets: Vec::new(),
+    };
+    scan_boxes(r, 0, file_len, 0, file_len, &mut scan)?;
+    if !scan.has_moov {
+        return Err(CommonError::MalformedMedia("ISOBMFF: no moov box".into()));
+    }
+    // Every chunk offset must point inside the file (crafted tables feed the decoder
+    // arbitrary memory otherwise).
+    for &(table, entries, width) in &scan.chunk_offsets {
+        r.seek(SeekFrom::Start(table))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, &mut *r);
+        let mut b = [0u8; 8];
+        for _ in 0..entries {
+            reader.read_exact(&mut b[..width as usize]).map_err(|_| {
+                CommonError::MalformedMedia("ISOBMFF: chunk offset table truncated".into())
+            })?;
+            let off = if width == 4 {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64
+            } else {
+                u64::from_be_bytes(b)
+            };
+            if off >= file_len {
+                return Err(CommonError::MalformedMedia(
+                    "ISOBMFF: chunk offset outside the file".into(),
+                ));
+            }
+        }
+    }
+    let _ = scan.has_mdat;
+    scan.patches.sort_by_key(|p| p.offset);
+    Ok(scan.patches)
+}
+
+/// Copies `r` from `from` to EOF into `sink`, applying `patches` (sorted).
+/// `cancel` is polled between blocks.
+pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
+    r: &mut R,
+    from: u64,
+    patches: &[FreePatch],
+    sink: &mut S,
+    cancel: &dyn Fn() -> bool,
+) -> Result<u64> {
+    let file_len = r.seek(SeekFrom::End(0))?;
+    r.seek(SeekFrom::Start(from))?;
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; 256 * 1024]);
+    let mut pos = from;
+    while pos < file_len {
+        if cancel() {
+            return Err(CommonError::Cancelled);
+        }
+        let n = ((file_len - pos) as usize).min(buf.len());
+        r.read_exact(&mut buf[..n])?;
+        let block_end = pos + n as u64;
+        for p in patches {
+            let (bs, be) = (p.offset, p.offset + p.size);
+            if be <= pos || bs >= block_end {
+                continue;
+            }
+            // type field -> "free"
+            for (i, c) in b"free".iter().enumerate() {
+                let at = bs + 4 + i as u64;
+                if at >= pos && at < block_end {
+                    buf[(at - pos) as usize] = *c;
+                }
+            }
+            // payload -> zeros
+            let zs = (bs + p.header_len).max(pos);
+            let ze = be.min(block_end);
+            if zs < ze {
+                buf[(zs - pos) as usize..(ze - pos) as usize].fill(0);
+            }
+        }
+        sink.put(&buf[..n])?;
+        pos = block_end;
+    }
+    Ok(file_len - from)
+}
+
+pub fn report_for_patches(patches: &[FreePatch], report: &mut SanitizeReport) {
+    report.stripped = true;
+    for p in patches {
+        report.removed(&p.label, p.size);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------
+
+/// Streams UTF-8 text to `sink`, rejecting invalid UTF-8 and NUL bytes.
+pub fn copy_text<R: Read, S: Sink + ?Sized>(mut src: R, sink: &mut S) -> Result<u64> {
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; 256 * 1024 + 4]);
+    let mut carry = 0usize;
+    let mut total = 0u64;
+    loop {
+        let n = src.read(&mut buf[carry..carry + 256 * 1024])?;
+        let end = carry + n;
+        if n == 0 {
+            if carry > 0 {
+                return Err(CommonError::MalformedMedia(
+                    "テキストが UTF-8 ではありません（末尾が不完全）".into(),
+                ));
+            }
+            return Ok(total);
+        }
+        let valid_up_to = match std::str::from_utf8(&buf[..end]) {
+            Ok(_) => end,
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return Err(CommonError::MalformedMedia(
+                        "テキストが UTF-8 ではありません".into(),
+                    ));
+                }
+                e.valid_up_to()
+            }
+        };
+        if buf[..valid_up_to].contains(&0) {
+            return Err(CommonError::MalformedMedia(
+                "テキストに NUL 文字が含まれています".into(),
+            ));
+        }
+        sink.put(&buf[..valid_up_to])?;
+        total += valid_up_to as u64;
+        carry = end - valid_up_to;
+        buf.copy_within(valid_up_to..end, 0);
+    }
+}

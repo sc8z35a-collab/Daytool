@@ -22,6 +22,7 @@ import 'features/hub/hub_screen.dart';
 import 'features/media_concat/presentation/media_concat_screen.dart';
 import 'features/media_concat/state/export_job_controller.dart';
 import 'features/pass/presentation/pass_shell_screen.dart';
+import 'features/rocintime/presentation/rocintime_shell_screen.dart';
 import 'features/security/security_lockdown_screen.dart';
 
 class DaytoolApp extends ConsumerStatefulWidget {
@@ -144,6 +145,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                             DaytoolPageRoute<void>(
                               settings: const RouteSettings(name: PassShellScreen.routeName),
                               builder: (_) => const PassShellScreen(),
+                            ),
+                          );
+                        },
+                        onOpenRocinTime: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: RocinTimeShellScreen.routeName),
+                              builder: (_) => const RocinTimeShellScreen(),
                             ),
                           );
                         },

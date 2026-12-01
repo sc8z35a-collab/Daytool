@@ -99,4 +99,16 @@ impl From<std::io::Error> for PassError {
     }
 }
 
+impl From<daytool_crypto_common::CommonError> for PassError {
+    fn from(e: daytool_crypto_common::CommonError) -> Self {
+        match e {
+            daytool_crypto_common::CommonError::Io(io) => PassError::from(io),
+            daytool_crypto_common::CommonError::Crypto(m) => PassError::Crypto(m),
+            daytool_crypto_common::CommonError::Tampered(m) => PassError::Tampered(m),
+            daytool_crypto_common::CommonError::MalformedMedia(m) => PassError::MalformedMedia(m),
+            daytool_crypto_common::CommonError::Cancelled => PassError::Cancelled,
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, PassError>;

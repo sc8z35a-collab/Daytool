@@ -1,0 +1,54 @@
+{
+  "spec_version": 1,
+  "description": "Known-Answer Test (KAT) vectors for Rocin'Time v1.0 independent decryptor verification (Idea 6).",
+  "drand_quicknet_round_1000_ibe": {
+    "network": "quicknet",
+    "scheme": "bls-unchained-g1-rfc9380",
+    "chain_hash_hex": "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971",
+    "public_key_g2_hex": "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a",
+    "hash_to_g1_dst": "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_",
+    "round": 1000,
+    "round_utc_unix": 1692806364,
+    "signature_g1_hex": "b44679b9a59af2ec876b1a6b1ad52ea9b1615fc3982b19576350f93447cb1125e342b73a8dd2bacbe47e4b6b63ed5e39",
+    "randomness_sha256_hex": "fe290beca10872ef2fb164d2aa4442de4566183ec51c56ff3cd603d930e54fdd",
+    "k_time_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+    "sigma_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "expected_u_g2_hex": "8e7a39f8efc7bcba3dc8ce0132b9cdd1ea9622b46fff09081c37e282105e12fefc90df8ce4f7b48d0eaeaeb0e4b01f6c14fb2239d68dbecc50c8df3d587ff77157378af91aef6f23e80add544a53e1e65b6d4f32f4e48a21decea4ad828b0ab0",
+    "expected_v_hex": "9375fca552062c9f9285626e2ec899de8ebb2b865850f6bd51f2c8d792f3fdcc",
+    "expected_w_hex": "6fa867b9541a162c557301bbd3944890aaf43ddd94bbaf7a3d2ca5d602217b05"
+  },
+  "recovery_sheet_crc16": {
+    "secret_hex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+    "lines": [
+      "B9D5-MPJT-B9D5-MR7D",
+      "B9D5-MPJT-B9D5-N2YE",
+      "B9D5-MPJT-B9D5-N9MA",
+      "B9D5-MPJT-B9D5-MKD9"
+    ]
+  },
+  "argon2id_hkdf_dual_aead": {
+    "passphrase_utf8": "rocintime-kat-2036",
+    "salt_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "m_kib": 1024,
+    "t_cost": 2,
+    "p_lanes": 2,
+    "hkdf_info_utf8": "RT1/kat-dual",
+    "aad_utf8": "RT1/kat-aad",
+    "plaintext_utf8": "Rocin'Time v1.0 Dual-AEAD KAT",
+    "expected_argon2id_hex": "214e2d84f09758e8916c0f744cbebc41fc3ca4bf2ae85774517aad1120008ca8",
+    "expected_dual_ct_hex": "97f20bab8095e209a111237cacdb39db3a1941bc6dbb76772efe9d789cd3bec55f9ec9af237132fc9d176bca6c1715db9f865b81fa8845f18152e38ff3"
+  },
+  "dual_pqc_signatures": {
+    "algorithms": ["ML-DSA-65 (FIPS 204)", "SLH-DSA-SHA2-128s (FIPS 205)"],
+    "context_utf8": "ROCINTIME/v1/manifest-sig",
+    "message_utf8": "rocintime-dual-pqc-kat-v1",
+    "mldsa_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "slh_sk_seed_hex": "22222222222222222222222222222222",
+    "slh_sk_prf_hex": "33333333333333333333333333333333",
+    "slh_pk_seed_hex": "44444444444444444444444444444444",
+    "expected_mldsa_pk_sha256_hex": "0575d15a041b8b573635522018f2d25d0cc1c1d6d5295da66c52e12bc29402fc",
+    "expected_slh_pk_hex": "44444444444444444444444444444444eabd927e869d7e4501324efe2248539f",
+    "expected_mldsa_sig_sha256_hex": "31d8e497900506d185ffb724969160ede209f9b427a8aa9a605ca73e83ccf76e",
+    "expected_slh_sig_sha256_hex": "60ae7fef7ade11bb3d4199e226224874aa97cfab373ac53ffe40671f725ac04a"
+  }
+}

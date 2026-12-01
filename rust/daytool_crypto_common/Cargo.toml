@@ -1,0 +1,22 @@
+[package]
+name = "daytool_crypto_common"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "Offline shared cryptographic primitives (DualKey AEAD, SecureBuf, lossless media metadata sanitization) for DAYTOOL Rust cores (pass_core & rocintime_core). Zero networking."
+publish = false
+
+# Strictly offline MIT / Apache-2.0 crates (GPL-3.0 compatible).
+[dependencies]
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+hkdf = "0.13"
+sha2 = "0.11"
+zeroize = { version = "1.9", features = ["derive"] }
+subtle = "2.6"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

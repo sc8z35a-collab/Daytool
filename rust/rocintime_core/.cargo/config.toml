@@ -1,0 +1,7 @@
+# Android 16/17+ (API 36+, 64-bit) requires 16 KB ELF LOAD segment alignment
+# (Google Play mandatory deadline: 2027-02-01).
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384", "-C", "link-arg=-Wl,-z,common-page-size=16384"]
