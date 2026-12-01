@@ -13,8 +13,13 @@ on:
         type: boolean
         required: true
         default: true
+      include_protomaps_pmtiles:
+        description: 'Protomaps 日次ビルドから愛知県ベクター地図 (aichi_vector.pmtiles, z0-14) を自動抽出して同梱する'
+        type: boolean
+        required: true
+        default: true
       pmtiles_download_url:
-        description: '任意: 愛知県ベクタータイル (aichi.pmtiles) の HTTPS ダウンロード URL（空ならグラフ+DEM のみ）'
+        description: '任意: 独自ホスティングの aichi_vector.pmtiles HTTPS URL（指定時は Protomaps 自動抽出より優先）'
         type: string
         required: false
         default: ''
@@ -35,13 +40,22 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install osmium-tool & Python cryptography
+      - name: Install osmium-tool, go-pmtiles & Python cryptography
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq osmium-tool
           python3 -m pip install --quiet cryptography
+          TMP_PM="$(mktemp -d)"
+          curl -fsSL "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz" -o "${TMP_PM}/go-pmtiles.tar.gz"
+          tar -xzf "${TMP_PM}/go-pmtiles.tar.gz" -C "${TMP_PM}"
+          mkdir -p "${HOME}/.local/bin"
+          cp -f "${TMP_PM}/pmtiles" "${HOME}/.local/bin/pmtiles"
+          chmod +x "${HOME}/.local/bin/pmtiles"
+          rm -rf "${TMP_PM}"
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/pmtiles" version
 
       - name: Verify spot DB & offline pack builder self-test
         run: |
@@ -93,12 +107,13 @@ jobs:
             echo "| :--- | :--- |"
             echo "| **Ed25519 Public Key Pin (\`ITIZU_PACK_ED25519_PUBKEY_HEX\`)** | \`${PUB_HEX}\` |"
             echo "| **Geofabrik OSM 道路グラフ** | \`${{ inputs.include_geofabrik_osm }}\` |"
+            echo "| **Protomaps 愛知ベクター地図** | \`${{ inputs.include_protomaps_pmtiles }}\` |"
             echo ""
             echo "> [!IMPORTANT]"
             echo "> リポジトリの **Settings → Secrets and variables → Actions → Variables** に \`ITIZU_PACK_ED25519_PUBKEY_HEX\` = \`${PUB_HEX}\` を登録すると、次回リリース APK/AAB ビルド時に自動で公開鍵がピン留めされます。"
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Download OSM PBF & Build Signed Aichi Offline Pack
+      - name: Download OSM PBF / PMTiles & Build Signed Aichi Offline Pack
         id: build_pack
         shell: bash
         env:
@@ -106,6 +121,7 @@ jobs:
           PUB_HEX: ${{ steps.pack_key.outputs.pubkey_hex }}
           KEY_MODE: ${{ steps.pack_key.outputs.key_mode }}
           INCLUDE_OSM: ${{ inputs.include_geofabrik_osm }}
+          INCLUDE_PMTILES: ${{ inputs.include_protomaps_pmtiles }}
           PMTILES_URL: ${{ inputs.pmtiles_download_url }}
         run: |
           set -euo pipefail
@@ -119,8 +135,11 @@ jobs:
           fi
           PMTILES_ARG=""
           if [[ -n "${PMTILES_URL}" ]]; then
-            curl -fsSL "${PMTILES_URL}" -o "${WORK}/aichi.pmtiles"
-            PMTILES_ARG="${WORK}/aichi.pmtiles"
+            curl -fsSL "${PMTILES_URL}" -o "${WORK}/aichi_vector.pmtiles"
+            PMTILES_ARG="${WORK}/aichi_vector.pmtiles"
+          elif [[ "${INCLUDE_PMTILES}" == "true" ]]; then
+            bash scripts/itizu_pack_ceremony.sh extract-pmtiles "${WORK}/aichi_vector.pmtiles" 14
+            PMTILES_ARG="${WORK}/aichi_vector.pmtiles"
           fi
           PACK_DATE="$(date -u +%Y%m%d)"
           SUFFIX=""

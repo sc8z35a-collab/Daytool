@@ -521,7 +521,7 @@ class ItizuChannelHandler(
                                     "attribution" to verified.attribution,
                                     "fileCount" to verified.fileCount,
                                     "totalBytes" to verified.totalBytes,
-                                    "pmtilesPath" to File(activePackDir, "aichi_vector.pmtiles").takeIf { it.isFile }?.absolutePath,
+                                    "pmtilesPath" to resolveInstalledPmtiles()?.absolutePath,
                                 ),
                             )
                         }
@@ -585,12 +585,17 @@ class ItizuChannelHandler(
         return false
     }
 
+    private fun resolveInstalledPmtiles(): File? =
+        listOf("aichi_vector.pmtiles", "aichi.pmtiles")
+            .map { File(activePackDir, it) }
+            .firstOrNull { it.isFile }
+
     private fun inspectInstalledPack(): Map<String, Any?>? {
         val manifestFile = File(activePackDir, "pack_manifest.json")
         if (!manifestFile.isFile) return null
         return runCatching {
             val m = JSONObject(manifestFile.readText(Charsets.UTF_8))
-            val pmtiles = File(activePackDir, "aichi_vector.pmtiles")
+            val pmtiles = resolveInstalledPmtiles()
             val graph = File(activePackDir, "aichi_graph_v1.json")
             val horizon = File(activePackDir, "aichi_horizon_v1.bin")
             mapOf(
@@ -598,7 +603,7 @@ class ItizuChannelHandler(
                 "packVersion" to m.optString("packVersion"),
                 "osmSnapshotDate" to m.optString("osmSnapshotDate"),
                 "attribution" to (m.optJSONObject("license")?.optString("attribution") ?: "© OpenStreetMap contributors"),
-                "pmtilesPath" to pmtiles.takeIf { it.isFile }?.absolutePath,
+                "pmtilesPath" to pmtiles?.absolutePath,
                 "hasGraph" to graph.isFile,
                 "hasHorizonTable" to horizon.isFile,
                 "totalBytes" to m.optLong("totalUncompressedBytes"),

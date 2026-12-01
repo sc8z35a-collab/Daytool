@@ -82,9 +82,9 @@ case "${cmd}" in
       printf '{"schemaVersion":1,"region":"Aichi","nodes":[],"edges":[]}\n' > "${STAGING}/aichi_graph_v1.json"
     fi
 
-    # 3. Optional PMTiles vector map archive
+    # 3. Optional PMTiles vector map archive (canonical name matches ItizuChannelHandler.kt)
     if [[ -n "${PMTILES_INPUT}" && -f "${PMTILES_INPUT}" ]]; then
-      cp "${PMTILES_INPUT}" "${STAGING}/aichi.pmtiles"
+      cp "${PMTILES_INPUT}" "${STAGING}/aichi_vector.pmtiles"
     fi
 
     PACK_VER="$(date -u +%Y.%m.%d)"
@@ -107,6 +107,23 @@ PY
     python3 "${PACK_TOOL}" verify --zip "${OUT_ZIP}" --pubkey-hex "${PUB_HEX}"
     ;;
 
+  extract-pmtiles)
+    OUT_PMTILES="${2:-}"
+    MAX_ZOOM="${3:-14}"
+    if [[ -z "${OUT_PMTILES}" ]]; then
+      echo "Usage: $0 extract-pmtiles <out_aichi_vector.pmtiles> [maxzoom=14]" >&2
+      exit 2
+    fi
+    command -v pmtiles >/dev/null || { echo "ERROR: go-pmtiles ('pmtiles' CLI) is required on PATH" >&2; exit 1; }
+    LATEST_KEY="$(curl -fsSL "https://build-metadata.protomaps.dev/builds.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["key"])')"
+    SRC_URL="https://build.protomaps.com/${LATEST_KEY}"
+    echo "Extracting Aichi BBOX (136.65,34.55,137.85,35.43, z0..${MAX_ZOOM}) from ${SRC_URL}..."
+    pmtiles extract "${SRC_URL}" "${OUT_PMTILES}" \
+      --bbox=136.65,34.55,137.85,35.43 \
+      --maxzoom="${MAX_ZOOM}"
+    ls -lh "${OUT_PMTILES}"
+    ;;
+
   verify-pack)
     ZIP_PATH="${2:-}"
     PUB_HEX="${3:-}"
@@ -118,7 +135,7 @@ PY
     ;;
 
   *)
-    echo "Usage: $0 {keygen <offline_dir> | build-pack <seed> <out_zip> [osm_pbf|geojson] [pmtiles] | verify-pack <zip> <pubkey_hex>}" >&2
+    echo "Usage: $0 {keygen <offline_dir> | extract-pmtiles <out.pmtiles> [maxzoom] | build-pack <seed> <out_zip> [osm_pbf|geojson] [pmtiles] | verify-pack <zip> <pubkey_hex>}" >&2
     exit 2
     ;;
 esac

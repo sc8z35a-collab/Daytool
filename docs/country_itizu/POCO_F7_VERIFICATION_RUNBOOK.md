@@ -40,12 +40,15 @@ scripts/country_itizu_poco_f7_check.sh host-check
 # 初回のみリポジトリ外のオフラインディレクトリで鍵ペア生成（.seed は絶対に git へ追加しない）
 scripts/itizu_pack_ceremony.sh keygen ~/secure_offline_keys
 
-# Geofabrik 中部 OSM PBF から愛知県オフラインパックを生成・署名・検証
+# 愛知県ベクター地図タイル (Protomaps v4, z0-14) を HTTP Range 抽出（go-pmtiles 使用）
+scripts/itizu_pack_ceremony.sh extract-pmtiles ~/aichi_vector.pmtiles 14
+
+# Geofabrik 中部 OSM PBF + 愛知 PMTiles から愛知県オフラインパックを生成・署名・検証
 scripts/itizu_pack_ceremony.sh build-pack \
   ~/secure_offline_keys/itizu_pack_ed25519.seed \
   ~/aichi_offline_pack_v20261201.zip \
   /path/to/chubu-latest.osm.pbf \
-  /path/to/aichi.pmtiles
+  ~/aichi_vector.pmtiles
 
 # APK ビルド時に公開鍵 HEX のみ --dart-define でピン留め（GitHub Actions の場合は Variable `ITIZU_PACK_ED25519_PUBKEY_HEX`）
 PUB_HEX=$(jq -r .publicKeyHex ~/secure_offline_keys/itizu_pack_ed25519.pub.json)
