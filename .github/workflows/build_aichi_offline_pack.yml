@@ -1,0 +1,147 @@
+name: Build Country Itizu Aichi Offline Pack (OSM + DEM + Ed25519)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_ephemeral_test_key:
+        description: 'テスト専用: true の場合、使い捨て Ed25519 鍵をランナー内のみで生成（秘密鍵は一切出力・保存しません）'
+        type: boolean
+        required: true
+        default: false
+      include_geofabrik_osm:
+        description: 'Geofabrik 中部地方 OSM PBF を取得して愛知県自転車道路グラフを構築する'
+        type: boolean
+        required: true
+        default: true
+      pmtiles_download_url:
+        description: '任意: 愛知県ベクタータイル (aichi.pmtiles) の HTTPS ダウンロード URL（空ならグラフ+DEM のみ）'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: itizu-offline-pack-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build_aichi_pack:
+    name: Build Signed Aichi Offline Pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install osmium-tool & Python cryptography
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+          python3 -m pip install --quiet cryptography
+
+      - name: Verify spot DB & offline pack builder self-test
+        run: |
+          python3 scripts/country_itizu_spot_pin.py --verify
+          python3 scripts/build_aichi_offline_pack.py --self-test
+
+      - name: Prepare Ed25519 Signing Key (Secret Only or Non-Exported Ephemeral Test Key)
+        id: pack_key
+        shell: bash
+        env:
+          ITIZU_PACK_ED25519_SEED_BASE64: ${{ secrets.ITIZU_PACK_ED25519_SEED_BASE64 }}
+          USE_EPHEMERAL: ${{ inputs.use_ephemeral_test_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY_DIR="${RUNNER_TEMP}/itizu_ed25519_keys"
+          mkdir -p "${KEY_DIR}"
+          SEED_PATH="${KEY_DIR}/itizu_pack_ed25519.seed"
+
+          if [[ -n "${ITIZU_PACK_ED25519_SEED_BASE64}" ]]; then
+            printf '%s' "${ITIZU_PACK_ED25519_SEED_BASE64}" | tr -d '[:space:]' | base64 --decode > "${SEED_PATH}"
+            chmod 600 "${SEED_PATH}"
+            echo "key_mode=production_secret" >> "${GITHUB_OUTPUT}"
+          elif [[ "${USE_EPHEMERAL}" == "true" ]]; then
+            python3 scripts/build_aichi_offline_pack.py keygen --out-dir "${KEY_DIR}" >/dev/null
+            echo "key_mode=ephemeral_test_only" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::error::GitHub Secret 'ITIZU_PACK_ED25519_SEED_BASE64' が未設定です。"
+            echo "::error::公開リポジトリの安全確保のため秘密鍵は Artifact 出力しません。ローカルのエアギャップ環境で 'bash scripts/itizu_pack_ceremony.sh keygen' を実行し、base64 化した秘密鍵シードを GitHub Secret 'ITIZU_PACK_ED25519_SEED_BASE64' へ直接登録してください。"
+            exit 1
+          fi
+
+          PUB_HEX="$(python3 - "${SEED_PATH}" <<'PY'
+          import sys
+          from pathlib import Path
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          from cryptography.hazmat.primitives import serialization
+          priv = Ed25519PrivateKey.from_private_bytes(Path(sys.argv[1]).read_bytes())
+          print(priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex())
+          PY
+          )"
+          echo "seed_path=${SEED_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "pubkey_hex=${PUB_HEX}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## Country Itizu — Aichi Offline Pack Build Summary"
+            echo ""
+            echo "| 項目 | 値 |"
+            echo "| :--- | :--- |"
+            echo "| **Ed25519 Public Key Pin (\`ITIZU_PACK_ED25519_PUBKEY_HEX\`)** | \`${PUB_HEX}\` |"
+            echo "| **Geofabrik OSM 道路グラフ** | \`${{ inputs.include_geofabrik_osm }}\` |"
+            echo ""
+            echo "> [!IMPORTANT]"
+            echo "> リポジトリの **Settings → Secrets and variables → Actions → Variables** に \`ITIZU_PACK_ED25519_PUBKEY_HEX\` = \`${PUB_HEX}\` を登録すると、次回リリース APK/AAB ビルド時に自動で公開鍵がピン留めされます。"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Download OSM PBF & Build Signed Aichi Offline Pack
+        id: build_pack
+        shell: bash
+        env:
+          SEED_PATH: ${{ steps.pack_key.outputs.seed_path }}
+          PUB_HEX: ${{ steps.pack_key.outputs.pubkey_hex }}
+          KEY_MODE: ${{ steps.pack_key.outputs.key_mode }}
+          INCLUDE_OSM: ${{ inputs.include_geofabrik_osm }}
+          PMTILES_URL: ${{ inputs.pmtiles_download_url }}
+        run: |
+          set -euo pipefail
+          WORK="${RUNNER_TEMP}/aichi_pack_work"
+          mkdir -p "${WORK}"
+          OSM_ARG=""
+          if [[ "${INCLUDE_OSM}" == "true" ]]; then
+            echo "Downloading Geofabrik Chubu OSM PBF..."
+            curl -fsSL "https://download.geofabrik.de/asia/japan/chubu-latest.osm.pbf" -o "${WORK}/chubu-latest.osm.pbf"
+            OSM_ARG="${WORK}/chubu-latest.osm.pbf"
+          fi
+          PMTILES_ARG=""
+          if [[ -n "${PMTILES_URL}" ]]; then
+            curl -fsSL "${PMTILES_URL}" -o "${WORK}/aichi.pmtiles"
+            PMTILES_ARG="${WORK}/aichi.pmtiles"
+          fi
+          PACK_DATE="$(date -u +%Y%m%d)"
+          SUFFIX=""
+          if [[ "${KEY_MODE}" == "ephemeral_test_only" ]]; then
+            SUFFIX="-ephemeral-test"
+          fi
+          OUT_ZIP="${WORK}/aichi_offline_pack_v${PACK_DATE}${SUFFIX}.zip"
+          bash scripts/itizu_pack_ceremony.sh build-pack "${SEED_PATH}" "${OUT_ZIP}" "${OSM_ARG}" "${PMTILES_ARG}"
+          ls -lh "${OUT_ZIP}"
+          echo "pack_zip=${OUT_ZIP}" >> "${GITHUB_OUTPUT}"
+          echo "pack_name=aichi-offline-pack-v${PACK_DATE}${SUFFIX}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload Signed Aichi Offline Pack Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.build_pack.outputs.pack_name }}
+          path: ${{ steps.build_pack.outputs.pack_zip }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Cleanup temporary Ed25519 key material
+        if: always()
+        shell: bash
+        run: rm -rf "${RUNNER_TEMP}/itizu_ed25519_keys"

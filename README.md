@@ -57,6 +57,14 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **即時ロック**: 画面を離れる・電源ボタン・通知・着信・10 分の無操作・戻る 2 回（1 秒以内）でロック。3 回の誤入力ごとに 20 → 40 → 80 → 160 分のロックアウト（時計の変更・再起動では短縮不可）。
 - 仕様・運用手順・残存リスク: [`docs/BUCKET_PASS_2026_SPEC_JA.md`](docs/BUCKET_PASS_2026_SPEC_JA.md)
 
+### ツール：「Country Itizu」
+- **白基調ミニマリズム＋1 地点固定ロック**: 未ロック時は中央に青色 `GO` ボタンのみ。`GO` 押下で滑らかモーションから愛知の田舎（非 DID 公道 120 地点）のランダム 1 箇所と自転車ルートへ固定展開（キャンセル／引き直し UI なし）。7 つの名称由来（`Country` / `Count` / `Aichi（Iti）` / `愛知の地図` / `I TIZU` / `aichi's` / `一途（ITIZU）`）は右上極小 `...` メニューから常時確認可能。
+- **オフライン GNSS 300m 厳密判定＆天井最適化**: 純 AOSP `LocationManager` + `GeographicLib-Java 2.1`（WGS84 Karney 測地線）により機内モード単独で半径 300m・精度 50m 以内・3 エポック連続成立を判定。L1/L5・QZSS 重み付け、DEM 36 方位地平線 Sky-Masking による山壁 NLOS 棄却、適応 `setFullTracking(true)`、表示専用 GNSS+IMU EKF/HMM、POCO F7（気圧計非搭載）向け DEM 自動フォールバック、15 秒ストール Watchdog、`PowerManager` Thermal Headroom 保護を実装。
+- **多層非リセット永続化（完全ローカル・D1 非同期）**: 暗号化 Drift DB（スキーマ v3・Cloudflare D1 非接続）と Android Keystore（StrongBox 優先 / TEE）封印独立 `.seal` ファイルの 2 重アンカー照合により、タスクキル・Force-Stop・再起動・片側 DB 削除に対して自動自己修復し、両側改ざん時は Fail-Close 停止。
+- **暗号コミット抽選・Skyplot 指紋アート・ゼロ座標証明**: CSPRNG シーズン順列＋Merkle Root 証明、到達瞬間 Skyplot 指紋アート描画、緯度経度を含まない ECDSA 署名付きゼロ座標到達証明レシート、出発 500m プライバシーマスク付き GPX 1.1 出力に対応。
+- **GPL v3 クリーンオフライン地図＆純 Kotlin ルーター**: `maplibre` + Ed25519 署名検証済み愛知オフラインパック（PMTiles + OSM 自転車道路グラフ + `ITZH0001` DEM 地平線テーブル）＋外部 Google Maps Intent ハンドオフ。
+- 仕様書・POCO F7 実機検証ランブック: [`docs/COUNTRY_ITIZU_SPEC_V1_JA.md`](docs/COUNTRY_ITIZU_SPEC_V1_JA.md) / [`docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md)
+
 ---
 
 ## ディレクトリ構成
@@ -67,12 +75,17 @@ Daytool/
 ├── NOTICE.md                # Third-party / FFmpegKit Full GPL notices
 ├── backend/                 # Cloudflare Workers (TypeScript) + D1 + Vitest
 ├── app/                     # Flutter Android App (io.github.sc8z35a.daytool) + Kotlin Channels
-│   └── assets/plugins/      # 生成物: android-play-forge の ZIP 4 種 + manifest.json + MANUAL_JA.md
+│   ├── assets/plugins/      # 生成物: android-play-forge の ZIP 4 種 + manifest.json + MANUAL_JA.md
+│   └── assets/itizu/        # Country Itizu 愛知 120 地点カタログ + 自転車プロファイル
 ├── plugins/android-play-forge/  # プラグインの単一ソース（MIT License）
 ├── rust/pass_core/              # Bucket PASS 2026 の Rust 暗号コア（libpass_core.so）
 ├── scripts/package_plugin.py    # 決定的 ZIP 生成と --verify
 ├── scripts/build_pass_core.sh   # pass_core を Android 用にビルドし 16 KB アラインを検査
-└── docs/android-play-forge/     # 実装計画 V2 の検証レポート（V2.1 修正点）
+├── scripts/country_itizu_spot_pin.py      # 愛知 120 地点カタログ検証 & SHA-256 ピン生成
+├── scripts/build_aichi_offline_pack.py    # 愛知オフラインパック生成・OSM グラフ・DEM 36方位・Ed25519 署名検証
+├── scripts/itizu_pack_ceremony.sh         # オフライン Ed25519 鍵セレモニー & パック署名スクリプト
+├── scripts/country_itizu_poco_f7_check.sh # POCO F7 ADB プローブ & ホスト 16 KB アライン検証
+└── docs/country_itizu/                    # Country Itizu POCO F7 実機検証ランブック
 ```
 
 ---
@@ -157,9 +170,12 @@ python3 scripts/package_plugin.py --verify
 | `ANDROID_KEY_ALIAS` | 任意 | キーストアエイリアス（未設定時は `daytool`） |
 | `DAYTOOL_API_BASE_URL` | 任意 | Cloudflare Workers の URL（`--dart-define` で注入） |
 | `GOOGLE_SERVER_CLIENT_ID` | 任意 | Google OAuth 2.0 Web クライアント ID（`--dart-define` で注入） |
+| `ITIZU_PACK_ED25519_SEED_BASE64`（Secret） | パック署名時 | Country Itizu 愛知オフラインパック署名用 Ed25519 秘密鍵（`Build Country Itizu Aichi Offline Pack` ワークフロー初回生成可） |
+| `ITIZU_PACK_ED25519_PUBKEY_HEX`（Variable） | パック検証時 | APK/AAB へ埋め込む Country Itizu パック公開鍵ピン（64桁 HEX） |
 
 - **初回のみ**: `ANDROID_KEYSTORE_PASSWORD` を登録後、`generate_new_keystore = true` でワークフローを実行します。Job Summary に `SHA-1` / `SHA-256` が表示され、Artifact `daytool-release-keystore-base64`（保持期限 1 日）に `release_keystore_base64.txt` が出力されるため、その中身を `ANDROID_KEYSTORE_BASE64` へ登録してください。
 - **2 回目以降**: `generate_new_keystore = false`（デフォルト）のまま `build_format`（`apk` / `aab` / `both`）を選んで実行します。
+- **Country Itizu 愛知オフラインパック生成**: **Actions > Build Country Itizu Aichi Offline Pack (OSM + DEM + Ed25519)** を実行すると、Geofabrik 中部 OSM PBF から愛知県自転車道路グラフ＋DEM 36 方位地平線テーブルを構築し、Ed25519 署名済み ZIP Artifact を生成できます。
 
 ---
 

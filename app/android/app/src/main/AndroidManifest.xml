@@ -7,14 +7,18 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Foreground Service & notifications for reliable background video export -->
+    <!-- Foreground Service & notifications for reliable background video export & Country Itizu cycling -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Media access for in-app MediaStore paginated picker (API 33+ and legacy API 24-32) -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -104,11 +108,27 @@
             android:exported="false"
             android:permission="android.permission.BIND_JOB_SERVICE" />
 
+        <!-- Country Itizu: Android 16/17+ compliant location Foreground Service (foreground-initiated only) -->
+        <service
+            android:name=".itizu.ItizuLocationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <!-- Country Itizu: post-reboot anchor integrity check & non-FGS reminder notification only -->
+        <receiver
+            android:name=".itizu.ItizuBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <receiver
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />
 
-        <!-- android-play-forge plugin sharing: read-only, temporary cache copies only (cache/plugin_exports/). -->
+        <!-- android-play-forge plugin sharing & Country Itizu privacy-trimmed temporary export copies -->
         <provider
             android:name=".plugin.PluginFileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -140,6 +160,12 @@
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />
+        </intent>
+        <!-- Country Itizu: optional external Google Maps app handoff (GPL v3 clean boundary) -->
+        <package android:name="com.google.android.apps.maps" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
         </intent>
         <!-- Secua Z2 L6: Android 11+ hides packages not declared here, so the root/hook
              manager check (SecurityEngine.ROOT_MANAGER_PACKAGES) needs explicit <queries> entries -->

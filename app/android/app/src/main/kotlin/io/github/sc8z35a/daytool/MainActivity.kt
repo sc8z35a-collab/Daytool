@@ -22,6 +22,7 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
+import io.github.sc8z35a.daytool.itizu.ItizuChannelHandler
 import io.github.sc8z35a.daytool.media.MediaPickerHandler
 import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
@@ -85,6 +86,9 @@ class MainActivity : FlutterActivity() {
 
     /** DAYTOOL Radio (:radio_engine isolated ephemeral broadcast channel, API 36+/64-bit gate). */
     private var radioHandler: RadioChannelHandler? = null
+
+    /** Country Itizu: rural Aichi offline cycling lock-in & high-precision GNSS channel. */
+    private var itizuHandler: ItizuChannelHandler? = null
 
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
@@ -153,6 +157,7 @@ class MainActivity : FlutterActivity() {
             runOnUiThread {
                 SecurityEngine.setScreenProtection(this, true)
                 passHandler?.forceLockNow("security_lockdown:$reason")
+                itizuHandler?.onCriticalSecurityDetected(reason)
             }
         }
 
@@ -163,6 +168,10 @@ class MainActivity : FlutterActivity() {
         // 0c. DAYTOOL Radio (isolated :radio_engine ephemeral broadcast service)
         radioHandler?.dispose()
         radioHandler = RadioChannelHandler(this, messenger)
+
+        // 0d. Country Itizu (rural Aichi non-resettable offline cycling map)
+        itizuHandler?.dispose()
+        itizuHandler = ItizuChannelHandler(this, messenger, securityEngine)
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->
@@ -936,6 +945,9 @@ class MainActivity : FlutterActivity() {
         if (rocinTimeHandler?.onActivityResult(requestCode, resultCode, data) == true) {
             return
         }
+        if (itizuHandler?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
         if (requestCode == MediaPickerHandler.REQ_PICK_DOCUMENTS ||
             requestCode == MediaPickerHandler.REQ_PICK_TREE
         ) {
@@ -964,6 +976,9 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (itizuHandler?.onRequestPermissionsResult(requestCode, grantResults) == true) {
+            return
+        }
         if (requestCode == REQ_MEDIA_PERMISSIONS) {
             val cb = pendingPermissionResult
             pendingPermissionResult = null
@@ -1028,6 +1043,8 @@ class MainActivity : FlutterActivity() {
         pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
         pendingClipboardClear = null
         unregisterScreenCaptureDetection()
+        itizuHandler?.dispose()
+        itizuHandler = null
         rocinTimeHandler?.dispose()
         rocinTimeHandler = null
         radioHandler?.dispose()

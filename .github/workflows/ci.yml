@@ -50,6 +50,12 @@ jobs:
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
 
+      - name: Verify Country Itizu Aichi spot pin & offline pack self-test
+        run: |
+          python3 scripts/country_itizu_spot_pin.py --verify
+          python3 -m pip install --quiet cryptography
+          python3 scripts/build_aichi_offline_pack.py --self-test
+
       - name: Analyze
         working-directory: app
         run: flutter analyze

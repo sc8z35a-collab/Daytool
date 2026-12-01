@@ -1,0 +1,53 @@
+# Country Itizu — Default Safe Paved Bicycle Routing Profile (BRouter-compatible BRF)
+# Strictly forbids expressways, motorroads, and bicycle-prohibited ways.
+# Prioritizes paved rural prefectural/municipal roads and cycling lanes over steep unpaved forest trails.
+
+---context:global
+assign validForBikes       = true
+assign downhillcost        = 60
+assign downhillcutoff      = 1.5
+assign uphillcost          = 120
+assign uphillcutoff        = 2.0
+assign elevationpenaltybuffer = 5
+assign elevationmaxbuffer  = 10
+assign elevationbufferreduce = 0.0
+assign considerTurnRestrictions = true
+assign processUnusedTags   = false
+
+---context:way
+assign ispaved = or surface=asphalt or surface=paved or surface=concrete or surface=concrete:plates surface=paving_stones
+assign isunpaved = or surface=unpaved or surface=gravel or surface=dirt or surface=earth or surface=ground or surface=mud surface=sand
+
+assign forbidden =
+  or highway=motorway
+  or highway=motorway_link
+  or motorroad=yes
+  or bicycle=no
+  or bicycle=private
+  or access=private
+  or access=no
+  or route=ferry
+  highway=steps
+
+assign costfactor
+  if forbidden then 10000
+  else if highway=cycleway then 1.0
+  else if and highway=path bicycle=designated then 1.05
+  else if highway=tertiary|tertiary_link|unclassified|residential then
+    if isunpaved then 3.2 else 1.15
+  else if highway=secondary|secondary_link then
+    if isunpaved then 3.5 else 1.35
+  else if highway=primary|primary_link then 1.85
+  else if highway=trunk|trunk_link then 4.5
+  else if highway=track then
+    if ispaved then 1.6 else 4.2
+  else 2.6
+
+assign initialcost
+  if forbidden then 1000000 else 0
+
+---context:node
+assign initialcost
+  if or barrier=gate or barrier=bollard barrier=lift_gate then 30
+  else if highway=traffic_signals then 12
+  else 0
