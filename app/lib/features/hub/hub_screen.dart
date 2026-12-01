@@ -15,6 +15,8 @@ import '../auth/auth_controller.dart';
 import '../export_logs/export_logs_screen.dart';
 import '../media_concat/state/export_job_controller.dart';
 import '../pass/presentation/pass_shell_screen.dart';
+import '../radio/presentation/radio_shell_screen.dart';
+import '../radio/state/radio_controller.dart';
 import '../rocintime/presentation/rocintime_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
 
@@ -28,6 +30,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenAiPlugin,
     this.onOpenPass,
     this.onOpenRocinTime,
+    this.onOpenRadio,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -41,6 +44,9 @@ class HubScreen extends ConsumerWidget {
 
   /// Rocin'Time v1.0: 10-year fixed digital time capsule route (API 36+/64-bit runtime gate).
   final VoidCallback? onOpenRocinTime;
+
+  /// DAYTOOL Radio: isolated :radio_engine ephemeral generative broadcast route (API 36+/64-bit).
+  final VoidCallback? onOpenRadio;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -59,6 +65,7 @@ class HubScreen extends ConsumerWidget {
     final syncAsync = ref.watch(syncStatusProvider);
     final sync = syncAsync.asData?.value ?? const SyncStatusState(phase: SyncPhase.idle);
     final job = ref.watch(exportJobControllerProvider);
+    final radio = ref.watch(radioControllerProvider);
     final sec = ref.watch(securityControllerProvider);
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
 
@@ -100,6 +107,19 @@ class HubScreen extends ConsumerWidget {
           DaytoolPageRoute<void>(
             settings: const RouteSettings(name: RocinTimeShellScreen.routeName),
             builder: (_) => const RocinTimeShellScreen(),
+          ),
+        );
+      }
+    }
+
+    void openRadio() {
+      if (onOpenRadio != null) {
+        onOpenRadio!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: RadioShellScreen.routeName),
+            builder: (_) => const RadioShellScreen(),
           ),
         );
       }
@@ -363,6 +383,61 @@ class HubScreen extends ConsumerWidget {
                   : const SizedBox.shrink(),
             ),
 
+            // Live background Radio status strip when playing or recording in :radio_engine
+            AnimatedSize(
+              duration: DaytoolMotion.standard,
+              curve: DaytoolMotion.snappy,
+              child: radio.isActiveBackgroundSession
+                  ? InkWell(
+                      key: const ValueKey('hub_radio_live_strip'),
+                      onTap: openRadio,
+                      child: Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                        decoration: const BoxDecoration(
+                          color: DaytoolColors.surface,
+                          border: Border(
+                            bottom: BorderSide(color: DaytoolColors.border, width: 0.75),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              radio.recording
+                                  ? Icons.fiber_manual_record_rounded
+                                  : Icons.radio_rounded,
+                              size: 14,
+                              color: radio.recording
+                                  ? DaytoolColors.danger
+                                  : DaytoolColors.ink,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                radio.recording
+                                    ? 'Radio 録音中 · ${radio.currentStation.name}'
+                                    : 'Radio 再生中 · ${radio.currentStation.name}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                  color: DaytoolColors.ink,
+                                ),
+                              ),
+                            ),
+                            const Icon(
+                              Icons.chevron_right_rounded,
+                              size: 16,
+                              color: DaytoolColors.inkMuted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
+
             // Ultra-clean minimalist Hub body (Tools only; logs/specs/info/security live cleanly in `...`)
             Expanded(
               child: Padding(
@@ -419,6 +494,16 @@ class HubScreen extends ConsumerWidget {
                                 onTap: openRocinTime,
                               ),
                             ),
+                            StaggeredEntrance(
+                              index: 4,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_radio_card'),
+                                icon: Icons.radio_rounded,
+                                title: 'Radio（リアルタイム生成ラジオ）',
+                                subtitle: '巻き戻し不可の一度きり楽譜AI生成・多楽器演奏・24-bit FLAC録音',
+                                onTap: openRadio,
+                              ),
+                            ),
                           ];
                           return SingleChildScrollView(
                             child: Wrap(
@@ -442,7 +527,7 @@ class HubScreen extends ConsumerWidget {
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 4,
+                      index: 5,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),

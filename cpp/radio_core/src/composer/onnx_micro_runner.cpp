@@ -1,0 +1,289 @@
+#include "onnx_micro_runner.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+#include <onnxruntime_c_api.h>
+#endif
+
+namespace daytool::radio {
+
+struct OnnxMicroRunner::Impl {
+    bool onnx_loaded{false};
+    std::string loaded_path;
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+    const OrtApi* api{nullptr};
+    OrtEnv* env{nullptr};
+    OrtSessionOptions* opts{nullptr};
+    OrtSession* session{nullptr};
+    OrtMemoryInfo* mem_info{nullptr};
+#endif
+
+    void release() noexcept {
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+        if (api != nullptr) {
+            if (session != nullptr) api->ReleaseSession(session);
+            if (opts != nullptr) api->ReleaseSessionOptions(opts);
+            if (mem_info != nullptr) api->ReleaseMemoryInfo(mem_info);
+            if (env != nullptr) api->ReleaseEnv(env);
+        }
+        session = nullptr;
+        opts = nullptr;
+        mem_info = nullptr;
+        env = nullptr;
+#endif
+        onnx_loaded = false;
+        loaded_path.clear();
+    }
+
+    ~Impl() { release(); }
+};
+
+OnnxMicroRunner::OnnxMicroRunner()
+    : impl_(new Impl()) {
+    resetContext();
+}
+
+OnnxMicroRunner::~OnnxMicroRunner() {
+    delete impl_;
+    impl_ = nullptr;
+}
+
+void OnnxMicroRunner::resetContext() noexcept {
+    recent_lead_pcs_.fill(0);
+    recent_cursor_ = 0;
+    hidden_contour_ = 0.0f;
+}
+
+bool OnnxMicroRunner::isOnnxSessionActive() const noexcept {
+    return impl_ != nullptr && impl_->onnx_loaded;
+}
+
+bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool ultra_tier) {
+    ultra_tier_ = ultra_tier;
+    if (impl_ == nullptr) return false;
+    impl_->release();
+
+    if (pack_root_dir.empty()) {
+        return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path root(pack_root_dir);
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return false;
+    }
+
+    const std::filesystem::path candidate = root / (ultra_tier ? "radio_ultra_int4.onnx"
+                                                               : "radio_standard_int4.onnx");
+    const std::filesystem::path fallback = root / "radio_symbolic.onnx";
+    std::filesystem::path chosen;
+    if (std::filesystem::is_regular_file(candidate, ec) && !std::filesystem::is_symlink(candidate, ec)) {
+        chosen = candidate;
+    } else if (std::filesystem::is_regular_file(fallback, ec) && !std::filesystem::is_symlink(fallback, ec)) {
+        chosen = fallback;
+    } else {
+        return false;
+    }
+
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+    impl_->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    if (impl_->api == nullptr) return false;
+
+    OrtStatus* st = impl_->api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "daytool_radio", &impl_->env);
+    if (st != nullptr) {
+        impl_->api->ReleaseStatus(st);
+        impl_->release();
+        return false;
+    }
+    st = impl_->api->CreateSessionOptions(&impl_->opts);
+    if (st != nullptr) {
+        impl_->api->ReleaseStatus(st);
+        impl_->release();
+        return false;
+    }
+    // Bounded thread count for POCO F7 big/medium cores without starving RT audio.
+    impl_->api->SetIntraOpNumThreads(impl_->opts, ultra_tier ? 4 : 2);
+    impl_->api->SetInterOpNumThreads(impl_->opts, 1);
+    impl_->api->SetSessionGraphOptimizationLevel(impl_->opts, ORT_ENABLE_ALL);
+    impl_->api->SetSessionExecutionMode(impl_->opts, ORT_SEQUENTIAL);
+
+    st = impl_->api->CreateSession(impl_->env, chosen.c_str(), impl_->opts, &impl_->session);
+    if (st != nullptr) {
+        impl_->api->ReleaseStatus(st);
+        impl_->release();
+        return false;
+    }
+    st = impl_->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &impl_->mem_info);
+    if (st != nullptr) {
+        impl_->api->ReleaseStatus(st);
+        impl_->release();
+        return false;
+    }
+    impl_->onnx_loaded = true;
+    impl_->loaded_path = chosen.string();
+    return true;
+#else
+    (void)chosen;
+    return false;
+#endif
+}
+
+void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
+                                      uint32_t step_in_bar_16th,
+                                      TrackRole role,
+                                      uint8_t prev_midi_note,
+                                      SymbolicStepLogits& out_logits) {
+    out_logits.pitch_class_logits.fill(-4.0f);
+    out_logits.octave_logits = {-1.8f, -0.3f, 1.2f, -0.2f, -1.6f};
+    out_logits.duration_logits = {-0.6f, 0.5f, 0.8f, 0.2f};
+    out_logits.velocity_logits = {-0.8f, 0.4f, 0.9f, 0.1f};
+    out_logits.instrument_logits.fill(-6.0f);
+
+    // 1. Scale & functional chord priors
+    for (int i = 0; i < 7; ++i) {
+        out_logits.pitch_class_logits[bar.scale_pcs[i] % 12U] = 0.6f;
+    }
+    const bool strong_beat = ((step_in_bar_16th % 4U) == 0U);
+    const float chord_boost = strong_beat ? 2.4f : 1.15f;
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t pc = bar.chord.tones[i] % 12U;
+        out_logits.pitch_class_logits[pc] += chord_boost - 0.18f * static_cast<float>(i);
+    }
+
+    // 2. Voice-leading smoothness + melodic contour momentum (prevents chaotic leaps & flat drones)
+    const uint8_t prev_pc = prev_midi_note % 12U;
+    if (role == TrackRole::Lead) {
+        hidden_contour_ = 0.72f * hidden_contour_ +
+                          0.28f * std::sin(0.3927f * static_cast<float>((bar.bar_index * 16ULL) + step_in_bar_16th));
+        for (uint8_t pc = 0; pc < 12; ++pc) {
+            int diff = static_cast<int>(pc) - static_cast<int>(prev_pc);
+            if (diff > 6) diff -= 12;
+            if (diff < -6) diff += 12;
+            const int abs_d = std::abs(diff);
+            if (abs_d == 0) {
+                out_logits.pitch_class_logits[pc] -= 1.35f; // discourage static repetition
+            } else if (abs_d <= 3) {
+                out_logits.pitch_class_logits[pc] += 1.05f; // stepwise / third motion
+            } else if (abs_d == 5 || abs_d == 7) {
+                out_logits.pitch_class_logits[pc] += 0.45f; // consonant leap
+            } else {
+                out_logits.pitch_class_logits[pc] -= 0.70f;
+            }
+            // Directional contour bias
+            if ((hidden_contour_ > 0.15f && diff > 0) || (hidden_contour_ < -0.15f && diff < 0)) {
+                out_logits.pitch_class_logits[pc] += 0.35f;
+            }
+        }
+
+        // Anti-stagnation penalty against recently overused pitch classes
+        std::array<int, 12> counts{};
+        for (uint8_t r : recent_lead_pcs_) {
+            counts[r % 12U]++;
+        }
+        for (uint8_t pc = 0; pc < 12; ++pc) {
+            if (counts[pc] >= 4) {
+                out_logits.pitch_class_logits[pc] -= 0.45f * static_cast<float>(counts[pc] - 3);
+            }
+        }
+        recent_lead_pcs_[recent_cursor_ & 15U] = prev_pc;
+        ++recent_cursor_;
+    } else if (role == TrackRole::Bass) {
+        out_logits.pitch_class_logits[bar.chord.root_pc % 12U] += 2.6f;
+        out_logits.pitch_class_logits[bar.chord.tones[2] % 12U] += 1.2f; // fifth
+    }
+
+    // 3. Duration & velocity dynamics shaped by macro energy and tier richness
+    const float e = bar.energy;
+    out_logits.velocity_logits = {
+        1.2f - 2.2f * e,
+        0.9f - 0.5f * e,
+        0.5f + 1.1f * e,
+        -1.2f + 2.4f * e
+    };
+    if (role == TrackRole::Pad || role == TrackRole::Harmony) {
+        out_logits.duration_logits = {-2.2f, -0.4f, 0.8f, 1.8f};
+    } else if (role == TrackRole::Bass) {
+        out_logits.duration_logits = {-1.8f, 0.4f, 1.4f, 1.1f};
+    } else if (role == TrackRole::Lead) {
+        out_logits.duration_logits = {
+            ultra_tier_ ? (-0.2f + 0.8f * e) : (-0.7f + 0.5f * e),
+            0.85f + 0.5f * e,
+            1.05f - 0.2f * e,
+            0.30f - 0.5f * e
+        };
+    }
+
+    // 4. Station & section-aware instrument preference logits (will be masked by Idea #2 Ensemble Pit)
+    const StationProfile& st = stationProfile(bar.station_id);
+    auto boostGroup = [&](const uint8_t* ids, std::size_t count, float base_logit) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const uint8_t id = ids[i];
+            if (id < 64U) {
+                // Rotate subtle ensemble color across macro sections
+                const float sec_bias = ((static_cast<uint32_t>(bar.section) + i) % count == 0U) ? 0.85f : 0.0f;
+                out_logits.instrument_logits[id] = base_logit + sec_bias;
+            }
+        }
+    };
+
+    switch (role) {
+        case TrackRole::Lead:    boostGroup(st.lead_instruments, 4, 2.2f); break;
+        case TrackRole::Harmony: boostGroup(st.harmony_instruments, 4, 2.0f); break;
+        case TrackRole::Bass:    boostGroup(st.bass_instruments, 2, 2.4f); break;
+        case TrackRole::Perc:    boostGroup(st.perc_instruments, 2, 2.0f); break;
+        case TrackRole::Pad:     boostGroup(st.pad_instruments, 2, 2.0f); break;
+    }
+
+#if defined(RADIO_ENABLE_ONNXRUNTIME)
+    // Optional real ONNX Runtime residual logit modulation when a compatible `.onnx` is loaded.
+    if (impl_ != nullptr && impl_->onnx_loaded && impl_->session != nullptr && impl_->api != nullptr) {
+        // Lightweight feature vector: [station, section, energy, step, chord_root, prev_pc]
+        float features[8] = {
+            static_cast<float>(bar.station_id) / 5.0f,
+            static_cast<float>(bar.section) / 4.0f,
+            bar.energy,
+            static_cast<float>(step_in_bar_16th) / 16.0f,
+            static_cast<float>(bar.chord.root_pc) / 12.0f,
+            static_cast<float>(prev_pc) / 12.0f,
+            static_cast<float>(role) / 4.0f,
+            bar.bpm / 140.0f
+        };
+        const int64_t dims[2] = {1, 8};
+        OrtValue* in_tensor = nullptr;
+        OrtStatus* st_in = impl_->api->CreateTensorWithDataAsOrtValue(
+            impl_->mem_info, features, sizeof(features), dims, 2,
+            ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &in_tensor);
+        if (st_in == nullptr && in_tensor != nullptr) {
+            const char* in_names[1] = {"features"};
+            const char* out_names[1] = {"pitch_logits"};
+            OrtValue* out_tensor = nullptr;
+            OrtStatus* st_run = impl_->api->Run(
+                impl_->session, nullptr, in_names, &in_tensor, 1, out_names, 1, &out_tensor);
+            if (st_run == nullptr && out_tensor != nullptr) {
+                float* out_data = nullptr;
+                if (impl_->api->GetTensorMutableData(out_tensor, reinterpret_cast<void**>(&out_data)) == nullptr &&
+                    out_data != nullptr) {
+                    for (int pc = 0; pc < 12; ++pc) {
+                        if (std::isfinite(out_data[pc])) {
+                            out_logits.pitch_class_logits[pc] += std::clamp(out_data[pc], -3.0f, 3.0f);
+                        }
+                    }
+                }
+                impl_->api->ReleaseValue(out_tensor);
+            } else if (st_run != nullptr) {
+                impl_->api->ReleaseStatus(st_run);
+            }
+            impl_->api->ReleaseValue(in_tensor);
+        } else if (st_in != nullptr) {
+            impl_->api->ReleaseStatus(st_in);
+        }
+    }
+#endif
+}
+
+} // namespace daytool::radio

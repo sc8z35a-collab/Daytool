@@ -1,0 +1,924 @@
+#include "rdpk_loader.hpp"
+#include "../composer/music_types.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+
+#if defined(__linux__) || defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace daytool::radio {
+
+namespace {
+
+constexpr double kTwoPi = 6.28318530717958647692;
+
+bool addOverflowU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return true;
+    out = a + b;
+    return false;
+}
+
+bool mulOverflowU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return true;
+    out = a * b;
+    return false;
+}
+
+bool isValidPathComponent(const std::filesystem::path& p) {
+    const std::string s = p.filename().string();
+    if (s.empty() || s == "." || s == "..") return false;
+    if (s.find("..") != std::string::npos) return false;
+    return true;
+}
+
+inline int32_t unpackSigned24LE(const uint8_t* p) noexcept {
+    const uint32_t u = static_cast<uint32_t>(p[0]) |
+                       (static_cast<uint32_t>(p[1]) << 8U) |
+                       (static_cast<uint32_t>(p[2]) << 16U);
+    return (u & 0x00800000U) ? static_cast<int32_t>(u | 0xFF000000U)
+                             : static_cast<int32_t>(u);
+}
+
+inline void packSigned24LE(uint8_t* p, float sample) noexcept {
+    const float clamped = std::clamp(sample, -1.0f, 1.0f);
+    const int32_t v = static_cast<int32_t>(std::lrintf(clamped * 8388607.0f));
+    p[0] = static_cast<uint8_t>(v & 0xFF);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+}
+
+// Synthesizes realistic, harmonically rich stereo acoustic calibration waveforms for
+// each of the 40 canonical instruments so DAYTOOL Radio sounds musical out-of-the-box
+// even before external multi-GB CC0 .rdpk station packs are downloaded.
+void synthesizeInstrumentWave(const CanonicalInstrumentSpec& spec,
+                              uint8_t root_midi_note,
+                              uint32_t sample_rate_hz,
+                              uint32_t total_frames,
+                              RdpkSampleFormat fmt,
+                              uint8_t* out_bytes) {
+    const double base_freq = 440.0 * std::pow(2.0, (static_cast<double>(root_midi_note) - 69.0) / 12.0);
+    const double inv_sr = 1.0 / static_cast<double>(sample_rate_hz);
+    const uint32_t bpf = bytesPerStereoFrame(fmt);
+
+    // Deterministic slight stereo detuning / harmonic decay per instrument category
+    const int max_harmonics = (spec.category == InstrumentCategory::Bass) ? 7
+                            : (spec.category == InstrumentCategory::PadTexture) ? 8
+                            : (spec.category == InstrumentCategory::Percussion) ? 10
+                            : 12;
+
+    uint32_t noise_state = 0x9E3779B9U ^ (static_cast<uint32_t>(spec.id) * 2654435761U) ^ root_midi_note;
+    auto nextNoise = [&noise_state]() noexcept -> double {
+        noise_state = noise_state * 1664525U + 1013904223U;
+        return (static_cast<double>(static_cast<int32_t>(noise_state)) / 2147483648.0);
+    };
+
+    for (uint32_t n = 0; n < total_frames; ++n) {
+        const double t = static_cast<double>(n) * inv_sr;
+        double left = 0.0;
+        double right = 0.0;
+
+        if (spec.category == InstrumentCategory::Percussion) {
+            const double env_body = std::exp(-t * ((spec.id == 35) ? 4.2 : 12.0));
+            const double env_hit  = std::exp(-t * 42.0);
+            const double pitch_drop = base_freq * (1.0 + 0.55 * std::exp(-t * 28.0));
+            const double tone = std::sin(kTwoPi * pitch_drop * t);
+            const double overtone = 0.35 * std::sin(kTwoPi * pitch_drop * 1.58 * t);
+            const double noise = nextNoise() * ((spec.id == 34) ? 0.55 : 0.22);
+            const double s = (tone + overtone) * env_body * 0.72 + noise * env_hit;
+            left = s;
+            right = s * 0.96 + nextNoise() * env_hit * 0.08;
+        } else {
+            double norm = 0.0;
+            const double vib_rate = (spec.category == InstrumentCategory::Strings ||
+                                     spec.category == InstrumentCategory::Woodwinds) ? 5.1 : 0.0;
+            const double vib_depth = (vib_rate > 0.0) ? (0.0028 * std::min(1.0, t * 2.5)) : 0.0;
+            const double vib = std::sin(kTwoPi * vib_rate * t) * vib_depth;
+
+            for (int h = 1; h <= max_harmonics; ++h) {
+                const double hf = base_freq * static_cast<double>(h) * (1.0 + vib);
+                if (hf >= 0.44 * static_cast<double>(sample_rate_hz)) break;
+
+                double amp = 1.0 / std::pow(static_cast<double>(h), 1.25);
+                double decay_k = 0.25 * static_cast<double>(h);
+
+                switch (spec.category) {
+                    case InstrumentCategory::Keys:
+                        amp = (spec.id == 2 || spec.id == 3 || spec.id == 4)
+                            ? ((h == 1) ? 1.0 : (h == 2 ? 0.32 : 0.14 / h))
+                            : (1.0 / std::pow(static_cast<double>(h), 1.15));
+                        decay_k = 0.45 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::Strings:
+                        amp = 1.0 / std::pow(static_cast<double>(h), 1.05);
+                        decay_k = 0.06 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::Woodwinds:
+                        // Emphasize odd harmonics for clarinet-like warmth, mellow highs for flutes
+                        amp = ((spec.id == 17 && (h % 2 == 0)) ? 0.22 : 1.0) /
+                              std::pow(static_cast<double>(h), 1.35);
+                        decay_k = 0.05 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::Brass:
+                        amp = (h <= 4 ? (0.8 + 0.15 * h) : 1.0) /
+                              std::pow(static_cast<double>(h), 1.10);
+                        decay_k = 0.08 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::Bass:
+                        amp = 1.0 / std::pow(static_cast<double>(h), 1.45);
+                        decay_k = 0.50 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::GuitarPluck:
+                        amp = 1.0 / std::pow(static_cast<double>(h), 1.18);
+                        decay_k = 0.75 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::PadTexture:
+                        amp = 1.0 / std::pow(static_cast<double>(h), 1.50);
+                        decay_k = 0.03 * static_cast<double>(h);
+                        break;
+                    case InstrumentCategory::Percussion:
+                        break;
+                }
+
+                // Subtle acoustic body resonance & chorus spread between L and R
+                const double env = std::exp(-t * decay_k);
+                const double phase_l = kTwoPi * hf * t + 0.17 * static_cast<double>(h);
+                const double detune_r = 1.0 + 0.00055 * ((h & 1) ? 1.0 : -1.0);
+                const double phase_r = kTwoPi * (hf * detune_r) * t + 0.53 * static_cast<double>(h);
+                left  += amp * env * std::sin(phase_l);
+                right += amp * env * std::sin(phase_r);
+                norm  += amp;
+            }
+
+            if (norm > 0.0) {
+                left /= norm;
+                right /= norm;
+            }
+
+            // Gentle acoustic breath / hammer / bow transient noise in first 25 ms
+            if (t < 0.025) {
+                const double atk_env = std::sin(3.14159265 * (t / 0.025));
+                const double breath_amt = (spec.category == InstrumentCategory::Woodwinds) ? 0.07
+                                        : (spec.category == InstrumentCategory::Keys ||
+                                           spec.category == InstrumentCategory::GuitarPluck) ? 0.05
+                                        : 0.02;
+                left  += nextNoise() * atk_env * breath_amt;
+                right += nextNoise() * atk_env * breath_amt;
+            }
+        }
+
+        // Smooth edge fade-in (1 ms) to guarantee zero DC click
+        if (n < 48) {
+            const double fade = static_cast<double>(n) / 48.0;
+            left *= fade;
+            right *= fade;
+        }
+
+        const float lf = static_cast<float>(std::clamp(left * 0.85, -0.98, 0.98));
+        const float rf = static_cast<float>(std::clamp(right * 0.85, -0.98, 0.98));
+        uint8_t* dst = out_bytes + static_cast<std::size_t>(n) * bpf;
+        if (fmt == RdpkSampleFormat::Pcm16Stereo) {
+            const int16_t l16 = static_cast<int16_t>(std::lrintf(lf * 32767.0f));
+            const int16_t r16 = static_cast<int16_t>(std::lrintf(rf * 32767.0f));
+            std::memcpy(dst, &l16, 2);
+            std::memcpy(dst + 2, &r16, 2);
+        } else if (fmt == RdpkSampleFormat::Pcm24Stereo) {
+            packSigned24LE(dst, lf);
+            packSigned24LE(dst + 3, rf);
+        } else {
+            std::memcpy(dst, &lf, 4);
+            std::memcpy(dst + 4, &rf, 4);
+        }
+    }
+}
+
+} // namespace
+
+MappedPackFile::MappedPackFile(MappedPackFile&& other) noexcept
+    : fd(other.fd),
+      mmap_base(other.mmap_base),
+      mmap_length(other.mmap_length),
+      body_offset(other.body_offset),
+      body_size(other.body_size),
+      station_id(other.station_id),
+      format(other.format) {
+    other.fd = -1;
+    other.mmap_base = nullptr;
+    other.mmap_length = 0;
+}
+
+MappedPackFile& MappedPackFile::operator=(MappedPackFile&& other) noexcept {
+    if (this != &other) {
+        closeMapping();
+        fd = other.fd;
+        mmap_base = other.mmap_base;
+        mmap_length = other.mmap_length;
+        body_offset = other.body_offset;
+        body_size = other.body_size;
+        station_id = other.station_id;
+        format = other.format;
+        other.fd = -1;
+        other.mmap_base = nullptr;
+        other.mmap_length = 0;
+    }
+    return *this;
+}
+
+MappedPackFile::~MappedPackFile() {
+    closeMapping();
+}
+
+void MappedPackFile::closeMapping() noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+    if (mmap_base != nullptr && mmap_length > 0) {
+        ::munmap(mmap_base, mmap_length);
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+#endif
+    mmap_base = nullptr;
+    mmap_length = 0;
+    fd = -1;
+}
+
+const RuntimeRegion* RdpkBank::findRegion(uint16_t instrument_id,
+                                          uint8_t midi_note,
+                                          uint8_t velocity,
+                                          uint8_t articulation,
+                                          uint32_t rr_counter) const noexcept {
+    if (instrument_id >= kRdpkMaxInstruments) return nullptr;
+    const RuntimeInstrument& inst = instruments_[instrument_id];
+    if (!inst.ready || inst.region_count == 0) return nullptr;
+
+    const uint32_t begin = inst.first_region;
+    const uint32_t end = begin + inst.region_count;
+    if (end > regions_.size()) return nullptr;
+
+    // 1st pass: exact key + velocity + articulation match with round-robin selection.
+    const RuntimeRegion* best = nullptr;
+    uint32_t match_count = 0;
+    const RuntimeRegion* exact_matches[8]{};
+
+    for (uint32_t i = begin; i < end; ++i) {
+        const RuntimeRegion& r = regions_[i];
+        if (midi_note >= r.desc.lokey && midi_note <= r.desc.hikey &&
+            velocity >= r.desc.lovel && velocity <= r.desc.hivel &&
+            (r.desc.articulation == articulation || r.desc.articulation == 0)) {
+            if (match_count < 8) {
+                exact_matches[match_count] = &r;
+            }
+            ++match_count;
+        }
+    }
+
+    if (match_count > 0) {
+        const uint32_t capped = std::min<uint32_t>(match_count, 8U);
+        return exact_matches[rr_counter % capped];
+    }
+
+    // 2nd pass: nearest pitch_keycenter fallback so notes never drop silently.
+    int32_t best_dist = 1000;
+    for (uint32_t i = begin; i < end; ++i) {
+        const RuntimeRegion& r = regions_[i];
+        const int32_t dist = std::abs(static_cast<int32_t>(midi_note) -
+                                      static_cast<int32_t>(r.desc.pitch_keycenter));
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = &r;
+        }
+    }
+    return best;
+}
+
+void RdpkBank::readStereoFrame(const RuntimeRegion& region,
+                               uint32_t frame_index,
+                               float& out_left,
+                               float& out_right) noexcept {
+    if (frame_index >= region.desc.total_frames) {
+        out_left = 0.0f;
+        out_right = 0.0f;
+        return;
+    }
+
+    const uint32_t bpf = bytesPerStereoFrame(region.format);
+    const uint8_t* ptr = nullptr;
+
+    if (frame_index < region.desc.hot_head_frames) {
+        const std::size_t off = static_cast<std::size_t>(frame_index) * bpf;
+        if (region.hot_head_ptr == nullptr || off + bpf > region.hot_head_byte_len) {
+            out_left = 0.0f;
+            out_right = 0.0f;
+            return;
+        }
+        ptr = region.hot_head_ptr + off;
+    } else {
+        const uint32_t body_frame = frame_index - region.desc.hot_head_frames;
+        const std::size_t off = static_cast<std::size_t>(body_frame) * bpf;
+        if (region.body_ptr == nullptr || off + bpf > region.body_byte_len) {
+            out_left = 0.0f;
+            out_right = 0.0f;
+            return;
+        }
+        ptr = region.body_ptr + off;
+    }
+
+    switch (region.format) {
+        case RdpkSampleFormat::Pcm16Stereo: {
+            int16_t l16 = 0;
+            int16_t r16 = 0;
+            std::memcpy(&l16, ptr, 2);
+            std::memcpy(&r16, ptr + 2, 2);
+            constexpr float kInv16 = 1.0f / 32768.0f;
+            out_left  = static_cast<float>(l16) * kInv16;
+            out_right = static_cast<float>(r16) * kInv16;
+            return;
+        }
+        case RdpkSampleFormat::Pcm24Stereo: {
+            constexpr float kInv24 = 1.0f / 8388608.0f;
+            out_left  = static_cast<float>(unpackSigned24LE(ptr)) * kInv24;
+            out_right = static_cast<float>(unpackSigned24LE(ptr + 3)) * kInv24;
+            return;
+        }
+        case RdpkSampleFormat::Pcm32FloatStereo: {
+            std::memcpy(&out_left, ptr, 4);
+            std::memcpy(&out_right, ptr + 4, 4);
+            return;
+        }
+    }
+    out_left = 0.0f;
+    out_right = 0.0f;
+}
+
+void RdpkBank::advisePrefetchInstrument(uint16_t instrument_id) const noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+    if (!from_disk_pack_ || instrument_id >= kRdpkMaxInstruments) return;
+    const RuntimeInstrument& inst = instruments_[instrument_id];
+    if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
+
+    const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    if (page_size == 0) return;
+    const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
+    const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
+    const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
+    ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_WILLNEED);
+#else
+    (void)instrument_id;
+#endif
+}
+
+void RdpkBank::adviseEvictInstrument(uint16_t instrument_id) const noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+    if (!from_disk_pack_ || instrument_id >= kRdpkMaxInstruments) return;
+    const RuntimeInstrument& inst = instruments_[instrument_id];
+    if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
+
+    const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    if (page_size == 0) return;
+    const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
+    const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
+    const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
+    ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_DONTNEED);
+#else
+    (void)instrument_id;
+#endif
+}
+
+uint32_t RdpkBank::measureResidentMmapKb() const noexcept {
+#if defined(__linux__) || defined(__ANDROID__)
+    if (!from_disk_pack_ || mapped_files_.empty()) {
+        return body_mapped_kb_;
+    }
+    const long page_size_l = ::sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return body_mapped_kb_;
+    const std::size_t page_size = static_cast<std::size_t>(page_size_l);
+
+    uint64_t resident_bytes = 0;
+    std::vector<unsigned char> vec;
+    for (const auto& mf : mapped_files_) {
+        if (mf.mmap_base == nullptr || mf.mmap_length == 0) continue;
+        const std::size_t num_pages = (mf.mmap_length + page_size - 1) / page_size;
+        vec.assign(num_pages, 0);
+        if (::mincore(mf.mmap_base, mf.mmap_length, vec.data()) == 0) {
+            for (unsigned char b : vec) {
+                if (b & 1U) resident_bytes += page_size;
+            }
+        } else {
+            resident_bytes += mf.body_size;
+        }
+    }
+    return static_cast<uint32_t>(resident_bytes / 1024ULL);
+#else
+    return body_mapped_kb_;
+#endif
+}
+
+RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t size) noexcept {
+    RdpkValidationResult res;
+    if (data == nullptr || size < sizeof(RdpkHeader)) {
+        res.error = "file_too_small_for_header";
+        return res;
+    }
+
+    RdpkHeader hdr{};
+    std::memcpy(&hdr, data, sizeof(RdpkHeader));
+
+    if (std::memcmp(hdr.magic, kRdpkMagic, sizeof(kRdpkMagic)) != 0) {
+        res.error = "invalid_magic";
+        return res;
+    }
+    if (hdr.version != kRdpkFormatVersion) {
+        res.error = "unsupported_version";
+        return res;
+    }
+    if (hdr.sample_rate_hz != 48000U) {
+        res.error = "unsupported_sample_rate";
+        return res;
+    }
+    const auto fmt = static_cast<RdpkSampleFormat>(hdr.sample_format);
+    const uint32_t bpf = bytesPerStereoFrame(fmt);
+    if (bpf == 0) {
+        res.error = "invalid_sample_format";
+        return res;
+    }
+    if (hdr.instrument_count == 0 || hdr.instrument_count > kRdpkMaxInstruments) {
+        res.error = "invalid_instrument_count";
+        return res;
+    }
+    if (hdr.region_count == 0 || hdr.region_count > kRdpkMaxRegions) {
+        res.error = "invalid_region_count";
+        return res;
+    }
+    if (hdr.total_file_size != static_cast<uint64_t>(size)) {
+        res.error = "total_file_size_mismatch";
+        return res;
+    }
+    if ((hdr.hot_head_offset % kRdpkPageAlign) != 0 || (hdr.body_offset % kRdpkPageAlign) != 0) {
+        res.error = "section_not_16kb_aligned";
+        return res;
+    }
+
+    uint64_t inst_bytes = 0;
+    uint64_t inst_end = 0;
+    if (mulOverflowU64(hdr.instrument_count, sizeof(RdpkInstrumentDesc), inst_bytes) ||
+        addOverflowU64(hdr.instruments_offset, inst_bytes, inst_end) ||
+        hdr.instruments_offset < sizeof(RdpkHeader) ||
+        inst_end > hdr.total_file_size) {
+        res.error = "instrument_table_out_of_bounds";
+        return res;
+    }
+
+    uint64_t reg_bytes = 0;
+    uint64_t reg_end = 0;
+    if (mulOverflowU64(hdr.region_count, sizeof(RdpkRegionDesc), reg_bytes) ||
+        addOverflowU64(hdr.regions_offset, reg_bytes, reg_end) ||
+        hdr.regions_offset < inst_end ||
+        reg_end > hdr.total_file_size) {
+        res.error = "region_table_out_of_bounds";
+        return res;
+    }
+
+    uint64_t hot_end = 0;
+    if (addOverflowU64(hdr.hot_head_offset, hdr.hot_head_size, hot_end) ||
+        hdr.hot_head_offset < reg_end ||
+        hot_end > hdr.total_file_size) {
+        res.error = "hot_head_out_of_bounds";
+        return res;
+    }
+
+    uint64_t body_end = 0;
+    if (addOverflowU64(hdr.body_offset, hdr.body_size, body_end) ||
+        hdr.body_offset < hot_end ||
+        body_end > hdr.total_file_size) {
+        res.error = "body_out_of_bounds";
+        return res;
+    }
+
+    for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
+        RdpkInstrumentDesc inst{};
+        std::memcpy(&inst, data + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(inst), sizeof(inst));
+        if (inst.instrument_id >= kRdpkMaxInstruments) {
+            res.error = "instrument_id_out_of_range";
+            return res;
+        }
+        if (inst.min_note > inst.max_note || inst.max_note > 127) {
+            res.error = "instrument_note_range_invalid";
+            return res;
+        }
+        uint64_t r_end = 0;
+        if (addOverflowU64(inst.first_region_index, inst.region_count, r_end) ||
+            r_end > hdr.region_count) {
+            res.error = "instrument_region_slice_out_of_bounds";
+            return res;
+        }
+    }
+
+    for (uint32_t i = 0; i < hdr.region_count; ++i) {
+        RdpkRegionDesc reg{};
+        std::memcpy(&reg, data + hdr.regions_offset + static_cast<std::size_t>(i) * sizeof(reg), sizeof(reg));
+        if (reg.instrument_id >= kRdpkMaxInstruments ||
+            reg.lokey > reg.hikey || reg.hikey > 127 ||
+            reg.lovel > reg.hivel || reg.hivel > 127 ||
+            reg.pitch_keycenter > 127 ||
+            reg.rr_count == 0 || reg.rr_index >= reg.rr_count) {
+            res.error = "region_midi_or_rr_invalid";
+            return res;
+        }
+        if (reg.total_frames == 0 || reg.hot_head_frames > reg.total_frames) {
+            res.error = "region_frame_counts_invalid";
+            return res;
+        }
+        if (reg.loop_mode != 0 &&
+            (reg.loop_start_frame >= reg.loop_end_frame || reg.loop_end_frame > reg.total_frames)) {
+            res.error = "region_loop_bounds_invalid";
+            return res;
+        }
+        uint64_t hh_bytes = 0;
+        uint64_t hh_end = 0;
+        if (mulOverflowU64(reg.hot_head_frames, bpf, hh_bytes) ||
+            addOverflowU64(reg.hot_head_byte_offset, hh_bytes, hh_end) ||
+            hh_end > hdr.hot_head_size) {
+            res.error = "region_hot_head_slice_out_of_bounds";
+            return res;
+        }
+        const uint32_t body_frames = reg.total_frames - reg.hot_head_frames;
+        uint64_t b_bytes = 0;
+        uint64_t b_end = 0;
+        if (mulOverflowU64(body_frames, bpf, b_bytes) ||
+            addOverflowU64(reg.body_byte_offset, b_bytes, b_end) ||
+            b_end > hdr.body_size) {
+            res.error = "region_body_slice_out_of_bounds";
+            return res;
+        }
+        if (!std::isfinite(reg.attack_sec) || reg.attack_sec < 0.0f || reg.attack_sec > 30.0f ||
+            !std::isfinite(reg.release_sec) || reg.release_sec < 0.001f || reg.release_sec > 30.0f ||
+            !std::isfinite(reg.sustain_level) || reg.sustain_level < 0.0f || reg.sustain_level > 1.0f ||
+            !std::isfinite(reg.filter_cutoff_hz) || reg.filter_cutoff_hz < 80.0f || reg.filter_cutoff_hz > 24000.0f ||
+            !std::isfinite(reg.region_gain_linear) || reg.region_gain_linear <= 0.0f || reg.region_gain_linear > 8.0f) {
+            res.error = "region_dsp_params_invalid";
+            return res;
+        }
+    }
+
+    res.ok = true;
+    res.instrument_count = hdr.instrument_count;
+    res.region_count = hdr.region_count;
+    res.hot_head_bytes = hdr.hot_head_size;
+    res.body_bytes = hdr.body_size;
+    return res;
+}
+
+std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
+                                                       bool high_quality_24bit) {
+    auto bank = std::make_unique<RdpkBank>();
+    bank->sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+    bank->from_disk_pack_ = false;
+
+    const RdpkSampleFormat fmt = high_quality_24bit
+        ? RdpkSampleFormat::Pcm24Stereo
+        : RdpkSampleFormat::Pcm16Stereo;
+    const uint32_t bpf = bytesPerStereoFrame(fmt);
+
+    // Compact, rich multi-zone layout (3 pitch zones per instrument across 40 instruments = 120 regions)
+    // Total memory footprint ~11-16 MB Anon so startup is <40 ms even on host CI and low RAM.
+    const uint32_t hot_head_frames = std::min<uint32_t>(
+        (bank->sample_rate_hz_ * 40U) / 1000U, 2048U); // 40 ms Hot-Head
+    const uint32_t body_frames = (bank->sample_rate_hz_ * 280U) / 1000U; // 280 ms loopable Body
+    const uint32_t total_frames = hot_head_frames + body_frames;
+
+    constexpr uint32_t kZonesPerInst = 3;
+    const std::size_t total_regions = kCanonicalInstrumentCount * kZonesPerInst;
+    bank->regions_.reserve(total_regions);
+    bank->hot_head_pool_.resize(total_regions * hot_head_frames * bpf);
+    bank->builtin_body_.resize(total_regions * body_frames * bpf);
+
+    std::vector<uint8_t> scratch_wave(static_cast<std::size_t>(total_frames) * bpf);
+
+    std::size_t hot_cursor = 0;
+    std::size_t body_cursor = 0;
+
+    for (uint16_t id = 0; id < kCanonicalInstrumentCount; ++id) {
+        const auto& spec = kCanonicalInstruments[id];
+        RuntimeInstrument& rinst = bank->instruments_[id];
+        rinst.desc.instrument_id = spec.id;
+        rinst.desc.category = static_cast<uint8_t>(spec.category);
+        rinst.desc.gm_program = spec.gm_program;
+        rinst.desc.min_note = spec.min_note;
+        rinst.desc.max_note = spec.max_note;
+        rinst.desc.default_pan = spec.default_pan;
+        rinst.desc.default_reverb_send = spec.default_reverb_send;
+        rinst.desc.first_region_index = static_cast<uint32_t>(bank->regions_.size());
+        rinst.desc.region_count = kZonesPerInst;
+        rinst.desc.gain_db = spec.gain_db;
+        std::strncpy(rinst.desc.name, spec.name, sizeof(rinst.desc.name) - 1);
+
+        rinst.first_region = rinst.desc.first_region_index;
+        rinst.region_count = kZonesPerInst;
+        rinst.ready = true;
+        bank->ready_mask_ |= (1ULL << id);
+        ++bank->ready_count_;
+
+        const int span = std::max(3, static_cast<int>(spec.max_note) - static_cast<int>(spec.min_note));
+        const int step = std::max(1, span / static_cast<int>(kZonesPerInst));
+
+        for (uint32_t z = 0; z < kZonesPerInst; ++z) {
+            const uint8_t lo = (z == 0)
+                ? 0
+                : static_cast<uint8_t>(std::min(127, static_cast<int>(spec.min_note) + static_cast<int>(z) * step));
+            const uint8_t hi = (z + 1 == kZonesPerInst)
+                ? 127
+                : static_cast<uint8_t>(std::min(127, static_cast<int>(spec.min_note) + static_cast<int>(z + 1) * step - 1));
+            const uint8_t root = static_cast<uint8_t>(std::clamp(
+                static_cast<int>(spec.min_note) + static_cast<int>(z) * step + step / 2,
+                static_cast<int>(spec.min_note),
+                static_cast<int>(spec.max_note)));
+
+            synthesizeInstrumentWave(spec, root, bank->sample_rate_hz_, total_frames, fmt, scratch_wave.data());
+
+            const std::size_t hh_bytes = static_cast<std::size_t>(hot_head_frames) * bpf;
+            const std::size_t b_bytes  = static_cast<std::size_t>(body_frames) * bpf;
+
+            std::memcpy(bank->hot_head_pool_.data() + hot_cursor, scratch_wave.data(), hh_bytes);
+            std::memcpy(bank->builtin_body_.data() + body_cursor, scratch_wave.data() + hh_bytes, b_bytes);
+
+            RuntimeRegion rr{};
+            rr.format = fmt;
+            rr.desc.instrument_id = spec.id;
+            rr.desc.lokey = lo;
+            rr.desc.hikey = hi;
+            rr.desc.pitch_keycenter = root;
+            rr.desc.lovel = 0;
+            rr.desc.hivel = 127;
+            rr.desc.rr_index = 0;
+            rr.desc.rr_count = 1;
+            rr.desc.articulation = 0;
+            const bool sustained = (spec.category == InstrumentCategory::Strings ||
+                                    spec.category == InstrumentCategory::Woodwinds ||
+                                    spec.category == InstrumentCategory::Brass ||
+                                    spec.category == InstrumentCategory::PadTexture ||
+                                    spec.id == 5);
+            rr.desc.loop_mode = sustained ? 1 : 0;
+            rr.desc.total_frames = total_frames;
+            rr.desc.hot_head_frames = hot_head_frames;
+            // Align loop length to an integer number of root cycles for clickless looping.
+            const double root_hz = 440.0 * std::pow(2.0, (static_cast<double>(root) - 69.0) / 12.0);
+            const uint32_t period = std::max<uint32_t>(32U, static_cast<uint32_t>(
+                std::lrint(static_cast<double>(bank->sample_rate_hz_) / root_hz)));
+            const uint32_t loop_start = hot_head_frames + period;
+            uint32_t loop_cycles = std::max<uint32_t>(1U, (total_frames - loop_start - period) / period);
+            uint32_t loop_end = loop_start + loop_cycles * period;
+            if (loop_end >= total_frames) loop_end = total_frames - 1;
+            rr.desc.loop_start_frame = loop_start;
+            rr.desc.loop_end_frame = std::max(loop_start + 16U, loop_end);
+            rr.desc.hot_head_byte_offset = hot_cursor;
+            rr.desc.body_byte_offset = body_cursor;
+            rr.desc.attack_sec = spec.attack_sec;
+            rr.desc.hold_sec = 0.01f;
+            rr.desc.decay_sec = spec.decay_sec;
+            rr.desc.sustain_level = spec.sustain_level;
+            rr.desc.release_sec = spec.release_sec;
+            rr.desc.filter_cutoff_hz = spec.cutoff_hz;
+            rr.desc.region_gain_linear = std::pow(10.0f, spec.gain_db / 20.0f);
+
+            rr.hot_head_ptr = bank->hot_head_pool_.data() + hot_cursor;
+            rr.hot_head_byte_len = static_cast<uint32_t>(hh_bytes);
+            rr.body_ptr = bank->builtin_body_.data() + body_cursor;
+            rr.body_byte_len = static_cast<uint32_t>(b_bytes);
+
+            bank->regions_.push_back(rr);
+            hot_cursor += hh_bytes;
+            body_cursor += b_bytes;
+        }
+    }
+
+    bank->anon_pool_kb_ = static_cast<uint32_t>(
+        (bank->hot_head_pool_.size() + bank->builtin_body_.size()) / 1024ULL);
+    bank->body_mapped_kb_ = 0;
+    return bank;
+}
+
+std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& pack_root_dir,
+                                                             uint32_t sample_rate_hz,
+                                                             uint32_t max_anon_mb,
+                                                             bool high_quality_24bit) {
+    if (pack_root_dir.empty()) {
+        return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+    }
+
+#if defined(__linux__) || defined(__ANDROID__)
+    std::error_code ec;
+    const std::filesystem::path root(pack_root_dir);
+    if (!std::filesystem::exists(root, ec) || !std::filesystem::is_directory(root, ec)) {
+        return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+    }
+
+    std::vector<std::filesystem::path> pack_files;
+    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
+        if (entry.path().extension() == ".rdpk" && isValidPathComponent(entry.path())) {
+            pack_files.push_back(entry.path());
+        }
+    }
+    if (pack_files.empty()) {
+        return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+    }
+    std::sort(pack_files.begin(), pack_files.end());
+
+    auto bank = std::make_unique<RdpkBank>();
+    bank->sample_rate_hz_ = 48000U;
+    bank->from_disk_pack_ = true;
+
+    const uint64_t max_hot_head_bytes = static_cast<uint64_t>(std::max<uint32_t>(16U, max_anon_mb / 4U)) * 1024ULL * 1024ULL;
+    uint64_t total_hot_bytes = 0;
+    uint64_t total_body_bytes = 0;
+
+    // 1st pass: open, mmap read-only, validate every .rdpk file safely (O_NOFOLLOW).
+    struct PendingPack {
+        MappedPackFile mf;
+        RdpkHeader hdr;
+    };
+    std::vector<PendingPack> valid_packs;
+
+    for (const auto& path : pack_files) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) continue;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(RdpkHeader))) {
+            ::close(fd);
+            continue;
+        }
+        const std::size_t file_size = static_cast<std::size_t>(st.st_size);
+        void* mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            continue;
+        }
+        const auto* base = static_cast<const uint8_t*>(mapped);
+        const RdpkValidationResult val = validateBuffer(base, file_size);
+        if (!val.ok) {
+            ::munmap(mapped, file_size);
+            ::close(fd);
+            continue;
+        }
+        if (total_hot_bytes + val.hot_head_bytes > max_hot_head_bytes) {
+            ::munmap(mapped, file_size);
+            ::close(fd);
+            continue;
+        }
+
+        RdpkHeader hdr{};
+        std::memcpy(&hdr, base, sizeof(RdpkHeader));
+
+        MappedPackFile mf;
+        mf.fd = fd;
+        mf.mmap_base = const_cast<uint8_t*>(base);
+        mf.mmap_length = file_size;
+        mf.body_offset = hdr.body_offset;
+        mf.body_size = hdr.body_size;
+        mf.station_id = hdr.station_id;
+        mf.format = static_cast<RdpkSampleFormat>(hdr.sample_format);
+
+        total_hot_bytes += hdr.hot_head_size;
+        total_body_bytes += hdr.body_size;
+        valid_packs.push_back(PendingPack{std::move(mf), hdr});
+    }
+
+    if (valid_packs.empty()) {
+        return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+    }
+
+    bank->hot_head_pool_.resize(static_cast<std::size_t>(total_hot_bytes));
+    std::size_t hot_cursor = 0;
+
+    for (auto& vp : valid_packs) {
+        const uint8_t* base = vp.mf.mmap_base;
+        const RdpkHeader& hdr = vp.hdr;
+        const auto fmt = static_cast<RdpkSampleFormat>(hdr.sample_format);
+        const uint32_t bpf = bytesPerStereoFrame(fmt);
+
+        // Pin Hot-Head attack frames into Anon pool so note-on never page-faults on flash.
+        uint8_t* pack_hot_base = bank->hot_head_pool_.data() + hot_cursor;
+        if (hdr.hot_head_size > 0) {
+            std::memcpy(pack_hot_base, base + hdr.hot_head_offset, static_cast<std::size_t>(hdr.hot_head_size));
+        }
+        const uint8_t* pack_body_base = base + hdr.body_offset;
+
+        for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
+            RdpkInstrumentDesc idesc{};
+            std::memcpy(&idesc,
+                        base + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(idesc),
+                        sizeof(idesc));
+            if (idesc.instrument_id >= kRdpkMaxInstruments) continue;
+            // Keep first loaded pack per instrument ID (deterministic sort order).
+            if (bank->instruments_[idesc.instrument_id].ready) continue;
+
+            RuntimeInstrument& rinst = bank->instruments_[idesc.instrument_id];
+            rinst.desc = idesc;
+            rinst.first_region = static_cast<uint32_t>(bank->regions_.size());
+            rinst.region_count = idesc.region_count;
+
+            uintptr_t min_body = std::numeric_limits<uintptr_t>::max();
+            uintptr_t max_body = 0;
+
+            for (uint32_t r = 0; r < idesc.region_count; ++r) {
+                const uint32_t reg_idx = idesc.first_region_index + r;
+                RdpkRegionDesc rdesc{};
+                std::memcpy(&rdesc,
+                            base + hdr.regions_offset + static_cast<std::size_t>(reg_idx) * sizeof(rdesc),
+                            sizeof(rdesc));
+
+                RuntimeRegion rr{};
+                rr.desc = rdesc;
+                rr.format = fmt;
+                rr.hot_head_ptr = pack_hot_base + rdesc.hot_head_byte_offset;
+                rr.hot_head_byte_len = rdesc.hot_head_frames * bpf;
+                const uint32_t b_frames = rdesc.total_frames - rdesc.hot_head_frames;
+                rr.body_ptr = pack_body_base + rdesc.body_byte_offset;
+                rr.body_byte_len = b_frames * bpf;
+
+                if (rr.body_byte_len > 0) {
+                    const uintptr_t s = reinterpret_cast<uintptr_t>(rr.body_ptr);
+                    const uintptr_t e = s + rr.body_byte_len;
+                    min_body = std::min(min_body, s);
+                    max_body = std::max(max_body, e);
+                }
+                bank->regions_.push_back(rr);
+            }
+
+            if (min_body < max_body) {
+                rinst.body_start_addr = static_cast<uint64_t>(min_body);
+                rinst.body_byte_span = static_cast<uint64_t>(max_body - min_body);
+            }
+            rinst.ready = (rinst.region_count > 0);
+            if (rinst.ready) {
+                bank->ready_mask_ |= (1ULL << idesc.instrument_id);
+                ++bank->ready_count_;
+            }
+        }
+
+        // Release initial sequential read-ahead pages from the Hot-Head region in page cache.
+        if (hdr.hot_head_size > 0) {
+            ::madvise(const_cast<uint8_t*>(base + hdr.hot_head_offset),
+                      static_cast<std::size_t>(hdr.hot_head_size),
+                      MADV_DONTNEED);
+        }
+
+        hot_cursor += static_cast<std::size_t>(hdr.hot_head_size);
+        bank->mapped_files_.push_back(std::move(vp.mf));
+    }
+
+    bank->anon_pool_kb_ = static_cast<uint32_t>(total_hot_bytes / 1024ULL);
+    bank->body_mapped_kb_ = static_cast<uint32_t>(total_body_bytes / 1024ULL);
+
+    if (bank->ready_count_ == 0) {
+        return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+    }
+    return bank;
+#else
+    (void)max_anon_mb;
+    return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
+#endif
+}
+
+void RdpkLoader::runMarkovPrefetch(const RdpkBank& bank,
+                                   uint32_t station_id,
+                                   uint32_t max_mmap_ws_mb) noexcept {
+    if (!bank.isFromDiskPack()) return;
+
+    const StationProfile& st = stationProfile(station_id);
+    std::array<bool, kRdpkMaxInstruments> keep{};
+
+    auto mark = [&](uint8_t id) {
+        if (id < kRdpkMaxInstruments && bank.isInstrumentReady(id)) {
+            keep[id] = true;
+            bank.advisePrefetchInstrument(id);
+        }
+    };
+
+    for (uint8_t id : st.lead_instruments)    mark(id);
+    for (uint8_t id : st.harmony_instruments) mark(id);
+    for (uint8_t id : st.bass_instruments)    mark(id);
+    for (uint8_t id : st.perc_instruments)    mark(id);
+    for (uint8_t id : st.pad_instruments)     mark(id);
+
+    // If resident mmap working set exceeds cap, advise kernel to reclaim cold instruments.
+    const uint32_t resident_kb = bank.measureResidentMmapKb();
+    const uint32_t cap_kb = std::max<uint32_t>(64U, max_mmap_ws_mb) * 1024U;
+    if (resident_kb > cap_kb) {
+        for (uint16_t id = 0; id < kRdpkMaxInstruments; ++id) {
+            if (!keep[id] && bank.isInstrumentReady(id)) {
+                bank.adviseEvictInstrument(id);
+            }
+        }
+    }
+}
+
+} // namespace daytool::radio

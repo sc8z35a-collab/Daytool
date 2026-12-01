@@ -1,0 +1,154 @@
+package io.github.sc8z35a.daytool.radio
+
+/**
+ * Pure JVM-testable runtime platform gate, 2-tier RAM guardrail, and 4-tier thermal
+ * hysteresis policy for DAYTOOL Radio.
+ *
+ * DAYTOOL Hub retains `minSdk = 24`, while Radio enforces Android 16 (API 36+) + 64-bit
+ * ABI at runtime (POCO F7 / Android 16, 17+ target) without raising the Hub's minSdk.
+ */
+object RadioGatePolicy {
+    const val MIN_REQUIRED_API = 36
+
+    // Quality tier IDs mirroring radio_engine_c_api.h
+    const val QUALITY_STANDARD = 0
+    const val QUALITY_ULTRA = 1
+
+    // Thermal tier IDs mirroring radio_engine_c_api.h
+    const val THERMAL_NORMAL = 0
+    const val THERMAL_LIGHT = 1
+    const val THERMAL_MODERATE = 2
+    const val THERMAL_SEVERE = 3
+
+    // Android 17 MemoryLimiter:AnonSwap-safe 2-tier memory guardrails (Total <= 3500 MB)
+    const val MAX_TOTAL_RAM_MB = 3500
+    const val STANDARD_MAX_ANON_MB = 320
+    const val STANDARD_MAX_MMAP_MB = 1600
+    const val ULTRA_MAX_ANON_MB = 850
+    const val ULTRA_MAX_MMAP_MB = 2500
+
+    data class GateInput(
+        val apiLevel: Int,
+        val is64Bit: Boolean,
+        val nativeAvailable: Boolean,
+        val deviceTotalRamMb: Int = 12288,
+    )
+
+    data class GateOutcome(
+        val platformSupported: Boolean,
+        val allowed: Boolean,
+        val reasons: List<String>,
+        val recommendedUltraAllowed: Boolean,
+    )
+
+    data class MemoryBudget(
+        val maxAnonMb: Int,
+        val maxMmapWsMb: Int,
+    )
+
+    fun evaluate(input: GateInput): GateOutcome {
+        val platformSupported = input.apiLevel >= MIN_REQUIRED_API && input.is64Bit
+        val reasons = mutableListOf<String>()
+        if (!platformSupported) {
+            reasons.add(
+                "Radio は Android 16 (API 36+) かつ 64-bit 端末専用です（現在: API ${input.apiLevel}）",
+            )
+        }
+        if (!input.nativeAvailable) {
+            reasons.add("ネイティブ音響エンジン libradio_core.so がロードできません")
+        }
+        return GateOutcome(
+            platformSupported = platformSupported,
+            allowed = reasons.isEmpty(),
+            reasons = reasons,
+            recommendedUltraAllowed = input.deviceTotalRamMb >= 6144,
+        )
+    }
+
+    fun memoryBudgetFor(qualityTier: Int, deviceTotalRamMb: Int = 12288): MemoryBudget {
+        val raw = if (qualityTier == QUALITY_ULTRA) {
+            MemoryBudget(maxAnonMb = ULTRA_MAX_ANON_MB, maxMmapWsMb = ULTRA_MAX_MMAP_MB)
+        } else {
+            MemoryBudget(maxAnonMb = STANDARD_MAX_ANON_MB, maxMmapWsMb = STANDARD_MAX_MMAP_MB)
+        }
+        // Cap working set safely within 3.5 GB total budget and 35% of device RAM.
+        val deviceCap = (deviceTotalRamMb * 35) / 100
+        val cappedTotal = minOf(MAX_TOTAL_RAM_MB, maxOf(1024, deviceCap))
+        val anon = minOf(raw.maxAnonMb, cappedTotal / 3)
+        val mmap = minOf(raw.maxMmapWsMb, maxOf(256, cappedTotal - anon))
+        return MemoryBudget(maxAnonMb = anon, maxMmapWsMb = mmap)
+    }
+
+    /**
+     * 4-tier thermal headroom state machine with entry/exit hysteresis to prevent
+     * oscillating voice/reverb budgets under sustained POCO F7 playback.
+     *
+     * @param currentTier current [THERMAL_NORMAL]..[THERMAL_SEVERE]
+     * @param headroom result of PowerManager.getThermalHeadroom(30) (NaN if unsupported)
+     * @param osThermalStatus PowerManager.THERMAL_STATUS_* integer
+     */
+    fun evaluateThermalTier(
+        currentTier: Int,
+        headroom: Float,
+        osThermalStatus: Int,
+    ): Int {
+        // PowerManager thermal status constants:
+        // NONE=0, LIGHT=1, MODERATE=2, SEVERE=3, CRITICAL=4, EMERGENCY=5, SHUTDOWN=6
+        if (osThermalStatus >= 3) return THERMAL_SEVERE
+
+        if (headroom.isNaN() || headroom < 0f) {
+            return when {
+                osThermalStatus >= 2 -> THERMAL_MODERATE
+                osThermalStatus == 1 -> THERMAL_LIGHT
+                else -> THERMAL_NORMAL
+            }
+        }
+
+        return when (currentTier) {
+            THERMAL_NORMAL -> when {
+                headroom >= 1.00f -> THERMAL_SEVERE
+                headroom >= 0.95f || osThermalStatus >= 2 -> THERMAL_MODERATE
+                headroom >= 0.85f || osThermalStatus == 1 -> THERMAL_LIGHT
+                else -> THERMAL_NORMAL
+            }
+            THERMAL_LIGHT -> when {
+                headroom >= 1.00f -> THERMAL_SEVERE
+                headroom >= 0.95f || osThermalStatus >= 2 -> THERMAL_MODERATE
+                headroom < 0.78f && osThermalStatus == 0 -> THERMAL_NORMAL
+                else -> THERMAL_LIGHT
+            }
+            THERMAL_MODERATE -> when {
+                headroom >= 1.00f -> THERMAL_SEVERE
+                headroom < 0.88f && osThermalStatus < 2 -> {
+                    if (headroom < 0.78f && osThermalStatus == 0) THERMAL_NORMAL else THERMAL_LIGHT
+                }
+                else -> THERMAL_MODERATE
+            }
+            else -> { // THERMAL_SEVERE
+                if (headroom < 0.92f && osThermalStatus < 3) {
+                    if (headroom < 0.88f && osThermalStatus < 2) THERMAL_LIGHT else THERMAL_MODERATE
+                } else {
+                    THERMAL_SEVERE
+                }
+            }
+        }
+    }
+
+    fun isSafePackFileName(fileName: String): Boolean {
+        val trimmed = fileName.trim()
+        if (trimmed.isEmpty() || trimmed.length > 96) return false
+        if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) return false
+        return trimmed.endsWith(".rdpk") || trimmed.endsWith(".onnx")
+    }
+
+    fun isAllowedPackUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        return trimmed.startsWith("https://") && trimmed.length > 12 && !trimmed.contains(' ')
+    }
+
+    fun isValidSha256Hex(hex: String): Boolean {
+        val trimmed = hex.trim()
+        if (trimmed.length != 64) return false
+        return trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+    }
+}

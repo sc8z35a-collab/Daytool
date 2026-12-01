@@ -84,6 +84,7 @@ android {
 
     buildFeatures {
         buildConfig = true
+        aidl = true
     }
 
     defaultConfig {
@@ -170,6 +171,8 @@ dependencies {
     // Bucket PASS 2026: in-memory playback of encrypted vault videos (custom DataSource,
     // ALLOW_CAPTURE_BY_NONE, optional AOSP software-only decoders). No MediaSession module.
     implementation("androidx.media3:media3-exoplayer:1.11.1")
+    // DAYTOOL Radio (:radio_engine): MediaSessionService & non-rewindable SimpleBasePlayer.
+    implementation("androidx.media3:media3-session:1.11.1")
     // Secua Z2 L18: Google Play Integrity Standard API (graceful fallback on non-Play APK builds).
     implementation("com.google.android.play:integrity:1.6.0")
 

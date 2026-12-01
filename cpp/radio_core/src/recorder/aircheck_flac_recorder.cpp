@@ -1,0 +1,486 @@
+#include "aircheck_flac_recorder.hpp"
+
+#include <FLAC/metadata.h>
+#include <FLAC/stream_encoder.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+
+namespace daytool::radio {
+
+namespace {
+
+constexpr uint32_t kPaddingReserveBytes = 16384; // 16 KB reserved for chapters + SEEKTABLE in-place update
+constexpr uint32_t kFlushIntervalSeconds = 2;
+
+struct FdStreamContext {
+    int fd{-1};
+    bool write_error{false};
+};
+
+FLAC__StreamEncoderWriteStatus fdWriteCallback(const FLAC__StreamEncoder*,
+                                               const FLAC__byte buffer[],
+                                               size_t bytes,
+                                               uint32_t /*samples*/,
+                                               uint32_t /*current_frame*/,
+                                               void* client_data) {
+    auto* ctx = static_cast<FdStreamContext*>(client_data);
+    if (ctx == nullptr || ctx->fd < 0) {
+        return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+    }
+    const uint8_t* ptr = buffer;
+    size_t remaining = bytes;
+    while (remaining > 0) {
+        const ssize_t n = ::write(ctx->fd, ptr, remaining);
+        if (n <= 0) {
+            ctx->write_error = true;
+            return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
+        }
+        ptr += n;
+        remaining -= static_cast<size_t>(n);
+    }
+    return FLAC__STREAM_ENCODER_WRITE_STATUS_OK;
+}
+
+FLAC__StreamEncoderSeekStatus fdSeekCallback(const FLAC__StreamEncoder*,
+                                             FLAC__uint64 absolute_byte_offset,
+                                             void* client_data) {
+    auto* ctx = static_cast<FdStreamContext*>(client_data);
+    if (ctx == nullptr || ctx->fd < 0) {
+        return FLAC__STREAM_ENCODER_SEEK_STATUS_UNSUPPORTED;
+    }
+    const off_t pos = ::lseek(ctx->fd, static_cast<off_t>(absolute_byte_offset), SEEK_SET);
+    return (pos < 0) ? FLAC__STREAM_ENCODER_SEEK_STATUS_ERROR
+                     : FLAC__STREAM_ENCODER_SEEK_STATUS_OK;
+}
+
+FLAC__StreamEncoderTellStatus fdTellCallback(const FLAC__StreamEncoder*,
+                                             FLAC__uint64* absolute_byte_offset,
+                                             void* client_data) {
+    auto* ctx = static_cast<FdStreamContext*>(client_data);
+    if (ctx == nullptr || ctx->fd < 0 || absolute_byte_offset == nullptr) {
+        return FLAC__STREAM_ENCODER_TELL_STATUS_UNSUPPORTED;
+    }
+    const off_t pos = ::lseek(ctx->fd, 0, SEEK_CUR);
+    if (pos < 0) {
+        return FLAC__STREAM_ENCODER_TELL_STATUS_ERROR;
+    }
+    *absolute_byte_offset = static_cast<FLAC__uint64>(pos);
+    return FLAC__STREAM_ENCODER_TELL_STATUS_OK;
+}
+
+// libFLAC metadata chain I/O callbacks operating directly on an open seekable POSIX fd.
+struct MetadataFdHandle {
+    int fd{-1};
+    bool eof_flag{false};
+};
+
+size_t metaReadCb(void* ptr, size_t size, size_t nmemb, FLAC__IOHandle handle) {
+    auto* h = static_cast<MetadataFdHandle*>(handle);
+    if (h == nullptr || h->fd < 0 || size == 0 || nmemb == 0) return 0;
+    const size_t total = size * nmemb;
+    uint8_t* dst = static_cast<uint8_t*>(ptr);
+    size_t got = 0;
+    while (got < total) {
+        const ssize_t n = ::read(h->fd, dst + got, total - got);
+        if (n < 0) return 0;
+        if (n == 0) {
+            h->eof_flag = true;
+            break;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return got / size;
+}
+
+size_t metaWriteCb(const void* ptr, size_t size, size_t nmemb, FLAC__IOHandle handle) {
+    auto* h = static_cast<MetadataFdHandle*>(handle);
+    if (h == nullptr || h->fd < 0 || size == 0 || nmemb == 0) return 0;
+    const size_t total = size * nmemb;
+    const uint8_t* src = static_cast<const uint8_t*>(ptr);
+    size_t written = 0;
+    while (written < total) {
+        const ssize_t n = ::write(h->fd, src + written, total - written);
+        if (n <= 0) return 0;
+        written += static_cast<size_t>(n);
+    }
+    return written / size;
+}
+
+int metaSeekCb(FLAC__IOHandle handle, FLAC__int64 offset, int whence) {
+    auto* h = static_cast<MetadataFdHandle*>(handle);
+    if (h == nullptr || h->fd < 0) return -1;
+    h->eof_flag = false;
+    return (::lseek(h->fd, static_cast<off_t>(offset), whence) < 0) ? -1 : 0;
+}
+
+FLAC__int64 metaTellCb(FLAC__IOHandle handle) {
+    auto* h = static_cast<MetadataFdHandle*>(handle);
+    if (h == nullptr || h->fd < 0) return -1;
+    return static_cast<FLAC__int64>(::lseek(h->fd, 0, SEEK_CUR));
+}
+
+int metaEofCb(FLAC__IOHandle handle) {
+    auto* h = static_cast<MetadataFdHandle*>(handle);
+    if (h == nullptr) return 1;
+    return h->eof_flag ? 1 : 0;
+}
+
+std::string formatChapterTimestamp(uint64_t frame_offset, uint32_t sample_rate_hz) {
+    const double total_sec = static_cast<double>(frame_offset) / static_cast<double>(std::max<uint32_t>(1U, sample_rate_hz));
+    const uint64_t total_ms = static_cast<uint64_t>(std::llround(total_sec * 1000.0));
+    const uint64_t hours = total_ms / 3600000ULL;
+    const uint64_t mins = (total_ms / 60000ULL) % 60ULL;
+    const uint64_t secs = (total_ms / 1000ULL) % 60ULL;
+    const uint64_t ms = total_ms % 1000ULL;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02llu:%02llu:%02llu.%03llu",
+                  static_cast<unsigned long long>(hours),
+                  static_cast<unsigned long long>(mins),
+                  static_cast<unsigned long long>(secs),
+                  static_cast<unsigned long long>(ms));
+    return std::string(buf);
+}
+
+// Fast TPDF (Triangular Probability Density Function) dither PRNG for 24-bit FLAC quantization.
+inline float nextTpdfDither(uint32_t& state) noexcept {
+    state = state * 1664525U + 1013904223U;
+    const float r1 = static_cast<float>(state >> 8U) * (1.0f / 16777216.0f);
+    state = state * 1664525U + 1013904223U;
+    const float r2 = static_cast<float>(state >> 8U) * (1.0f / 16777216.0f);
+    return (r1 - r2); // [-1, +1] triangular LSB
+}
+
+} // namespace
+
+AircheckFlacRecorder::~AircheckFlacRecorder() {
+    stopAndFinalize();
+}
+
+bool AircheckFlacRecorder::startFromFd(int writable_fd,
+                                       uint32_t sample_rate_hz,
+                                       uint64_t engine_frame_origin,
+                                       const std::string& station_label) {
+    std::lock_guard<std::mutex> lock(start_stop_mutex_);
+    if (active_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (writable_fd < 0) {
+        return false;
+    }
+    const int dup_fd = ::dup(writable_fd);
+    if (dup_fd < 0) {
+        return false;
+    }
+
+    // Ensure clean start at byte 0.
+    ::lseek(dup_fd, 0, SEEK_SET);
+    if (::ftruncate(dup_fd, 0) != 0) {
+        // Non-fatal on non-truncatable streams; encoder seek/tell still governs layout.
+    }
+
+    fd_ = dup_fd;
+    sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+    engine_frame_origin_ = engine_frame_origin;
+    total_encoded_frames_ = 0;
+    station_label_ = station_label.empty() ? "DAYTOOL Radio" : station_label;
+    chapters_.clear();
+
+    pcm_ring_.resetAndZero();
+    chapter_ring_.resetAndZero();
+    recorded_seconds_.store(0, std::memory_order_relaxed);
+    recorded_chapters_.store(0, std::memory_order_relaxed);
+    dropped_chunks_.store(0, std::memory_order_relaxed);
+    stop_requested_.store(false, std::memory_order_release);
+    active_.store(true, std::memory_order_release);
+
+    encoder_thread_ = std::thread(&AircheckFlacRecorder::encoderThreadMain, this);
+    return true;
+}
+
+bool AircheckFlacRecorder::startFromPath(const std::string& output_path,
+                                         uint32_t sample_rate_hz,
+                                         uint64_t engine_frame_origin,
+                                         const std::string& station_label) {
+    if (output_path.empty()) return false;
+    const int raw_fd = ::open(output_path.c_str(),
+                              O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
+                              0644);
+    if (raw_fd < 0) {
+        return false;
+    }
+    const bool ok = startFromFd(raw_fd, sample_rate_hz, engine_frame_origin, station_label);
+    ::close(raw_fd);
+    return ok;
+}
+
+void AircheckFlacRecorder::pushAudioRt(const float* interleaved_stereo, uint32_t num_frames) noexcept {
+    if (!active_.load(std::memory_order_acquire) || interleaved_stereo == nullptr || num_frames == 0) {
+        return;
+    }
+
+    uint32_t offset = 0;
+    while (offset < num_frames) {
+        const uint32_t n = std::min<uint32_t>(kChunkFrames, num_frames - offset);
+        PcmChunk chunk{};
+        chunk.num_frames = n;
+        std::memcpy(chunk.samples.data(),
+                    interleaved_stereo + static_cast<std::size_t>(offset) * 2U,
+                    static_cast<std::size_t>(n) * 2U * sizeof(float));
+        if (!pcm_ring_.tryPush(chunk)) {
+            dropped_chunks_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        offset += n;
+    }
+}
+
+void AircheckFlacRecorder::pushChapterRt(const AircheckChapterEvent& chapter) noexcept {
+    if (!active_.load(std::memory_order_acquire)) {
+        return;
+    }
+    (void)chapter_ring_.tryPush(chapter);
+}
+
+bool AircheckFlacRecorder::stopAndFinalize() {
+    std::lock_guard<std::mutex> lock(start_stop_mutex_);
+    if (!active_.load(std::memory_order_acquire) && !encoder_thread_.joinable()) {
+        return true;
+    }
+
+    active_.store(false, std::memory_order_release);
+    stop_requested_.store(true, std::memory_order_release);
+
+    if (encoder_thread_.joinable()) {
+        encoder_thread_.join();
+    }
+
+    bool meta_ok = true;
+    if (fd_ >= 0) {
+        meta_ok = writeMetadataChaptersInPlace(fd_);
+        ::fsync(fd_);
+        ::close(fd_);
+        fd_ = -1;
+    }
+
+    pcm_ring_.resetAndZero();
+    chapter_ring_.resetAndZero();
+    return meta_ok;
+}
+
+void AircheckFlacRecorder::encoderThreadMain() {
+    FLAC__StreamEncoder* enc = FLAC__stream_encoder_new();
+    if (enc == nullptr) {
+        active_.store(false, std::memory_order_release);
+        return;
+    }
+
+    FLAC__stream_encoder_set_verify(enc, false);
+    FLAC__stream_encoder_set_compression_level(enc, 5);
+    FLAC__stream_encoder_set_channels(enc, 2);
+    FLAC__stream_encoder_set_bits_per_sample(enc, 24);
+    FLAC__stream_encoder_set_sample_rate(enc, sample_rate_hz_);
+    FLAC__stream_encoder_set_blocksize(enc, 4096);
+
+    // Reserve SEEKTABLE template + initial VORBIS_COMMENT + 16 KB PADDING block so
+    // stopAndFinalize() can patch exact broadcast chapters in-place without re-writing audio.
+    FLAC__StreamMetadata* meta_blocks[3]{};
+    meta_blocks[0] = FLAC__metadata_object_new(FLAC__METADATA_TYPE_SEEKTABLE);
+    meta_blocks[1] = FLAC__metadata_object_new(FLAC__METADATA_TYPE_VORBIS_COMMENT);
+    meta_blocks[2] = FLAC__metadata_object_new(FLAC__METADATA_TYPE_PADDING);
+
+    if (meta_blocks[0] != nullptr) {
+        FLAC__metadata_object_seektable_template_append_placeholders(meta_blocks[0], 64);
+    }
+    if (meta_blocks[1] != nullptr) {
+        FLAC__StreamMetadata_VorbisComment_Entry entry{};
+        const std::string artist = "ARTIST=DAYTOOL Radio";
+        const std::string title  = "TITLE=" + station_label_ + " Aircheck";
+        if (FLAC__metadata_object_vorbiscomment_entry_from_name_value_pair(
+                &entry, "ARTIST", "DAYTOOL Radio")) {
+            FLAC__metadata_object_vorbiscomment_append_comment(meta_blocks[1], entry, false);
+        }
+        if (FLAC__metadata_object_vorbiscomment_entry_from_name_value_pair(
+                &entry, "TITLE", (station_label_ + " Aircheck").c_str())) {
+            FLAC__metadata_object_vorbiscomment_append_comment(meta_blocks[1], entry, false);
+        }
+        (void)artist;
+        (void)title;
+    }
+    if (meta_blocks[2] != nullptr) {
+        meta_blocks[2]->length = kPaddingReserveBytes;
+    }
+
+    if (meta_blocks[0] && meta_blocks[1] && meta_blocks[2]) {
+        FLAC__stream_encoder_set_metadata(enc, meta_blocks, 3);
+    }
+
+    FdStreamContext fd_ctx{fd_, false};
+    const FLAC__StreamEncoderInitStatus init_st = FLAC__stream_encoder_init_stream(
+        enc, fdWriteCallback, fdSeekCallback, fdTellCallback, nullptr, &fd_ctx);
+
+    if (init_st != FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
+        for (auto* m : meta_blocks) {
+            if (m != nullptr) FLAC__metadata_object_delete(m);
+        }
+        FLAC__stream_encoder_delete(enc);
+        active_.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Seed initial opening chapter at 00:00:00.000
+    chapters_.push_back(StoredChapter{0ULL, "Broadcast Aircheck Start - " + station_label_});
+    recorded_chapters_.store(1U, std::memory_order_relaxed);
+
+    std::array<FLAC__int32, kChunkFrames * 2U> pcm24{};
+    uint32_t dither_rng = 0x5A17C3E9U;
+    uint64_t frames_since_sync = 0;
+    const uint64_t sync_period_frames = static_cast<uint64_t>(sample_rate_hz_) * kFlushIntervalSeconds;
+
+    auto drainChapters = [&]() {
+        AircheckChapterEvent ch{};
+        while (chapter_ring_.tryPop(ch)) {
+            if (chapters_.size() >= 120) continue; // keep well inside 16 KB padding
+            const uint64_t rel = (ch.frame_position >= engine_frame_origin_)
+                ? (ch.frame_position - engine_frame_origin_)
+                : total_encoded_frames_;
+            // Avoid duplicate chapter markers less than 2 seconds apart
+            if (!chapters_.empty() && rel < chapters_.back().relative_frame + sample_rate_hz_ * 2ULL) {
+                continue;
+            }
+            ch.title[sizeof(ch.title) - 1] = '\0';
+            chapters_.push_back(StoredChapter{rel, std::string(ch.title)});
+            recorded_chapters_.store(static_cast<uint32_t>(chapters_.size()), std::memory_order_relaxed);
+        }
+    };
+
+    PcmChunk chunk{};
+    while (true) {
+        bool did_work = false;
+        drainChapters();
+
+        while (pcm_ring_.tryPop(chunk)) {
+            did_work = true;
+            const uint32_t n = std::min<uint32_t>(chunk.num_frames, kChunkFrames);
+            for (uint32_t i = 0; i < n * 2U; ++i) {
+                const float clamped = std::clamp(chunk.samples[i], -1.0f, 1.0f);
+                // 24-bit TPDF dithered quantization ([-8388607, +8388607])
+                const float dithered = clamped * 8388606.0f + nextTpdfDither(dither_rng);
+                pcm24[i] = static_cast<FLAC__int32>(
+                    std::clamp(std::lrintf(dithered), -8388607L, 8388607L));
+            }
+
+            if (!FLAC__stream_encoder_process_interleaved(enc, pcm24.data(), n)) {
+                fd_ctx.write_error = true;
+                break;
+            }
+            total_encoded_frames_ += n;
+            frames_since_sync += n;
+            recorded_seconds_.store(
+                static_cast<uint32_t>(total_encoded_frames_ / sample_rate_hz_),
+                std::memory_order_relaxed);
+
+            if (frames_since_sync >= sync_period_frames) {
+                ::fdatasync(fd_);
+                frames_since_sync = 0;
+            }
+        }
+
+        if (fd_ctx.write_error) {
+            break;
+        }
+        if (stop_requested_.load(std::memory_order_acquire) && pcm_ring_.sizeApprox() == 0) {
+            drainChapters();
+            break;
+        }
+        if (!did_work) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+    }
+
+    FLAC__stream_encoder_finish(enc);
+    for (auto* m : meta_blocks) {
+        if (m != nullptr) FLAC__metadata_object_delete(m);
+    }
+    FLAC__stream_encoder_delete(enc);
+}
+
+bool AircheckFlacRecorder::writeMetadataChaptersInPlace(int fd) {
+    if (fd < 0 || total_encoded_frames_ == 0) return false;
+    if (::lseek(fd, 0, SEEK_SET) < 0) return false;
+
+    MetadataFdHandle handle{fd, false};
+    FLAC__IOCallbacks cbs{};
+    cbs.read = metaReadCb;
+    cbs.write = metaWriteCb;
+    cbs.seek = metaSeekCb;
+    cbs.tell = metaTellCb;
+    cbs.eof = metaEofCb;
+    cbs.close = nullptr;
+
+    FLAC__Metadata_Chain* chain = FLAC__metadata_chain_new();
+    if (chain == nullptr) return false;
+
+    if (!FLAC__metadata_chain_read_with_callbacks(chain, &handle, cbs)) {
+        FLAC__metadata_chain_delete(chain);
+        return false;
+    }
+
+    FLAC__Metadata_Iterator* it = FLAC__metadata_iterator_new();
+    if (it == nullptr) {
+        FLAC__metadata_chain_delete(chain);
+        return false;
+    }
+    FLAC__metadata_iterator_init(it, chain);
+
+    // Locate the VORBIS_COMMENT block and populate Idea #B chapter markers (zero score/seed!).
+    do {
+        if (FLAC__metadata_iterator_get_block_type(it) == FLAC__METADATA_TYPE_VORBIS_COMMENT) {
+            FLAC__StreamMetadata* vc = FLAC__metadata_iterator_get_block(it);
+            if (vc != nullptr) {
+                auto appendTag = [&](const char* name, const std::string& value) {
+                    FLAC__StreamMetadata_VorbisComment_Entry entry{};
+                    if (FLAC__metadata_object_vorbiscomment_entry_from_name_value_pair(
+                            &entry, name, value.c_str())) {
+                        FLAC__metadata_object_vorbiscomment_append_comment(vc, entry, false);
+                    }
+                };
+
+                appendTag("STATION", station_label_);
+                appendTag("ENCODER", "DAYTOOL Radio Aircheck (24-bit TPDF FLAC)");
+                appendTag("COMMENT", "Live ephemeral broadcast aircheck (no score or seed recorded)");
+
+                for (std::size_t i = 0; i < chapters_.size(); ++i) {
+                    char key_time[32];
+                    char key_name[32];
+                    std::snprintf(key_time, sizeof(key_time), "CHAPTER%03zu", i + 1);
+                    std::snprintf(key_name, sizeof(key_name), "CHAPTER%03zuNAME", i + 1);
+                    appendTag(key_time, formatChapterTimestamp(chapters_[i].relative_frame, sample_rate_hz_));
+                    appendTag(key_name, chapters_[i].title);
+                }
+            }
+            break;
+        }
+    } while (FLAC__metadata_iterator_next(it));
+
+    FLAC__metadata_iterator_delete(it);
+    FLAC__metadata_chain_sort_padding(chain);
+
+    // Only write in-place if it fits inside our 16 KB reserved padding (zero file rewrite).
+    bool ok = false;
+    if (!FLAC__metadata_chain_check_if_tempfile_needed(chain, true)) {
+        ::lseek(fd, 0, SEEK_SET);
+        handle.eof_flag = false;
+        ok = FLAC__metadata_chain_write_with_callbacks(chain, true, &handle, cbs) != 0;
+    }
+
+    FLAC__metadata_chain_delete(chain);
+    return ok;
+}
+
+} // namespace daytool::radio

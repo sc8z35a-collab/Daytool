@@ -280,6 +280,47 @@ jobs:
           command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
           scripts/build_rocintime_core.sh
 
+  radio_core:
+    name: Radio core (C++20 ASan/UBSan + 1h Audit + FLAC + Android 16 KB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install native build & FLAC verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build flac libflac-dev
+
+      - name: Verify offline .rdpk pack builder (16-bit & 24-bit, 16 KB alignment)
+        run: python3 tools/rdpk_builder/test_rdpk_builder.py
+
+      - name: Build & test radio_core with ASan/UBSan + RT zero-allocation hook
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S cpp/radio_core -B cpp/radio_core/build_ci_asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo -DRADIO_ENABLE_SANITIZERS=ON
+          cmake --build cpp/radio_core/build_ci_asan --parallel
+          ctest --test-dir cpp/radio_core/build_ci_asan --output-on-failure
+
+      - name: Idea #C 1-hour headless music quality, DSP & 24-bit FLAC chapter smoke audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S cpp/radio_core -B cpp/radio_core/build_ci_rel -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build cpp/radio_core/build_ci_rel --target radio_headless_auditor --parallel
+          cpp/radio_core/build_ci_rel/radio_headless_auditor \
+            --hours 1 --audio-minutes 1.5 --quality ultra \
+            --verify-flac "${RUNNER_TEMP}/radio_ci_aircheck.flac" \
+            --verify-chapters \
+            --json-out "${RUNNER_TEMP}/radio_ci_audit.json"
+          flac -t "${RUNNER_TEMP}/radio_ci_aircheck.flac"
+          metaflac --list "${RUNNER_TEMP}/radio_ci_aircheck.flac" | grep -q "CHAPTER001="
+
+      - name: Android 64-bit cross-build (Oboe 1.11.2 + libFLAC 1.5.0) & 16 KB ELF alignment check
+        run: scripts/build_radio_core.sh
+
   android_unit:
     name: Kotlin unit tests
     runs-on: ubuntu-latest
