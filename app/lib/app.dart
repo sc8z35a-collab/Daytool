@@ -16,6 +16,7 @@ import 'features/ai_plugin/ai_plugin_screen.dart';
 import 'features/app_info/app_info_screen.dart';
 import 'features/auth/auth_controller.dart';
 import 'features/auth/login_screen.dart';
+import 'features/cash_drive/presentation/cash_drive_shell_screen.dart';
 import 'features/country_itizu/presentation/country_itizu_shell_screen.dart';
 import 'features/country_itizu/state/itizu_controller.dart';
 import 'features/device_info/device_info_screen.dart';
@@ -175,6 +176,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                                 name: CountryItizuShellScreen.routeName,
                               ),
                               builder: (_) => const CountryItizuShellScreen(),
+                            ),
+                          );
+                        },
+                        onOpenCashDrive: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: CashDriveShellScreen.routeName),
+                              builder: (_) => const CashDriveShellScreen(),
                             ),
                           );
                         },

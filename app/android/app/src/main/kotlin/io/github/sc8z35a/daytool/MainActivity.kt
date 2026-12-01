@@ -20,6 +20,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import io.github.sc8z35a.daytool.cashdrive.CashDriveChannelHandler
 import io.github.sc8z35a.daytool.device.DeviceSpecProber
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.itizu.ItizuChannelHandler
@@ -90,6 +91,9 @@ class MainActivity : FlutterActivity() {
     /** Country Itizu: rural Aichi offline cycling lock-in & high-precision GNSS channel. */
     private var itizuHandler: ItizuChannelHandler? = null
 
+    /** Cash Drive APP v1.0 isolated archive & runner channel (:cash_drive + isolatedProcess quarantine). */
+    private var cashDriveHandler: CashDriveChannelHandler? = null
+
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
     private var pendingLegacyPermission: PendingLegacyPermission? = null
@@ -158,6 +162,7 @@ class MainActivity : FlutterActivity() {
                 SecurityEngine.setScreenProtection(this, true)
                 passHandler?.forceLockNow("security_lockdown:$reason")
                 itizuHandler?.onCriticalSecurityDetected(reason)
+                cashDriveHandler?.forceTerminateForSecurityLockdown(reason)
             }
         }
 
@@ -172,6 +177,15 @@ class MainActivity : FlutterActivity() {
         // 0d. Country Itizu (rural Aichi non-resettable offline cycling map)
         itizuHandler?.dispose()
         itizuHandler = ItizuChannelHandler(this, messenger, securityEngine)
+
+        // 0e. Cash Drive APP v1.0 (isolated :cash_drive runner + isolatedProcess .cdsave quarantine)
+        cashDriveHandler?.dispose()
+        cashDriveHandler = CashDriveChannelHandler(
+            activity = this,
+            messenger = messenger,
+            securityEngine = securityEngine,
+            lockPassVaultNow = { reason -> passHandler?.forceLockNow(reason) },
+        )
 
         // 1. Device Spec & MediaCodecList Channel
         MethodChannel(messenger, CH_DEVICE_SPEC).setMethodCallHandler { call, result ->
@@ -948,6 +962,9 @@ class MainActivity : FlutterActivity() {
         if (itizuHandler?.onActivityResult(requestCode, resultCode, data) == true) {
             return
         }
+        if (cashDriveHandler?.onActivityResult(requestCode, resultCode, data) == true) {
+            return
+        }
         if (requestCode == MediaPickerHandler.REQ_PICK_DOCUMENTS ||
             requestCode == MediaPickerHandler.REQ_PICK_TREE
         ) {
@@ -1049,6 +1066,8 @@ class MainActivity : FlutterActivity() {
         rocinTimeHandler = null
         radioHandler?.dispose()
         radioHandler = null
+        cashDriveHandler?.dispose()
+        cashDriveHandler = null
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false

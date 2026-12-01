@@ -49,6 +49,7 @@ jobs:
         run: |
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
+          python3 scripts/package_cash_drive.py --verify
 
       - name: Verify Country Itizu Aichi spot pin & offline pack self-test
         run: |
