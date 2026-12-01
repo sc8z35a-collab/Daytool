@@ -1,0 +1,49 @@
+# Country Itizu — Optional Gravel-Tolerant Bicycle Routing Profile (BRouter-compatible BRF)
+# Strictly forbids expressways, motorroads, private ways, ferries, and bicycle=no.
+# Permits gravel/unpaved rural roads & forest tracks with moderate climb penalties.
+
+---context:global
+assign validForBikes       = true
+assign downhillcost        = 45
+assign downhillcutoff      = 2.0
+assign uphillcost          = 90
+assign uphillcutoff        = 2.5
+assign elevationpenaltybuffer = 5
+assign elevationmaxbuffer  = 10
+assign elevationbufferreduce = 0.0
+assign considerTurnRestrictions = true
+assign processUnusedTags   = false
+
+---context:way
+assign isunpaved = or surface=unpaved or surface=gravel or surface=dirt or surface=earth surface=ground
+
+assign forbidden =
+  or highway=motorway
+  or highway=motorway_link
+  or motorroad=yes
+  or bicycle=no
+  or bicycle=private
+  or access=private
+  or access=no
+  or route=ferry
+  highway=steps
+
+assign costfactor
+  if forbidden then 10000
+  else if highway=cycleway then 1.0
+  else if highway=tertiary|tertiary_link|unclassified|residential then 1.1
+  else if highway=track then
+    if isunpaved then 1.45 else 1.25
+  else if highway=secondary|secondary_link then 1.4
+  else if highway=primary|primary_link then 2.0
+  else if highway=trunk|trunk_link then 4.5
+  else 1.9
+
+assign initialcost
+  if forbidden then 1000000 else 0
+
+---context:node
+assign initialcost
+  if or barrier=gate barrier=lift_gate then 20
+  else if highway=traffic_signals then 12
+  else 0

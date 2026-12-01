@@ -56,9 +56,13 @@ __pycache__/
 rust/daytool_crypto_common/target/
 rust/pass_core/target/
 rust/rocintime_core/target/
-# Offline PQC release signing seeds (Q37: NEVER commit private keys/seeds)
+# Offline PQC & Country Itizu Ed25519 signing seeds (NEVER commit private keys/seeds)
 *.pqc.seed
+*.ed25519.seed
+*ed25519*.seed
 .pqc_keys/
+.itizu_keys/
+aichi_offline_pack*.zip
 # Native .so libraries & generated decryptor.wasm assets are built by CI scripts and never committed
 app/android/app/src/main/jniLibs/
 app/android/app/src/main/assets/rocintime/

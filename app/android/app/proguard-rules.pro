@@ -101,6 +101,13 @@
 # 8. Jetpack Media3 (encrypted in-memory playback in PASS) ships its own consumer rules.
 -dontwarn androidx.media3.**
 
+# 8b. Country Itizu: Foreground Service, Boot Receiver, GeographicLib (MIT) & MapLibre Native (BSD-3)
+-keep class io.github.sc8z35a.daytool.itizu.ItizuLocationForegroundService { *; }
+-keep class io.github.sc8z35a.daytool.itizu.ItizuBootReceiver { *; }
+-keep class net.sf.geographiclib.** { *; }
+-keep class org.maplibre.** { *; }
+-dontwarn org.maplibre.**
+
 # 9. Strip debug/verbose Log calls in release builds (OWASP MASVS-L2 anti-leakage)
 -assumenosideeffects class android.util.Log {
     public static int v(...);

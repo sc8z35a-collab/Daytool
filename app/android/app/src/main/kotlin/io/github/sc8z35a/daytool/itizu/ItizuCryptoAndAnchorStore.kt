@@ -1,0 +1,596 @@
+package io.github.sc8z35a.daytool.itizu
+
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
+import android.security.keystore.KeyProperties
+import io.github.sc8z35a.daytool.pass.internal.ClockReading
+import io.github.sc8z35a.daytool.security.TeppekiCrypto
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import android.util.Base64
+import java.security.spec.ECGenParameterSpec
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
+import javax.crypto.SecretKeyFactory
+
+/**
+ * Idea #2: Cryptographic Commit-and-Reveal "一途 (Itizu)" Season Permutation & Merkle Proof Engine.
+ * At Season start, generates a CSPRNG Fisher-Yates permutation of all rural Aichi spots with
+ * per-index 32-byte salts and commits the whole season schedule into a single SHA-256 Merkle root.
+ */
+object ItizuCommitRevealEngine {
+    data class SeasonCommitmentItem(
+        val index: Int,
+        val spotId: String,
+        val saltHex: String,
+    )
+
+    data class MerkleProofStep(
+        val siblingHashHex: String,
+        val isRightSibling: Boolean,
+    )
+
+    data class SeasonScheduleCommitment(
+        val season: Int,
+        val merkleRootHex: String,
+        val items: List<SeasonCommitmentItem>,
+    )
+
+    private fun sha256(bytes: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(bytes)
+
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+    fun leafHashHex(season: Int, index: Int, spotId: String, saltHex: String): String {
+        val domain = "ITIZU-COMMIT-LEAF-V1|$season|$index|$spotId|$saltHex"
+        return sha256(domain.toByteArray(Charsets.UTF_8)).toHex()
+    }
+
+    private fun nodeHashHex(leftHex: String, rightHex: String): String {
+        val domain = "ITIZU-COMMIT-NODE-V1|$leftHex|$rightHex"
+        return sha256(domain.toByteArray(Charsets.UTF_8)).toHex()
+    }
+
+    fun generateSeasonCommitment(
+        season: Int,
+        spotIds: List<String>,
+        rng: SecureRandom = SecureRandom(),
+    ): SeasonScheduleCommitment {
+        require(spotIds.isNotEmpty()) { "spotIds must not be empty" }
+        val shuffled = spotIds.toMutableList()
+        // Cryptographic Fisher-Yates shuffle
+        for (i in shuffled.size - 1 downTo 1) {
+            val j = rng.nextInt(i + 1)
+            val tmp = shuffled[i]
+            shuffled[i] = shuffled[j]
+            shuffled[j] = tmp
+        }
+        val items = shuffled.mapIndexed { idx, sid ->
+            val salt = ByteArray(32)
+            rng.nextBytes(salt)
+            SeasonCommitmentItem(index = idx, spotId = sid, saltHex = salt.toHex())
+        }
+        val root = computeRoot(season, items)
+        return SeasonScheduleCommitment(season = season, merkleRootHex = root, items = items)
+    }
+
+    fun computeRoot(season: Int, items: List<SeasonCommitmentItem>): String {
+        require(items.isNotEmpty())
+        var level = items.map { leafHashHex(season, it.index, it.spotId, it.saltHex) }
+        while (level.size > 1) {
+            val next = ArrayList<String>((level.size + 1) / 2)
+            var i = 0
+            while (i < level.size) {
+                val left = level[i]
+                val right = if (i + 1 < level.size) level[i + 1] else left
+                next.add(nodeHashHex(left, right))
+                i += 2
+            }
+            level = next
+        }
+        return level[0]
+    }
+
+    fun generateMerkleProof(
+        season: Int,
+        items: List<SeasonCommitmentItem>,
+        targetIndex: Int,
+    ): List<MerkleProofStep> {
+        require(targetIndex in items.indices)
+        val proof = mutableListOf<MerkleProofStep>()
+        var level = items.map { leafHashHex(season, it.index, it.spotId, it.saltHex) }
+        var idx = targetIndex
+        while (level.size > 1) {
+            val isRight = (idx % 2 == 1)
+            val siblingIdx = if (isRight) idx - 1 else (if (idx + 1 < level.size) idx + 1 else idx)
+            proof.add(
+                MerkleProofStep(
+                    siblingHashHex = level[siblingIdx],
+                    isRightSibling = !isRight,
+                ),
+            )
+            val next = ArrayList<String>((level.size + 1) / 2)
+            var i = 0
+            while (i < level.size) {
+                val left = level[i]
+                val right = if (i + 1 < level.size) level[i + 1] else left
+                next.add(nodeHashHex(left, right))
+                i += 2
+            }
+            level = next
+            idx /= 2
+        }
+        return proof
+    }
+
+    fun verifyMerkleProof(
+        season: Int,
+        index: Int,
+        spotId: String,
+        saltHex: String,
+        proof: List<MerkleProofStep>,
+        expectedRootHex: String,
+    ): Boolean {
+        var current = leafHashHex(season, index, spotId, saltHex)
+        for (step in proof) {
+            current = if (step.isRightSibling) {
+                nodeHashHex(current, step.siblingHashHex)
+            } else {
+                nodeHashHex(step.siblingHashHex, current)
+            }
+        }
+        return MessageDigest.isEqual(
+            current.lowercase().toByteArray(Charsets.UTF_8),
+            expectedRootHex.lowercase().toByteArray(Charsets.UTF_8),
+        )
+    }
+}
+
+/**
+ * Q3:A + Idea #4: SHA-512 tamper-evident arrival log chain + Zero-Coordinate Arrival Proof builder.
+ */
+object ItizuHashChainAndProof {
+    const val GENESIS_HASH_SHA512 =
+        "0000000000000000000000000000000000000000000000000000000000000000" +
+            "0000000000000000000000000000000000000000000000000000000000000000"
+
+    fun computeEntrySha512(prevSha512: String, canonicalPayloadJson: String): String {
+        val md = MessageDigest.getInstance("SHA-512")
+        md.update("ITIZU-ARRIVAL-CHAIN-V1|".toByteArray(Charsets.UTF_8))
+        md.update(prevSha512.lowercase().toByteArray(Charsets.UTF_8))
+        md.update("|".toByteArray(Charsets.UTF_8))
+        md.update(canonicalPayloadJson.toByteArray(Charsets.UTF_8))
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Idea #4: Builds a coordinate-free, home-privacy-preserving Arrival Proof JSON containing
+     * zero latitude/longitude, zero start coords, zero GPX points, and only year-month granularity.
+     */
+    fun buildZeroCoordinateProofJson(
+        spotId: String,
+        spotName: String,
+        municipality: String,
+        areaGroup: String,
+        season: Int,
+        completionNumber: Int,
+        arrivedYearMonth: String,
+        offlineGnssMode: Boolean,
+        l5Verified: Boolean,
+        qzssVerified: Boolean,
+        seasonCommitRoot: String,
+        merkleProofJson: String,
+        prevChainSha512: String,
+        entrySha512: String,
+        ecdsaSignatureBase64: String,
+        publicKeySpkiBase64: String,
+    ): String {
+        val obj = JSONObject().apply {
+            put("schema", "country_itizu_zero_coord_proof_v1")
+            put("prefecture", "Aichi")
+            put("spotId", spotId)
+            put("spotName", spotName)
+            put("municipality", municipality)
+            put("areaGroup", areaGroup)
+            put("season", season)
+            put("completionNumber", completionNumber)
+            put("arrivedYearMonth", arrivedYearMonth)
+            put("offlineGnssUnlock", offlineGnssMode)
+            put("dualFrequencyL5Verified", l5Verified)
+            put("qzssVerified", qzssVerified)
+            put("seasonCommitRoot", seasonCommitRoot)
+            put("merkleProof", runCatching { JSONArray(merkleProofJson) }.getOrElse { JSONArray() })
+            put("prevEntrySha512", prevChainSha512)
+            put("entrySha512", entrySha512)
+            put("signatureAlgorithm", "ECDSA-P256-SHA256")
+            put("signatureBase64", ecdsaSignatureBase64)
+            put("publicKeySpkiBase64", publicKeySpkiBase64)
+        }
+        return obj.toString(2)
+    }
+}
+
+/**
+ * Pure-Kotlin Dual-Redundant Anti-Reset State Reconciliation Policy (Q1:A + Q3:A + Q17:A).
+ */
+data class ItizuAnchorSnapshot(
+    val stateSeq: Long = 0L,
+    val isLocked: Boolean = false,
+    val tamperHalted: Boolean = false,
+    val tamperReason: String = "",
+    val missionId: String = "",
+    val season: Int = 1,
+    val seasonCommitRoot: String = "",
+    val spotIndex: Int = 0,
+    val spotId: String = "",
+    val spotName: String = "",
+    val municipality: String = "",
+    val areaGroup: String = "",
+    val targetLat: Double = 0.0,
+    val targetLon: Double = 0.0,
+    val drawnAtUtcMs: Long = 0L,
+    val drawnElapsedMs: Long = 0L,
+    val drawnBootCount: Int = -1,
+    val chainHeadSeq: Long = 0L,
+    val chainHeadSha512: String = ItizuHashChainAndProof.GENESIS_HASH_SHA512,
+    val lastElapsedMs: Long = 0L,
+    val lastBootCount: Int = -1,
+)
+
+enum class ItizuAnchorReadStatus { OK, MISSING, INVALID }
+
+enum class ItizuReconcileAction {
+    FRESH_INITIAL,
+    CONSISTENT,
+    HEAL_DB_FROM_SEAL,
+    HEAL_SEAL_FROM_DB,
+    TAMPER_HALT,
+}
+
+data class ItizuReconcileResult(
+    val action: ItizuReconcileAction,
+    val authoritative: ItizuAnchorSnapshot,
+    val auditCode: String?,
+    val detail: String,
+)
+
+object ItizuDualAnchorPolicy {
+    fun clockRolledBack(state: ItizuAnchorSnapshot, now: ClockReading): Boolean =
+        now.bootCount != null &&
+            state.lastBootCount >= 0 &&
+            now.bootCount == state.lastBootCount &&
+            now.elapsedMs + 1_000L < state.lastElapsedMs
+
+    fun reconcile(
+        dbStatus: ItizuAnchorReadStatus,
+        dbState: ItizuAnchorSnapshot?,
+        sealStatus: ItizuAnchorReadStatus,
+        sealState: ItizuAnchorSnapshot?,
+        now: ClockReading,
+    ): ItizuReconcileResult {
+        // Both missing -> clean first-time launch before any mission has ever been committed.
+        if (dbStatus == ItizuAnchorReadStatus.MISSING && sealStatus == ItizuAnchorReadStatus.MISSING) {
+            return ItizuReconcileResult(
+                action = ItizuReconcileAction.FRESH_INITIAL,
+                authoritative = ItizuAnchorSnapshot(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = now.bootCount ?: -1,
+                ),
+                auditCode = null,
+                detail = "fresh_start",
+            )
+        }
+
+        // Both invalid -> strict Fail-Close halt.
+        if (dbStatus != ItizuAnchorReadStatus.OK && sealStatus != ItizuAnchorReadStatus.OK) {
+            return ItizuReconcileResult(
+                action = ItizuReconcileAction.TAMPER_HALT,
+                authoritative = ItizuAnchorSnapshot(
+                    tamperHalted = true,
+                    tamperReason = "dual_anchor_invalid",
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = now.bootCount ?: -1,
+                ),
+                auditCode = "ITIZU_TAMPER_HALT",
+                detail = "both_db_and_seal_invalid_or_missing_after_init",
+            )
+        }
+
+        // Single-side survival: recover from the verified intact anchor (never reset an active lock!)
+        if (sealStatus == ItizuAnchorReadStatus.OK && sealState != null && dbStatus != ItizuAnchorReadStatus.OK) {
+            if (sealState.tamperHalted || clockRolledBack(sealState, now)) {
+                return halt(sealState, now, "seal_clock_rollback_or_halted")
+            }
+            return ItizuReconcileResult(
+                action = ItizuReconcileAction.HEAL_DB_FROM_SEAL,
+                authoritative = sealState.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                auditCode = "ITIZU_ROLLBACK_BLOCKED",
+                detail = "db_missing_or_invalid_restored_from_hardware_seal",
+            )
+        }
+
+        if (dbStatus == ItizuAnchorReadStatus.OK && dbState != null && sealStatus != ItizuAnchorReadStatus.OK) {
+            if (dbState.tamperHalted || clockRolledBack(dbState, now)) {
+                return halt(dbState, now, "db_clock_rollback_or_halted")
+            }
+            return ItizuReconcileResult(
+                action = ItizuReconcileAction.HEAL_SEAL_FROM_DB,
+                authoritative = dbState.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                auditCode = "ITIZU_ANCHOR_HEALED",
+                detail = "seal_missing_or_invalid_rebuilt_from_verified_db",
+            )
+        }
+
+        // Both OK: compare monotonic stateSeq and verify clock integrity
+        val db = dbState!!
+        val seal = sealState!!
+        if (db.tamperHalted || seal.tamperHalted) {
+            return halt(if (seal.stateSeq >= db.stateSeq) seal else db, now, "persisted_tamper_halt")
+        }
+        if (clockRolledBack(db, now) || clockRolledBack(seal, now)) {
+            return halt(if (seal.stateSeq >= db.stateSeq) seal else db, now, "monotonic_clock_rollback")
+        }
+
+        return when {
+            seal.stateSeq > db.stateSeq -> ItizuReconcileResult(
+                action = ItizuReconcileAction.HEAL_DB_FROM_SEAL,
+                authoritative = seal.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                auditCode = "ITIZU_ROLLBACK_BLOCKED",
+                detail = "stale_db_seq_${db.stateSeq}_behind_seal_${seal.stateSeq}",
+            )
+            db.stateSeq > seal.stateSeq -> ItizuReconcileResult(
+                action = ItizuReconcileAction.HEAL_SEAL_FROM_DB,
+                authoritative = db.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                auditCode = "ITIZU_ANCHOR_HEALED",
+                detail = "stale_seal_seq_${seal.stateSeq}_behind_db_${db.stateSeq}",
+            )
+            // Equal stateSeq MUST agree on lock state, missionId, spotId, and chain head!
+            db.isLocked != seal.isLocked ||
+                db.missionId != seal.missionId ||
+                db.spotId != seal.spotId ||
+                db.chainHeadSha512 != seal.chainHeadSha512 -> {
+                halt(seal, now, "equal_seq_state_divergence")
+            }
+            else -> ItizuReconcileResult(
+                action = ItizuReconcileAction.CONSISTENT,
+                authoritative = seal.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                auditCode = null,
+                detail = "dual_anchor_verified",
+            )
+        }
+    }
+
+    private fun halt(base: ItizuAnchorSnapshot, now: ClockReading, reason: String): ItizuReconcileResult =
+        ItizuReconcileResult(
+            action = ItizuReconcileAction.TAMPER_HALT,
+            authoritative = base.copy(
+                tamperHalted = true,
+                tamperReason = reason,
+                lastElapsedMs = now.elapsedMs,
+                lastBootCount = now.bootCount ?: -1,
+            ),
+            auditCode = "ITIZU_TAMPER_HALT",
+            detail = reason,
+        )
+}
+
+/**
+ * Hardware-backed Android Keystore manager for Country Itizu (StrongBox first, TEE fallback).
+ * Intentionally sets `unlockedDeviceRequired = false` so background cycling FGS can seal an
+ * arrival immediately while the phone screen is locked in a pocket.
+ */
+class ItizuKeystoreManager {
+    companion object {
+        const val STATE_SEAL_ALIAS = "itizu_state_seal_v1"
+        const val LOG_SIGN_ALIAS = "itizu_log_sign_v1"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private val SEAL_DOMAIN = "ITIZU-STATE-SEAL-V1".toByteArray(Charsets.UTF_8)
+    }
+
+    private fun ks(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+
+    @Synchronized
+    fun ensureKeys(): String {
+        val store = ks()
+        if (!store.containsAlias(STATE_SEAL_ALIAS)) generateHmac(STATE_SEAL_ALIAS)
+        if (!store.containsAlias(LOG_SIGN_ALIAS)) generateEc(LOG_SIGN_ALIAS)
+        return protectionLabel()
+    }
+
+    private fun <T> withStrongBoxFallback(build: (Boolean) -> T): T {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                return build(true)
+            } catch (_: Throwable) {}
+        }
+        return build(false)
+    }
+
+    private fun generateHmac(alias: String) {
+        withStrongBoxFallback { strongBox ->
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
+            val b = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && strongBox) {
+                b.setIsStrongBoxBacked(true)
+            }
+            gen.init(b.build())
+            gen.generateKey()
+        }
+    }
+
+    private fun generateEc(alias: String) {
+        withStrongBoxFallback { strongBox ->
+            val gen = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            val b = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && strongBox) {
+                b.setIsStrongBoxBacked(true)
+            }
+            gen.initialize(b.build())
+            gen.generateKeyPair()
+        }
+    }
+
+    fun seal(data: ByteArray): ByteArray {
+        val key = ks().getKey(STATE_SEAL_ALIAS, null) as? SecretKey ?: error("missing $STATE_SEAL_ALIAS")
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(key)
+        mac.update(SEAL_DOMAIN)
+        mac.update(data)
+        return mac.doFinal()
+    }
+
+    fun verifySeal(data: ByteArray, expectedMac: ByteArray): Boolean = try {
+        MessageDigest.isEqual(seal(data), expectedMac)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun signEcdsaP256Base64(message: ByteArray): String {
+        val key = ks().getKey(LOG_SIGN_ALIAS, null) as? PrivateKey ?: error("missing $LOG_SIGN_ALIAS")
+        val der = Signature.getInstance("SHA256withECDSA").run {
+            initSign(key)
+            update(message)
+            sign()
+        }
+        val raw64 = TeppekiCrypto.derSignatureToP1363(der)
+        return Base64.encodeToString(raw64, Base64.NO_WRAP)
+    }
+
+    fun publicKeySpkiBase64(): String {
+        val spki = ks().getCertificate(LOG_SIGN_ALIAS)?.publicKey?.encoded ?: ByteArray(0)
+        return Base64.encodeToString(spki, Base64.NO_WRAP)
+    }
+
+    fun protectionLabel(): String = try {
+        val key = ks().getKey(STATE_SEAL_ALIAS, null) as? SecretKey ?: return "未作成"
+        val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+            .getKeySpec(key, KeyInfo::class.java) as KeyInfo
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            when (info.securityLevel) {
+                KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
+                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                else -> "ソフトウェア保護"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア保護"
+        }
+    } catch (_: Throwable) {
+        "AndroidKeyStore"
+    }
+}
+
+/**
+ * Independent hardware-sealed anchor file (`filesDir/itizu_vault/itizu_state.seal`)
+ * surviving DB deletion/rollback, abrupt task kill, force-stop, and device reboot.
+ */
+class ItizuAnchorFileStore(
+    private val dir: File,
+    private val keys: ItizuKeystoreManager,
+) {
+    private val sealFile get() = File(dir, "itizu_state.seal")
+
+    @Synchronized
+    fun read(): Pair<ItizuAnchorReadStatus, ItizuAnchorSnapshot?> {
+        val f = sealFile
+        if (!f.exists()) return ItizuAnchorReadStatus.MISSING to null
+        return try {
+            val raw = f.readBytes()
+            if (raw.size < 4 + 2 + 32) return ItizuAnchorReadStatus.INVALID to null
+            val len = ByteBuffer.wrap(raw, 0, 4).int
+            if (len !in 2..(raw.size - 36)) return ItizuAnchorReadStatus.INVALID to null
+            val body = raw.copyOfRange(4, 4 + len)
+            val mac = raw.copyOfRange(4 + len, raw.size)
+            if (mac.size != 32 || !keys.verifySeal(body, mac)) {
+                ItizuAnchorReadStatus.INVALID to null
+            } else {
+                ItizuAnchorReadStatus.OK to decode(JSONObject(String(body, Charsets.UTF_8)))
+            }
+        } catch (_: Throwable) {
+            ItizuAnchorReadStatus.INVALID to null
+        }
+    }
+
+    @Synchronized
+    fun write(snapshot: ItizuAnchorSnapshot): Pair<String, String> {
+        dir.mkdirs()
+        val body = encode(snapshot).toString().toByteArray(Charsets.UTF_8)
+        val mac = keys.seal(body)
+        val ecdsaSig = keys.signEcdsaP256Base64(body)
+        val tmp = File(dir, "itizu_state.seal.tmp")
+        FileOutputStream(tmp).use { out ->
+            out.write(ByteBuffer.allocate(4).putInt(body.size).array())
+            out.write(body)
+            out.write(mac)
+            out.fd.sync()
+        }
+        if (!tmp.renameTo(sealFile)) {
+            sealFile.delete()
+            tmp.renameTo(sealFile)
+        }
+        val macHex = mac.joinToString("") { "%02x".format(it) }
+        return macHex to ecdsaSig
+    }
+
+    private fun encode(s: ItizuAnchorSnapshot): JSONObject = JSONObject().apply {
+        put("v", 1)
+        put("stateSeq", s.stateSeq)
+        put("isLocked", s.isLocked)
+        put("tamperHalted", s.tamperHalted)
+        put("tamperReason", s.tamperReason)
+        put("missionId", s.missionId)
+        put("season", s.season)
+        put("seasonCommitRoot", s.seasonCommitRoot)
+        put("spotIndex", s.spotIndex)
+        put("spotId", s.spotId)
+        put("spotName", s.spotName)
+        put("municipality", s.municipality)
+        put("areaGroup", s.areaGroup)
+        put("targetLat", s.targetLat)
+        put("targetLon", s.targetLon)
+        put("drawnAtUtcMs", s.drawnAtUtcMs)
+        put("drawnElapsedMs", s.drawnElapsedMs)
+        put("drawnBootCount", s.drawnBootCount)
+        put("chainHeadSeq", s.chainHeadSeq)
+        put("chainHeadSha512", s.chainHeadSha512)
+        put("lastElapsedMs", s.lastElapsedMs)
+        put("lastBootCount", s.lastBootCount)
+    }
+
+    private fun decode(o: JSONObject): ItizuAnchorSnapshot = ItizuAnchorSnapshot(
+        stateSeq = o.optLong("stateSeq"),
+        isLocked = o.optBoolean("isLocked"),
+        tamperHalted = o.optBoolean("tamperHalted"),
+        tamperReason = o.optString("tamperReason"),
+        missionId = o.optString("missionId"),
+        season = o.optInt("season", 1),
+        seasonCommitRoot = o.optString("seasonCommitRoot"),
+        spotIndex = o.optInt("spotIndex"),
+        spotId = o.optString("spotId"),
+        spotName = o.optString("spotName"),
+        municipality = o.optString("municipality"),
+        areaGroup = o.optString("areaGroup"),
+        targetLat = o.optDouble("targetLat"),
+        targetLon = o.optDouble("targetLon"),
+        drawnAtUtcMs = o.optLong("drawnAtUtcMs"),
+        drawnElapsedMs = o.optLong("drawnElapsedMs"),
+        drawnBootCount = o.optInt("drawnBootCount", -1),
+        chainHeadSeq = o.optLong("chainHeadSeq"),
+        chainHeadSha512 = o.optString("chainHeadSha512", ItizuHashChainAndProof.GENESIS_HASH_SHA512),
+        lastElapsedMs = o.optLong("lastElapsedMs"),
+        lastBootCount = o.optInt("lastBootCount", -1),
+    )
+}

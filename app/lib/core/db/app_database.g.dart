@@ -2805,6 +2805,5265 @@ class TimelineDraftItemsTableCompanion
   }
 }
 
+class $ItizuLockStateTableTable extends ItizuLockStateTable
+    with TableInfo<$ItizuLockStateTableTable, ItizuLockStateTableData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ItizuLockStateTableTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<String> id = GeneratedColumn<String>(
+    'id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _stateSeqMeta = const VerificationMeta(
+    'stateSeq',
+  );
+  @override
+  late final GeneratedColumn<int> stateSeq = GeneratedColumn<int>(
+    'state_seq',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  static const VerificationMeta _isLockedMeta = const VerificationMeta(
+    'isLocked',
+  );
+  @override
+  late final GeneratedColumn<bool> isLocked = GeneratedColumn<bool>(
+    'is_locked',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("is_locked" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _tamperHaltedMeta = const VerificationMeta(
+    'tamperHalted',
+  );
+  @override
+  late final GeneratedColumn<bool> tamperHalted = GeneratedColumn<bool>(
+    'tamper_halted',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("tamper_halted" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _tamperReasonMeta = const VerificationMeta(
+    'tamperReason',
+  );
+  @override
+  late final GeneratedColumn<String> tamperReason = GeneratedColumn<String>(
+    'tamper_reason',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _missionIdMeta = const VerificationMeta(
+    'missionId',
+  );
+  @override
+  late final GeneratedColumn<String> missionId = GeneratedColumn<String>(
+    'mission_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _seasonMeta = const VerificationMeta('season');
+  @override
+  late final GeneratedColumn<int> season = GeneratedColumn<int>(
+    'season',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(1),
+  );
+  static const VerificationMeta _seasonCommitRootMeta = const VerificationMeta(
+    'seasonCommitRoot',
+  );
+  @override
+  late final GeneratedColumn<String> seasonCommitRoot = GeneratedColumn<String>(
+    'season_commit_root',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _seasonScheduleJsonMeta =
+      const VerificationMeta('seasonScheduleJson');
+  @override
+  late final GeneratedColumn<String> seasonScheduleJson =
+      GeneratedColumn<String>(
+        'season_schedule_json',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+        defaultValue: const Constant('[]'),
+      );
+  static const VerificationMeta _spotIndexMeta = const VerificationMeta(
+    'spotIndex',
+  );
+  @override
+  late final GeneratedColumn<int> spotIndex = GeneratedColumn<int>(
+    'spot_index',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  static const VerificationMeta _spotIdMeta = const VerificationMeta('spotId');
+  @override
+  late final GeneratedColumn<String> spotId = GeneratedColumn<String>(
+    'spot_id',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _spotNameMeta = const VerificationMeta(
+    'spotName',
+  );
+  @override
+  late final GeneratedColumn<String> spotName = GeneratedColumn<String>(
+    'spot_name',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _municipalityMeta = const VerificationMeta(
+    'municipality',
+  );
+  @override
+  late final GeneratedColumn<String> municipality = GeneratedColumn<String>(
+    'municipality',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _areaGroupMeta = const VerificationMeta(
+    'areaGroup',
+  );
+  @override
+  late final GeneratedColumn<String> areaGroup = GeneratedColumn<String>(
+    'area_group',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _targetLatMeta = const VerificationMeta(
+    'targetLat',
+  );
+  @override
+  late final GeneratedColumn<double> targetLat = GeneratedColumn<double>(
+    'target_lat',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _targetLonMeta = const VerificationMeta(
+    'targetLon',
+  );
+  @override
+  late final GeneratedColumn<double> targetLon = GeneratedColumn<double>(
+    'target_lon',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _drawnAtUtcMsMeta = const VerificationMeta(
+    'drawnAtUtcMs',
+  );
+  @override
+  late final GeneratedColumn<int> drawnAtUtcMs = GeneratedColumn<int>(
+    'drawn_at_utc_ms',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _drawnElapsedMsMeta = const VerificationMeta(
+    'drawnElapsedMs',
+  );
+  @override
+  late final GeneratedColumn<int> drawnElapsedMs = GeneratedColumn<int>(
+    'drawn_elapsed_ms',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _drawnBootCountMeta = const VerificationMeta(
+    'drawnBootCount',
+  );
+  @override
+  late final GeneratedColumn<int> drawnBootCount = GeneratedColumn<int>(
+    'drawn_boot_count',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(-1),
+  );
+  static const VerificationMeta _startLatMeta = const VerificationMeta(
+    'startLat',
+  );
+  @override
+  late final GeneratedColumn<double> startLat = GeneratedColumn<double>(
+    'start_lat',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _startLonMeta = const VerificationMeta(
+    'startLon',
+  );
+  @override
+  late final GeneratedColumn<double> startLon = GeneratedColumn<double>(
+    'start_lon',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _startGeodesicDistanceMMeta =
+      const VerificationMeta('startGeodesicDistanceM');
+  @override
+  late final GeneratedColumn<double> startGeodesicDistanceM =
+      GeneratedColumn<double>(
+        'start_geodesic_distance_m',
+        aliasedName,
+        true,
+        type: DriftSqlType.double,
+        requiredDuringInsert: false,
+      );
+  static const VerificationMeta _plannedRouteDistanceMMeta =
+      const VerificationMeta('plannedRouteDistanceM');
+  @override
+  late final GeneratedColumn<double> plannedRouteDistanceM =
+      GeneratedColumn<double>(
+        'planned_route_distance_m',
+        aliasedName,
+        true,
+        type: DriftSqlType.double,
+        requiredDuringInsert: false,
+      );
+  static const VerificationMeta _plannedElevationGainMMeta =
+      const VerificationMeta('plannedElevationGainM');
+  @override
+  late final GeneratedColumn<double> plannedElevationGainM =
+      GeneratedColumn<double>(
+        'planned_elevation_gain_m',
+        aliasedName,
+        true,
+        type: DriftSqlType.double,
+        requiredDuringInsert: false,
+      );
+  static const VerificationMeta _plannedRoutePolylineJsonMeta =
+      const VerificationMeta('plannedRoutePolylineJson');
+  @override
+  late final GeneratedColumn<String> plannedRoutePolylineJson =
+      GeneratedColumn<String>(
+        'planned_route_polyline_json',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+        defaultValue: const Constant('[]'),
+      );
+  static const VerificationMeta _bicycleProfileMeta = const VerificationMeta(
+    'bicycleProfile',
+  );
+  @override
+  late final GeneratedColumn<String> bicycleProfile = GeneratedColumn<String>(
+    'bicycle_profile',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('paved'),
+  );
+  static const VerificationMeta _merkleProofJsonMeta = const VerificationMeta(
+    'merkleProofJson',
+  );
+  @override
+  late final GeneratedColumn<String> merkleProofJson = GeneratedColumn<String>(
+    'merkle_proof_json',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('[]'),
+  );
+  static const VerificationMeta _chainHeadSeqMeta = const VerificationMeta(
+    'chainHeadSeq',
+  );
+  @override
+  late final GeneratedColumn<int> chainHeadSeq = GeneratedColumn<int>(
+    'chain_head_seq',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
+  static const VerificationMeta _chainHeadSha512Meta = const VerificationMeta(
+    'chainHeadSha512',
+  );
+  @override
+  late final GeneratedColumn<String> chainHeadSha512 = GeneratedColumn<String>(
+    'chain_head_sha512',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _sealHmacHexMeta = const VerificationMeta(
+    'sealHmacHex',
+  );
+  @override
+  late final GeneratedColumn<String> sealHmacHex = GeneratedColumn<String>(
+    'seal_hmac_hex',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _sealEcdsaSigBase64Meta =
+      const VerificationMeta('sealEcdsaSigBase64');
+  @override
+  late final GeneratedColumn<String> sealEcdsaSigBase64 =
+      GeneratedColumn<String>(
+        'seal_ecdsa_sig_base64',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: false,
+        defaultValue: const Constant(''),
+      );
+  static const VerificationMeta _updatedAtMsMeta = const VerificationMeta(
+    'updatedAtMs',
+  );
+  @override
+  late final GeneratedColumn<int> updatedAtMs = GeneratedColumn<int>(
+    'updated_at_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    id,
+    stateSeq,
+    isLocked,
+    tamperHalted,
+    tamperReason,
+    missionId,
+    season,
+    seasonCommitRoot,
+    seasonScheduleJson,
+    spotIndex,
+    spotId,
+    spotName,
+    municipality,
+    areaGroup,
+    targetLat,
+    targetLon,
+    drawnAtUtcMs,
+    drawnElapsedMs,
+    drawnBootCount,
+    startLat,
+    startLon,
+    startGeodesicDistanceM,
+    plannedRouteDistanceM,
+    plannedElevationGainM,
+    plannedRoutePolylineJson,
+    bicycleProfile,
+    merkleProofJson,
+    chainHeadSeq,
+    chainHeadSha512,
+    sealHmacHex,
+    sealEcdsaSigBase64,
+    updatedAtMs,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'itizu_lock_state';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ItizuLockStateTableData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    } else if (isInserting) {
+      context.missing(_idMeta);
+    }
+    if (data.containsKey('state_seq')) {
+      context.handle(
+        _stateSeqMeta,
+        stateSeq.isAcceptableOrUnknown(data['state_seq']!, _stateSeqMeta),
+      );
+    }
+    if (data.containsKey('is_locked')) {
+      context.handle(
+        _isLockedMeta,
+        isLocked.isAcceptableOrUnknown(data['is_locked']!, _isLockedMeta),
+      );
+    }
+    if (data.containsKey('tamper_halted')) {
+      context.handle(
+        _tamperHaltedMeta,
+        tamperHalted.isAcceptableOrUnknown(
+          data['tamper_halted']!,
+          _tamperHaltedMeta,
+        ),
+      );
+    }
+    if (data.containsKey('tamper_reason')) {
+      context.handle(
+        _tamperReasonMeta,
+        tamperReason.isAcceptableOrUnknown(
+          data['tamper_reason']!,
+          _tamperReasonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('mission_id')) {
+      context.handle(
+        _missionIdMeta,
+        missionId.isAcceptableOrUnknown(data['mission_id']!, _missionIdMeta),
+      );
+    }
+    if (data.containsKey('season')) {
+      context.handle(
+        _seasonMeta,
+        season.isAcceptableOrUnknown(data['season']!, _seasonMeta),
+      );
+    }
+    if (data.containsKey('season_commit_root')) {
+      context.handle(
+        _seasonCommitRootMeta,
+        seasonCommitRoot.isAcceptableOrUnknown(
+          data['season_commit_root']!,
+          _seasonCommitRootMeta,
+        ),
+      );
+    }
+    if (data.containsKey('season_schedule_json')) {
+      context.handle(
+        _seasonScheduleJsonMeta,
+        seasonScheduleJson.isAcceptableOrUnknown(
+          data['season_schedule_json']!,
+          _seasonScheduleJsonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('spot_index')) {
+      context.handle(
+        _spotIndexMeta,
+        spotIndex.isAcceptableOrUnknown(data['spot_index']!, _spotIndexMeta),
+      );
+    }
+    if (data.containsKey('spot_id')) {
+      context.handle(
+        _spotIdMeta,
+        spotId.isAcceptableOrUnknown(data['spot_id']!, _spotIdMeta),
+      );
+    }
+    if (data.containsKey('spot_name')) {
+      context.handle(
+        _spotNameMeta,
+        spotName.isAcceptableOrUnknown(data['spot_name']!, _spotNameMeta),
+      );
+    }
+    if (data.containsKey('municipality')) {
+      context.handle(
+        _municipalityMeta,
+        municipality.isAcceptableOrUnknown(
+          data['municipality']!,
+          _municipalityMeta,
+        ),
+      );
+    }
+    if (data.containsKey('area_group')) {
+      context.handle(
+        _areaGroupMeta,
+        areaGroup.isAcceptableOrUnknown(data['area_group']!, _areaGroupMeta),
+      );
+    }
+    if (data.containsKey('target_lat')) {
+      context.handle(
+        _targetLatMeta,
+        targetLat.isAcceptableOrUnknown(data['target_lat']!, _targetLatMeta),
+      );
+    }
+    if (data.containsKey('target_lon')) {
+      context.handle(
+        _targetLonMeta,
+        targetLon.isAcceptableOrUnknown(data['target_lon']!, _targetLonMeta),
+      );
+    }
+    if (data.containsKey('drawn_at_utc_ms')) {
+      context.handle(
+        _drawnAtUtcMsMeta,
+        drawnAtUtcMs.isAcceptableOrUnknown(
+          data['drawn_at_utc_ms']!,
+          _drawnAtUtcMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('drawn_elapsed_ms')) {
+      context.handle(
+        _drawnElapsedMsMeta,
+        drawnElapsedMs.isAcceptableOrUnknown(
+          data['drawn_elapsed_ms']!,
+          _drawnElapsedMsMeta,
+        ),
+      );
+    }
+    if (data.containsKey('drawn_boot_count')) {
+      context.handle(
+        _drawnBootCountMeta,
+        drawnBootCount.isAcceptableOrUnknown(
+          data['drawn_boot_count']!,
+          _drawnBootCountMeta,
+        ),
+      );
+    }
+    if (data.containsKey('start_lat')) {
+      context.handle(
+        _startLatMeta,
+        startLat.isAcceptableOrUnknown(data['start_lat']!, _startLatMeta),
+      );
+    }
+    if (data.containsKey('start_lon')) {
+      context.handle(
+        _startLonMeta,
+        startLon.isAcceptableOrUnknown(data['start_lon']!, _startLonMeta),
+      );
+    }
+    if (data.containsKey('start_geodesic_distance_m')) {
+      context.handle(
+        _startGeodesicDistanceMMeta,
+        startGeodesicDistanceM.isAcceptableOrUnknown(
+          data['start_geodesic_distance_m']!,
+          _startGeodesicDistanceMMeta,
+        ),
+      );
+    }
+    if (data.containsKey('planned_route_distance_m')) {
+      context.handle(
+        _plannedRouteDistanceMMeta,
+        plannedRouteDistanceM.isAcceptableOrUnknown(
+          data['planned_route_distance_m']!,
+          _plannedRouteDistanceMMeta,
+        ),
+      );
+    }
+    if (data.containsKey('planned_elevation_gain_m')) {
+      context.handle(
+        _plannedElevationGainMMeta,
+        plannedElevationGainM.isAcceptableOrUnknown(
+          data['planned_elevation_gain_m']!,
+          _plannedElevationGainMMeta,
+        ),
+      );
+    }
+    if (data.containsKey('planned_route_polyline_json')) {
+      context.handle(
+        _plannedRoutePolylineJsonMeta,
+        plannedRoutePolylineJson.isAcceptableOrUnknown(
+          data['planned_route_polyline_json']!,
+          _plannedRoutePolylineJsonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('bicycle_profile')) {
+      context.handle(
+        _bicycleProfileMeta,
+        bicycleProfile.isAcceptableOrUnknown(
+          data['bicycle_profile']!,
+          _bicycleProfileMeta,
+        ),
+      );
+    }
+    if (data.containsKey('merkle_proof_json')) {
+      context.handle(
+        _merkleProofJsonMeta,
+        merkleProofJson.isAcceptableOrUnknown(
+          data['merkle_proof_json']!,
+          _merkleProofJsonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('chain_head_seq')) {
+      context.handle(
+        _chainHeadSeqMeta,
+        chainHeadSeq.isAcceptableOrUnknown(
+          data['chain_head_seq']!,
+          _chainHeadSeqMeta,
+        ),
+      );
+    }
+    if (data.containsKey('chain_head_sha512')) {
+      context.handle(
+        _chainHeadSha512Meta,
+        chainHeadSha512.isAcceptableOrUnknown(
+          data['chain_head_sha512']!,
+          _chainHeadSha512Meta,
+        ),
+      );
+    }
+    if (data.containsKey('seal_hmac_hex')) {
+      context.handle(
+        _sealHmacHexMeta,
+        sealHmacHex.isAcceptableOrUnknown(
+          data['seal_hmac_hex']!,
+          _sealHmacHexMeta,
+        ),
+      );
+    }
+    if (data.containsKey('seal_ecdsa_sig_base64')) {
+      context.handle(
+        _sealEcdsaSigBase64Meta,
+        sealEcdsaSigBase64.isAcceptableOrUnknown(
+          data['seal_ecdsa_sig_base64']!,
+          _sealEcdsaSigBase64Meta,
+        ),
+      );
+    }
+    if (data.containsKey('updated_at_ms')) {
+      context.handle(
+        _updatedAtMsMeta,
+        updatedAtMs.isAcceptableOrUnknown(
+          data['updated_at_ms']!,
+          _updatedAtMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_updatedAtMsMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  ItizuLockStateTableData map(
+    Map<String, dynamic> data, {
+    String? tablePrefix,
+  }) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ItizuLockStateTableData(
+      id: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}id'],
+      )!,
+      stateSeq: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}state_seq'],
+      )!,
+      isLocked: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}is_locked'],
+      )!,
+      tamperHalted: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}tamper_halted'],
+      )!,
+      tamperReason: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}tamper_reason'],
+      )!,
+      missionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mission_id'],
+      ),
+      season: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}season'],
+      )!,
+      seasonCommitRoot: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}season_commit_root'],
+      )!,
+      seasonScheduleJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}season_schedule_json'],
+      )!,
+      spotIndex: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}spot_index'],
+      )!,
+      spotId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}spot_id'],
+      ),
+      spotName: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}spot_name'],
+      ),
+      municipality: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}municipality'],
+      ),
+      areaGroup: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}area_group'],
+      ),
+      targetLat: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}target_lat'],
+      ),
+      targetLon: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}target_lon'],
+      ),
+      drawnAtUtcMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}drawn_at_utc_ms'],
+      ),
+      drawnElapsedMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}drawn_elapsed_ms'],
+      ),
+      drawnBootCount: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}drawn_boot_count'],
+      )!,
+      startLat: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_lat'],
+      ),
+      startLon: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_lon'],
+      ),
+      startGeodesicDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_geodesic_distance_m'],
+      ),
+      plannedRouteDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}planned_route_distance_m'],
+      ),
+      plannedElevationGainM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}planned_elevation_gain_m'],
+      ),
+      plannedRoutePolylineJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}planned_route_polyline_json'],
+      )!,
+      bicycleProfile: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}bicycle_profile'],
+      )!,
+      merkleProofJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}merkle_proof_json'],
+      )!,
+      chainHeadSeq: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}chain_head_seq'],
+      )!,
+      chainHeadSha512: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}chain_head_sha512'],
+      )!,
+      sealHmacHex: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}seal_hmac_hex'],
+      )!,
+      sealEcdsaSigBase64: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}seal_ecdsa_sig_base64'],
+      )!,
+      updatedAtMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}updated_at_ms'],
+      )!,
+    );
+  }
+
+  @override
+  $ItizuLockStateTableTable createAlias(String alias) {
+    return $ItizuLockStateTableTable(attachedDatabase, alias);
+  }
+}
+
+class ItizuLockStateTableData extends DataClass
+    implements Insertable<ItizuLockStateTableData> {
+  final String id;
+  final int stateSeq;
+  final bool isLocked;
+  final bool tamperHalted;
+  final String tamperReason;
+  final String? missionId;
+  final int season;
+  final String seasonCommitRoot;
+  final String seasonScheduleJson;
+  final int spotIndex;
+  final String? spotId;
+  final String? spotName;
+  final String? municipality;
+  final String? areaGroup;
+  final double? targetLat;
+  final double? targetLon;
+  final int? drawnAtUtcMs;
+  final int? drawnElapsedMs;
+  final int drawnBootCount;
+  final double? startLat;
+  final double? startLon;
+  final double? startGeodesicDistanceM;
+  final double? plannedRouteDistanceM;
+  final double? plannedElevationGainM;
+  final String plannedRoutePolylineJson;
+  final String bicycleProfile;
+  final String merkleProofJson;
+  final int chainHeadSeq;
+  final String chainHeadSha512;
+  final String sealHmacHex;
+  final String sealEcdsaSigBase64;
+  final int updatedAtMs;
+  const ItizuLockStateTableData({
+    required this.id,
+    required this.stateSeq,
+    required this.isLocked,
+    required this.tamperHalted,
+    required this.tamperReason,
+    this.missionId,
+    required this.season,
+    required this.seasonCommitRoot,
+    required this.seasonScheduleJson,
+    required this.spotIndex,
+    this.spotId,
+    this.spotName,
+    this.municipality,
+    this.areaGroup,
+    this.targetLat,
+    this.targetLon,
+    this.drawnAtUtcMs,
+    this.drawnElapsedMs,
+    required this.drawnBootCount,
+    this.startLat,
+    this.startLon,
+    this.startGeodesicDistanceM,
+    this.plannedRouteDistanceM,
+    this.plannedElevationGainM,
+    required this.plannedRoutePolylineJson,
+    required this.bicycleProfile,
+    required this.merkleProofJson,
+    required this.chainHeadSeq,
+    required this.chainHeadSha512,
+    required this.sealHmacHex,
+    required this.sealEcdsaSigBase64,
+    required this.updatedAtMs,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<String>(id);
+    map['state_seq'] = Variable<int>(stateSeq);
+    map['is_locked'] = Variable<bool>(isLocked);
+    map['tamper_halted'] = Variable<bool>(tamperHalted);
+    map['tamper_reason'] = Variable<String>(tamperReason);
+    if (!nullToAbsent || missionId != null) {
+      map['mission_id'] = Variable<String>(missionId);
+    }
+    map['season'] = Variable<int>(season);
+    map['season_commit_root'] = Variable<String>(seasonCommitRoot);
+    map['season_schedule_json'] = Variable<String>(seasonScheduleJson);
+    map['spot_index'] = Variable<int>(spotIndex);
+    if (!nullToAbsent || spotId != null) {
+      map['spot_id'] = Variable<String>(spotId);
+    }
+    if (!nullToAbsent || spotName != null) {
+      map['spot_name'] = Variable<String>(spotName);
+    }
+    if (!nullToAbsent || municipality != null) {
+      map['municipality'] = Variable<String>(municipality);
+    }
+    if (!nullToAbsent || areaGroup != null) {
+      map['area_group'] = Variable<String>(areaGroup);
+    }
+    if (!nullToAbsent || targetLat != null) {
+      map['target_lat'] = Variable<double>(targetLat);
+    }
+    if (!nullToAbsent || targetLon != null) {
+      map['target_lon'] = Variable<double>(targetLon);
+    }
+    if (!nullToAbsent || drawnAtUtcMs != null) {
+      map['drawn_at_utc_ms'] = Variable<int>(drawnAtUtcMs);
+    }
+    if (!nullToAbsent || drawnElapsedMs != null) {
+      map['drawn_elapsed_ms'] = Variable<int>(drawnElapsedMs);
+    }
+    map['drawn_boot_count'] = Variable<int>(drawnBootCount);
+    if (!nullToAbsent || startLat != null) {
+      map['start_lat'] = Variable<double>(startLat);
+    }
+    if (!nullToAbsent || startLon != null) {
+      map['start_lon'] = Variable<double>(startLon);
+    }
+    if (!nullToAbsent || startGeodesicDistanceM != null) {
+      map['start_geodesic_distance_m'] = Variable<double>(
+        startGeodesicDistanceM,
+      );
+    }
+    if (!nullToAbsent || plannedRouteDistanceM != null) {
+      map['planned_route_distance_m'] = Variable<double>(plannedRouteDistanceM);
+    }
+    if (!nullToAbsent || plannedElevationGainM != null) {
+      map['planned_elevation_gain_m'] = Variable<double>(plannedElevationGainM);
+    }
+    map['planned_route_polyline_json'] = Variable<String>(
+      plannedRoutePolylineJson,
+    );
+    map['bicycle_profile'] = Variable<String>(bicycleProfile);
+    map['merkle_proof_json'] = Variable<String>(merkleProofJson);
+    map['chain_head_seq'] = Variable<int>(chainHeadSeq);
+    map['chain_head_sha512'] = Variable<String>(chainHeadSha512);
+    map['seal_hmac_hex'] = Variable<String>(sealHmacHex);
+    map['seal_ecdsa_sig_base64'] = Variable<String>(sealEcdsaSigBase64);
+    map['updated_at_ms'] = Variable<int>(updatedAtMs);
+    return map;
+  }
+
+  ItizuLockStateTableCompanion toCompanion(bool nullToAbsent) {
+    return ItizuLockStateTableCompanion(
+      id: Value(id),
+      stateSeq: Value(stateSeq),
+      isLocked: Value(isLocked),
+      tamperHalted: Value(tamperHalted),
+      tamperReason: Value(tamperReason),
+      missionId: missionId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(missionId),
+      season: Value(season),
+      seasonCommitRoot: Value(seasonCommitRoot),
+      seasonScheduleJson: Value(seasonScheduleJson),
+      spotIndex: Value(spotIndex),
+      spotId: spotId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(spotId),
+      spotName: spotName == null && nullToAbsent
+          ? const Value.absent()
+          : Value(spotName),
+      municipality: municipality == null && nullToAbsent
+          ? const Value.absent()
+          : Value(municipality),
+      areaGroup: areaGroup == null && nullToAbsent
+          ? const Value.absent()
+          : Value(areaGroup),
+      targetLat: targetLat == null && nullToAbsent
+          ? const Value.absent()
+          : Value(targetLat),
+      targetLon: targetLon == null && nullToAbsent
+          ? const Value.absent()
+          : Value(targetLon),
+      drawnAtUtcMs: drawnAtUtcMs == null && nullToAbsent
+          ? const Value.absent()
+          : Value(drawnAtUtcMs),
+      drawnElapsedMs: drawnElapsedMs == null && nullToAbsent
+          ? const Value.absent()
+          : Value(drawnElapsedMs),
+      drawnBootCount: Value(drawnBootCount),
+      startLat: startLat == null && nullToAbsent
+          ? const Value.absent()
+          : Value(startLat),
+      startLon: startLon == null && nullToAbsent
+          ? const Value.absent()
+          : Value(startLon),
+      startGeodesicDistanceM: startGeodesicDistanceM == null && nullToAbsent
+          ? const Value.absent()
+          : Value(startGeodesicDistanceM),
+      plannedRouteDistanceM: plannedRouteDistanceM == null && nullToAbsent
+          ? const Value.absent()
+          : Value(plannedRouteDistanceM),
+      plannedElevationGainM: plannedElevationGainM == null && nullToAbsent
+          ? const Value.absent()
+          : Value(plannedElevationGainM),
+      plannedRoutePolylineJson: Value(plannedRoutePolylineJson),
+      bicycleProfile: Value(bicycleProfile),
+      merkleProofJson: Value(merkleProofJson),
+      chainHeadSeq: Value(chainHeadSeq),
+      chainHeadSha512: Value(chainHeadSha512),
+      sealHmacHex: Value(sealHmacHex),
+      sealEcdsaSigBase64: Value(sealEcdsaSigBase64),
+      updatedAtMs: Value(updatedAtMs),
+    );
+  }
+
+  factory ItizuLockStateTableData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ItizuLockStateTableData(
+      id: serializer.fromJson<String>(json['id']),
+      stateSeq: serializer.fromJson<int>(json['stateSeq']),
+      isLocked: serializer.fromJson<bool>(json['isLocked']),
+      tamperHalted: serializer.fromJson<bool>(json['tamperHalted']),
+      tamperReason: serializer.fromJson<String>(json['tamperReason']),
+      missionId: serializer.fromJson<String?>(json['missionId']),
+      season: serializer.fromJson<int>(json['season']),
+      seasonCommitRoot: serializer.fromJson<String>(json['seasonCommitRoot']),
+      seasonScheduleJson: serializer.fromJson<String>(
+        json['seasonScheduleJson'],
+      ),
+      spotIndex: serializer.fromJson<int>(json['spotIndex']),
+      spotId: serializer.fromJson<String?>(json['spotId']),
+      spotName: serializer.fromJson<String?>(json['spotName']),
+      municipality: serializer.fromJson<String?>(json['municipality']),
+      areaGroup: serializer.fromJson<String?>(json['areaGroup']),
+      targetLat: serializer.fromJson<double?>(json['targetLat']),
+      targetLon: serializer.fromJson<double?>(json['targetLon']),
+      drawnAtUtcMs: serializer.fromJson<int?>(json['drawnAtUtcMs']),
+      drawnElapsedMs: serializer.fromJson<int?>(json['drawnElapsedMs']),
+      drawnBootCount: serializer.fromJson<int>(json['drawnBootCount']),
+      startLat: serializer.fromJson<double?>(json['startLat']),
+      startLon: serializer.fromJson<double?>(json['startLon']),
+      startGeodesicDistanceM: serializer.fromJson<double?>(
+        json['startGeodesicDistanceM'],
+      ),
+      plannedRouteDistanceM: serializer.fromJson<double?>(
+        json['plannedRouteDistanceM'],
+      ),
+      plannedElevationGainM: serializer.fromJson<double?>(
+        json['plannedElevationGainM'],
+      ),
+      plannedRoutePolylineJson: serializer.fromJson<String>(
+        json['plannedRoutePolylineJson'],
+      ),
+      bicycleProfile: serializer.fromJson<String>(json['bicycleProfile']),
+      merkleProofJson: serializer.fromJson<String>(json['merkleProofJson']),
+      chainHeadSeq: serializer.fromJson<int>(json['chainHeadSeq']),
+      chainHeadSha512: serializer.fromJson<String>(json['chainHeadSha512']),
+      sealHmacHex: serializer.fromJson<String>(json['sealHmacHex']),
+      sealEcdsaSigBase64: serializer.fromJson<String>(
+        json['sealEcdsaSigBase64'],
+      ),
+      updatedAtMs: serializer.fromJson<int>(json['updatedAtMs']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<String>(id),
+      'stateSeq': serializer.toJson<int>(stateSeq),
+      'isLocked': serializer.toJson<bool>(isLocked),
+      'tamperHalted': serializer.toJson<bool>(tamperHalted),
+      'tamperReason': serializer.toJson<String>(tamperReason),
+      'missionId': serializer.toJson<String?>(missionId),
+      'season': serializer.toJson<int>(season),
+      'seasonCommitRoot': serializer.toJson<String>(seasonCommitRoot),
+      'seasonScheduleJson': serializer.toJson<String>(seasonScheduleJson),
+      'spotIndex': serializer.toJson<int>(spotIndex),
+      'spotId': serializer.toJson<String?>(spotId),
+      'spotName': serializer.toJson<String?>(spotName),
+      'municipality': serializer.toJson<String?>(municipality),
+      'areaGroup': serializer.toJson<String?>(areaGroup),
+      'targetLat': serializer.toJson<double?>(targetLat),
+      'targetLon': serializer.toJson<double?>(targetLon),
+      'drawnAtUtcMs': serializer.toJson<int?>(drawnAtUtcMs),
+      'drawnElapsedMs': serializer.toJson<int?>(drawnElapsedMs),
+      'drawnBootCount': serializer.toJson<int>(drawnBootCount),
+      'startLat': serializer.toJson<double?>(startLat),
+      'startLon': serializer.toJson<double?>(startLon),
+      'startGeodesicDistanceM': serializer.toJson<double?>(
+        startGeodesicDistanceM,
+      ),
+      'plannedRouteDistanceM': serializer.toJson<double?>(
+        plannedRouteDistanceM,
+      ),
+      'plannedElevationGainM': serializer.toJson<double?>(
+        plannedElevationGainM,
+      ),
+      'plannedRoutePolylineJson': serializer.toJson<String>(
+        plannedRoutePolylineJson,
+      ),
+      'bicycleProfile': serializer.toJson<String>(bicycleProfile),
+      'merkleProofJson': serializer.toJson<String>(merkleProofJson),
+      'chainHeadSeq': serializer.toJson<int>(chainHeadSeq),
+      'chainHeadSha512': serializer.toJson<String>(chainHeadSha512),
+      'sealHmacHex': serializer.toJson<String>(sealHmacHex),
+      'sealEcdsaSigBase64': serializer.toJson<String>(sealEcdsaSigBase64),
+      'updatedAtMs': serializer.toJson<int>(updatedAtMs),
+    };
+  }
+
+  ItizuLockStateTableData copyWith({
+    String? id,
+    int? stateSeq,
+    bool? isLocked,
+    bool? tamperHalted,
+    String? tamperReason,
+    Value<String?> missionId = const Value.absent(),
+    int? season,
+    String? seasonCommitRoot,
+    String? seasonScheduleJson,
+    int? spotIndex,
+    Value<String?> spotId = const Value.absent(),
+    Value<String?> spotName = const Value.absent(),
+    Value<String?> municipality = const Value.absent(),
+    Value<String?> areaGroup = const Value.absent(),
+    Value<double?> targetLat = const Value.absent(),
+    Value<double?> targetLon = const Value.absent(),
+    Value<int?> drawnAtUtcMs = const Value.absent(),
+    Value<int?> drawnElapsedMs = const Value.absent(),
+    int? drawnBootCount,
+    Value<double?> startLat = const Value.absent(),
+    Value<double?> startLon = const Value.absent(),
+    Value<double?> startGeodesicDistanceM = const Value.absent(),
+    Value<double?> plannedRouteDistanceM = const Value.absent(),
+    Value<double?> plannedElevationGainM = const Value.absent(),
+    String? plannedRoutePolylineJson,
+    String? bicycleProfile,
+    String? merkleProofJson,
+    int? chainHeadSeq,
+    String? chainHeadSha512,
+    String? sealHmacHex,
+    String? sealEcdsaSigBase64,
+    int? updatedAtMs,
+  }) => ItizuLockStateTableData(
+    id: id ?? this.id,
+    stateSeq: stateSeq ?? this.stateSeq,
+    isLocked: isLocked ?? this.isLocked,
+    tamperHalted: tamperHalted ?? this.tamperHalted,
+    tamperReason: tamperReason ?? this.tamperReason,
+    missionId: missionId.present ? missionId.value : this.missionId,
+    season: season ?? this.season,
+    seasonCommitRoot: seasonCommitRoot ?? this.seasonCommitRoot,
+    seasonScheduleJson: seasonScheduleJson ?? this.seasonScheduleJson,
+    spotIndex: spotIndex ?? this.spotIndex,
+    spotId: spotId.present ? spotId.value : this.spotId,
+    spotName: spotName.present ? spotName.value : this.spotName,
+    municipality: municipality.present ? municipality.value : this.municipality,
+    areaGroup: areaGroup.present ? areaGroup.value : this.areaGroup,
+    targetLat: targetLat.present ? targetLat.value : this.targetLat,
+    targetLon: targetLon.present ? targetLon.value : this.targetLon,
+    drawnAtUtcMs: drawnAtUtcMs.present ? drawnAtUtcMs.value : this.drawnAtUtcMs,
+    drawnElapsedMs: drawnElapsedMs.present
+        ? drawnElapsedMs.value
+        : this.drawnElapsedMs,
+    drawnBootCount: drawnBootCount ?? this.drawnBootCount,
+    startLat: startLat.present ? startLat.value : this.startLat,
+    startLon: startLon.present ? startLon.value : this.startLon,
+    startGeodesicDistanceM: startGeodesicDistanceM.present
+        ? startGeodesicDistanceM.value
+        : this.startGeodesicDistanceM,
+    plannedRouteDistanceM: plannedRouteDistanceM.present
+        ? plannedRouteDistanceM.value
+        : this.plannedRouteDistanceM,
+    plannedElevationGainM: plannedElevationGainM.present
+        ? plannedElevationGainM.value
+        : this.plannedElevationGainM,
+    plannedRoutePolylineJson:
+        plannedRoutePolylineJson ?? this.plannedRoutePolylineJson,
+    bicycleProfile: bicycleProfile ?? this.bicycleProfile,
+    merkleProofJson: merkleProofJson ?? this.merkleProofJson,
+    chainHeadSeq: chainHeadSeq ?? this.chainHeadSeq,
+    chainHeadSha512: chainHeadSha512 ?? this.chainHeadSha512,
+    sealHmacHex: sealHmacHex ?? this.sealHmacHex,
+    sealEcdsaSigBase64: sealEcdsaSigBase64 ?? this.sealEcdsaSigBase64,
+    updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+  );
+  ItizuLockStateTableData copyWithCompanion(ItizuLockStateTableCompanion data) {
+    return ItizuLockStateTableData(
+      id: data.id.present ? data.id.value : this.id,
+      stateSeq: data.stateSeq.present ? data.stateSeq.value : this.stateSeq,
+      isLocked: data.isLocked.present ? data.isLocked.value : this.isLocked,
+      tamperHalted: data.tamperHalted.present
+          ? data.tamperHalted.value
+          : this.tamperHalted,
+      tamperReason: data.tamperReason.present
+          ? data.tamperReason.value
+          : this.tamperReason,
+      missionId: data.missionId.present ? data.missionId.value : this.missionId,
+      season: data.season.present ? data.season.value : this.season,
+      seasonCommitRoot: data.seasonCommitRoot.present
+          ? data.seasonCommitRoot.value
+          : this.seasonCommitRoot,
+      seasonScheduleJson: data.seasonScheduleJson.present
+          ? data.seasonScheduleJson.value
+          : this.seasonScheduleJson,
+      spotIndex: data.spotIndex.present ? data.spotIndex.value : this.spotIndex,
+      spotId: data.spotId.present ? data.spotId.value : this.spotId,
+      spotName: data.spotName.present ? data.spotName.value : this.spotName,
+      municipality: data.municipality.present
+          ? data.municipality.value
+          : this.municipality,
+      areaGroup: data.areaGroup.present ? data.areaGroup.value : this.areaGroup,
+      targetLat: data.targetLat.present ? data.targetLat.value : this.targetLat,
+      targetLon: data.targetLon.present ? data.targetLon.value : this.targetLon,
+      drawnAtUtcMs: data.drawnAtUtcMs.present
+          ? data.drawnAtUtcMs.value
+          : this.drawnAtUtcMs,
+      drawnElapsedMs: data.drawnElapsedMs.present
+          ? data.drawnElapsedMs.value
+          : this.drawnElapsedMs,
+      drawnBootCount: data.drawnBootCount.present
+          ? data.drawnBootCount.value
+          : this.drawnBootCount,
+      startLat: data.startLat.present ? data.startLat.value : this.startLat,
+      startLon: data.startLon.present ? data.startLon.value : this.startLon,
+      startGeodesicDistanceM: data.startGeodesicDistanceM.present
+          ? data.startGeodesicDistanceM.value
+          : this.startGeodesicDistanceM,
+      plannedRouteDistanceM: data.plannedRouteDistanceM.present
+          ? data.plannedRouteDistanceM.value
+          : this.plannedRouteDistanceM,
+      plannedElevationGainM: data.plannedElevationGainM.present
+          ? data.plannedElevationGainM.value
+          : this.plannedElevationGainM,
+      plannedRoutePolylineJson: data.plannedRoutePolylineJson.present
+          ? data.plannedRoutePolylineJson.value
+          : this.plannedRoutePolylineJson,
+      bicycleProfile: data.bicycleProfile.present
+          ? data.bicycleProfile.value
+          : this.bicycleProfile,
+      merkleProofJson: data.merkleProofJson.present
+          ? data.merkleProofJson.value
+          : this.merkleProofJson,
+      chainHeadSeq: data.chainHeadSeq.present
+          ? data.chainHeadSeq.value
+          : this.chainHeadSeq,
+      chainHeadSha512: data.chainHeadSha512.present
+          ? data.chainHeadSha512.value
+          : this.chainHeadSha512,
+      sealHmacHex: data.sealHmacHex.present
+          ? data.sealHmacHex.value
+          : this.sealHmacHex,
+      sealEcdsaSigBase64: data.sealEcdsaSigBase64.present
+          ? data.sealEcdsaSigBase64.value
+          : this.sealEcdsaSigBase64,
+      updatedAtMs: data.updatedAtMs.present
+          ? data.updatedAtMs.value
+          : this.updatedAtMs,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuLockStateTableData(')
+          ..write('id: $id, ')
+          ..write('stateSeq: $stateSeq, ')
+          ..write('isLocked: $isLocked, ')
+          ..write('tamperHalted: $tamperHalted, ')
+          ..write('tamperReason: $tamperReason, ')
+          ..write('missionId: $missionId, ')
+          ..write('season: $season, ')
+          ..write('seasonCommitRoot: $seasonCommitRoot, ')
+          ..write('seasonScheduleJson: $seasonScheduleJson, ')
+          ..write('spotIndex: $spotIndex, ')
+          ..write('spotId: $spotId, ')
+          ..write('spotName: $spotName, ')
+          ..write('municipality: $municipality, ')
+          ..write('areaGroup: $areaGroup, ')
+          ..write('targetLat: $targetLat, ')
+          ..write('targetLon: $targetLon, ')
+          ..write('drawnAtUtcMs: $drawnAtUtcMs, ')
+          ..write('drawnElapsedMs: $drawnElapsedMs, ')
+          ..write('drawnBootCount: $drawnBootCount, ')
+          ..write('startLat: $startLat, ')
+          ..write('startLon: $startLon, ')
+          ..write('startGeodesicDistanceM: $startGeodesicDistanceM, ')
+          ..write('plannedRouteDistanceM: $plannedRouteDistanceM, ')
+          ..write('plannedElevationGainM: $plannedElevationGainM, ')
+          ..write('plannedRoutePolylineJson: $plannedRoutePolylineJson, ')
+          ..write('bicycleProfile: $bicycleProfile, ')
+          ..write('merkleProofJson: $merkleProofJson, ')
+          ..write('chainHeadSeq: $chainHeadSeq, ')
+          ..write('chainHeadSha512: $chainHeadSha512, ')
+          ..write('sealHmacHex: $sealHmacHex, ')
+          ..write('sealEcdsaSigBase64: $sealEcdsaSigBase64, ')
+          ..write('updatedAtMs: $updatedAtMs')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    id,
+    stateSeq,
+    isLocked,
+    tamperHalted,
+    tamperReason,
+    missionId,
+    season,
+    seasonCommitRoot,
+    seasonScheduleJson,
+    spotIndex,
+    spotId,
+    spotName,
+    municipality,
+    areaGroup,
+    targetLat,
+    targetLon,
+    drawnAtUtcMs,
+    drawnElapsedMs,
+    drawnBootCount,
+    startLat,
+    startLon,
+    startGeodesicDistanceM,
+    plannedRouteDistanceM,
+    plannedElevationGainM,
+    plannedRoutePolylineJson,
+    bicycleProfile,
+    merkleProofJson,
+    chainHeadSeq,
+    chainHeadSha512,
+    sealHmacHex,
+    sealEcdsaSigBase64,
+    updatedAtMs,
+  ]);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ItizuLockStateTableData &&
+          other.id == this.id &&
+          other.stateSeq == this.stateSeq &&
+          other.isLocked == this.isLocked &&
+          other.tamperHalted == this.tamperHalted &&
+          other.tamperReason == this.tamperReason &&
+          other.missionId == this.missionId &&
+          other.season == this.season &&
+          other.seasonCommitRoot == this.seasonCommitRoot &&
+          other.seasonScheduleJson == this.seasonScheduleJson &&
+          other.spotIndex == this.spotIndex &&
+          other.spotId == this.spotId &&
+          other.spotName == this.spotName &&
+          other.municipality == this.municipality &&
+          other.areaGroup == this.areaGroup &&
+          other.targetLat == this.targetLat &&
+          other.targetLon == this.targetLon &&
+          other.drawnAtUtcMs == this.drawnAtUtcMs &&
+          other.drawnElapsedMs == this.drawnElapsedMs &&
+          other.drawnBootCount == this.drawnBootCount &&
+          other.startLat == this.startLat &&
+          other.startLon == this.startLon &&
+          other.startGeodesicDistanceM == this.startGeodesicDistanceM &&
+          other.plannedRouteDistanceM == this.plannedRouteDistanceM &&
+          other.plannedElevationGainM == this.plannedElevationGainM &&
+          other.plannedRoutePolylineJson == this.plannedRoutePolylineJson &&
+          other.bicycleProfile == this.bicycleProfile &&
+          other.merkleProofJson == this.merkleProofJson &&
+          other.chainHeadSeq == this.chainHeadSeq &&
+          other.chainHeadSha512 == this.chainHeadSha512 &&
+          other.sealHmacHex == this.sealHmacHex &&
+          other.sealEcdsaSigBase64 == this.sealEcdsaSigBase64 &&
+          other.updatedAtMs == this.updatedAtMs);
+}
+
+class ItizuLockStateTableCompanion
+    extends UpdateCompanion<ItizuLockStateTableData> {
+  final Value<String> id;
+  final Value<int> stateSeq;
+  final Value<bool> isLocked;
+  final Value<bool> tamperHalted;
+  final Value<String> tamperReason;
+  final Value<String?> missionId;
+  final Value<int> season;
+  final Value<String> seasonCommitRoot;
+  final Value<String> seasonScheduleJson;
+  final Value<int> spotIndex;
+  final Value<String?> spotId;
+  final Value<String?> spotName;
+  final Value<String?> municipality;
+  final Value<String?> areaGroup;
+  final Value<double?> targetLat;
+  final Value<double?> targetLon;
+  final Value<int?> drawnAtUtcMs;
+  final Value<int?> drawnElapsedMs;
+  final Value<int> drawnBootCount;
+  final Value<double?> startLat;
+  final Value<double?> startLon;
+  final Value<double?> startGeodesicDistanceM;
+  final Value<double?> plannedRouteDistanceM;
+  final Value<double?> plannedElevationGainM;
+  final Value<String> plannedRoutePolylineJson;
+  final Value<String> bicycleProfile;
+  final Value<String> merkleProofJson;
+  final Value<int> chainHeadSeq;
+  final Value<String> chainHeadSha512;
+  final Value<String> sealHmacHex;
+  final Value<String> sealEcdsaSigBase64;
+  final Value<int> updatedAtMs;
+  final Value<int> rowid;
+  const ItizuLockStateTableCompanion({
+    this.id = const Value.absent(),
+    this.stateSeq = const Value.absent(),
+    this.isLocked = const Value.absent(),
+    this.tamperHalted = const Value.absent(),
+    this.tamperReason = const Value.absent(),
+    this.missionId = const Value.absent(),
+    this.season = const Value.absent(),
+    this.seasonCommitRoot = const Value.absent(),
+    this.seasonScheduleJson = const Value.absent(),
+    this.spotIndex = const Value.absent(),
+    this.spotId = const Value.absent(),
+    this.spotName = const Value.absent(),
+    this.municipality = const Value.absent(),
+    this.areaGroup = const Value.absent(),
+    this.targetLat = const Value.absent(),
+    this.targetLon = const Value.absent(),
+    this.drawnAtUtcMs = const Value.absent(),
+    this.drawnElapsedMs = const Value.absent(),
+    this.drawnBootCount = const Value.absent(),
+    this.startLat = const Value.absent(),
+    this.startLon = const Value.absent(),
+    this.startGeodesicDistanceM = const Value.absent(),
+    this.plannedRouteDistanceM = const Value.absent(),
+    this.plannedElevationGainM = const Value.absent(),
+    this.plannedRoutePolylineJson = const Value.absent(),
+    this.bicycleProfile = const Value.absent(),
+    this.merkleProofJson = const Value.absent(),
+    this.chainHeadSeq = const Value.absent(),
+    this.chainHeadSha512 = const Value.absent(),
+    this.sealHmacHex = const Value.absent(),
+    this.sealEcdsaSigBase64 = const Value.absent(),
+    this.updatedAtMs = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ItizuLockStateTableCompanion.insert({
+    required String id,
+    this.stateSeq = const Value.absent(),
+    this.isLocked = const Value.absent(),
+    this.tamperHalted = const Value.absent(),
+    this.tamperReason = const Value.absent(),
+    this.missionId = const Value.absent(),
+    this.season = const Value.absent(),
+    this.seasonCommitRoot = const Value.absent(),
+    this.seasonScheduleJson = const Value.absent(),
+    this.spotIndex = const Value.absent(),
+    this.spotId = const Value.absent(),
+    this.spotName = const Value.absent(),
+    this.municipality = const Value.absent(),
+    this.areaGroup = const Value.absent(),
+    this.targetLat = const Value.absent(),
+    this.targetLon = const Value.absent(),
+    this.drawnAtUtcMs = const Value.absent(),
+    this.drawnElapsedMs = const Value.absent(),
+    this.drawnBootCount = const Value.absent(),
+    this.startLat = const Value.absent(),
+    this.startLon = const Value.absent(),
+    this.startGeodesicDistanceM = const Value.absent(),
+    this.plannedRouteDistanceM = const Value.absent(),
+    this.plannedElevationGainM = const Value.absent(),
+    this.plannedRoutePolylineJson = const Value.absent(),
+    this.bicycleProfile = const Value.absent(),
+    this.merkleProofJson = const Value.absent(),
+    this.chainHeadSeq = const Value.absent(),
+    this.chainHeadSha512 = const Value.absent(),
+    this.sealHmacHex = const Value.absent(),
+    this.sealEcdsaSigBase64 = const Value.absent(),
+    required int updatedAtMs,
+    this.rowid = const Value.absent(),
+  }) : id = Value(id),
+       updatedAtMs = Value(updatedAtMs);
+  static Insertable<ItizuLockStateTableData> custom({
+    Expression<String>? id,
+    Expression<int>? stateSeq,
+    Expression<bool>? isLocked,
+    Expression<bool>? tamperHalted,
+    Expression<String>? tamperReason,
+    Expression<String>? missionId,
+    Expression<int>? season,
+    Expression<String>? seasonCommitRoot,
+    Expression<String>? seasonScheduleJson,
+    Expression<int>? spotIndex,
+    Expression<String>? spotId,
+    Expression<String>? spotName,
+    Expression<String>? municipality,
+    Expression<String>? areaGroup,
+    Expression<double>? targetLat,
+    Expression<double>? targetLon,
+    Expression<int>? drawnAtUtcMs,
+    Expression<int>? drawnElapsedMs,
+    Expression<int>? drawnBootCount,
+    Expression<double>? startLat,
+    Expression<double>? startLon,
+    Expression<double>? startGeodesicDistanceM,
+    Expression<double>? plannedRouteDistanceM,
+    Expression<double>? plannedElevationGainM,
+    Expression<String>? plannedRoutePolylineJson,
+    Expression<String>? bicycleProfile,
+    Expression<String>? merkleProofJson,
+    Expression<int>? chainHeadSeq,
+    Expression<String>? chainHeadSha512,
+    Expression<String>? sealHmacHex,
+    Expression<String>? sealEcdsaSigBase64,
+    Expression<int>? updatedAtMs,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (stateSeq != null) 'state_seq': stateSeq,
+      if (isLocked != null) 'is_locked': isLocked,
+      if (tamperHalted != null) 'tamper_halted': tamperHalted,
+      if (tamperReason != null) 'tamper_reason': tamperReason,
+      if (missionId != null) 'mission_id': missionId,
+      if (season != null) 'season': season,
+      if (seasonCommitRoot != null) 'season_commit_root': seasonCommitRoot,
+      if (seasonScheduleJson != null)
+        'season_schedule_json': seasonScheduleJson,
+      if (spotIndex != null) 'spot_index': spotIndex,
+      if (spotId != null) 'spot_id': spotId,
+      if (spotName != null) 'spot_name': spotName,
+      if (municipality != null) 'municipality': municipality,
+      if (areaGroup != null) 'area_group': areaGroup,
+      if (targetLat != null) 'target_lat': targetLat,
+      if (targetLon != null) 'target_lon': targetLon,
+      if (drawnAtUtcMs != null) 'drawn_at_utc_ms': drawnAtUtcMs,
+      if (drawnElapsedMs != null) 'drawn_elapsed_ms': drawnElapsedMs,
+      if (drawnBootCount != null) 'drawn_boot_count': drawnBootCount,
+      if (startLat != null) 'start_lat': startLat,
+      if (startLon != null) 'start_lon': startLon,
+      if (startGeodesicDistanceM != null)
+        'start_geodesic_distance_m': startGeodesicDistanceM,
+      if (plannedRouteDistanceM != null)
+        'planned_route_distance_m': plannedRouteDistanceM,
+      if (plannedElevationGainM != null)
+        'planned_elevation_gain_m': plannedElevationGainM,
+      if (plannedRoutePolylineJson != null)
+        'planned_route_polyline_json': plannedRoutePolylineJson,
+      if (bicycleProfile != null) 'bicycle_profile': bicycleProfile,
+      if (merkleProofJson != null) 'merkle_proof_json': merkleProofJson,
+      if (chainHeadSeq != null) 'chain_head_seq': chainHeadSeq,
+      if (chainHeadSha512 != null) 'chain_head_sha512': chainHeadSha512,
+      if (sealHmacHex != null) 'seal_hmac_hex': sealHmacHex,
+      if (sealEcdsaSigBase64 != null)
+        'seal_ecdsa_sig_base64': sealEcdsaSigBase64,
+      if (updatedAtMs != null) 'updated_at_ms': updatedAtMs,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ItizuLockStateTableCompanion copyWith({
+    Value<String>? id,
+    Value<int>? stateSeq,
+    Value<bool>? isLocked,
+    Value<bool>? tamperHalted,
+    Value<String>? tamperReason,
+    Value<String?>? missionId,
+    Value<int>? season,
+    Value<String>? seasonCommitRoot,
+    Value<String>? seasonScheduleJson,
+    Value<int>? spotIndex,
+    Value<String?>? spotId,
+    Value<String?>? spotName,
+    Value<String?>? municipality,
+    Value<String?>? areaGroup,
+    Value<double?>? targetLat,
+    Value<double?>? targetLon,
+    Value<int?>? drawnAtUtcMs,
+    Value<int?>? drawnElapsedMs,
+    Value<int>? drawnBootCount,
+    Value<double?>? startLat,
+    Value<double?>? startLon,
+    Value<double?>? startGeodesicDistanceM,
+    Value<double?>? plannedRouteDistanceM,
+    Value<double?>? plannedElevationGainM,
+    Value<String>? plannedRoutePolylineJson,
+    Value<String>? bicycleProfile,
+    Value<String>? merkleProofJson,
+    Value<int>? chainHeadSeq,
+    Value<String>? chainHeadSha512,
+    Value<String>? sealHmacHex,
+    Value<String>? sealEcdsaSigBase64,
+    Value<int>? updatedAtMs,
+    Value<int>? rowid,
+  }) {
+    return ItizuLockStateTableCompanion(
+      id: id ?? this.id,
+      stateSeq: stateSeq ?? this.stateSeq,
+      isLocked: isLocked ?? this.isLocked,
+      tamperHalted: tamperHalted ?? this.tamperHalted,
+      tamperReason: tamperReason ?? this.tamperReason,
+      missionId: missionId ?? this.missionId,
+      season: season ?? this.season,
+      seasonCommitRoot: seasonCommitRoot ?? this.seasonCommitRoot,
+      seasonScheduleJson: seasonScheduleJson ?? this.seasonScheduleJson,
+      spotIndex: spotIndex ?? this.spotIndex,
+      spotId: spotId ?? this.spotId,
+      spotName: spotName ?? this.spotName,
+      municipality: municipality ?? this.municipality,
+      areaGroup: areaGroup ?? this.areaGroup,
+      targetLat: targetLat ?? this.targetLat,
+      targetLon: targetLon ?? this.targetLon,
+      drawnAtUtcMs: drawnAtUtcMs ?? this.drawnAtUtcMs,
+      drawnElapsedMs: drawnElapsedMs ?? this.drawnElapsedMs,
+      drawnBootCount: drawnBootCount ?? this.drawnBootCount,
+      startLat: startLat ?? this.startLat,
+      startLon: startLon ?? this.startLon,
+      startGeodesicDistanceM:
+          startGeodesicDistanceM ?? this.startGeodesicDistanceM,
+      plannedRouteDistanceM:
+          plannedRouteDistanceM ?? this.plannedRouteDistanceM,
+      plannedElevationGainM:
+          plannedElevationGainM ?? this.plannedElevationGainM,
+      plannedRoutePolylineJson:
+          plannedRoutePolylineJson ?? this.plannedRoutePolylineJson,
+      bicycleProfile: bicycleProfile ?? this.bicycleProfile,
+      merkleProofJson: merkleProofJson ?? this.merkleProofJson,
+      chainHeadSeq: chainHeadSeq ?? this.chainHeadSeq,
+      chainHeadSha512: chainHeadSha512 ?? this.chainHeadSha512,
+      sealHmacHex: sealHmacHex ?? this.sealHmacHex,
+      sealEcdsaSigBase64: sealEcdsaSigBase64 ?? this.sealEcdsaSigBase64,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<String>(id.value);
+    }
+    if (stateSeq.present) {
+      map['state_seq'] = Variable<int>(stateSeq.value);
+    }
+    if (isLocked.present) {
+      map['is_locked'] = Variable<bool>(isLocked.value);
+    }
+    if (tamperHalted.present) {
+      map['tamper_halted'] = Variable<bool>(tamperHalted.value);
+    }
+    if (tamperReason.present) {
+      map['tamper_reason'] = Variable<String>(tamperReason.value);
+    }
+    if (missionId.present) {
+      map['mission_id'] = Variable<String>(missionId.value);
+    }
+    if (season.present) {
+      map['season'] = Variable<int>(season.value);
+    }
+    if (seasonCommitRoot.present) {
+      map['season_commit_root'] = Variable<String>(seasonCommitRoot.value);
+    }
+    if (seasonScheduleJson.present) {
+      map['season_schedule_json'] = Variable<String>(seasonScheduleJson.value);
+    }
+    if (spotIndex.present) {
+      map['spot_index'] = Variable<int>(spotIndex.value);
+    }
+    if (spotId.present) {
+      map['spot_id'] = Variable<String>(spotId.value);
+    }
+    if (spotName.present) {
+      map['spot_name'] = Variable<String>(spotName.value);
+    }
+    if (municipality.present) {
+      map['municipality'] = Variable<String>(municipality.value);
+    }
+    if (areaGroup.present) {
+      map['area_group'] = Variable<String>(areaGroup.value);
+    }
+    if (targetLat.present) {
+      map['target_lat'] = Variable<double>(targetLat.value);
+    }
+    if (targetLon.present) {
+      map['target_lon'] = Variable<double>(targetLon.value);
+    }
+    if (drawnAtUtcMs.present) {
+      map['drawn_at_utc_ms'] = Variable<int>(drawnAtUtcMs.value);
+    }
+    if (drawnElapsedMs.present) {
+      map['drawn_elapsed_ms'] = Variable<int>(drawnElapsedMs.value);
+    }
+    if (drawnBootCount.present) {
+      map['drawn_boot_count'] = Variable<int>(drawnBootCount.value);
+    }
+    if (startLat.present) {
+      map['start_lat'] = Variable<double>(startLat.value);
+    }
+    if (startLon.present) {
+      map['start_lon'] = Variable<double>(startLon.value);
+    }
+    if (startGeodesicDistanceM.present) {
+      map['start_geodesic_distance_m'] = Variable<double>(
+        startGeodesicDistanceM.value,
+      );
+    }
+    if (plannedRouteDistanceM.present) {
+      map['planned_route_distance_m'] = Variable<double>(
+        plannedRouteDistanceM.value,
+      );
+    }
+    if (plannedElevationGainM.present) {
+      map['planned_elevation_gain_m'] = Variable<double>(
+        plannedElevationGainM.value,
+      );
+    }
+    if (plannedRoutePolylineJson.present) {
+      map['planned_route_polyline_json'] = Variable<String>(
+        plannedRoutePolylineJson.value,
+      );
+    }
+    if (bicycleProfile.present) {
+      map['bicycle_profile'] = Variable<String>(bicycleProfile.value);
+    }
+    if (merkleProofJson.present) {
+      map['merkle_proof_json'] = Variable<String>(merkleProofJson.value);
+    }
+    if (chainHeadSeq.present) {
+      map['chain_head_seq'] = Variable<int>(chainHeadSeq.value);
+    }
+    if (chainHeadSha512.present) {
+      map['chain_head_sha512'] = Variable<String>(chainHeadSha512.value);
+    }
+    if (sealHmacHex.present) {
+      map['seal_hmac_hex'] = Variable<String>(sealHmacHex.value);
+    }
+    if (sealEcdsaSigBase64.present) {
+      map['seal_ecdsa_sig_base64'] = Variable<String>(sealEcdsaSigBase64.value);
+    }
+    if (updatedAtMs.present) {
+      map['updated_at_ms'] = Variable<int>(updatedAtMs.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuLockStateTableCompanion(')
+          ..write('id: $id, ')
+          ..write('stateSeq: $stateSeq, ')
+          ..write('isLocked: $isLocked, ')
+          ..write('tamperHalted: $tamperHalted, ')
+          ..write('tamperReason: $tamperReason, ')
+          ..write('missionId: $missionId, ')
+          ..write('season: $season, ')
+          ..write('seasonCommitRoot: $seasonCommitRoot, ')
+          ..write('seasonScheduleJson: $seasonScheduleJson, ')
+          ..write('spotIndex: $spotIndex, ')
+          ..write('spotId: $spotId, ')
+          ..write('spotName: $spotName, ')
+          ..write('municipality: $municipality, ')
+          ..write('areaGroup: $areaGroup, ')
+          ..write('targetLat: $targetLat, ')
+          ..write('targetLon: $targetLon, ')
+          ..write('drawnAtUtcMs: $drawnAtUtcMs, ')
+          ..write('drawnElapsedMs: $drawnElapsedMs, ')
+          ..write('drawnBootCount: $drawnBootCount, ')
+          ..write('startLat: $startLat, ')
+          ..write('startLon: $startLon, ')
+          ..write('startGeodesicDistanceM: $startGeodesicDistanceM, ')
+          ..write('plannedRouteDistanceM: $plannedRouteDistanceM, ')
+          ..write('plannedElevationGainM: $plannedElevationGainM, ')
+          ..write('plannedRoutePolylineJson: $plannedRoutePolylineJson, ')
+          ..write('bicycleProfile: $bicycleProfile, ')
+          ..write('merkleProofJson: $merkleProofJson, ')
+          ..write('chainHeadSeq: $chainHeadSeq, ')
+          ..write('chainHeadSha512: $chainHeadSha512, ')
+          ..write('sealHmacHex: $sealHmacHex, ')
+          ..write('sealEcdsaSigBase64: $sealEcdsaSigBase64, ')
+          ..write('updatedAtMs: $updatedAtMs, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ItizuArrivalRecordsTableTable extends ItizuArrivalRecordsTable
+    with
+        TableInfo<
+          $ItizuArrivalRecordsTableTable,
+          ItizuArrivalRecordsTableData
+        > {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ItizuArrivalRecordsTableTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _missionIdMeta = const VerificationMeta(
+    'missionId',
+  );
+  @override
+  late final GeneratedColumn<String> missionId = GeneratedColumn<String>(
+    'mission_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _seasonMeta = const VerificationMeta('season');
+  @override
+  late final GeneratedColumn<int> season = GeneratedColumn<int>(
+    'season',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _completionNumberMeta = const VerificationMeta(
+    'completionNumber',
+  );
+  @override
+  late final GeneratedColumn<int> completionNumber = GeneratedColumn<int>(
+    'completion_number',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _spotIdMeta = const VerificationMeta('spotId');
+  @override
+  late final GeneratedColumn<String> spotId = GeneratedColumn<String>(
+    'spot_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _spotNameMeta = const VerificationMeta(
+    'spotName',
+  );
+  @override
+  late final GeneratedColumn<String> spotName = GeneratedColumn<String>(
+    'spot_name',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _municipalityMeta = const VerificationMeta(
+    'municipality',
+  );
+  @override
+  late final GeneratedColumn<String> municipality = GeneratedColumn<String>(
+    'municipality',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _areaGroupMeta = const VerificationMeta(
+    'areaGroup',
+  );
+  @override
+  late final GeneratedColumn<String> areaGroup = GeneratedColumn<String>(
+    'area_group',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _targetLatMeta = const VerificationMeta(
+    'targetLat',
+  );
+  @override
+  late final GeneratedColumn<double> targetLat = GeneratedColumn<double>(
+    'target_lat',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _targetLonMeta = const VerificationMeta(
+    'targetLon',
+  );
+  @override
+  late final GeneratedColumn<double> targetLon = GeneratedColumn<double>(
+    'target_lon',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _drawnAtUtcMsMeta = const VerificationMeta(
+    'drawnAtUtcMs',
+  );
+  @override
+  late final GeneratedColumn<int> drawnAtUtcMs = GeneratedColumn<int>(
+    'drawn_at_utc_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _arrivedAtUtcMsMeta = const VerificationMeta(
+    'arrivedAtUtcMs',
+  );
+  @override
+  late final GeneratedColumn<int> arrivedAtUtcMs = GeneratedColumn<int>(
+    'arrived_at_utc_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _monotonicDurationMsMeta =
+      const VerificationMeta('monotonicDurationMs');
+  @override
+  late final GeneratedColumn<int> monotonicDurationMs = GeneratedColumn<int>(
+    'monotonic_duration_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _startLatMeta = const VerificationMeta(
+    'startLat',
+  );
+  @override
+  late final GeneratedColumn<double> startLat = GeneratedColumn<double>(
+    'start_lat',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _startLonMeta = const VerificationMeta(
+    'startLon',
+  );
+  @override
+  late final GeneratedColumn<double> startLon = GeneratedColumn<double>(
+    'start_lon',
+    aliasedName,
+    true,
+    type: DriftSqlType.double,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _startGeodesicDistanceMMeta =
+      const VerificationMeta('startGeodesicDistanceM');
+  @override
+  late final GeneratedColumn<double> startGeodesicDistanceM =
+      GeneratedColumn<double>(
+        'start_geodesic_distance_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _plannedRouteDistanceMMeta =
+      const VerificationMeta('plannedRouteDistanceM');
+  @override
+  late final GeneratedColumn<double> plannedRouteDistanceM =
+      GeneratedColumn<double>(
+        'planned_route_distance_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _plannedElevationGainMMeta =
+      const VerificationMeta('plannedElevationGainM');
+  @override
+  late final GeneratedColumn<double> plannedElevationGainM =
+      GeneratedColumn<double>(
+        'planned_elevation_gain_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _actualEkfDistanceMMeta =
+      const VerificationMeta('actualEkfDistanceM');
+  @override
+  late final GeneratedColumn<double> actualEkfDistanceM =
+      GeneratedColumn<double>(
+        'actual_ekf_distance_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _actualElevationGainMMeta =
+      const VerificationMeta('actualElevationGainM');
+  @override
+  late final GeneratedColumn<double> actualElevationGainM =
+      GeneratedColumn<double>(
+        'actual_elevation_gain_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _avgSpeedKmhMeta = const VerificationMeta(
+    'avgSpeedKmh',
+  );
+  @override
+  late final GeneratedColumn<double> avgSpeedKmh = GeneratedColumn<double>(
+    'avg_speed_kmh',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _maxSpeedKmhMeta = const VerificationMeta(
+    'maxSpeedKmh',
+  );
+  @override
+  late final GeneratedColumn<double> maxSpeedKmh = GeneratedColumn<double>(
+    'max_speed_kmh',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _bicycleProfileMeta = const VerificationMeta(
+    'bicycleProfile',
+  );
+  @override
+  late final GeneratedColumn<String> bicycleProfile = GeneratedColumn<String>(
+    'bicycle_profile',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _arrivalNetworkModeMeta =
+      const VerificationMeta('arrivalNetworkMode');
+  @override
+  late final GeneratedColumn<String> arrivalNetworkMode =
+      GeneratedColumn<String>(
+        'arrival_network_mode',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _finalGeodesicDistanceMMeta =
+      const VerificationMeta('finalGeodesicDistanceM');
+  @override
+  late final GeneratedColumn<double> finalGeodesicDistanceM =
+      GeneratedColumn<double>(
+        'final_geodesic_distance_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _finalWeightedAccuracyMMeta =
+      const VerificationMeta('finalWeightedAccuracyM');
+  @override
+  late final GeneratedColumn<double> finalWeightedAccuracyM =
+      GeneratedColumn<double>(
+        'final_weighted_accuracy_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _satellitesUsedMeta = const VerificationMeta(
+    'satellitesUsed',
+  );
+  @override
+  late final GeneratedColumn<int> satellitesUsed = GeneratedColumn<int>(
+    'satellites_used',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _l5LockCountMeta = const VerificationMeta(
+    'l5LockCount',
+  );
+  @override
+  late final GeneratedColumn<int> l5LockCount = GeneratedColumn<int>(
+    'l5_lock_count',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _qzssLockCountMeta = const VerificationMeta(
+    'qzssLockCount',
+  );
+  @override
+  late final GeneratedColumn<int> qzssLockCount = GeneratedColumn<int>(
+    'qzss_lock_count',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _meanBasebandCn0DbHzMeta =
+      const VerificationMeta('meanBasebandCn0DbHz');
+  @override
+  late final GeneratedColumn<double> meanBasebandCn0DbHz =
+      GeneratedColumn<double>(
+        'mean_baseband_cn0_db_hz',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  static const VerificationMeta _spoofCheckScoreMeta = const VerificationMeta(
+    'spoofCheckScore',
+  );
+  @override
+  late final GeneratedColumn<double> spoofCheckScore = GeneratedColumn<double>(
+    'spoof_check_score',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _gnssStallRecoveriesMeta =
+      const VerificationMeta('gnssStallRecoveries');
+  @override
+  late final GeneratedColumn<int> gnssStallRecoveries = GeneratedColumn<int>(
+    'gnss_stall_recoveries',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _hasGpxTrackMeta = const VerificationMeta(
+    'hasGpxTrack',
+  );
+  @override
+  late final GeneratedColumn<bool> hasGpxTrack = GeneratedColumn<bool>(
+    'has_gpx_track',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: false,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("has_gpx_track" IN (0, 1))',
+    ),
+    defaultValue: const Constant(false),
+  );
+  static const VerificationMeta _skyplotJsonMeta = const VerificationMeta(
+    'skyplotJson',
+  );
+  @override
+  late final GeneratedColumn<String> skyplotJson = GeneratedColumn<String>(
+    'skyplot_json',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('[]'),
+  );
+  static const VerificationMeta _seasonCommitRootMeta = const VerificationMeta(
+    'seasonCommitRoot',
+  );
+  @override
+  late final GeneratedColumn<String> seasonCommitRoot = GeneratedColumn<String>(
+    'season_commit_root',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(''),
+  );
+  static const VerificationMeta _merkleProofJsonMeta = const VerificationMeta(
+    'merkleProofJson',
+  );
+  @override
+  late final GeneratedColumn<String> merkleProofJson = GeneratedColumn<String>(
+    'merkle_proof_json',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+    defaultValue: const Constant('[]'),
+  );
+  static const VerificationMeta _prevEntrySha512Meta = const VerificationMeta(
+    'prevEntrySha512',
+  );
+  @override
+  late final GeneratedColumn<String> prevEntrySha512 = GeneratedColumn<String>(
+    'prev_entry_sha512',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _entrySha512Meta = const VerificationMeta(
+    'entrySha512',
+  );
+  @override
+  late final GeneratedColumn<String> entrySha512 = GeneratedColumn<String>(
+    'entry_sha512',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _keystoreEcdsaSigBase64Meta =
+      const VerificationMeta('keystoreEcdsaSigBase64');
+  @override
+  late final GeneratedColumn<String> keystoreEcdsaSigBase64 =
+      GeneratedColumn<String>(
+        'keystore_ecdsa_sig_base64',
+        aliasedName,
+        false,
+        type: DriftSqlType.string,
+        requiredDuringInsert: true,
+      );
+  @override
+  List<GeneratedColumn> get $columns => [
+    missionId,
+    season,
+    completionNumber,
+    spotId,
+    spotName,
+    municipality,
+    areaGroup,
+    targetLat,
+    targetLon,
+    drawnAtUtcMs,
+    arrivedAtUtcMs,
+    monotonicDurationMs,
+    startLat,
+    startLon,
+    startGeodesicDistanceM,
+    plannedRouteDistanceM,
+    plannedElevationGainM,
+    actualEkfDistanceM,
+    actualElevationGainM,
+    avgSpeedKmh,
+    maxSpeedKmh,
+    bicycleProfile,
+    arrivalNetworkMode,
+    finalGeodesicDistanceM,
+    finalWeightedAccuracyM,
+    satellitesUsed,
+    l5LockCount,
+    qzssLockCount,
+    meanBasebandCn0DbHz,
+    spoofCheckScore,
+    gnssStallRecoveries,
+    hasGpxTrack,
+    skyplotJson,
+    seasonCommitRoot,
+    merkleProofJson,
+    prevEntrySha512,
+    entrySha512,
+    keystoreEcdsaSigBase64,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'itizu_arrival_records';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ItizuArrivalRecordsTableData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('mission_id')) {
+      context.handle(
+        _missionIdMeta,
+        missionId.isAcceptableOrUnknown(data['mission_id']!, _missionIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_missionIdMeta);
+    }
+    if (data.containsKey('season')) {
+      context.handle(
+        _seasonMeta,
+        season.isAcceptableOrUnknown(data['season']!, _seasonMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_seasonMeta);
+    }
+    if (data.containsKey('completion_number')) {
+      context.handle(
+        _completionNumberMeta,
+        completionNumber.isAcceptableOrUnknown(
+          data['completion_number']!,
+          _completionNumberMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_completionNumberMeta);
+    }
+    if (data.containsKey('spot_id')) {
+      context.handle(
+        _spotIdMeta,
+        spotId.isAcceptableOrUnknown(data['spot_id']!, _spotIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_spotIdMeta);
+    }
+    if (data.containsKey('spot_name')) {
+      context.handle(
+        _spotNameMeta,
+        spotName.isAcceptableOrUnknown(data['spot_name']!, _spotNameMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_spotNameMeta);
+    }
+    if (data.containsKey('municipality')) {
+      context.handle(
+        _municipalityMeta,
+        municipality.isAcceptableOrUnknown(
+          data['municipality']!,
+          _municipalityMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_municipalityMeta);
+    }
+    if (data.containsKey('area_group')) {
+      context.handle(
+        _areaGroupMeta,
+        areaGroup.isAcceptableOrUnknown(data['area_group']!, _areaGroupMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_areaGroupMeta);
+    }
+    if (data.containsKey('target_lat')) {
+      context.handle(
+        _targetLatMeta,
+        targetLat.isAcceptableOrUnknown(data['target_lat']!, _targetLatMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_targetLatMeta);
+    }
+    if (data.containsKey('target_lon')) {
+      context.handle(
+        _targetLonMeta,
+        targetLon.isAcceptableOrUnknown(data['target_lon']!, _targetLonMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_targetLonMeta);
+    }
+    if (data.containsKey('drawn_at_utc_ms')) {
+      context.handle(
+        _drawnAtUtcMsMeta,
+        drawnAtUtcMs.isAcceptableOrUnknown(
+          data['drawn_at_utc_ms']!,
+          _drawnAtUtcMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_drawnAtUtcMsMeta);
+    }
+    if (data.containsKey('arrived_at_utc_ms')) {
+      context.handle(
+        _arrivedAtUtcMsMeta,
+        arrivedAtUtcMs.isAcceptableOrUnknown(
+          data['arrived_at_utc_ms']!,
+          _arrivedAtUtcMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_arrivedAtUtcMsMeta);
+    }
+    if (data.containsKey('monotonic_duration_ms')) {
+      context.handle(
+        _monotonicDurationMsMeta,
+        monotonicDurationMs.isAcceptableOrUnknown(
+          data['monotonic_duration_ms']!,
+          _monotonicDurationMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_monotonicDurationMsMeta);
+    }
+    if (data.containsKey('start_lat')) {
+      context.handle(
+        _startLatMeta,
+        startLat.isAcceptableOrUnknown(data['start_lat']!, _startLatMeta),
+      );
+    }
+    if (data.containsKey('start_lon')) {
+      context.handle(
+        _startLonMeta,
+        startLon.isAcceptableOrUnknown(data['start_lon']!, _startLonMeta),
+      );
+    }
+    if (data.containsKey('start_geodesic_distance_m')) {
+      context.handle(
+        _startGeodesicDistanceMMeta,
+        startGeodesicDistanceM.isAcceptableOrUnknown(
+          data['start_geodesic_distance_m']!,
+          _startGeodesicDistanceMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_startGeodesicDistanceMMeta);
+    }
+    if (data.containsKey('planned_route_distance_m')) {
+      context.handle(
+        _plannedRouteDistanceMMeta,
+        plannedRouteDistanceM.isAcceptableOrUnknown(
+          data['planned_route_distance_m']!,
+          _plannedRouteDistanceMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_plannedRouteDistanceMMeta);
+    }
+    if (data.containsKey('planned_elevation_gain_m')) {
+      context.handle(
+        _plannedElevationGainMMeta,
+        plannedElevationGainM.isAcceptableOrUnknown(
+          data['planned_elevation_gain_m']!,
+          _plannedElevationGainMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_plannedElevationGainMMeta);
+    }
+    if (data.containsKey('actual_ekf_distance_m')) {
+      context.handle(
+        _actualEkfDistanceMMeta,
+        actualEkfDistanceM.isAcceptableOrUnknown(
+          data['actual_ekf_distance_m']!,
+          _actualEkfDistanceMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_actualEkfDistanceMMeta);
+    }
+    if (data.containsKey('actual_elevation_gain_m')) {
+      context.handle(
+        _actualElevationGainMMeta,
+        actualElevationGainM.isAcceptableOrUnknown(
+          data['actual_elevation_gain_m']!,
+          _actualElevationGainMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_actualElevationGainMMeta);
+    }
+    if (data.containsKey('avg_speed_kmh')) {
+      context.handle(
+        _avgSpeedKmhMeta,
+        avgSpeedKmh.isAcceptableOrUnknown(
+          data['avg_speed_kmh']!,
+          _avgSpeedKmhMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_avgSpeedKmhMeta);
+    }
+    if (data.containsKey('max_speed_kmh')) {
+      context.handle(
+        _maxSpeedKmhMeta,
+        maxSpeedKmh.isAcceptableOrUnknown(
+          data['max_speed_kmh']!,
+          _maxSpeedKmhMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_maxSpeedKmhMeta);
+    }
+    if (data.containsKey('bicycle_profile')) {
+      context.handle(
+        _bicycleProfileMeta,
+        bicycleProfile.isAcceptableOrUnknown(
+          data['bicycle_profile']!,
+          _bicycleProfileMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_bicycleProfileMeta);
+    }
+    if (data.containsKey('arrival_network_mode')) {
+      context.handle(
+        _arrivalNetworkModeMeta,
+        arrivalNetworkMode.isAcceptableOrUnknown(
+          data['arrival_network_mode']!,
+          _arrivalNetworkModeMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_arrivalNetworkModeMeta);
+    }
+    if (data.containsKey('final_geodesic_distance_m')) {
+      context.handle(
+        _finalGeodesicDistanceMMeta,
+        finalGeodesicDistanceM.isAcceptableOrUnknown(
+          data['final_geodesic_distance_m']!,
+          _finalGeodesicDistanceMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_finalGeodesicDistanceMMeta);
+    }
+    if (data.containsKey('final_weighted_accuracy_m')) {
+      context.handle(
+        _finalWeightedAccuracyMMeta,
+        finalWeightedAccuracyM.isAcceptableOrUnknown(
+          data['final_weighted_accuracy_m']!,
+          _finalWeightedAccuracyMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_finalWeightedAccuracyMMeta);
+    }
+    if (data.containsKey('satellites_used')) {
+      context.handle(
+        _satellitesUsedMeta,
+        satellitesUsed.isAcceptableOrUnknown(
+          data['satellites_used']!,
+          _satellitesUsedMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_satellitesUsedMeta);
+    }
+    if (data.containsKey('l5_lock_count')) {
+      context.handle(
+        _l5LockCountMeta,
+        l5LockCount.isAcceptableOrUnknown(
+          data['l5_lock_count']!,
+          _l5LockCountMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_l5LockCountMeta);
+    }
+    if (data.containsKey('qzss_lock_count')) {
+      context.handle(
+        _qzssLockCountMeta,
+        qzssLockCount.isAcceptableOrUnknown(
+          data['qzss_lock_count']!,
+          _qzssLockCountMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_qzssLockCountMeta);
+    }
+    if (data.containsKey('mean_baseband_cn0_db_hz')) {
+      context.handle(
+        _meanBasebandCn0DbHzMeta,
+        meanBasebandCn0DbHz.isAcceptableOrUnknown(
+          data['mean_baseband_cn0_db_hz']!,
+          _meanBasebandCn0DbHzMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_meanBasebandCn0DbHzMeta);
+    }
+    if (data.containsKey('spoof_check_score')) {
+      context.handle(
+        _spoofCheckScoreMeta,
+        spoofCheckScore.isAcceptableOrUnknown(
+          data['spoof_check_score']!,
+          _spoofCheckScoreMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_spoofCheckScoreMeta);
+    }
+    if (data.containsKey('gnss_stall_recoveries')) {
+      context.handle(
+        _gnssStallRecoveriesMeta,
+        gnssStallRecoveries.isAcceptableOrUnknown(
+          data['gnss_stall_recoveries']!,
+          _gnssStallRecoveriesMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_gnssStallRecoveriesMeta);
+    }
+    if (data.containsKey('has_gpx_track')) {
+      context.handle(
+        _hasGpxTrackMeta,
+        hasGpxTrack.isAcceptableOrUnknown(
+          data['has_gpx_track']!,
+          _hasGpxTrackMeta,
+        ),
+      );
+    }
+    if (data.containsKey('skyplot_json')) {
+      context.handle(
+        _skyplotJsonMeta,
+        skyplotJson.isAcceptableOrUnknown(
+          data['skyplot_json']!,
+          _skyplotJsonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('season_commit_root')) {
+      context.handle(
+        _seasonCommitRootMeta,
+        seasonCommitRoot.isAcceptableOrUnknown(
+          data['season_commit_root']!,
+          _seasonCommitRootMeta,
+        ),
+      );
+    }
+    if (data.containsKey('merkle_proof_json')) {
+      context.handle(
+        _merkleProofJsonMeta,
+        merkleProofJson.isAcceptableOrUnknown(
+          data['merkle_proof_json']!,
+          _merkleProofJsonMeta,
+        ),
+      );
+    }
+    if (data.containsKey('prev_entry_sha512')) {
+      context.handle(
+        _prevEntrySha512Meta,
+        prevEntrySha512.isAcceptableOrUnknown(
+          data['prev_entry_sha512']!,
+          _prevEntrySha512Meta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_prevEntrySha512Meta);
+    }
+    if (data.containsKey('entry_sha512')) {
+      context.handle(
+        _entrySha512Meta,
+        entrySha512.isAcceptableOrUnknown(
+          data['entry_sha512']!,
+          _entrySha512Meta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_entrySha512Meta);
+    }
+    if (data.containsKey('keystore_ecdsa_sig_base64')) {
+      context.handle(
+        _keystoreEcdsaSigBase64Meta,
+        keystoreEcdsaSigBase64.isAcceptableOrUnknown(
+          data['keystore_ecdsa_sig_base64']!,
+          _keystoreEcdsaSigBase64Meta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_keystoreEcdsaSigBase64Meta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {missionId};
+  @override
+  ItizuArrivalRecordsTableData map(
+    Map<String, dynamic> data, {
+    String? tablePrefix,
+  }) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ItizuArrivalRecordsTableData(
+      missionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mission_id'],
+      )!,
+      season: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}season'],
+      )!,
+      completionNumber: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}completion_number'],
+      )!,
+      spotId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}spot_id'],
+      )!,
+      spotName: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}spot_name'],
+      )!,
+      municipality: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}municipality'],
+      )!,
+      areaGroup: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}area_group'],
+      )!,
+      targetLat: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}target_lat'],
+      )!,
+      targetLon: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}target_lon'],
+      )!,
+      drawnAtUtcMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}drawn_at_utc_ms'],
+      )!,
+      arrivedAtUtcMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}arrived_at_utc_ms'],
+      )!,
+      monotonicDurationMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}monotonic_duration_ms'],
+      )!,
+      startLat: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_lat'],
+      ),
+      startLon: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_lon'],
+      ),
+      startGeodesicDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}start_geodesic_distance_m'],
+      )!,
+      plannedRouteDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}planned_route_distance_m'],
+      )!,
+      plannedElevationGainM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}planned_elevation_gain_m'],
+      )!,
+      actualEkfDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}actual_ekf_distance_m'],
+      )!,
+      actualElevationGainM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}actual_elevation_gain_m'],
+      )!,
+      avgSpeedKmh: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}avg_speed_kmh'],
+      )!,
+      maxSpeedKmh: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}max_speed_kmh'],
+      )!,
+      bicycleProfile: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}bicycle_profile'],
+      )!,
+      arrivalNetworkMode: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}arrival_network_mode'],
+      )!,
+      finalGeodesicDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}final_geodesic_distance_m'],
+      )!,
+      finalWeightedAccuracyM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}final_weighted_accuracy_m'],
+      )!,
+      satellitesUsed: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}satellites_used'],
+      )!,
+      l5LockCount: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}l5_lock_count'],
+      )!,
+      qzssLockCount: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}qzss_lock_count'],
+      )!,
+      meanBasebandCn0DbHz: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}mean_baseband_cn0_db_hz'],
+      )!,
+      spoofCheckScore: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}spoof_check_score'],
+      )!,
+      gnssStallRecoveries: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}gnss_stall_recoveries'],
+      )!,
+      hasGpxTrack: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}has_gpx_track'],
+      )!,
+      skyplotJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}skyplot_json'],
+      )!,
+      seasonCommitRoot: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}season_commit_root'],
+      )!,
+      merkleProofJson: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}merkle_proof_json'],
+      )!,
+      prevEntrySha512: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}prev_entry_sha512'],
+      )!,
+      entrySha512: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}entry_sha512'],
+      )!,
+      keystoreEcdsaSigBase64: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}keystore_ecdsa_sig_base64'],
+      )!,
+    );
+  }
+
+  @override
+  $ItizuArrivalRecordsTableTable createAlias(String alias) {
+    return $ItizuArrivalRecordsTableTable(attachedDatabase, alias);
+  }
+}
+
+class ItizuArrivalRecordsTableData extends DataClass
+    implements Insertable<ItizuArrivalRecordsTableData> {
+  final String missionId;
+  final int season;
+  final int completionNumber;
+  final String spotId;
+  final String spotName;
+  final String municipality;
+  final String areaGroup;
+  final double targetLat;
+  final double targetLon;
+  final int drawnAtUtcMs;
+  final int arrivedAtUtcMs;
+  final int monotonicDurationMs;
+  final double? startLat;
+  final double? startLon;
+  final double startGeodesicDistanceM;
+  final double plannedRouteDistanceM;
+  final double plannedElevationGainM;
+  final double actualEkfDistanceM;
+  final double actualElevationGainM;
+  final double avgSpeedKmh;
+  final double maxSpeedKmh;
+  final String bicycleProfile;
+  final String arrivalNetworkMode;
+  final double finalGeodesicDistanceM;
+  final double finalWeightedAccuracyM;
+  final int satellitesUsed;
+  final int l5LockCount;
+  final int qzssLockCount;
+  final double meanBasebandCn0DbHz;
+  final double spoofCheckScore;
+  final int gnssStallRecoveries;
+  final bool hasGpxTrack;
+  final String skyplotJson;
+  final String seasonCommitRoot;
+  final String merkleProofJson;
+  final String prevEntrySha512;
+  final String entrySha512;
+  final String keystoreEcdsaSigBase64;
+  const ItizuArrivalRecordsTableData({
+    required this.missionId,
+    required this.season,
+    required this.completionNumber,
+    required this.spotId,
+    required this.spotName,
+    required this.municipality,
+    required this.areaGroup,
+    required this.targetLat,
+    required this.targetLon,
+    required this.drawnAtUtcMs,
+    required this.arrivedAtUtcMs,
+    required this.monotonicDurationMs,
+    this.startLat,
+    this.startLon,
+    required this.startGeodesicDistanceM,
+    required this.plannedRouteDistanceM,
+    required this.plannedElevationGainM,
+    required this.actualEkfDistanceM,
+    required this.actualElevationGainM,
+    required this.avgSpeedKmh,
+    required this.maxSpeedKmh,
+    required this.bicycleProfile,
+    required this.arrivalNetworkMode,
+    required this.finalGeodesicDistanceM,
+    required this.finalWeightedAccuracyM,
+    required this.satellitesUsed,
+    required this.l5LockCount,
+    required this.qzssLockCount,
+    required this.meanBasebandCn0DbHz,
+    required this.spoofCheckScore,
+    required this.gnssStallRecoveries,
+    required this.hasGpxTrack,
+    required this.skyplotJson,
+    required this.seasonCommitRoot,
+    required this.merkleProofJson,
+    required this.prevEntrySha512,
+    required this.entrySha512,
+    required this.keystoreEcdsaSigBase64,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['mission_id'] = Variable<String>(missionId);
+    map['season'] = Variable<int>(season);
+    map['completion_number'] = Variable<int>(completionNumber);
+    map['spot_id'] = Variable<String>(spotId);
+    map['spot_name'] = Variable<String>(spotName);
+    map['municipality'] = Variable<String>(municipality);
+    map['area_group'] = Variable<String>(areaGroup);
+    map['target_lat'] = Variable<double>(targetLat);
+    map['target_lon'] = Variable<double>(targetLon);
+    map['drawn_at_utc_ms'] = Variable<int>(drawnAtUtcMs);
+    map['arrived_at_utc_ms'] = Variable<int>(arrivedAtUtcMs);
+    map['monotonic_duration_ms'] = Variable<int>(monotonicDurationMs);
+    if (!nullToAbsent || startLat != null) {
+      map['start_lat'] = Variable<double>(startLat);
+    }
+    if (!nullToAbsent || startLon != null) {
+      map['start_lon'] = Variable<double>(startLon);
+    }
+    map['start_geodesic_distance_m'] = Variable<double>(startGeodesicDistanceM);
+    map['planned_route_distance_m'] = Variable<double>(plannedRouteDistanceM);
+    map['planned_elevation_gain_m'] = Variable<double>(plannedElevationGainM);
+    map['actual_ekf_distance_m'] = Variable<double>(actualEkfDistanceM);
+    map['actual_elevation_gain_m'] = Variable<double>(actualElevationGainM);
+    map['avg_speed_kmh'] = Variable<double>(avgSpeedKmh);
+    map['max_speed_kmh'] = Variable<double>(maxSpeedKmh);
+    map['bicycle_profile'] = Variable<String>(bicycleProfile);
+    map['arrival_network_mode'] = Variable<String>(arrivalNetworkMode);
+    map['final_geodesic_distance_m'] = Variable<double>(finalGeodesicDistanceM);
+    map['final_weighted_accuracy_m'] = Variable<double>(finalWeightedAccuracyM);
+    map['satellites_used'] = Variable<int>(satellitesUsed);
+    map['l5_lock_count'] = Variable<int>(l5LockCount);
+    map['qzss_lock_count'] = Variable<int>(qzssLockCount);
+    map['mean_baseband_cn0_db_hz'] = Variable<double>(meanBasebandCn0DbHz);
+    map['spoof_check_score'] = Variable<double>(spoofCheckScore);
+    map['gnss_stall_recoveries'] = Variable<int>(gnssStallRecoveries);
+    map['has_gpx_track'] = Variable<bool>(hasGpxTrack);
+    map['skyplot_json'] = Variable<String>(skyplotJson);
+    map['season_commit_root'] = Variable<String>(seasonCommitRoot);
+    map['merkle_proof_json'] = Variable<String>(merkleProofJson);
+    map['prev_entry_sha512'] = Variable<String>(prevEntrySha512);
+    map['entry_sha512'] = Variable<String>(entrySha512);
+    map['keystore_ecdsa_sig_base64'] = Variable<String>(keystoreEcdsaSigBase64);
+    return map;
+  }
+
+  ItizuArrivalRecordsTableCompanion toCompanion(bool nullToAbsent) {
+    return ItizuArrivalRecordsTableCompanion(
+      missionId: Value(missionId),
+      season: Value(season),
+      completionNumber: Value(completionNumber),
+      spotId: Value(spotId),
+      spotName: Value(spotName),
+      municipality: Value(municipality),
+      areaGroup: Value(areaGroup),
+      targetLat: Value(targetLat),
+      targetLon: Value(targetLon),
+      drawnAtUtcMs: Value(drawnAtUtcMs),
+      arrivedAtUtcMs: Value(arrivedAtUtcMs),
+      monotonicDurationMs: Value(monotonicDurationMs),
+      startLat: startLat == null && nullToAbsent
+          ? const Value.absent()
+          : Value(startLat),
+      startLon: startLon == null && nullToAbsent
+          ? const Value.absent()
+          : Value(startLon),
+      startGeodesicDistanceM: Value(startGeodesicDistanceM),
+      plannedRouteDistanceM: Value(plannedRouteDistanceM),
+      plannedElevationGainM: Value(plannedElevationGainM),
+      actualEkfDistanceM: Value(actualEkfDistanceM),
+      actualElevationGainM: Value(actualElevationGainM),
+      avgSpeedKmh: Value(avgSpeedKmh),
+      maxSpeedKmh: Value(maxSpeedKmh),
+      bicycleProfile: Value(bicycleProfile),
+      arrivalNetworkMode: Value(arrivalNetworkMode),
+      finalGeodesicDistanceM: Value(finalGeodesicDistanceM),
+      finalWeightedAccuracyM: Value(finalWeightedAccuracyM),
+      satellitesUsed: Value(satellitesUsed),
+      l5LockCount: Value(l5LockCount),
+      qzssLockCount: Value(qzssLockCount),
+      meanBasebandCn0DbHz: Value(meanBasebandCn0DbHz),
+      spoofCheckScore: Value(spoofCheckScore),
+      gnssStallRecoveries: Value(gnssStallRecoveries),
+      hasGpxTrack: Value(hasGpxTrack),
+      skyplotJson: Value(skyplotJson),
+      seasonCommitRoot: Value(seasonCommitRoot),
+      merkleProofJson: Value(merkleProofJson),
+      prevEntrySha512: Value(prevEntrySha512),
+      entrySha512: Value(entrySha512),
+      keystoreEcdsaSigBase64: Value(keystoreEcdsaSigBase64),
+    );
+  }
+
+  factory ItizuArrivalRecordsTableData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ItizuArrivalRecordsTableData(
+      missionId: serializer.fromJson<String>(json['missionId']),
+      season: serializer.fromJson<int>(json['season']),
+      completionNumber: serializer.fromJson<int>(json['completionNumber']),
+      spotId: serializer.fromJson<String>(json['spotId']),
+      spotName: serializer.fromJson<String>(json['spotName']),
+      municipality: serializer.fromJson<String>(json['municipality']),
+      areaGroup: serializer.fromJson<String>(json['areaGroup']),
+      targetLat: serializer.fromJson<double>(json['targetLat']),
+      targetLon: serializer.fromJson<double>(json['targetLon']),
+      drawnAtUtcMs: serializer.fromJson<int>(json['drawnAtUtcMs']),
+      arrivedAtUtcMs: serializer.fromJson<int>(json['arrivedAtUtcMs']),
+      monotonicDurationMs: serializer.fromJson<int>(
+        json['monotonicDurationMs'],
+      ),
+      startLat: serializer.fromJson<double?>(json['startLat']),
+      startLon: serializer.fromJson<double?>(json['startLon']),
+      startGeodesicDistanceM: serializer.fromJson<double>(
+        json['startGeodesicDistanceM'],
+      ),
+      plannedRouteDistanceM: serializer.fromJson<double>(
+        json['plannedRouteDistanceM'],
+      ),
+      plannedElevationGainM: serializer.fromJson<double>(
+        json['plannedElevationGainM'],
+      ),
+      actualEkfDistanceM: serializer.fromJson<double>(
+        json['actualEkfDistanceM'],
+      ),
+      actualElevationGainM: serializer.fromJson<double>(
+        json['actualElevationGainM'],
+      ),
+      avgSpeedKmh: serializer.fromJson<double>(json['avgSpeedKmh']),
+      maxSpeedKmh: serializer.fromJson<double>(json['maxSpeedKmh']),
+      bicycleProfile: serializer.fromJson<String>(json['bicycleProfile']),
+      arrivalNetworkMode: serializer.fromJson<String>(
+        json['arrivalNetworkMode'],
+      ),
+      finalGeodesicDistanceM: serializer.fromJson<double>(
+        json['finalGeodesicDistanceM'],
+      ),
+      finalWeightedAccuracyM: serializer.fromJson<double>(
+        json['finalWeightedAccuracyM'],
+      ),
+      satellitesUsed: serializer.fromJson<int>(json['satellitesUsed']),
+      l5LockCount: serializer.fromJson<int>(json['l5LockCount']),
+      qzssLockCount: serializer.fromJson<int>(json['qzssLockCount']),
+      meanBasebandCn0DbHz: serializer.fromJson<double>(
+        json['meanBasebandCn0DbHz'],
+      ),
+      spoofCheckScore: serializer.fromJson<double>(json['spoofCheckScore']),
+      gnssStallRecoveries: serializer.fromJson<int>(
+        json['gnssStallRecoveries'],
+      ),
+      hasGpxTrack: serializer.fromJson<bool>(json['hasGpxTrack']),
+      skyplotJson: serializer.fromJson<String>(json['skyplotJson']),
+      seasonCommitRoot: serializer.fromJson<String>(json['seasonCommitRoot']),
+      merkleProofJson: serializer.fromJson<String>(json['merkleProofJson']),
+      prevEntrySha512: serializer.fromJson<String>(json['prevEntrySha512']),
+      entrySha512: serializer.fromJson<String>(json['entrySha512']),
+      keystoreEcdsaSigBase64: serializer.fromJson<String>(
+        json['keystoreEcdsaSigBase64'],
+      ),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'missionId': serializer.toJson<String>(missionId),
+      'season': serializer.toJson<int>(season),
+      'completionNumber': serializer.toJson<int>(completionNumber),
+      'spotId': serializer.toJson<String>(spotId),
+      'spotName': serializer.toJson<String>(spotName),
+      'municipality': serializer.toJson<String>(municipality),
+      'areaGroup': serializer.toJson<String>(areaGroup),
+      'targetLat': serializer.toJson<double>(targetLat),
+      'targetLon': serializer.toJson<double>(targetLon),
+      'drawnAtUtcMs': serializer.toJson<int>(drawnAtUtcMs),
+      'arrivedAtUtcMs': serializer.toJson<int>(arrivedAtUtcMs),
+      'monotonicDurationMs': serializer.toJson<int>(monotonicDurationMs),
+      'startLat': serializer.toJson<double?>(startLat),
+      'startLon': serializer.toJson<double?>(startLon),
+      'startGeodesicDistanceM': serializer.toJson<double>(
+        startGeodesicDistanceM,
+      ),
+      'plannedRouteDistanceM': serializer.toJson<double>(plannedRouteDistanceM),
+      'plannedElevationGainM': serializer.toJson<double>(plannedElevationGainM),
+      'actualEkfDistanceM': serializer.toJson<double>(actualEkfDistanceM),
+      'actualElevationGainM': serializer.toJson<double>(actualElevationGainM),
+      'avgSpeedKmh': serializer.toJson<double>(avgSpeedKmh),
+      'maxSpeedKmh': serializer.toJson<double>(maxSpeedKmh),
+      'bicycleProfile': serializer.toJson<String>(bicycleProfile),
+      'arrivalNetworkMode': serializer.toJson<String>(arrivalNetworkMode),
+      'finalGeodesicDistanceM': serializer.toJson<double>(
+        finalGeodesicDistanceM,
+      ),
+      'finalWeightedAccuracyM': serializer.toJson<double>(
+        finalWeightedAccuracyM,
+      ),
+      'satellitesUsed': serializer.toJson<int>(satellitesUsed),
+      'l5LockCount': serializer.toJson<int>(l5LockCount),
+      'qzssLockCount': serializer.toJson<int>(qzssLockCount),
+      'meanBasebandCn0DbHz': serializer.toJson<double>(meanBasebandCn0DbHz),
+      'spoofCheckScore': serializer.toJson<double>(spoofCheckScore),
+      'gnssStallRecoveries': serializer.toJson<int>(gnssStallRecoveries),
+      'hasGpxTrack': serializer.toJson<bool>(hasGpxTrack),
+      'skyplotJson': serializer.toJson<String>(skyplotJson),
+      'seasonCommitRoot': serializer.toJson<String>(seasonCommitRoot),
+      'merkleProofJson': serializer.toJson<String>(merkleProofJson),
+      'prevEntrySha512': serializer.toJson<String>(prevEntrySha512),
+      'entrySha512': serializer.toJson<String>(entrySha512),
+      'keystoreEcdsaSigBase64': serializer.toJson<String>(
+        keystoreEcdsaSigBase64,
+      ),
+    };
+  }
+
+  ItizuArrivalRecordsTableData copyWith({
+    String? missionId,
+    int? season,
+    int? completionNumber,
+    String? spotId,
+    String? spotName,
+    String? municipality,
+    String? areaGroup,
+    double? targetLat,
+    double? targetLon,
+    int? drawnAtUtcMs,
+    int? arrivedAtUtcMs,
+    int? monotonicDurationMs,
+    Value<double?> startLat = const Value.absent(),
+    Value<double?> startLon = const Value.absent(),
+    double? startGeodesicDistanceM,
+    double? plannedRouteDistanceM,
+    double? plannedElevationGainM,
+    double? actualEkfDistanceM,
+    double? actualElevationGainM,
+    double? avgSpeedKmh,
+    double? maxSpeedKmh,
+    String? bicycleProfile,
+    String? arrivalNetworkMode,
+    double? finalGeodesicDistanceM,
+    double? finalWeightedAccuracyM,
+    int? satellitesUsed,
+    int? l5LockCount,
+    int? qzssLockCount,
+    double? meanBasebandCn0DbHz,
+    double? spoofCheckScore,
+    int? gnssStallRecoveries,
+    bool? hasGpxTrack,
+    String? skyplotJson,
+    String? seasonCommitRoot,
+    String? merkleProofJson,
+    String? prevEntrySha512,
+    String? entrySha512,
+    String? keystoreEcdsaSigBase64,
+  }) => ItizuArrivalRecordsTableData(
+    missionId: missionId ?? this.missionId,
+    season: season ?? this.season,
+    completionNumber: completionNumber ?? this.completionNumber,
+    spotId: spotId ?? this.spotId,
+    spotName: spotName ?? this.spotName,
+    municipality: municipality ?? this.municipality,
+    areaGroup: areaGroup ?? this.areaGroup,
+    targetLat: targetLat ?? this.targetLat,
+    targetLon: targetLon ?? this.targetLon,
+    drawnAtUtcMs: drawnAtUtcMs ?? this.drawnAtUtcMs,
+    arrivedAtUtcMs: arrivedAtUtcMs ?? this.arrivedAtUtcMs,
+    monotonicDurationMs: monotonicDurationMs ?? this.monotonicDurationMs,
+    startLat: startLat.present ? startLat.value : this.startLat,
+    startLon: startLon.present ? startLon.value : this.startLon,
+    startGeodesicDistanceM:
+        startGeodesicDistanceM ?? this.startGeodesicDistanceM,
+    plannedRouteDistanceM: plannedRouteDistanceM ?? this.plannedRouteDistanceM,
+    plannedElevationGainM: plannedElevationGainM ?? this.plannedElevationGainM,
+    actualEkfDistanceM: actualEkfDistanceM ?? this.actualEkfDistanceM,
+    actualElevationGainM: actualElevationGainM ?? this.actualElevationGainM,
+    avgSpeedKmh: avgSpeedKmh ?? this.avgSpeedKmh,
+    maxSpeedKmh: maxSpeedKmh ?? this.maxSpeedKmh,
+    bicycleProfile: bicycleProfile ?? this.bicycleProfile,
+    arrivalNetworkMode: arrivalNetworkMode ?? this.arrivalNetworkMode,
+    finalGeodesicDistanceM:
+        finalGeodesicDistanceM ?? this.finalGeodesicDistanceM,
+    finalWeightedAccuracyM:
+        finalWeightedAccuracyM ?? this.finalWeightedAccuracyM,
+    satellitesUsed: satellitesUsed ?? this.satellitesUsed,
+    l5LockCount: l5LockCount ?? this.l5LockCount,
+    qzssLockCount: qzssLockCount ?? this.qzssLockCount,
+    meanBasebandCn0DbHz: meanBasebandCn0DbHz ?? this.meanBasebandCn0DbHz,
+    spoofCheckScore: spoofCheckScore ?? this.spoofCheckScore,
+    gnssStallRecoveries: gnssStallRecoveries ?? this.gnssStallRecoveries,
+    hasGpxTrack: hasGpxTrack ?? this.hasGpxTrack,
+    skyplotJson: skyplotJson ?? this.skyplotJson,
+    seasonCommitRoot: seasonCommitRoot ?? this.seasonCommitRoot,
+    merkleProofJson: merkleProofJson ?? this.merkleProofJson,
+    prevEntrySha512: prevEntrySha512 ?? this.prevEntrySha512,
+    entrySha512: entrySha512 ?? this.entrySha512,
+    keystoreEcdsaSigBase64:
+        keystoreEcdsaSigBase64 ?? this.keystoreEcdsaSigBase64,
+  );
+  ItizuArrivalRecordsTableData copyWithCompanion(
+    ItizuArrivalRecordsTableCompanion data,
+  ) {
+    return ItizuArrivalRecordsTableData(
+      missionId: data.missionId.present ? data.missionId.value : this.missionId,
+      season: data.season.present ? data.season.value : this.season,
+      completionNumber: data.completionNumber.present
+          ? data.completionNumber.value
+          : this.completionNumber,
+      spotId: data.spotId.present ? data.spotId.value : this.spotId,
+      spotName: data.spotName.present ? data.spotName.value : this.spotName,
+      municipality: data.municipality.present
+          ? data.municipality.value
+          : this.municipality,
+      areaGroup: data.areaGroup.present ? data.areaGroup.value : this.areaGroup,
+      targetLat: data.targetLat.present ? data.targetLat.value : this.targetLat,
+      targetLon: data.targetLon.present ? data.targetLon.value : this.targetLon,
+      drawnAtUtcMs: data.drawnAtUtcMs.present
+          ? data.drawnAtUtcMs.value
+          : this.drawnAtUtcMs,
+      arrivedAtUtcMs: data.arrivedAtUtcMs.present
+          ? data.arrivedAtUtcMs.value
+          : this.arrivedAtUtcMs,
+      monotonicDurationMs: data.monotonicDurationMs.present
+          ? data.monotonicDurationMs.value
+          : this.monotonicDurationMs,
+      startLat: data.startLat.present ? data.startLat.value : this.startLat,
+      startLon: data.startLon.present ? data.startLon.value : this.startLon,
+      startGeodesicDistanceM: data.startGeodesicDistanceM.present
+          ? data.startGeodesicDistanceM.value
+          : this.startGeodesicDistanceM,
+      plannedRouteDistanceM: data.plannedRouteDistanceM.present
+          ? data.plannedRouteDistanceM.value
+          : this.plannedRouteDistanceM,
+      plannedElevationGainM: data.plannedElevationGainM.present
+          ? data.plannedElevationGainM.value
+          : this.plannedElevationGainM,
+      actualEkfDistanceM: data.actualEkfDistanceM.present
+          ? data.actualEkfDistanceM.value
+          : this.actualEkfDistanceM,
+      actualElevationGainM: data.actualElevationGainM.present
+          ? data.actualElevationGainM.value
+          : this.actualElevationGainM,
+      avgSpeedKmh: data.avgSpeedKmh.present
+          ? data.avgSpeedKmh.value
+          : this.avgSpeedKmh,
+      maxSpeedKmh: data.maxSpeedKmh.present
+          ? data.maxSpeedKmh.value
+          : this.maxSpeedKmh,
+      bicycleProfile: data.bicycleProfile.present
+          ? data.bicycleProfile.value
+          : this.bicycleProfile,
+      arrivalNetworkMode: data.arrivalNetworkMode.present
+          ? data.arrivalNetworkMode.value
+          : this.arrivalNetworkMode,
+      finalGeodesicDistanceM: data.finalGeodesicDistanceM.present
+          ? data.finalGeodesicDistanceM.value
+          : this.finalGeodesicDistanceM,
+      finalWeightedAccuracyM: data.finalWeightedAccuracyM.present
+          ? data.finalWeightedAccuracyM.value
+          : this.finalWeightedAccuracyM,
+      satellitesUsed: data.satellitesUsed.present
+          ? data.satellitesUsed.value
+          : this.satellitesUsed,
+      l5LockCount: data.l5LockCount.present
+          ? data.l5LockCount.value
+          : this.l5LockCount,
+      qzssLockCount: data.qzssLockCount.present
+          ? data.qzssLockCount.value
+          : this.qzssLockCount,
+      meanBasebandCn0DbHz: data.meanBasebandCn0DbHz.present
+          ? data.meanBasebandCn0DbHz.value
+          : this.meanBasebandCn0DbHz,
+      spoofCheckScore: data.spoofCheckScore.present
+          ? data.spoofCheckScore.value
+          : this.spoofCheckScore,
+      gnssStallRecoveries: data.gnssStallRecoveries.present
+          ? data.gnssStallRecoveries.value
+          : this.gnssStallRecoveries,
+      hasGpxTrack: data.hasGpxTrack.present
+          ? data.hasGpxTrack.value
+          : this.hasGpxTrack,
+      skyplotJson: data.skyplotJson.present
+          ? data.skyplotJson.value
+          : this.skyplotJson,
+      seasonCommitRoot: data.seasonCommitRoot.present
+          ? data.seasonCommitRoot.value
+          : this.seasonCommitRoot,
+      merkleProofJson: data.merkleProofJson.present
+          ? data.merkleProofJson.value
+          : this.merkleProofJson,
+      prevEntrySha512: data.prevEntrySha512.present
+          ? data.prevEntrySha512.value
+          : this.prevEntrySha512,
+      entrySha512: data.entrySha512.present
+          ? data.entrySha512.value
+          : this.entrySha512,
+      keystoreEcdsaSigBase64: data.keystoreEcdsaSigBase64.present
+          ? data.keystoreEcdsaSigBase64.value
+          : this.keystoreEcdsaSigBase64,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuArrivalRecordsTableData(')
+          ..write('missionId: $missionId, ')
+          ..write('season: $season, ')
+          ..write('completionNumber: $completionNumber, ')
+          ..write('spotId: $spotId, ')
+          ..write('spotName: $spotName, ')
+          ..write('municipality: $municipality, ')
+          ..write('areaGroup: $areaGroup, ')
+          ..write('targetLat: $targetLat, ')
+          ..write('targetLon: $targetLon, ')
+          ..write('drawnAtUtcMs: $drawnAtUtcMs, ')
+          ..write('arrivedAtUtcMs: $arrivedAtUtcMs, ')
+          ..write('monotonicDurationMs: $monotonicDurationMs, ')
+          ..write('startLat: $startLat, ')
+          ..write('startLon: $startLon, ')
+          ..write('startGeodesicDistanceM: $startGeodesicDistanceM, ')
+          ..write('plannedRouteDistanceM: $plannedRouteDistanceM, ')
+          ..write('plannedElevationGainM: $plannedElevationGainM, ')
+          ..write('actualEkfDistanceM: $actualEkfDistanceM, ')
+          ..write('actualElevationGainM: $actualElevationGainM, ')
+          ..write('avgSpeedKmh: $avgSpeedKmh, ')
+          ..write('maxSpeedKmh: $maxSpeedKmh, ')
+          ..write('bicycleProfile: $bicycleProfile, ')
+          ..write('arrivalNetworkMode: $arrivalNetworkMode, ')
+          ..write('finalGeodesicDistanceM: $finalGeodesicDistanceM, ')
+          ..write('finalWeightedAccuracyM: $finalWeightedAccuracyM, ')
+          ..write('satellitesUsed: $satellitesUsed, ')
+          ..write('l5LockCount: $l5LockCount, ')
+          ..write('qzssLockCount: $qzssLockCount, ')
+          ..write('meanBasebandCn0DbHz: $meanBasebandCn0DbHz, ')
+          ..write('spoofCheckScore: $spoofCheckScore, ')
+          ..write('gnssStallRecoveries: $gnssStallRecoveries, ')
+          ..write('hasGpxTrack: $hasGpxTrack, ')
+          ..write('skyplotJson: $skyplotJson, ')
+          ..write('seasonCommitRoot: $seasonCommitRoot, ')
+          ..write('merkleProofJson: $merkleProofJson, ')
+          ..write('prevEntrySha512: $prevEntrySha512, ')
+          ..write('entrySha512: $entrySha512, ')
+          ..write('keystoreEcdsaSigBase64: $keystoreEcdsaSigBase64')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hashAll([
+    missionId,
+    season,
+    completionNumber,
+    spotId,
+    spotName,
+    municipality,
+    areaGroup,
+    targetLat,
+    targetLon,
+    drawnAtUtcMs,
+    arrivedAtUtcMs,
+    monotonicDurationMs,
+    startLat,
+    startLon,
+    startGeodesicDistanceM,
+    plannedRouteDistanceM,
+    plannedElevationGainM,
+    actualEkfDistanceM,
+    actualElevationGainM,
+    avgSpeedKmh,
+    maxSpeedKmh,
+    bicycleProfile,
+    arrivalNetworkMode,
+    finalGeodesicDistanceM,
+    finalWeightedAccuracyM,
+    satellitesUsed,
+    l5LockCount,
+    qzssLockCount,
+    meanBasebandCn0DbHz,
+    spoofCheckScore,
+    gnssStallRecoveries,
+    hasGpxTrack,
+    skyplotJson,
+    seasonCommitRoot,
+    merkleProofJson,
+    prevEntrySha512,
+    entrySha512,
+    keystoreEcdsaSigBase64,
+  ]);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ItizuArrivalRecordsTableData &&
+          other.missionId == this.missionId &&
+          other.season == this.season &&
+          other.completionNumber == this.completionNumber &&
+          other.spotId == this.spotId &&
+          other.spotName == this.spotName &&
+          other.municipality == this.municipality &&
+          other.areaGroup == this.areaGroup &&
+          other.targetLat == this.targetLat &&
+          other.targetLon == this.targetLon &&
+          other.drawnAtUtcMs == this.drawnAtUtcMs &&
+          other.arrivedAtUtcMs == this.arrivedAtUtcMs &&
+          other.monotonicDurationMs == this.monotonicDurationMs &&
+          other.startLat == this.startLat &&
+          other.startLon == this.startLon &&
+          other.startGeodesicDistanceM == this.startGeodesicDistanceM &&
+          other.plannedRouteDistanceM == this.plannedRouteDistanceM &&
+          other.plannedElevationGainM == this.plannedElevationGainM &&
+          other.actualEkfDistanceM == this.actualEkfDistanceM &&
+          other.actualElevationGainM == this.actualElevationGainM &&
+          other.avgSpeedKmh == this.avgSpeedKmh &&
+          other.maxSpeedKmh == this.maxSpeedKmh &&
+          other.bicycleProfile == this.bicycleProfile &&
+          other.arrivalNetworkMode == this.arrivalNetworkMode &&
+          other.finalGeodesicDistanceM == this.finalGeodesicDistanceM &&
+          other.finalWeightedAccuracyM == this.finalWeightedAccuracyM &&
+          other.satellitesUsed == this.satellitesUsed &&
+          other.l5LockCount == this.l5LockCount &&
+          other.qzssLockCount == this.qzssLockCount &&
+          other.meanBasebandCn0DbHz == this.meanBasebandCn0DbHz &&
+          other.spoofCheckScore == this.spoofCheckScore &&
+          other.gnssStallRecoveries == this.gnssStallRecoveries &&
+          other.hasGpxTrack == this.hasGpxTrack &&
+          other.skyplotJson == this.skyplotJson &&
+          other.seasonCommitRoot == this.seasonCommitRoot &&
+          other.merkleProofJson == this.merkleProofJson &&
+          other.prevEntrySha512 == this.prevEntrySha512 &&
+          other.entrySha512 == this.entrySha512 &&
+          other.keystoreEcdsaSigBase64 == this.keystoreEcdsaSigBase64);
+}
+
+class ItizuArrivalRecordsTableCompanion
+    extends UpdateCompanion<ItizuArrivalRecordsTableData> {
+  final Value<String> missionId;
+  final Value<int> season;
+  final Value<int> completionNumber;
+  final Value<String> spotId;
+  final Value<String> spotName;
+  final Value<String> municipality;
+  final Value<String> areaGroup;
+  final Value<double> targetLat;
+  final Value<double> targetLon;
+  final Value<int> drawnAtUtcMs;
+  final Value<int> arrivedAtUtcMs;
+  final Value<int> monotonicDurationMs;
+  final Value<double?> startLat;
+  final Value<double?> startLon;
+  final Value<double> startGeodesicDistanceM;
+  final Value<double> plannedRouteDistanceM;
+  final Value<double> plannedElevationGainM;
+  final Value<double> actualEkfDistanceM;
+  final Value<double> actualElevationGainM;
+  final Value<double> avgSpeedKmh;
+  final Value<double> maxSpeedKmh;
+  final Value<String> bicycleProfile;
+  final Value<String> arrivalNetworkMode;
+  final Value<double> finalGeodesicDistanceM;
+  final Value<double> finalWeightedAccuracyM;
+  final Value<int> satellitesUsed;
+  final Value<int> l5LockCount;
+  final Value<int> qzssLockCount;
+  final Value<double> meanBasebandCn0DbHz;
+  final Value<double> spoofCheckScore;
+  final Value<int> gnssStallRecoveries;
+  final Value<bool> hasGpxTrack;
+  final Value<String> skyplotJson;
+  final Value<String> seasonCommitRoot;
+  final Value<String> merkleProofJson;
+  final Value<String> prevEntrySha512;
+  final Value<String> entrySha512;
+  final Value<String> keystoreEcdsaSigBase64;
+  final Value<int> rowid;
+  const ItizuArrivalRecordsTableCompanion({
+    this.missionId = const Value.absent(),
+    this.season = const Value.absent(),
+    this.completionNumber = const Value.absent(),
+    this.spotId = const Value.absent(),
+    this.spotName = const Value.absent(),
+    this.municipality = const Value.absent(),
+    this.areaGroup = const Value.absent(),
+    this.targetLat = const Value.absent(),
+    this.targetLon = const Value.absent(),
+    this.drawnAtUtcMs = const Value.absent(),
+    this.arrivedAtUtcMs = const Value.absent(),
+    this.monotonicDurationMs = const Value.absent(),
+    this.startLat = const Value.absent(),
+    this.startLon = const Value.absent(),
+    this.startGeodesicDistanceM = const Value.absent(),
+    this.plannedRouteDistanceM = const Value.absent(),
+    this.plannedElevationGainM = const Value.absent(),
+    this.actualEkfDistanceM = const Value.absent(),
+    this.actualElevationGainM = const Value.absent(),
+    this.avgSpeedKmh = const Value.absent(),
+    this.maxSpeedKmh = const Value.absent(),
+    this.bicycleProfile = const Value.absent(),
+    this.arrivalNetworkMode = const Value.absent(),
+    this.finalGeodesicDistanceM = const Value.absent(),
+    this.finalWeightedAccuracyM = const Value.absent(),
+    this.satellitesUsed = const Value.absent(),
+    this.l5LockCount = const Value.absent(),
+    this.qzssLockCount = const Value.absent(),
+    this.meanBasebandCn0DbHz = const Value.absent(),
+    this.spoofCheckScore = const Value.absent(),
+    this.gnssStallRecoveries = const Value.absent(),
+    this.hasGpxTrack = const Value.absent(),
+    this.skyplotJson = const Value.absent(),
+    this.seasonCommitRoot = const Value.absent(),
+    this.merkleProofJson = const Value.absent(),
+    this.prevEntrySha512 = const Value.absent(),
+    this.entrySha512 = const Value.absent(),
+    this.keystoreEcdsaSigBase64 = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ItizuArrivalRecordsTableCompanion.insert({
+    required String missionId,
+    required int season,
+    required int completionNumber,
+    required String spotId,
+    required String spotName,
+    required String municipality,
+    required String areaGroup,
+    required double targetLat,
+    required double targetLon,
+    required int drawnAtUtcMs,
+    required int arrivedAtUtcMs,
+    required int monotonicDurationMs,
+    this.startLat = const Value.absent(),
+    this.startLon = const Value.absent(),
+    required double startGeodesicDistanceM,
+    required double plannedRouteDistanceM,
+    required double plannedElevationGainM,
+    required double actualEkfDistanceM,
+    required double actualElevationGainM,
+    required double avgSpeedKmh,
+    required double maxSpeedKmh,
+    required String bicycleProfile,
+    required String arrivalNetworkMode,
+    required double finalGeodesicDistanceM,
+    required double finalWeightedAccuracyM,
+    required int satellitesUsed,
+    required int l5LockCount,
+    required int qzssLockCount,
+    required double meanBasebandCn0DbHz,
+    required double spoofCheckScore,
+    required int gnssStallRecoveries,
+    this.hasGpxTrack = const Value.absent(),
+    this.skyplotJson = const Value.absent(),
+    this.seasonCommitRoot = const Value.absent(),
+    this.merkleProofJson = const Value.absent(),
+    required String prevEntrySha512,
+    required String entrySha512,
+    required String keystoreEcdsaSigBase64,
+    this.rowid = const Value.absent(),
+  }) : missionId = Value(missionId),
+       season = Value(season),
+       completionNumber = Value(completionNumber),
+       spotId = Value(spotId),
+       spotName = Value(spotName),
+       municipality = Value(municipality),
+       areaGroup = Value(areaGroup),
+       targetLat = Value(targetLat),
+       targetLon = Value(targetLon),
+       drawnAtUtcMs = Value(drawnAtUtcMs),
+       arrivedAtUtcMs = Value(arrivedAtUtcMs),
+       monotonicDurationMs = Value(monotonicDurationMs),
+       startGeodesicDistanceM = Value(startGeodesicDistanceM),
+       plannedRouteDistanceM = Value(plannedRouteDistanceM),
+       plannedElevationGainM = Value(plannedElevationGainM),
+       actualEkfDistanceM = Value(actualEkfDistanceM),
+       actualElevationGainM = Value(actualElevationGainM),
+       avgSpeedKmh = Value(avgSpeedKmh),
+       maxSpeedKmh = Value(maxSpeedKmh),
+       bicycleProfile = Value(bicycleProfile),
+       arrivalNetworkMode = Value(arrivalNetworkMode),
+       finalGeodesicDistanceM = Value(finalGeodesicDistanceM),
+       finalWeightedAccuracyM = Value(finalWeightedAccuracyM),
+       satellitesUsed = Value(satellitesUsed),
+       l5LockCount = Value(l5LockCount),
+       qzssLockCount = Value(qzssLockCount),
+       meanBasebandCn0DbHz = Value(meanBasebandCn0DbHz),
+       spoofCheckScore = Value(spoofCheckScore),
+       gnssStallRecoveries = Value(gnssStallRecoveries),
+       prevEntrySha512 = Value(prevEntrySha512),
+       entrySha512 = Value(entrySha512),
+       keystoreEcdsaSigBase64 = Value(keystoreEcdsaSigBase64);
+  static Insertable<ItizuArrivalRecordsTableData> custom({
+    Expression<String>? missionId,
+    Expression<int>? season,
+    Expression<int>? completionNumber,
+    Expression<String>? spotId,
+    Expression<String>? spotName,
+    Expression<String>? municipality,
+    Expression<String>? areaGroup,
+    Expression<double>? targetLat,
+    Expression<double>? targetLon,
+    Expression<int>? drawnAtUtcMs,
+    Expression<int>? arrivedAtUtcMs,
+    Expression<int>? monotonicDurationMs,
+    Expression<double>? startLat,
+    Expression<double>? startLon,
+    Expression<double>? startGeodesicDistanceM,
+    Expression<double>? plannedRouteDistanceM,
+    Expression<double>? plannedElevationGainM,
+    Expression<double>? actualEkfDistanceM,
+    Expression<double>? actualElevationGainM,
+    Expression<double>? avgSpeedKmh,
+    Expression<double>? maxSpeedKmh,
+    Expression<String>? bicycleProfile,
+    Expression<String>? arrivalNetworkMode,
+    Expression<double>? finalGeodesicDistanceM,
+    Expression<double>? finalWeightedAccuracyM,
+    Expression<int>? satellitesUsed,
+    Expression<int>? l5LockCount,
+    Expression<int>? qzssLockCount,
+    Expression<double>? meanBasebandCn0DbHz,
+    Expression<double>? spoofCheckScore,
+    Expression<int>? gnssStallRecoveries,
+    Expression<bool>? hasGpxTrack,
+    Expression<String>? skyplotJson,
+    Expression<String>? seasonCommitRoot,
+    Expression<String>? merkleProofJson,
+    Expression<String>? prevEntrySha512,
+    Expression<String>? entrySha512,
+    Expression<String>? keystoreEcdsaSigBase64,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (missionId != null) 'mission_id': missionId,
+      if (season != null) 'season': season,
+      if (completionNumber != null) 'completion_number': completionNumber,
+      if (spotId != null) 'spot_id': spotId,
+      if (spotName != null) 'spot_name': spotName,
+      if (municipality != null) 'municipality': municipality,
+      if (areaGroup != null) 'area_group': areaGroup,
+      if (targetLat != null) 'target_lat': targetLat,
+      if (targetLon != null) 'target_lon': targetLon,
+      if (drawnAtUtcMs != null) 'drawn_at_utc_ms': drawnAtUtcMs,
+      if (arrivedAtUtcMs != null) 'arrived_at_utc_ms': arrivedAtUtcMs,
+      if (monotonicDurationMs != null)
+        'monotonic_duration_ms': monotonicDurationMs,
+      if (startLat != null) 'start_lat': startLat,
+      if (startLon != null) 'start_lon': startLon,
+      if (startGeodesicDistanceM != null)
+        'start_geodesic_distance_m': startGeodesicDistanceM,
+      if (plannedRouteDistanceM != null)
+        'planned_route_distance_m': plannedRouteDistanceM,
+      if (plannedElevationGainM != null)
+        'planned_elevation_gain_m': plannedElevationGainM,
+      if (actualEkfDistanceM != null)
+        'actual_ekf_distance_m': actualEkfDistanceM,
+      if (actualElevationGainM != null)
+        'actual_elevation_gain_m': actualElevationGainM,
+      if (avgSpeedKmh != null) 'avg_speed_kmh': avgSpeedKmh,
+      if (maxSpeedKmh != null) 'max_speed_kmh': maxSpeedKmh,
+      if (bicycleProfile != null) 'bicycle_profile': bicycleProfile,
+      if (arrivalNetworkMode != null)
+        'arrival_network_mode': arrivalNetworkMode,
+      if (finalGeodesicDistanceM != null)
+        'final_geodesic_distance_m': finalGeodesicDistanceM,
+      if (finalWeightedAccuracyM != null)
+        'final_weighted_accuracy_m': finalWeightedAccuracyM,
+      if (satellitesUsed != null) 'satellites_used': satellitesUsed,
+      if (l5LockCount != null) 'l5_lock_count': l5LockCount,
+      if (qzssLockCount != null) 'qzss_lock_count': qzssLockCount,
+      if (meanBasebandCn0DbHz != null)
+        'mean_baseband_cn0_db_hz': meanBasebandCn0DbHz,
+      if (spoofCheckScore != null) 'spoof_check_score': spoofCheckScore,
+      if (gnssStallRecoveries != null)
+        'gnss_stall_recoveries': gnssStallRecoveries,
+      if (hasGpxTrack != null) 'has_gpx_track': hasGpxTrack,
+      if (skyplotJson != null) 'skyplot_json': skyplotJson,
+      if (seasonCommitRoot != null) 'season_commit_root': seasonCommitRoot,
+      if (merkleProofJson != null) 'merkle_proof_json': merkleProofJson,
+      if (prevEntrySha512 != null) 'prev_entry_sha512': prevEntrySha512,
+      if (entrySha512 != null) 'entry_sha512': entrySha512,
+      if (keystoreEcdsaSigBase64 != null)
+        'keystore_ecdsa_sig_base64': keystoreEcdsaSigBase64,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ItizuArrivalRecordsTableCompanion copyWith({
+    Value<String>? missionId,
+    Value<int>? season,
+    Value<int>? completionNumber,
+    Value<String>? spotId,
+    Value<String>? spotName,
+    Value<String>? municipality,
+    Value<String>? areaGroup,
+    Value<double>? targetLat,
+    Value<double>? targetLon,
+    Value<int>? drawnAtUtcMs,
+    Value<int>? arrivedAtUtcMs,
+    Value<int>? monotonicDurationMs,
+    Value<double?>? startLat,
+    Value<double?>? startLon,
+    Value<double>? startGeodesicDistanceM,
+    Value<double>? plannedRouteDistanceM,
+    Value<double>? plannedElevationGainM,
+    Value<double>? actualEkfDistanceM,
+    Value<double>? actualElevationGainM,
+    Value<double>? avgSpeedKmh,
+    Value<double>? maxSpeedKmh,
+    Value<String>? bicycleProfile,
+    Value<String>? arrivalNetworkMode,
+    Value<double>? finalGeodesicDistanceM,
+    Value<double>? finalWeightedAccuracyM,
+    Value<int>? satellitesUsed,
+    Value<int>? l5LockCount,
+    Value<int>? qzssLockCount,
+    Value<double>? meanBasebandCn0DbHz,
+    Value<double>? spoofCheckScore,
+    Value<int>? gnssStallRecoveries,
+    Value<bool>? hasGpxTrack,
+    Value<String>? skyplotJson,
+    Value<String>? seasonCommitRoot,
+    Value<String>? merkleProofJson,
+    Value<String>? prevEntrySha512,
+    Value<String>? entrySha512,
+    Value<String>? keystoreEcdsaSigBase64,
+    Value<int>? rowid,
+  }) {
+    return ItizuArrivalRecordsTableCompanion(
+      missionId: missionId ?? this.missionId,
+      season: season ?? this.season,
+      completionNumber: completionNumber ?? this.completionNumber,
+      spotId: spotId ?? this.spotId,
+      spotName: spotName ?? this.spotName,
+      municipality: municipality ?? this.municipality,
+      areaGroup: areaGroup ?? this.areaGroup,
+      targetLat: targetLat ?? this.targetLat,
+      targetLon: targetLon ?? this.targetLon,
+      drawnAtUtcMs: drawnAtUtcMs ?? this.drawnAtUtcMs,
+      arrivedAtUtcMs: arrivedAtUtcMs ?? this.arrivedAtUtcMs,
+      monotonicDurationMs: monotonicDurationMs ?? this.monotonicDurationMs,
+      startLat: startLat ?? this.startLat,
+      startLon: startLon ?? this.startLon,
+      startGeodesicDistanceM:
+          startGeodesicDistanceM ?? this.startGeodesicDistanceM,
+      plannedRouteDistanceM:
+          plannedRouteDistanceM ?? this.plannedRouteDistanceM,
+      plannedElevationGainM:
+          plannedElevationGainM ?? this.plannedElevationGainM,
+      actualEkfDistanceM: actualEkfDistanceM ?? this.actualEkfDistanceM,
+      actualElevationGainM: actualElevationGainM ?? this.actualElevationGainM,
+      avgSpeedKmh: avgSpeedKmh ?? this.avgSpeedKmh,
+      maxSpeedKmh: maxSpeedKmh ?? this.maxSpeedKmh,
+      bicycleProfile: bicycleProfile ?? this.bicycleProfile,
+      arrivalNetworkMode: arrivalNetworkMode ?? this.arrivalNetworkMode,
+      finalGeodesicDistanceM:
+          finalGeodesicDistanceM ?? this.finalGeodesicDistanceM,
+      finalWeightedAccuracyM:
+          finalWeightedAccuracyM ?? this.finalWeightedAccuracyM,
+      satellitesUsed: satellitesUsed ?? this.satellitesUsed,
+      l5LockCount: l5LockCount ?? this.l5LockCount,
+      qzssLockCount: qzssLockCount ?? this.qzssLockCount,
+      meanBasebandCn0DbHz: meanBasebandCn0DbHz ?? this.meanBasebandCn0DbHz,
+      spoofCheckScore: spoofCheckScore ?? this.spoofCheckScore,
+      gnssStallRecoveries: gnssStallRecoveries ?? this.gnssStallRecoveries,
+      hasGpxTrack: hasGpxTrack ?? this.hasGpxTrack,
+      skyplotJson: skyplotJson ?? this.skyplotJson,
+      seasonCommitRoot: seasonCommitRoot ?? this.seasonCommitRoot,
+      merkleProofJson: merkleProofJson ?? this.merkleProofJson,
+      prevEntrySha512: prevEntrySha512 ?? this.prevEntrySha512,
+      entrySha512: entrySha512 ?? this.entrySha512,
+      keystoreEcdsaSigBase64:
+          keystoreEcdsaSigBase64 ?? this.keystoreEcdsaSigBase64,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (missionId.present) {
+      map['mission_id'] = Variable<String>(missionId.value);
+    }
+    if (season.present) {
+      map['season'] = Variable<int>(season.value);
+    }
+    if (completionNumber.present) {
+      map['completion_number'] = Variable<int>(completionNumber.value);
+    }
+    if (spotId.present) {
+      map['spot_id'] = Variable<String>(spotId.value);
+    }
+    if (spotName.present) {
+      map['spot_name'] = Variable<String>(spotName.value);
+    }
+    if (municipality.present) {
+      map['municipality'] = Variable<String>(municipality.value);
+    }
+    if (areaGroup.present) {
+      map['area_group'] = Variable<String>(areaGroup.value);
+    }
+    if (targetLat.present) {
+      map['target_lat'] = Variable<double>(targetLat.value);
+    }
+    if (targetLon.present) {
+      map['target_lon'] = Variable<double>(targetLon.value);
+    }
+    if (drawnAtUtcMs.present) {
+      map['drawn_at_utc_ms'] = Variable<int>(drawnAtUtcMs.value);
+    }
+    if (arrivedAtUtcMs.present) {
+      map['arrived_at_utc_ms'] = Variable<int>(arrivedAtUtcMs.value);
+    }
+    if (monotonicDurationMs.present) {
+      map['monotonic_duration_ms'] = Variable<int>(monotonicDurationMs.value);
+    }
+    if (startLat.present) {
+      map['start_lat'] = Variable<double>(startLat.value);
+    }
+    if (startLon.present) {
+      map['start_lon'] = Variable<double>(startLon.value);
+    }
+    if (startGeodesicDistanceM.present) {
+      map['start_geodesic_distance_m'] = Variable<double>(
+        startGeodesicDistanceM.value,
+      );
+    }
+    if (plannedRouteDistanceM.present) {
+      map['planned_route_distance_m'] = Variable<double>(
+        plannedRouteDistanceM.value,
+      );
+    }
+    if (plannedElevationGainM.present) {
+      map['planned_elevation_gain_m'] = Variable<double>(
+        plannedElevationGainM.value,
+      );
+    }
+    if (actualEkfDistanceM.present) {
+      map['actual_ekf_distance_m'] = Variable<double>(actualEkfDistanceM.value);
+    }
+    if (actualElevationGainM.present) {
+      map['actual_elevation_gain_m'] = Variable<double>(
+        actualElevationGainM.value,
+      );
+    }
+    if (avgSpeedKmh.present) {
+      map['avg_speed_kmh'] = Variable<double>(avgSpeedKmh.value);
+    }
+    if (maxSpeedKmh.present) {
+      map['max_speed_kmh'] = Variable<double>(maxSpeedKmh.value);
+    }
+    if (bicycleProfile.present) {
+      map['bicycle_profile'] = Variable<String>(bicycleProfile.value);
+    }
+    if (arrivalNetworkMode.present) {
+      map['arrival_network_mode'] = Variable<String>(arrivalNetworkMode.value);
+    }
+    if (finalGeodesicDistanceM.present) {
+      map['final_geodesic_distance_m'] = Variable<double>(
+        finalGeodesicDistanceM.value,
+      );
+    }
+    if (finalWeightedAccuracyM.present) {
+      map['final_weighted_accuracy_m'] = Variable<double>(
+        finalWeightedAccuracyM.value,
+      );
+    }
+    if (satellitesUsed.present) {
+      map['satellites_used'] = Variable<int>(satellitesUsed.value);
+    }
+    if (l5LockCount.present) {
+      map['l5_lock_count'] = Variable<int>(l5LockCount.value);
+    }
+    if (qzssLockCount.present) {
+      map['qzss_lock_count'] = Variable<int>(qzssLockCount.value);
+    }
+    if (meanBasebandCn0DbHz.present) {
+      map['mean_baseband_cn0_db_hz'] = Variable<double>(
+        meanBasebandCn0DbHz.value,
+      );
+    }
+    if (spoofCheckScore.present) {
+      map['spoof_check_score'] = Variable<double>(spoofCheckScore.value);
+    }
+    if (gnssStallRecoveries.present) {
+      map['gnss_stall_recoveries'] = Variable<int>(gnssStallRecoveries.value);
+    }
+    if (hasGpxTrack.present) {
+      map['has_gpx_track'] = Variable<bool>(hasGpxTrack.value);
+    }
+    if (skyplotJson.present) {
+      map['skyplot_json'] = Variable<String>(skyplotJson.value);
+    }
+    if (seasonCommitRoot.present) {
+      map['season_commit_root'] = Variable<String>(seasonCommitRoot.value);
+    }
+    if (merkleProofJson.present) {
+      map['merkle_proof_json'] = Variable<String>(merkleProofJson.value);
+    }
+    if (prevEntrySha512.present) {
+      map['prev_entry_sha512'] = Variable<String>(prevEntrySha512.value);
+    }
+    if (entrySha512.present) {
+      map['entry_sha512'] = Variable<String>(entrySha512.value);
+    }
+    if (keystoreEcdsaSigBase64.present) {
+      map['keystore_ecdsa_sig_base64'] = Variable<String>(
+        keystoreEcdsaSigBase64.value,
+      );
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuArrivalRecordsTableCompanion(')
+          ..write('missionId: $missionId, ')
+          ..write('season: $season, ')
+          ..write('completionNumber: $completionNumber, ')
+          ..write('spotId: $spotId, ')
+          ..write('spotName: $spotName, ')
+          ..write('municipality: $municipality, ')
+          ..write('areaGroup: $areaGroup, ')
+          ..write('targetLat: $targetLat, ')
+          ..write('targetLon: $targetLon, ')
+          ..write('drawnAtUtcMs: $drawnAtUtcMs, ')
+          ..write('arrivedAtUtcMs: $arrivedAtUtcMs, ')
+          ..write('monotonicDurationMs: $monotonicDurationMs, ')
+          ..write('startLat: $startLat, ')
+          ..write('startLon: $startLon, ')
+          ..write('startGeodesicDistanceM: $startGeodesicDistanceM, ')
+          ..write('plannedRouteDistanceM: $plannedRouteDistanceM, ')
+          ..write('plannedElevationGainM: $plannedElevationGainM, ')
+          ..write('actualEkfDistanceM: $actualEkfDistanceM, ')
+          ..write('actualElevationGainM: $actualElevationGainM, ')
+          ..write('avgSpeedKmh: $avgSpeedKmh, ')
+          ..write('maxSpeedKmh: $maxSpeedKmh, ')
+          ..write('bicycleProfile: $bicycleProfile, ')
+          ..write('arrivalNetworkMode: $arrivalNetworkMode, ')
+          ..write('finalGeodesicDistanceM: $finalGeodesicDistanceM, ')
+          ..write('finalWeightedAccuracyM: $finalWeightedAccuracyM, ')
+          ..write('satellitesUsed: $satellitesUsed, ')
+          ..write('l5LockCount: $l5LockCount, ')
+          ..write('qzssLockCount: $qzssLockCount, ')
+          ..write('meanBasebandCn0DbHz: $meanBasebandCn0DbHz, ')
+          ..write('spoofCheckScore: $spoofCheckScore, ')
+          ..write('gnssStallRecoveries: $gnssStallRecoveries, ')
+          ..write('hasGpxTrack: $hasGpxTrack, ')
+          ..write('skyplotJson: $skyplotJson, ')
+          ..write('seasonCommitRoot: $seasonCommitRoot, ')
+          ..write('merkleProofJson: $merkleProofJson, ')
+          ..write('prevEntrySha512: $prevEntrySha512, ')
+          ..write('entrySha512: $entrySha512, ')
+          ..write('keystoreEcdsaSigBase64: $keystoreEcdsaSigBase64, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ItizuTrackPointsTableTable extends ItizuTrackPointsTable
+    with TableInfo<$ItizuTrackPointsTableTable, ItizuTrackPointsTableData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ItizuTrackPointsTableTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _missionIdMeta = const VerificationMeta(
+    'missionId',
+  );
+  @override
+  late final GeneratedColumn<String> missionId = GeneratedColumn<String>(
+    'mission_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _seqMeta = const VerificationMeta('seq');
+  @override
+  late final GeneratedColumn<int> seq = GeneratedColumn<int>(
+    'seq',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _timestampUtcMsMeta = const VerificationMeta(
+    'timestampUtcMs',
+  );
+  @override
+  late final GeneratedColumn<int> timestampUtcMs = GeneratedColumn<int>(
+    'timestamp_utc_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _elapsedMsMeta = const VerificationMeta(
+    'elapsedMs',
+  );
+  @override
+  late final GeneratedColumn<int> elapsedMs = GeneratedColumn<int>(
+    'elapsed_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _latMeta = const VerificationMeta('lat');
+  @override
+  late final GeneratedColumn<double> lat = GeneratedColumn<double>(
+    'lat',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _lonMeta = const VerificationMeta('lon');
+  @override
+  late final GeneratedColumn<double> lon = GeneratedColumn<double>(
+    'lon',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _elevationMMeta = const VerificationMeta(
+    'elevationM',
+  );
+  @override
+  late final GeneratedColumn<double> elevationM = GeneratedColumn<double>(
+    'elevation_m',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _speedMpsMeta = const VerificationMeta(
+    'speedMps',
+  );
+  @override
+  late final GeneratedColumn<double> speedMps = GeneratedColumn<double>(
+    'speed_mps',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _accuracyMMeta = const VerificationMeta(
+    'accuracyM',
+  );
+  @override
+  late final GeneratedColumn<double> accuracyM = GeneratedColumn<double>(
+    'accuracy_m',
+    aliasedName,
+    false,
+    type: DriftSqlType.double,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _isOfflineGnssMeta = const VerificationMeta(
+    'isOfflineGnss',
+  );
+  @override
+  late final GeneratedColumn<bool> isOfflineGnss = GeneratedColumn<bool>(
+    'is_offline_gnss',
+    aliasedName,
+    false,
+    type: DriftSqlType.bool,
+    requiredDuringInsert: true,
+    defaultConstraints: GeneratedColumn.constraintIsAlways(
+      'CHECK ("is_offline_gnss" IN (0, 1))',
+    ),
+  );
+  static const VerificationMeta _cumulativeDistanceMMeta =
+      const VerificationMeta('cumulativeDistanceM');
+  @override
+  late final GeneratedColumn<double> cumulativeDistanceM =
+      GeneratedColumn<double>(
+        'cumulative_distance_m',
+        aliasedName,
+        false,
+        type: DriftSqlType.double,
+        requiredDuringInsert: true,
+      );
+  @override
+  List<GeneratedColumn> get $columns => [
+    missionId,
+    seq,
+    timestampUtcMs,
+    elapsedMs,
+    lat,
+    lon,
+    elevationM,
+    speedMps,
+    accuracyM,
+    isOfflineGnss,
+    cumulativeDistanceM,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'itizu_track_points';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ItizuTrackPointsTableData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('mission_id')) {
+      context.handle(
+        _missionIdMeta,
+        missionId.isAcceptableOrUnknown(data['mission_id']!, _missionIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_missionIdMeta);
+    }
+    if (data.containsKey('seq')) {
+      context.handle(
+        _seqMeta,
+        seq.isAcceptableOrUnknown(data['seq']!, _seqMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_seqMeta);
+    }
+    if (data.containsKey('timestamp_utc_ms')) {
+      context.handle(
+        _timestampUtcMsMeta,
+        timestampUtcMs.isAcceptableOrUnknown(
+          data['timestamp_utc_ms']!,
+          _timestampUtcMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_timestampUtcMsMeta);
+    }
+    if (data.containsKey('elapsed_ms')) {
+      context.handle(
+        _elapsedMsMeta,
+        elapsedMs.isAcceptableOrUnknown(data['elapsed_ms']!, _elapsedMsMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_elapsedMsMeta);
+    }
+    if (data.containsKey('lat')) {
+      context.handle(
+        _latMeta,
+        lat.isAcceptableOrUnknown(data['lat']!, _latMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_latMeta);
+    }
+    if (data.containsKey('lon')) {
+      context.handle(
+        _lonMeta,
+        lon.isAcceptableOrUnknown(data['lon']!, _lonMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_lonMeta);
+    }
+    if (data.containsKey('elevation_m')) {
+      context.handle(
+        _elevationMMeta,
+        elevationM.isAcceptableOrUnknown(data['elevation_m']!, _elevationMMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_elevationMMeta);
+    }
+    if (data.containsKey('speed_mps')) {
+      context.handle(
+        _speedMpsMeta,
+        speedMps.isAcceptableOrUnknown(data['speed_mps']!, _speedMpsMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_speedMpsMeta);
+    }
+    if (data.containsKey('accuracy_m')) {
+      context.handle(
+        _accuracyMMeta,
+        accuracyM.isAcceptableOrUnknown(data['accuracy_m']!, _accuracyMMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_accuracyMMeta);
+    }
+    if (data.containsKey('is_offline_gnss')) {
+      context.handle(
+        _isOfflineGnssMeta,
+        isOfflineGnss.isAcceptableOrUnknown(
+          data['is_offline_gnss']!,
+          _isOfflineGnssMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_isOfflineGnssMeta);
+    }
+    if (data.containsKey('cumulative_distance_m')) {
+      context.handle(
+        _cumulativeDistanceMMeta,
+        cumulativeDistanceM.isAcceptableOrUnknown(
+          data['cumulative_distance_m']!,
+          _cumulativeDistanceMMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_cumulativeDistanceMMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {missionId, seq};
+  @override
+  ItizuTrackPointsTableData map(
+    Map<String, dynamic> data, {
+    String? tablePrefix,
+  }) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ItizuTrackPointsTableData(
+      missionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mission_id'],
+      )!,
+      seq: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}seq'],
+      )!,
+      timestampUtcMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}timestamp_utc_ms'],
+      )!,
+      elapsedMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}elapsed_ms'],
+      )!,
+      lat: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}lat'],
+      )!,
+      lon: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}lon'],
+      )!,
+      elevationM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}elevation_m'],
+      )!,
+      speedMps: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}speed_mps'],
+      )!,
+      accuracyM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}accuracy_m'],
+      )!,
+      isOfflineGnss: attachedDatabase.typeMapping.read(
+        DriftSqlType.bool,
+        data['${effectivePrefix}is_offline_gnss'],
+      )!,
+      cumulativeDistanceM: attachedDatabase.typeMapping.read(
+        DriftSqlType.double,
+        data['${effectivePrefix}cumulative_distance_m'],
+      )!,
+    );
+  }
+
+  @override
+  $ItizuTrackPointsTableTable createAlias(String alias) {
+    return $ItizuTrackPointsTableTable(attachedDatabase, alias);
+  }
+}
+
+class ItizuTrackPointsTableData extends DataClass
+    implements Insertable<ItizuTrackPointsTableData> {
+  final String missionId;
+  final int seq;
+  final int timestampUtcMs;
+  final int elapsedMs;
+  final double lat;
+  final double lon;
+  final double elevationM;
+  final double speedMps;
+  final double accuracyM;
+  final bool isOfflineGnss;
+  final double cumulativeDistanceM;
+  const ItizuTrackPointsTableData({
+    required this.missionId,
+    required this.seq,
+    required this.timestampUtcMs,
+    required this.elapsedMs,
+    required this.lat,
+    required this.lon,
+    required this.elevationM,
+    required this.speedMps,
+    required this.accuracyM,
+    required this.isOfflineGnss,
+    required this.cumulativeDistanceM,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['mission_id'] = Variable<String>(missionId);
+    map['seq'] = Variable<int>(seq);
+    map['timestamp_utc_ms'] = Variable<int>(timestampUtcMs);
+    map['elapsed_ms'] = Variable<int>(elapsedMs);
+    map['lat'] = Variable<double>(lat);
+    map['lon'] = Variable<double>(lon);
+    map['elevation_m'] = Variable<double>(elevationM);
+    map['speed_mps'] = Variable<double>(speedMps);
+    map['accuracy_m'] = Variable<double>(accuracyM);
+    map['is_offline_gnss'] = Variable<bool>(isOfflineGnss);
+    map['cumulative_distance_m'] = Variable<double>(cumulativeDistanceM);
+    return map;
+  }
+
+  ItizuTrackPointsTableCompanion toCompanion(bool nullToAbsent) {
+    return ItizuTrackPointsTableCompanion(
+      missionId: Value(missionId),
+      seq: Value(seq),
+      timestampUtcMs: Value(timestampUtcMs),
+      elapsedMs: Value(elapsedMs),
+      lat: Value(lat),
+      lon: Value(lon),
+      elevationM: Value(elevationM),
+      speedMps: Value(speedMps),
+      accuracyM: Value(accuracyM),
+      isOfflineGnss: Value(isOfflineGnss),
+      cumulativeDistanceM: Value(cumulativeDistanceM),
+    );
+  }
+
+  factory ItizuTrackPointsTableData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ItizuTrackPointsTableData(
+      missionId: serializer.fromJson<String>(json['missionId']),
+      seq: serializer.fromJson<int>(json['seq']),
+      timestampUtcMs: serializer.fromJson<int>(json['timestampUtcMs']),
+      elapsedMs: serializer.fromJson<int>(json['elapsedMs']),
+      lat: serializer.fromJson<double>(json['lat']),
+      lon: serializer.fromJson<double>(json['lon']),
+      elevationM: serializer.fromJson<double>(json['elevationM']),
+      speedMps: serializer.fromJson<double>(json['speedMps']),
+      accuracyM: serializer.fromJson<double>(json['accuracyM']),
+      isOfflineGnss: serializer.fromJson<bool>(json['isOfflineGnss']),
+      cumulativeDistanceM: serializer.fromJson<double>(
+        json['cumulativeDistanceM'],
+      ),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'missionId': serializer.toJson<String>(missionId),
+      'seq': serializer.toJson<int>(seq),
+      'timestampUtcMs': serializer.toJson<int>(timestampUtcMs),
+      'elapsedMs': serializer.toJson<int>(elapsedMs),
+      'lat': serializer.toJson<double>(lat),
+      'lon': serializer.toJson<double>(lon),
+      'elevationM': serializer.toJson<double>(elevationM),
+      'speedMps': serializer.toJson<double>(speedMps),
+      'accuracyM': serializer.toJson<double>(accuracyM),
+      'isOfflineGnss': serializer.toJson<bool>(isOfflineGnss),
+      'cumulativeDistanceM': serializer.toJson<double>(cumulativeDistanceM),
+    };
+  }
+
+  ItizuTrackPointsTableData copyWith({
+    String? missionId,
+    int? seq,
+    int? timestampUtcMs,
+    int? elapsedMs,
+    double? lat,
+    double? lon,
+    double? elevationM,
+    double? speedMps,
+    double? accuracyM,
+    bool? isOfflineGnss,
+    double? cumulativeDistanceM,
+  }) => ItizuTrackPointsTableData(
+    missionId: missionId ?? this.missionId,
+    seq: seq ?? this.seq,
+    timestampUtcMs: timestampUtcMs ?? this.timestampUtcMs,
+    elapsedMs: elapsedMs ?? this.elapsedMs,
+    lat: lat ?? this.lat,
+    lon: lon ?? this.lon,
+    elevationM: elevationM ?? this.elevationM,
+    speedMps: speedMps ?? this.speedMps,
+    accuracyM: accuracyM ?? this.accuracyM,
+    isOfflineGnss: isOfflineGnss ?? this.isOfflineGnss,
+    cumulativeDistanceM: cumulativeDistanceM ?? this.cumulativeDistanceM,
+  );
+  ItizuTrackPointsTableData copyWithCompanion(
+    ItizuTrackPointsTableCompanion data,
+  ) {
+    return ItizuTrackPointsTableData(
+      missionId: data.missionId.present ? data.missionId.value : this.missionId,
+      seq: data.seq.present ? data.seq.value : this.seq,
+      timestampUtcMs: data.timestampUtcMs.present
+          ? data.timestampUtcMs.value
+          : this.timestampUtcMs,
+      elapsedMs: data.elapsedMs.present ? data.elapsedMs.value : this.elapsedMs,
+      lat: data.lat.present ? data.lat.value : this.lat,
+      lon: data.lon.present ? data.lon.value : this.lon,
+      elevationM: data.elevationM.present
+          ? data.elevationM.value
+          : this.elevationM,
+      speedMps: data.speedMps.present ? data.speedMps.value : this.speedMps,
+      accuracyM: data.accuracyM.present ? data.accuracyM.value : this.accuracyM,
+      isOfflineGnss: data.isOfflineGnss.present
+          ? data.isOfflineGnss.value
+          : this.isOfflineGnss,
+      cumulativeDistanceM: data.cumulativeDistanceM.present
+          ? data.cumulativeDistanceM.value
+          : this.cumulativeDistanceM,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuTrackPointsTableData(')
+          ..write('missionId: $missionId, ')
+          ..write('seq: $seq, ')
+          ..write('timestampUtcMs: $timestampUtcMs, ')
+          ..write('elapsedMs: $elapsedMs, ')
+          ..write('lat: $lat, ')
+          ..write('lon: $lon, ')
+          ..write('elevationM: $elevationM, ')
+          ..write('speedMps: $speedMps, ')
+          ..write('accuracyM: $accuracyM, ')
+          ..write('isOfflineGnss: $isOfflineGnss, ')
+          ..write('cumulativeDistanceM: $cumulativeDistanceM')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    missionId,
+    seq,
+    timestampUtcMs,
+    elapsedMs,
+    lat,
+    lon,
+    elevationM,
+    speedMps,
+    accuracyM,
+    isOfflineGnss,
+    cumulativeDistanceM,
+  );
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ItizuTrackPointsTableData &&
+          other.missionId == this.missionId &&
+          other.seq == this.seq &&
+          other.timestampUtcMs == this.timestampUtcMs &&
+          other.elapsedMs == this.elapsedMs &&
+          other.lat == this.lat &&
+          other.lon == this.lon &&
+          other.elevationM == this.elevationM &&
+          other.speedMps == this.speedMps &&
+          other.accuracyM == this.accuracyM &&
+          other.isOfflineGnss == this.isOfflineGnss &&
+          other.cumulativeDistanceM == this.cumulativeDistanceM);
+}
+
+class ItizuTrackPointsTableCompanion
+    extends UpdateCompanion<ItizuTrackPointsTableData> {
+  final Value<String> missionId;
+  final Value<int> seq;
+  final Value<int> timestampUtcMs;
+  final Value<int> elapsedMs;
+  final Value<double> lat;
+  final Value<double> lon;
+  final Value<double> elevationM;
+  final Value<double> speedMps;
+  final Value<double> accuracyM;
+  final Value<bool> isOfflineGnss;
+  final Value<double> cumulativeDistanceM;
+  final Value<int> rowid;
+  const ItizuTrackPointsTableCompanion({
+    this.missionId = const Value.absent(),
+    this.seq = const Value.absent(),
+    this.timestampUtcMs = const Value.absent(),
+    this.elapsedMs = const Value.absent(),
+    this.lat = const Value.absent(),
+    this.lon = const Value.absent(),
+    this.elevationM = const Value.absent(),
+    this.speedMps = const Value.absent(),
+    this.accuracyM = const Value.absent(),
+    this.isOfflineGnss = const Value.absent(),
+    this.cumulativeDistanceM = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ItizuTrackPointsTableCompanion.insert({
+    required String missionId,
+    required int seq,
+    required int timestampUtcMs,
+    required int elapsedMs,
+    required double lat,
+    required double lon,
+    required double elevationM,
+    required double speedMps,
+    required double accuracyM,
+    required bool isOfflineGnss,
+    required double cumulativeDistanceM,
+    this.rowid = const Value.absent(),
+  }) : missionId = Value(missionId),
+       seq = Value(seq),
+       timestampUtcMs = Value(timestampUtcMs),
+       elapsedMs = Value(elapsedMs),
+       lat = Value(lat),
+       lon = Value(lon),
+       elevationM = Value(elevationM),
+       speedMps = Value(speedMps),
+       accuracyM = Value(accuracyM),
+       isOfflineGnss = Value(isOfflineGnss),
+       cumulativeDistanceM = Value(cumulativeDistanceM);
+  static Insertable<ItizuTrackPointsTableData> custom({
+    Expression<String>? missionId,
+    Expression<int>? seq,
+    Expression<int>? timestampUtcMs,
+    Expression<int>? elapsedMs,
+    Expression<double>? lat,
+    Expression<double>? lon,
+    Expression<double>? elevationM,
+    Expression<double>? speedMps,
+    Expression<double>? accuracyM,
+    Expression<bool>? isOfflineGnss,
+    Expression<double>? cumulativeDistanceM,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (missionId != null) 'mission_id': missionId,
+      if (seq != null) 'seq': seq,
+      if (timestampUtcMs != null) 'timestamp_utc_ms': timestampUtcMs,
+      if (elapsedMs != null) 'elapsed_ms': elapsedMs,
+      if (lat != null) 'lat': lat,
+      if (lon != null) 'lon': lon,
+      if (elevationM != null) 'elevation_m': elevationM,
+      if (speedMps != null) 'speed_mps': speedMps,
+      if (accuracyM != null) 'accuracy_m': accuracyM,
+      if (isOfflineGnss != null) 'is_offline_gnss': isOfflineGnss,
+      if (cumulativeDistanceM != null)
+        'cumulative_distance_m': cumulativeDistanceM,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ItizuTrackPointsTableCompanion copyWith({
+    Value<String>? missionId,
+    Value<int>? seq,
+    Value<int>? timestampUtcMs,
+    Value<int>? elapsedMs,
+    Value<double>? lat,
+    Value<double>? lon,
+    Value<double>? elevationM,
+    Value<double>? speedMps,
+    Value<double>? accuracyM,
+    Value<bool>? isOfflineGnss,
+    Value<double>? cumulativeDistanceM,
+    Value<int>? rowid,
+  }) {
+    return ItizuTrackPointsTableCompanion(
+      missionId: missionId ?? this.missionId,
+      seq: seq ?? this.seq,
+      timestampUtcMs: timestampUtcMs ?? this.timestampUtcMs,
+      elapsedMs: elapsedMs ?? this.elapsedMs,
+      lat: lat ?? this.lat,
+      lon: lon ?? this.lon,
+      elevationM: elevationM ?? this.elevationM,
+      speedMps: speedMps ?? this.speedMps,
+      accuracyM: accuracyM ?? this.accuracyM,
+      isOfflineGnss: isOfflineGnss ?? this.isOfflineGnss,
+      cumulativeDistanceM: cumulativeDistanceM ?? this.cumulativeDistanceM,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (missionId.present) {
+      map['mission_id'] = Variable<String>(missionId.value);
+    }
+    if (seq.present) {
+      map['seq'] = Variable<int>(seq.value);
+    }
+    if (timestampUtcMs.present) {
+      map['timestamp_utc_ms'] = Variable<int>(timestampUtcMs.value);
+    }
+    if (elapsedMs.present) {
+      map['elapsed_ms'] = Variable<int>(elapsedMs.value);
+    }
+    if (lat.present) {
+      map['lat'] = Variable<double>(lat.value);
+    }
+    if (lon.present) {
+      map['lon'] = Variable<double>(lon.value);
+    }
+    if (elevationM.present) {
+      map['elevation_m'] = Variable<double>(elevationM.value);
+    }
+    if (speedMps.present) {
+      map['speed_mps'] = Variable<double>(speedMps.value);
+    }
+    if (accuracyM.present) {
+      map['accuracy_m'] = Variable<double>(accuracyM.value);
+    }
+    if (isOfflineGnss.present) {
+      map['is_offline_gnss'] = Variable<bool>(isOfflineGnss.value);
+    }
+    if (cumulativeDistanceM.present) {
+      map['cumulative_distance_m'] = Variable<double>(
+        cumulativeDistanceM.value,
+      );
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuTrackPointsTableCompanion(')
+          ..write('missionId: $missionId, ')
+          ..write('seq: $seq, ')
+          ..write('timestampUtcMs: $timestampUtcMs, ')
+          ..write('elapsedMs: $elapsedMs, ')
+          ..write('lat: $lat, ')
+          ..write('lon: $lon, ')
+          ..write('elevationM: $elevationM, ')
+          ..write('speedMps: $speedMps, ')
+          ..write('accuracyM: $accuracyM, ')
+          ..write('isOfflineGnss: $isOfflineGnss, ')
+          ..write('cumulativeDistanceM: $cumulativeDistanceM, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ItizuSpotProgressTableTable extends ItizuSpotProgressTable
+    with TableInfo<$ItizuSpotProgressTableTable, ItizuSpotProgressTableData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ItizuSpotProgressTableTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _seasonMeta = const VerificationMeta('season');
+  @override
+  late final GeneratedColumn<int> season = GeneratedColumn<int>(
+    'season',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _spotIdMeta = const VerificationMeta('spotId');
+  @override
+  late final GeneratedColumn<String> spotId = GeneratedColumn<String>(
+    'spot_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _missionIdMeta = const VerificationMeta(
+    'missionId',
+  );
+  @override
+  late final GeneratedColumn<String> missionId = GeneratedColumn<String>(
+    'mission_id',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _completedAtUtcMsMeta = const VerificationMeta(
+    'completedAtUtcMs',
+  );
+  @override
+  late final GeneratedColumn<int> completedAtUtcMs = GeneratedColumn<int>(
+    'completed_at_utc_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [
+    season,
+    spotId,
+    missionId,
+    completedAtUtcMs,
+  ];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'itizu_spot_progress';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ItizuSpotProgressTableData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('season')) {
+      context.handle(
+        _seasonMeta,
+        season.isAcceptableOrUnknown(data['season']!, _seasonMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_seasonMeta);
+    }
+    if (data.containsKey('spot_id')) {
+      context.handle(
+        _spotIdMeta,
+        spotId.isAcceptableOrUnknown(data['spot_id']!, _spotIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_spotIdMeta);
+    }
+    if (data.containsKey('mission_id')) {
+      context.handle(
+        _missionIdMeta,
+        missionId.isAcceptableOrUnknown(data['mission_id']!, _missionIdMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_missionIdMeta);
+    }
+    if (data.containsKey('completed_at_utc_ms')) {
+      context.handle(
+        _completedAtUtcMsMeta,
+        completedAtUtcMs.isAcceptableOrUnknown(
+          data['completed_at_utc_ms']!,
+          _completedAtUtcMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_completedAtUtcMsMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {season, spotId};
+  @override
+  ItizuSpotProgressTableData map(
+    Map<String, dynamic> data, {
+    String? tablePrefix,
+  }) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ItizuSpotProgressTableData(
+      season: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}season'],
+      )!,
+      spotId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}spot_id'],
+      )!,
+      missionId: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}mission_id'],
+      )!,
+      completedAtUtcMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}completed_at_utc_ms'],
+      )!,
+    );
+  }
+
+  @override
+  $ItizuSpotProgressTableTable createAlias(String alias) {
+    return $ItizuSpotProgressTableTable(attachedDatabase, alias);
+  }
+}
+
+class ItizuSpotProgressTableData extends DataClass
+    implements Insertable<ItizuSpotProgressTableData> {
+  final int season;
+  final String spotId;
+  final String missionId;
+  final int completedAtUtcMs;
+  const ItizuSpotProgressTableData({
+    required this.season,
+    required this.spotId,
+    required this.missionId,
+    required this.completedAtUtcMs,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['season'] = Variable<int>(season);
+    map['spot_id'] = Variable<String>(spotId);
+    map['mission_id'] = Variable<String>(missionId);
+    map['completed_at_utc_ms'] = Variable<int>(completedAtUtcMs);
+    return map;
+  }
+
+  ItizuSpotProgressTableCompanion toCompanion(bool nullToAbsent) {
+    return ItizuSpotProgressTableCompanion(
+      season: Value(season),
+      spotId: Value(spotId),
+      missionId: Value(missionId),
+      completedAtUtcMs: Value(completedAtUtcMs),
+    );
+  }
+
+  factory ItizuSpotProgressTableData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ItizuSpotProgressTableData(
+      season: serializer.fromJson<int>(json['season']),
+      spotId: serializer.fromJson<String>(json['spotId']),
+      missionId: serializer.fromJson<String>(json['missionId']),
+      completedAtUtcMs: serializer.fromJson<int>(json['completedAtUtcMs']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'season': serializer.toJson<int>(season),
+      'spotId': serializer.toJson<String>(spotId),
+      'missionId': serializer.toJson<String>(missionId),
+      'completedAtUtcMs': serializer.toJson<int>(completedAtUtcMs),
+    };
+  }
+
+  ItizuSpotProgressTableData copyWith({
+    int? season,
+    String? spotId,
+    String? missionId,
+    int? completedAtUtcMs,
+  }) => ItizuSpotProgressTableData(
+    season: season ?? this.season,
+    spotId: spotId ?? this.spotId,
+    missionId: missionId ?? this.missionId,
+    completedAtUtcMs: completedAtUtcMs ?? this.completedAtUtcMs,
+  );
+  ItizuSpotProgressTableData copyWithCompanion(
+    ItizuSpotProgressTableCompanion data,
+  ) {
+    return ItizuSpotProgressTableData(
+      season: data.season.present ? data.season.value : this.season,
+      spotId: data.spotId.present ? data.spotId.value : this.spotId,
+      missionId: data.missionId.present ? data.missionId.value : this.missionId,
+      completedAtUtcMs: data.completedAtUtcMs.present
+          ? data.completedAtUtcMs.value
+          : this.completedAtUtcMs,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuSpotProgressTableData(')
+          ..write('season: $season, ')
+          ..write('spotId: $spotId, ')
+          ..write('missionId: $missionId, ')
+          ..write('completedAtUtcMs: $completedAtUtcMs')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(season, spotId, missionId, completedAtUtcMs);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ItizuSpotProgressTableData &&
+          other.season == this.season &&
+          other.spotId == this.spotId &&
+          other.missionId == this.missionId &&
+          other.completedAtUtcMs == this.completedAtUtcMs);
+}
+
+class ItizuSpotProgressTableCompanion
+    extends UpdateCompanion<ItizuSpotProgressTableData> {
+  final Value<int> season;
+  final Value<String> spotId;
+  final Value<String> missionId;
+  final Value<int> completedAtUtcMs;
+  final Value<int> rowid;
+  const ItizuSpotProgressTableCompanion({
+    this.season = const Value.absent(),
+    this.spotId = const Value.absent(),
+    this.missionId = const Value.absent(),
+    this.completedAtUtcMs = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ItizuSpotProgressTableCompanion.insert({
+    required int season,
+    required String spotId,
+    required String missionId,
+    required int completedAtUtcMs,
+    this.rowid = const Value.absent(),
+  }) : season = Value(season),
+       spotId = Value(spotId),
+       missionId = Value(missionId),
+       completedAtUtcMs = Value(completedAtUtcMs);
+  static Insertable<ItizuSpotProgressTableData> custom({
+    Expression<int>? season,
+    Expression<String>? spotId,
+    Expression<String>? missionId,
+    Expression<int>? completedAtUtcMs,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (season != null) 'season': season,
+      if (spotId != null) 'spot_id': spotId,
+      if (missionId != null) 'mission_id': missionId,
+      if (completedAtUtcMs != null) 'completed_at_utc_ms': completedAtUtcMs,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ItizuSpotProgressTableCompanion copyWith({
+    Value<int>? season,
+    Value<String>? spotId,
+    Value<String>? missionId,
+    Value<int>? completedAtUtcMs,
+    Value<int>? rowid,
+  }) {
+    return ItizuSpotProgressTableCompanion(
+      season: season ?? this.season,
+      spotId: spotId ?? this.spotId,
+      missionId: missionId ?? this.missionId,
+      completedAtUtcMs: completedAtUtcMs ?? this.completedAtUtcMs,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (season.present) {
+      map['season'] = Variable<int>(season.value);
+    }
+    if (spotId.present) {
+      map['spot_id'] = Variable<String>(spotId.value);
+    }
+    if (missionId.present) {
+      map['mission_id'] = Variable<String>(missionId.value);
+    }
+    if (completedAtUtcMs.present) {
+      map['completed_at_utc_ms'] = Variable<int>(completedAtUtcMs.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuSpotProgressTableCompanion(')
+          ..write('season: $season, ')
+          ..write('spotId: $spotId, ')
+          ..write('missionId: $missionId, ')
+          ..write('completedAtUtcMs: $completedAtUtcMs, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
+class $ItizuPrefsTableTable extends ItizuPrefsTable
+    with TableInfo<$ItizuPrefsTableTable, ItizuPrefsTableData> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $ItizuPrefsTableTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _keyMeta = const VerificationMeta('key');
+  @override
+  late final GeneratedColumn<String> key = GeneratedColumn<String>(
+    'key',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _valueMeta = const VerificationMeta('value');
+  @override
+  late final GeneratedColumn<String> value = GeneratedColumn<String>(
+    'value',
+    aliasedName,
+    false,
+    type: DriftSqlType.string,
+    requiredDuringInsert: true,
+  );
+  static const VerificationMeta _updatedAtMsMeta = const VerificationMeta(
+    'updatedAtMs',
+  );
+  @override
+  late final GeneratedColumn<int> updatedAtMs = GeneratedColumn<int>(
+    'updated_at_ms',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: true,
+  );
+  @override
+  List<GeneratedColumn> get $columns => [key, value, updatedAtMs];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'itizu_local_prefs';
+  @override
+  VerificationContext validateIntegrity(
+    Insertable<ItizuPrefsTableData> instance, {
+    bool isInserting = false,
+  }) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('key')) {
+      context.handle(
+        _keyMeta,
+        key.isAcceptableOrUnknown(data['key']!, _keyMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_keyMeta);
+    }
+    if (data.containsKey('value')) {
+      context.handle(
+        _valueMeta,
+        value.isAcceptableOrUnknown(data['value']!, _valueMeta),
+      );
+    } else if (isInserting) {
+      context.missing(_valueMeta);
+    }
+    if (data.containsKey('updated_at_ms')) {
+      context.handle(
+        _updatedAtMsMeta,
+        updatedAtMs.isAcceptableOrUnknown(
+          data['updated_at_ms']!,
+          _updatedAtMsMeta,
+        ),
+      );
+    } else if (isInserting) {
+      context.missing(_updatedAtMsMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {key};
+  @override
+  ItizuPrefsTableData map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return ItizuPrefsTableData(
+      key: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}key'],
+      )!,
+      value: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}value'],
+      )!,
+      updatedAtMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}updated_at_ms'],
+      )!,
+    );
+  }
+
+  @override
+  $ItizuPrefsTableTable createAlias(String alias) {
+    return $ItizuPrefsTableTable(attachedDatabase, alias);
+  }
+}
+
+class ItizuPrefsTableData extends DataClass
+    implements Insertable<ItizuPrefsTableData> {
+  final String key;
+  final String value;
+  final int updatedAtMs;
+  const ItizuPrefsTableData({
+    required this.key,
+    required this.value,
+    required this.updatedAtMs,
+  });
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['key'] = Variable<String>(key);
+    map['value'] = Variable<String>(value);
+    map['updated_at_ms'] = Variable<int>(updatedAtMs);
+    return map;
+  }
+
+  ItizuPrefsTableCompanion toCompanion(bool nullToAbsent) {
+    return ItizuPrefsTableCompanion(
+      key: Value(key),
+      value: Value(value),
+      updatedAtMs: Value(updatedAtMs),
+    );
+  }
+
+  factory ItizuPrefsTableData.fromJson(
+    Map<String, dynamic> json, {
+    ValueSerializer? serializer,
+  }) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return ItizuPrefsTableData(
+      key: serializer.fromJson<String>(json['key']),
+      value: serializer.fromJson<String>(json['value']),
+      updatedAtMs: serializer.fromJson<int>(json['updatedAtMs']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'key': serializer.toJson<String>(key),
+      'value': serializer.toJson<String>(value),
+      'updatedAtMs': serializer.toJson<int>(updatedAtMs),
+    };
+  }
+
+  ItizuPrefsTableData copyWith({
+    String? key,
+    String? value,
+    int? updatedAtMs,
+  }) => ItizuPrefsTableData(
+    key: key ?? this.key,
+    value: value ?? this.value,
+    updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+  );
+  ItizuPrefsTableData copyWithCompanion(ItizuPrefsTableCompanion data) {
+    return ItizuPrefsTableData(
+      key: data.key.present ? data.key.value : this.key,
+      value: data.value.present ? data.value.value : this.value,
+      updatedAtMs: data.updatedAtMs.present
+          ? data.updatedAtMs.value
+          : this.updatedAtMs,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuPrefsTableData(')
+          ..write('key: $key, ')
+          ..write('value: $value, ')
+          ..write('updatedAtMs: $updatedAtMs')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(key, value, updatedAtMs);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is ItizuPrefsTableData &&
+          other.key == this.key &&
+          other.value == this.value &&
+          other.updatedAtMs == this.updatedAtMs);
+}
+
+class ItizuPrefsTableCompanion extends UpdateCompanion<ItizuPrefsTableData> {
+  final Value<String> key;
+  final Value<String> value;
+  final Value<int> updatedAtMs;
+  final Value<int> rowid;
+  const ItizuPrefsTableCompanion({
+    this.key = const Value.absent(),
+    this.value = const Value.absent(),
+    this.updatedAtMs = const Value.absent(),
+    this.rowid = const Value.absent(),
+  });
+  ItizuPrefsTableCompanion.insert({
+    required String key,
+    required String value,
+    required int updatedAtMs,
+    this.rowid = const Value.absent(),
+  }) : key = Value(key),
+       value = Value(value),
+       updatedAtMs = Value(updatedAtMs);
+  static Insertable<ItizuPrefsTableData> custom({
+    Expression<String>? key,
+    Expression<String>? value,
+    Expression<int>? updatedAtMs,
+    Expression<int>? rowid,
+  }) {
+    return RawValuesInsertable({
+      if (key != null) 'key': key,
+      if (value != null) 'value': value,
+      if (updatedAtMs != null) 'updated_at_ms': updatedAtMs,
+      if (rowid != null) 'rowid': rowid,
+    });
+  }
+
+  ItizuPrefsTableCompanion copyWith({
+    Value<String>? key,
+    Value<String>? value,
+    Value<int>? updatedAtMs,
+    Value<int>? rowid,
+  }) {
+    return ItizuPrefsTableCompanion(
+      key: key ?? this.key,
+      value: value ?? this.value,
+      updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      rowid: rowid ?? this.rowid,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (key.present) {
+      map['key'] = Variable<String>(key.value);
+    }
+    if (value.present) {
+      map['value'] = Variable<String>(value.value);
+    }
+    if (updatedAtMs.present) {
+      map['updated_at_ms'] = Variable<int>(updatedAtMs.value);
+    }
+    if (rowid.present) {
+      map['rowid'] = Variable<int>(rowid.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('ItizuPrefsTableCompanion(')
+          ..write('key: $key, ')
+          ..write('value: $value, ')
+          ..write('updatedAtMs: $updatedAtMs, ')
+          ..write('rowid: $rowid')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
@@ -2818,6 +8077,17 @@ abstract class _$AppDatabase extends GeneratedDatabase {
       $TimelineDraftsTableTable(this);
   late final $TimelineDraftItemsTableTable timelineDraftItemsTable =
       $TimelineDraftItemsTableTable(this);
+  late final $ItizuLockStateTableTable itizuLockStateTable =
+      $ItizuLockStateTableTable(this);
+  late final $ItizuArrivalRecordsTableTable itizuArrivalRecordsTable =
+      $ItizuArrivalRecordsTableTable(this);
+  late final $ItizuTrackPointsTableTable itizuTrackPointsTable =
+      $ItizuTrackPointsTableTable(this);
+  late final $ItizuSpotProgressTableTable itizuSpotProgressTable =
+      $ItizuSpotProgressTableTable(this);
+  late final $ItizuPrefsTableTable itizuPrefsTable = $ItizuPrefsTableTable(
+    this,
+  );
   @override
   Iterable<TableInfo<Table, Object?>> get allTables =>
       allSchemaEntities.whereType<TableInfo<Table, Object?>>();
@@ -2828,6 +8098,11 @@ abstract class _$AppDatabase extends GeneratedDatabase {
     syncMetaTable,
     timelineDraftsTable,
     timelineDraftItemsTable,
+    itizuLockStateTable,
+    itizuArrivalRecordsTable,
+    itizuTrackPointsTable,
+    itizuSpotProgressTable,
+    itizuPrefsTable,
   ];
 }
 
@@ -4342,6 +9617,2453 @@ typedef $$TimelineDraftItemsTableTableProcessedTableManager =
       TimelineDraftItemsTableData,
       PrefetchHooks Function()
     >;
+typedef $$ItizuLockStateTableTableCreateCompanionBuilder =
+    ItizuLockStateTableCompanion Function({
+      required String id,
+      Value<int> stateSeq,
+      Value<bool> isLocked,
+      Value<bool> tamperHalted,
+      Value<String> tamperReason,
+      Value<String?> missionId,
+      Value<int> season,
+      Value<String> seasonCommitRoot,
+      Value<String> seasonScheduleJson,
+      Value<int> spotIndex,
+      Value<String?> spotId,
+      Value<String?> spotName,
+      Value<String?> municipality,
+      Value<String?> areaGroup,
+      Value<double?> targetLat,
+      Value<double?> targetLon,
+      Value<int?> drawnAtUtcMs,
+      Value<int?> drawnElapsedMs,
+      Value<int> drawnBootCount,
+      Value<double?> startLat,
+      Value<double?> startLon,
+      Value<double?> startGeodesicDistanceM,
+      Value<double?> plannedRouteDistanceM,
+      Value<double?> plannedElevationGainM,
+      Value<String> plannedRoutePolylineJson,
+      Value<String> bicycleProfile,
+      Value<String> merkleProofJson,
+      Value<int> chainHeadSeq,
+      Value<String> chainHeadSha512,
+      Value<String> sealHmacHex,
+      Value<String> sealEcdsaSigBase64,
+      required int updatedAtMs,
+      Value<int> rowid,
+    });
+typedef $$ItizuLockStateTableTableUpdateCompanionBuilder =
+    ItizuLockStateTableCompanion Function({
+      Value<String> id,
+      Value<int> stateSeq,
+      Value<bool> isLocked,
+      Value<bool> tamperHalted,
+      Value<String> tamperReason,
+      Value<String?> missionId,
+      Value<int> season,
+      Value<String> seasonCommitRoot,
+      Value<String> seasonScheduleJson,
+      Value<int> spotIndex,
+      Value<String?> spotId,
+      Value<String?> spotName,
+      Value<String?> municipality,
+      Value<String?> areaGroup,
+      Value<double?> targetLat,
+      Value<double?> targetLon,
+      Value<int?> drawnAtUtcMs,
+      Value<int?> drawnElapsedMs,
+      Value<int> drawnBootCount,
+      Value<double?> startLat,
+      Value<double?> startLon,
+      Value<double?> startGeodesicDistanceM,
+      Value<double?> plannedRouteDistanceM,
+      Value<double?> plannedElevationGainM,
+      Value<String> plannedRoutePolylineJson,
+      Value<String> bicycleProfile,
+      Value<String> merkleProofJson,
+      Value<int> chainHeadSeq,
+      Value<String> chainHeadSha512,
+      Value<String> sealHmacHex,
+      Value<String> sealEcdsaSigBase64,
+      Value<int> updatedAtMs,
+      Value<int> rowid,
+    });
+
+class $$ItizuLockStateTableTableFilterComposer
+    extends Composer<_$AppDatabase, $ItizuLockStateTableTable> {
+  $$ItizuLockStateTableTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get stateSeq => $composableBuilder(
+    column: $table.stateSeq,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get isLocked => $composableBuilder(
+    column: $table.isLocked,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get tamperHalted => $composableBuilder(
+    column: $table.tamperHalted,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get tamperReason => $composableBuilder(
+    column: $table.tamperReason,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get seasonScheduleJson => $composableBuilder(
+    column: $table.seasonScheduleJson,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get spotIndex => $composableBuilder(
+    column: $table.spotIndex,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get spotName => $composableBuilder(
+    column: $table.spotName,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get areaGroup => $composableBuilder(
+    column: $table.areaGroup,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get targetLat => $composableBuilder(
+    column: $table.targetLat,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get targetLon => $composableBuilder(
+    column: $table.targetLon,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get drawnElapsedMs => $composableBuilder(
+    column: $table.drawnElapsedMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get drawnBootCount => $composableBuilder(
+    column: $table.drawnBootCount,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startLat => $composableBuilder(
+    column: $table.startLat,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startLon => $composableBuilder(
+    column: $table.startLon,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get plannedRoutePolylineJson => $composableBuilder(
+    column: $table.plannedRoutePolylineJson,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get chainHeadSeq => $composableBuilder(
+    column: $table.chainHeadSeq,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get chainHeadSha512 => $composableBuilder(
+    column: $table.chainHeadSha512,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get sealHmacHex => $composableBuilder(
+    column: $table.sealHmacHex,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get sealEcdsaSigBase64 => $composableBuilder(
+    column: $table.sealEcdsaSigBase64,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ItizuLockStateTableTableOrderingComposer
+    extends Composer<_$AppDatabase, $ItizuLockStateTableTable> {
+  $$ItizuLockStateTableTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get id => $composableBuilder(
+    column: $table.id,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get stateSeq => $composableBuilder(
+    column: $table.stateSeq,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get isLocked => $composableBuilder(
+    column: $table.isLocked,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get tamperHalted => $composableBuilder(
+    column: $table.tamperHalted,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get tamperReason => $composableBuilder(
+    column: $table.tamperReason,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get seasonScheduleJson => $composableBuilder(
+    column: $table.seasonScheduleJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get spotIndex => $composableBuilder(
+    column: $table.spotIndex,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get spotName => $composableBuilder(
+    column: $table.spotName,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get areaGroup => $composableBuilder(
+    column: $table.areaGroup,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get targetLat => $composableBuilder(
+    column: $table.targetLat,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get targetLon => $composableBuilder(
+    column: $table.targetLon,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get drawnElapsedMs => $composableBuilder(
+    column: $table.drawnElapsedMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get drawnBootCount => $composableBuilder(
+    column: $table.drawnBootCount,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startLat => $composableBuilder(
+    column: $table.startLat,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startLon => $composableBuilder(
+    column: $table.startLon,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get plannedRoutePolylineJson => $composableBuilder(
+    column: $table.plannedRoutePolylineJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get chainHeadSeq => $composableBuilder(
+    column: $table.chainHeadSeq,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get chainHeadSha512 => $composableBuilder(
+    column: $table.chainHeadSha512,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get sealHmacHex => $composableBuilder(
+    column: $table.sealHmacHex,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get sealEcdsaSigBase64 => $composableBuilder(
+    column: $table.sealEcdsaSigBase64,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ItizuLockStateTableTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ItizuLockStateTableTable> {
+  $$ItizuLockStateTableTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<int> get stateSeq =>
+      $composableBuilder(column: $table.stateSeq, builder: (column) => column);
+
+  GeneratedColumn<bool> get isLocked =>
+      $composableBuilder(column: $table.isLocked, builder: (column) => column);
+
+  GeneratedColumn<bool> get tamperHalted => $composableBuilder(
+    column: $table.tamperHalted,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get tamperReason => $composableBuilder(
+    column: $table.tamperReason,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get missionId =>
+      $composableBuilder(column: $table.missionId, builder: (column) => column);
+
+  GeneratedColumn<int> get season =>
+      $composableBuilder(column: $table.season, builder: (column) => column);
+
+  GeneratedColumn<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get seasonScheduleJson => $composableBuilder(
+    column: $table.seasonScheduleJson,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get spotIndex =>
+      $composableBuilder(column: $table.spotIndex, builder: (column) => column);
+
+  GeneratedColumn<String> get spotId =>
+      $composableBuilder(column: $table.spotId, builder: (column) => column);
+
+  GeneratedColumn<String> get spotName =>
+      $composableBuilder(column: $table.spotName, builder: (column) => column);
+
+  GeneratedColumn<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get areaGroup =>
+      $composableBuilder(column: $table.areaGroup, builder: (column) => column);
+
+  GeneratedColumn<double> get targetLat =>
+      $composableBuilder(column: $table.targetLat, builder: (column) => column);
+
+  GeneratedColumn<double> get targetLon =>
+      $composableBuilder(column: $table.targetLon, builder: (column) => column);
+
+  GeneratedColumn<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get drawnElapsedMs => $composableBuilder(
+    column: $table.drawnElapsedMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get drawnBootCount => $composableBuilder(
+    column: $table.drawnBootCount,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get startLat =>
+      $composableBuilder(column: $table.startLat, builder: (column) => column);
+
+  GeneratedColumn<double> get startLon =>
+      $composableBuilder(column: $table.startLon, builder: (column) => column);
+
+  GeneratedColumn<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get plannedRoutePolylineJson => $composableBuilder(
+    column: $table.plannedRoutePolylineJson,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get chainHeadSeq => $composableBuilder(
+    column: $table.chainHeadSeq,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get chainHeadSha512 => $composableBuilder(
+    column: $table.chainHeadSha512,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get sealHmacHex => $composableBuilder(
+    column: $table.sealHmacHex,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get sealEcdsaSigBase64 => $composableBuilder(
+    column: $table.sealEcdsaSigBase64,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => column,
+  );
+}
+
+class $$ItizuLockStateTableTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ItizuLockStateTableTable,
+          ItizuLockStateTableData,
+          $$ItizuLockStateTableTableFilterComposer,
+          $$ItizuLockStateTableTableOrderingComposer,
+          $$ItizuLockStateTableTableAnnotationComposer,
+          $$ItizuLockStateTableTableCreateCompanionBuilder,
+          $$ItizuLockStateTableTableUpdateCompanionBuilder,
+          (
+            ItizuLockStateTableData,
+            BaseReferences<
+              _$AppDatabase,
+              $ItizuLockStateTableTable,
+              ItizuLockStateTableData
+            >,
+          ),
+          ItizuLockStateTableData,
+          PrefetchHooks Function()
+        > {
+  $$ItizuLockStateTableTableTableManager(
+    _$AppDatabase db,
+    $ItizuLockStateTableTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ItizuLockStateTableTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ItizuLockStateTableTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$ItizuLockStateTableTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<String> id = const Value.absent(),
+                Value<int> stateSeq = const Value.absent(),
+                Value<bool> isLocked = const Value.absent(),
+                Value<bool> tamperHalted = const Value.absent(),
+                Value<String> tamperReason = const Value.absent(),
+                Value<String?> missionId = const Value.absent(),
+                Value<int> season = const Value.absent(),
+                Value<String> seasonCommitRoot = const Value.absent(),
+                Value<String> seasonScheduleJson = const Value.absent(),
+                Value<int> spotIndex = const Value.absent(),
+                Value<String?> spotId = const Value.absent(),
+                Value<String?> spotName = const Value.absent(),
+                Value<String?> municipality = const Value.absent(),
+                Value<String?> areaGroup = const Value.absent(),
+                Value<double?> targetLat = const Value.absent(),
+                Value<double?> targetLon = const Value.absent(),
+                Value<int?> drawnAtUtcMs = const Value.absent(),
+                Value<int?> drawnElapsedMs = const Value.absent(),
+                Value<int> drawnBootCount = const Value.absent(),
+                Value<double?> startLat = const Value.absent(),
+                Value<double?> startLon = const Value.absent(),
+                Value<double?> startGeodesicDistanceM = const Value.absent(),
+                Value<double?> plannedRouteDistanceM = const Value.absent(),
+                Value<double?> plannedElevationGainM = const Value.absent(),
+                Value<String> plannedRoutePolylineJson = const Value.absent(),
+                Value<String> bicycleProfile = const Value.absent(),
+                Value<String> merkleProofJson = const Value.absent(),
+                Value<int> chainHeadSeq = const Value.absent(),
+                Value<String> chainHeadSha512 = const Value.absent(),
+                Value<String> sealHmacHex = const Value.absent(),
+                Value<String> sealEcdsaSigBase64 = const Value.absent(),
+                Value<int> updatedAtMs = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuLockStateTableCompanion(
+                id: id,
+                stateSeq: stateSeq,
+                isLocked: isLocked,
+                tamperHalted: tamperHalted,
+                tamperReason: tamperReason,
+                missionId: missionId,
+                season: season,
+                seasonCommitRoot: seasonCommitRoot,
+                seasonScheduleJson: seasonScheduleJson,
+                spotIndex: spotIndex,
+                spotId: spotId,
+                spotName: spotName,
+                municipality: municipality,
+                areaGroup: areaGroup,
+                targetLat: targetLat,
+                targetLon: targetLon,
+                drawnAtUtcMs: drawnAtUtcMs,
+                drawnElapsedMs: drawnElapsedMs,
+                drawnBootCount: drawnBootCount,
+                startLat: startLat,
+                startLon: startLon,
+                startGeodesicDistanceM: startGeodesicDistanceM,
+                plannedRouteDistanceM: plannedRouteDistanceM,
+                plannedElevationGainM: plannedElevationGainM,
+                plannedRoutePolylineJson: plannedRoutePolylineJson,
+                bicycleProfile: bicycleProfile,
+                merkleProofJson: merkleProofJson,
+                chainHeadSeq: chainHeadSeq,
+                chainHeadSha512: chainHeadSha512,
+                sealHmacHex: sealHmacHex,
+                sealEcdsaSigBase64: sealEcdsaSigBase64,
+                updatedAtMs: updatedAtMs,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String id,
+                Value<int> stateSeq = const Value.absent(),
+                Value<bool> isLocked = const Value.absent(),
+                Value<bool> tamperHalted = const Value.absent(),
+                Value<String> tamperReason = const Value.absent(),
+                Value<String?> missionId = const Value.absent(),
+                Value<int> season = const Value.absent(),
+                Value<String> seasonCommitRoot = const Value.absent(),
+                Value<String> seasonScheduleJson = const Value.absent(),
+                Value<int> spotIndex = const Value.absent(),
+                Value<String?> spotId = const Value.absent(),
+                Value<String?> spotName = const Value.absent(),
+                Value<String?> municipality = const Value.absent(),
+                Value<String?> areaGroup = const Value.absent(),
+                Value<double?> targetLat = const Value.absent(),
+                Value<double?> targetLon = const Value.absent(),
+                Value<int?> drawnAtUtcMs = const Value.absent(),
+                Value<int?> drawnElapsedMs = const Value.absent(),
+                Value<int> drawnBootCount = const Value.absent(),
+                Value<double?> startLat = const Value.absent(),
+                Value<double?> startLon = const Value.absent(),
+                Value<double?> startGeodesicDistanceM = const Value.absent(),
+                Value<double?> plannedRouteDistanceM = const Value.absent(),
+                Value<double?> plannedElevationGainM = const Value.absent(),
+                Value<String> plannedRoutePolylineJson = const Value.absent(),
+                Value<String> bicycleProfile = const Value.absent(),
+                Value<String> merkleProofJson = const Value.absent(),
+                Value<int> chainHeadSeq = const Value.absent(),
+                Value<String> chainHeadSha512 = const Value.absent(),
+                Value<String> sealHmacHex = const Value.absent(),
+                Value<String> sealEcdsaSigBase64 = const Value.absent(),
+                required int updatedAtMs,
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuLockStateTableCompanion.insert(
+                id: id,
+                stateSeq: stateSeq,
+                isLocked: isLocked,
+                tamperHalted: tamperHalted,
+                tamperReason: tamperReason,
+                missionId: missionId,
+                season: season,
+                seasonCommitRoot: seasonCommitRoot,
+                seasonScheduleJson: seasonScheduleJson,
+                spotIndex: spotIndex,
+                spotId: spotId,
+                spotName: spotName,
+                municipality: municipality,
+                areaGroup: areaGroup,
+                targetLat: targetLat,
+                targetLon: targetLon,
+                drawnAtUtcMs: drawnAtUtcMs,
+                drawnElapsedMs: drawnElapsedMs,
+                drawnBootCount: drawnBootCount,
+                startLat: startLat,
+                startLon: startLon,
+                startGeodesicDistanceM: startGeodesicDistanceM,
+                plannedRouteDistanceM: plannedRouteDistanceM,
+                plannedElevationGainM: plannedElevationGainM,
+                plannedRoutePolylineJson: plannedRoutePolylineJson,
+                bicycleProfile: bicycleProfile,
+                merkleProofJson: merkleProofJson,
+                chainHeadSeq: chainHeadSeq,
+                chainHeadSha512: chainHeadSha512,
+                sealHmacHex: sealHmacHex,
+                sealEcdsaSigBase64: sealEcdsaSigBase64,
+                updatedAtMs: updatedAtMs,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $ItizuLockStateTableTable,
+                    ItizuLockStateTableData
+                  >(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ItizuLockStateTableTable,
+                    ItizuLockStateTableData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ItizuLockStateTableTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ItizuLockStateTableTable,
+      ItizuLockStateTableData,
+      $$ItizuLockStateTableTableFilterComposer,
+      $$ItizuLockStateTableTableOrderingComposer,
+      $$ItizuLockStateTableTableAnnotationComposer,
+      $$ItizuLockStateTableTableCreateCompanionBuilder,
+      $$ItizuLockStateTableTableUpdateCompanionBuilder,
+      (
+        ItizuLockStateTableData,
+        BaseReferences<
+          _$AppDatabase,
+          $ItizuLockStateTableTable,
+          ItizuLockStateTableData
+        >,
+      ),
+      ItizuLockStateTableData,
+      PrefetchHooks Function()
+    >;
+typedef $$ItizuArrivalRecordsTableTableCreateCompanionBuilder =
+    ItizuArrivalRecordsTableCompanion Function({
+      required String missionId,
+      required int season,
+      required int completionNumber,
+      required String spotId,
+      required String spotName,
+      required String municipality,
+      required String areaGroup,
+      required double targetLat,
+      required double targetLon,
+      required int drawnAtUtcMs,
+      required int arrivedAtUtcMs,
+      required int monotonicDurationMs,
+      Value<double?> startLat,
+      Value<double?> startLon,
+      required double startGeodesicDistanceM,
+      required double plannedRouteDistanceM,
+      required double plannedElevationGainM,
+      required double actualEkfDistanceM,
+      required double actualElevationGainM,
+      required double avgSpeedKmh,
+      required double maxSpeedKmh,
+      required String bicycleProfile,
+      required String arrivalNetworkMode,
+      required double finalGeodesicDistanceM,
+      required double finalWeightedAccuracyM,
+      required int satellitesUsed,
+      required int l5LockCount,
+      required int qzssLockCount,
+      required double meanBasebandCn0DbHz,
+      required double spoofCheckScore,
+      required int gnssStallRecoveries,
+      Value<bool> hasGpxTrack,
+      Value<String> skyplotJson,
+      Value<String> seasonCommitRoot,
+      Value<String> merkleProofJson,
+      required String prevEntrySha512,
+      required String entrySha512,
+      required String keystoreEcdsaSigBase64,
+      Value<int> rowid,
+    });
+typedef $$ItizuArrivalRecordsTableTableUpdateCompanionBuilder =
+    ItizuArrivalRecordsTableCompanion Function({
+      Value<String> missionId,
+      Value<int> season,
+      Value<int> completionNumber,
+      Value<String> spotId,
+      Value<String> spotName,
+      Value<String> municipality,
+      Value<String> areaGroup,
+      Value<double> targetLat,
+      Value<double> targetLon,
+      Value<int> drawnAtUtcMs,
+      Value<int> arrivedAtUtcMs,
+      Value<int> monotonicDurationMs,
+      Value<double?> startLat,
+      Value<double?> startLon,
+      Value<double> startGeodesicDistanceM,
+      Value<double> plannedRouteDistanceM,
+      Value<double> plannedElevationGainM,
+      Value<double> actualEkfDistanceM,
+      Value<double> actualElevationGainM,
+      Value<double> avgSpeedKmh,
+      Value<double> maxSpeedKmh,
+      Value<String> bicycleProfile,
+      Value<String> arrivalNetworkMode,
+      Value<double> finalGeodesicDistanceM,
+      Value<double> finalWeightedAccuracyM,
+      Value<int> satellitesUsed,
+      Value<int> l5LockCount,
+      Value<int> qzssLockCount,
+      Value<double> meanBasebandCn0DbHz,
+      Value<double> spoofCheckScore,
+      Value<int> gnssStallRecoveries,
+      Value<bool> hasGpxTrack,
+      Value<String> skyplotJson,
+      Value<String> seasonCommitRoot,
+      Value<String> merkleProofJson,
+      Value<String> prevEntrySha512,
+      Value<String> entrySha512,
+      Value<String> keystoreEcdsaSigBase64,
+      Value<int> rowid,
+    });
+
+class $$ItizuArrivalRecordsTableTableFilterComposer
+    extends Composer<_$AppDatabase, $ItizuArrivalRecordsTableTable> {
+  $$ItizuArrivalRecordsTableTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get completionNumber => $composableBuilder(
+    column: $table.completionNumber,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get spotName => $composableBuilder(
+    column: $table.spotName,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get areaGroup => $composableBuilder(
+    column: $table.areaGroup,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get targetLat => $composableBuilder(
+    column: $table.targetLat,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get targetLon => $composableBuilder(
+    column: $table.targetLon,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get arrivedAtUtcMs => $composableBuilder(
+    column: $table.arrivedAtUtcMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get monotonicDurationMs => $composableBuilder(
+    column: $table.monotonicDurationMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startLat => $composableBuilder(
+    column: $table.startLat,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startLon => $composableBuilder(
+    column: $table.startLon,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get actualEkfDistanceM => $composableBuilder(
+    column: $table.actualEkfDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get actualElevationGainM => $composableBuilder(
+    column: $table.actualElevationGainM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get avgSpeedKmh => $composableBuilder(
+    column: $table.avgSpeedKmh,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get maxSpeedKmh => $composableBuilder(
+    column: $table.maxSpeedKmh,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get arrivalNetworkMode => $composableBuilder(
+    column: $table.arrivalNetworkMode,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get finalGeodesicDistanceM => $composableBuilder(
+    column: $table.finalGeodesicDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get finalWeightedAccuracyM => $composableBuilder(
+    column: $table.finalWeightedAccuracyM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get satellitesUsed => $composableBuilder(
+    column: $table.satellitesUsed,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get l5LockCount => $composableBuilder(
+    column: $table.l5LockCount,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get qzssLockCount => $composableBuilder(
+    column: $table.qzssLockCount,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get meanBasebandCn0DbHz => $composableBuilder(
+    column: $table.meanBasebandCn0DbHz,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get spoofCheckScore => $composableBuilder(
+    column: $table.spoofCheckScore,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get gnssStallRecoveries => $composableBuilder(
+    column: $table.gnssStallRecoveries,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get hasGpxTrack => $composableBuilder(
+    column: $table.hasGpxTrack,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get skyplotJson => $composableBuilder(
+    column: $table.skyplotJson,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get prevEntrySha512 => $composableBuilder(
+    column: $table.prevEntrySha512,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get entrySha512 => $composableBuilder(
+    column: $table.entrySha512,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get keystoreEcdsaSigBase64 => $composableBuilder(
+    column: $table.keystoreEcdsaSigBase64,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ItizuArrivalRecordsTableTableOrderingComposer
+    extends Composer<_$AppDatabase, $ItizuArrivalRecordsTableTable> {
+  $$ItizuArrivalRecordsTableTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get completionNumber => $composableBuilder(
+    column: $table.completionNumber,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get spotName => $composableBuilder(
+    column: $table.spotName,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get areaGroup => $composableBuilder(
+    column: $table.areaGroup,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get targetLat => $composableBuilder(
+    column: $table.targetLat,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get targetLon => $composableBuilder(
+    column: $table.targetLon,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get arrivedAtUtcMs => $composableBuilder(
+    column: $table.arrivedAtUtcMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get monotonicDurationMs => $composableBuilder(
+    column: $table.monotonicDurationMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startLat => $composableBuilder(
+    column: $table.startLat,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startLon => $composableBuilder(
+    column: $table.startLon,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get actualEkfDistanceM => $composableBuilder(
+    column: $table.actualEkfDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get actualElevationGainM => $composableBuilder(
+    column: $table.actualElevationGainM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get avgSpeedKmh => $composableBuilder(
+    column: $table.avgSpeedKmh,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get maxSpeedKmh => $composableBuilder(
+    column: $table.maxSpeedKmh,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get arrivalNetworkMode => $composableBuilder(
+    column: $table.arrivalNetworkMode,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get finalGeodesicDistanceM => $composableBuilder(
+    column: $table.finalGeodesicDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get finalWeightedAccuracyM => $composableBuilder(
+    column: $table.finalWeightedAccuracyM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get satellitesUsed => $composableBuilder(
+    column: $table.satellitesUsed,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get l5LockCount => $composableBuilder(
+    column: $table.l5LockCount,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get qzssLockCount => $composableBuilder(
+    column: $table.qzssLockCount,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get meanBasebandCn0DbHz => $composableBuilder(
+    column: $table.meanBasebandCn0DbHz,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get spoofCheckScore => $composableBuilder(
+    column: $table.spoofCheckScore,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get gnssStallRecoveries => $composableBuilder(
+    column: $table.gnssStallRecoveries,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get hasGpxTrack => $composableBuilder(
+    column: $table.hasGpxTrack,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get skyplotJson => $composableBuilder(
+    column: $table.skyplotJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get prevEntrySha512 => $composableBuilder(
+    column: $table.prevEntrySha512,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get entrySha512 => $composableBuilder(
+    column: $table.entrySha512,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get keystoreEcdsaSigBase64 => $composableBuilder(
+    column: $table.keystoreEcdsaSigBase64,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ItizuArrivalRecordsTableTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ItizuArrivalRecordsTableTable> {
+  $$ItizuArrivalRecordsTableTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get missionId =>
+      $composableBuilder(column: $table.missionId, builder: (column) => column);
+
+  GeneratedColumn<int> get season =>
+      $composableBuilder(column: $table.season, builder: (column) => column);
+
+  GeneratedColumn<int> get completionNumber => $composableBuilder(
+    column: $table.completionNumber,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get spotId =>
+      $composableBuilder(column: $table.spotId, builder: (column) => column);
+
+  GeneratedColumn<String> get spotName =>
+      $composableBuilder(column: $table.spotName, builder: (column) => column);
+
+  GeneratedColumn<String> get municipality => $composableBuilder(
+    column: $table.municipality,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get areaGroup =>
+      $composableBuilder(column: $table.areaGroup, builder: (column) => column);
+
+  GeneratedColumn<double> get targetLat =>
+      $composableBuilder(column: $table.targetLat, builder: (column) => column);
+
+  GeneratedColumn<double> get targetLon =>
+      $composableBuilder(column: $table.targetLon, builder: (column) => column);
+
+  GeneratedColumn<int> get drawnAtUtcMs => $composableBuilder(
+    column: $table.drawnAtUtcMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get arrivedAtUtcMs => $composableBuilder(
+    column: $table.arrivedAtUtcMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get monotonicDurationMs => $composableBuilder(
+    column: $table.monotonicDurationMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get startLat =>
+      $composableBuilder(column: $table.startLat, builder: (column) => column);
+
+  GeneratedColumn<double> get startLon =>
+      $composableBuilder(column: $table.startLon, builder: (column) => column);
+
+  GeneratedColumn<double> get startGeodesicDistanceM => $composableBuilder(
+    column: $table.startGeodesicDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get plannedRouteDistanceM => $composableBuilder(
+    column: $table.plannedRouteDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get plannedElevationGainM => $composableBuilder(
+    column: $table.plannedElevationGainM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get actualEkfDistanceM => $composableBuilder(
+    column: $table.actualEkfDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get actualElevationGainM => $composableBuilder(
+    column: $table.actualElevationGainM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get avgSpeedKmh => $composableBuilder(
+    column: $table.avgSpeedKmh,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get maxSpeedKmh => $composableBuilder(
+    column: $table.maxSpeedKmh,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get bicycleProfile => $composableBuilder(
+    column: $table.bicycleProfile,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get arrivalNetworkMode => $composableBuilder(
+    column: $table.arrivalNetworkMode,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get finalGeodesicDistanceM => $composableBuilder(
+    column: $table.finalGeodesicDistanceM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get finalWeightedAccuracyM => $composableBuilder(
+    column: $table.finalWeightedAccuracyM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get satellitesUsed => $composableBuilder(
+    column: $table.satellitesUsed,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get l5LockCount => $composableBuilder(
+    column: $table.l5LockCount,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get qzssLockCount => $composableBuilder(
+    column: $table.qzssLockCount,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get meanBasebandCn0DbHz => $composableBuilder(
+    column: $table.meanBasebandCn0DbHz,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get spoofCheckScore => $composableBuilder(
+    column: $table.spoofCheckScore,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get gnssStallRecoveries => $composableBuilder(
+    column: $table.gnssStallRecoveries,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<bool> get hasGpxTrack => $composableBuilder(
+    column: $table.hasGpxTrack,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get skyplotJson => $composableBuilder(
+    column: $table.skyplotJson,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get seasonCommitRoot => $composableBuilder(
+    column: $table.seasonCommitRoot,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get merkleProofJson => $composableBuilder(
+    column: $table.merkleProofJson,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get prevEntrySha512 => $composableBuilder(
+    column: $table.prevEntrySha512,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get entrySha512 => $composableBuilder(
+    column: $table.entrySha512,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<String> get keystoreEcdsaSigBase64 => $composableBuilder(
+    column: $table.keystoreEcdsaSigBase64,
+    builder: (column) => column,
+  );
+}
+
+class $$ItizuArrivalRecordsTableTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ItizuArrivalRecordsTableTable,
+          ItizuArrivalRecordsTableData,
+          $$ItizuArrivalRecordsTableTableFilterComposer,
+          $$ItizuArrivalRecordsTableTableOrderingComposer,
+          $$ItizuArrivalRecordsTableTableAnnotationComposer,
+          $$ItizuArrivalRecordsTableTableCreateCompanionBuilder,
+          $$ItizuArrivalRecordsTableTableUpdateCompanionBuilder,
+          (
+            ItizuArrivalRecordsTableData,
+            BaseReferences<
+              _$AppDatabase,
+              $ItizuArrivalRecordsTableTable,
+              ItizuArrivalRecordsTableData
+            >,
+          ),
+          ItizuArrivalRecordsTableData,
+          PrefetchHooks Function()
+        > {
+  $$ItizuArrivalRecordsTableTableTableManager(
+    _$AppDatabase db,
+    $ItizuArrivalRecordsTableTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ItizuArrivalRecordsTableTableFilterComposer(
+                $db: db,
+                $table: table,
+              ),
+          createOrderingComposer: () =>
+              $$ItizuArrivalRecordsTableTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$ItizuArrivalRecordsTableTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<String> missionId = const Value.absent(),
+                Value<int> season = const Value.absent(),
+                Value<int> completionNumber = const Value.absent(),
+                Value<String> spotId = const Value.absent(),
+                Value<String> spotName = const Value.absent(),
+                Value<String> municipality = const Value.absent(),
+                Value<String> areaGroup = const Value.absent(),
+                Value<double> targetLat = const Value.absent(),
+                Value<double> targetLon = const Value.absent(),
+                Value<int> drawnAtUtcMs = const Value.absent(),
+                Value<int> arrivedAtUtcMs = const Value.absent(),
+                Value<int> monotonicDurationMs = const Value.absent(),
+                Value<double?> startLat = const Value.absent(),
+                Value<double?> startLon = const Value.absent(),
+                Value<double> startGeodesicDistanceM = const Value.absent(),
+                Value<double> plannedRouteDistanceM = const Value.absent(),
+                Value<double> plannedElevationGainM = const Value.absent(),
+                Value<double> actualEkfDistanceM = const Value.absent(),
+                Value<double> actualElevationGainM = const Value.absent(),
+                Value<double> avgSpeedKmh = const Value.absent(),
+                Value<double> maxSpeedKmh = const Value.absent(),
+                Value<String> bicycleProfile = const Value.absent(),
+                Value<String> arrivalNetworkMode = const Value.absent(),
+                Value<double> finalGeodesicDistanceM = const Value.absent(),
+                Value<double> finalWeightedAccuracyM = const Value.absent(),
+                Value<int> satellitesUsed = const Value.absent(),
+                Value<int> l5LockCount = const Value.absent(),
+                Value<int> qzssLockCount = const Value.absent(),
+                Value<double> meanBasebandCn0DbHz = const Value.absent(),
+                Value<double> spoofCheckScore = const Value.absent(),
+                Value<int> gnssStallRecoveries = const Value.absent(),
+                Value<bool> hasGpxTrack = const Value.absent(),
+                Value<String> skyplotJson = const Value.absent(),
+                Value<String> seasonCommitRoot = const Value.absent(),
+                Value<String> merkleProofJson = const Value.absent(),
+                Value<String> prevEntrySha512 = const Value.absent(),
+                Value<String> entrySha512 = const Value.absent(),
+                Value<String> keystoreEcdsaSigBase64 = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuArrivalRecordsTableCompanion(
+                missionId: missionId,
+                season: season,
+                completionNumber: completionNumber,
+                spotId: spotId,
+                spotName: spotName,
+                municipality: municipality,
+                areaGroup: areaGroup,
+                targetLat: targetLat,
+                targetLon: targetLon,
+                drawnAtUtcMs: drawnAtUtcMs,
+                arrivedAtUtcMs: arrivedAtUtcMs,
+                monotonicDurationMs: monotonicDurationMs,
+                startLat: startLat,
+                startLon: startLon,
+                startGeodesicDistanceM: startGeodesicDistanceM,
+                plannedRouteDistanceM: plannedRouteDistanceM,
+                plannedElevationGainM: plannedElevationGainM,
+                actualEkfDistanceM: actualEkfDistanceM,
+                actualElevationGainM: actualElevationGainM,
+                avgSpeedKmh: avgSpeedKmh,
+                maxSpeedKmh: maxSpeedKmh,
+                bicycleProfile: bicycleProfile,
+                arrivalNetworkMode: arrivalNetworkMode,
+                finalGeodesicDistanceM: finalGeodesicDistanceM,
+                finalWeightedAccuracyM: finalWeightedAccuracyM,
+                satellitesUsed: satellitesUsed,
+                l5LockCount: l5LockCount,
+                qzssLockCount: qzssLockCount,
+                meanBasebandCn0DbHz: meanBasebandCn0DbHz,
+                spoofCheckScore: spoofCheckScore,
+                gnssStallRecoveries: gnssStallRecoveries,
+                hasGpxTrack: hasGpxTrack,
+                skyplotJson: skyplotJson,
+                seasonCommitRoot: seasonCommitRoot,
+                merkleProofJson: merkleProofJson,
+                prevEntrySha512: prevEntrySha512,
+                entrySha512: entrySha512,
+                keystoreEcdsaSigBase64: keystoreEcdsaSigBase64,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String missionId,
+                required int season,
+                required int completionNumber,
+                required String spotId,
+                required String spotName,
+                required String municipality,
+                required String areaGroup,
+                required double targetLat,
+                required double targetLon,
+                required int drawnAtUtcMs,
+                required int arrivedAtUtcMs,
+                required int monotonicDurationMs,
+                Value<double?> startLat = const Value.absent(),
+                Value<double?> startLon = const Value.absent(),
+                required double startGeodesicDistanceM,
+                required double plannedRouteDistanceM,
+                required double plannedElevationGainM,
+                required double actualEkfDistanceM,
+                required double actualElevationGainM,
+                required double avgSpeedKmh,
+                required double maxSpeedKmh,
+                required String bicycleProfile,
+                required String arrivalNetworkMode,
+                required double finalGeodesicDistanceM,
+                required double finalWeightedAccuracyM,
+                required int satellitesUsed,
+                required int l5LockCount,
+                required int qzssLockCount,
+                required double meanBasebandCn0DbHz,
+                required double spoofCheckScore,
+                required int gnssStallRecoveries,
+                Value<bool> hasGpxTrack = const Value.absent(),
+                Value<String> skyplotJson = const Value.absent(),
+                Value<String> seasonCommitRoot = const Value.absent(),
+                Value<String> merkleProofJson = const Value.absent(),
+                required String prevEntrySha512,
+                required String entrySha512,
+                required String keystoreEcdsaSigBase64,
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuArrivalRecordsTableCompanion.insert(
+                missionId: missionId,
+                season: season,
+                completionNumber: completionNumber,
+                spotId: spotId,
+                spotName: spotName,
+                municipality: municipality,
+                areaGroup: areaGroup,
+                targetLat: targetLat,
+                targetLon: targetLon,
+                drawnAtUtcMs: drawnAtUtcMs,
+                arrivedAtUtcMs: arrivedAtUtcMs,
+                monotonicDurationMs: monotonicDurationMs,
+                startLat: startLat,
+                startLon: startLon,
+                startGeodesicDistanceM: startGeodesicDistanceM,
+                plannedRouteDistanceM: plannedRouteDistanceM,
+                plannedElevationGainM: plannedElevationGainM,
+                actualEkfDistanceM: actualEkfDistanceM,
+                actualElevationGainM: actualElevationGainM,
+                avgSpeedKmh: avgSpeedKmh,
+                maxSpeedKmh: maxSpeedKmh,
+                bicycleProfile: bicycleProfile,
+                arrivalNetworkMode: arrivalNetworkMode,
+                finalGeodesicDistanceM: finalGeodesicDistanceM,
+                finalWeightedAccuracyM: finalWeightedAccuracyM,
+                satellitesUsed: satellitesUsed,
+                l5LockCount: l5LockCount,
+                qzssLockCount: qzssLockCount,
+                meanBasebandCn0DbHz: meanBasebandCn0DbHz,
+                spoofCheckScore: spoofCheckScore,
+                gnssStallRecoveries: gnssStallRecoveries,
+                hasGpxTrack: hasGpxTrack,
+                skyplotJson: skyplotJson,
+                seasonCommitRoot: seasonCommitRoot,
+                merkleProofJson: merkleProofJson,
+                prevEntrySha512: prevEntrySha512,
+                entrySha512: entrySha512,
+                keystoreEcdsaSigBase64: keystoreEcdsaSigBase64,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $ItizuArrivalRecordsTableTable,
+                    ItizuArrivalRecordsTableData
+                  >(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ItizuArrivalRecordsTableTable,
+                    ItizuArrivalRecordsTableData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ItizuArrivalRecordsTableTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ItizuArrivalRecordsTableTable,
+      ItizuArrivalRecordsTableData,
+      $$ItizuArrivalRecordsTableTableFilterComposer,
+      $$ItizuArrivalRecordsTableTableOrderingComposer,
+      $$ItizuArrivalRecordsTableTableAnnotationComposer,
+      $$ItizuArrivalRecordsTableTableCreateCompanionBuilder,
+      $$ItizuArrivalRecordsTableTableUpdateCompanionBuilder,
+      (
+        ItizuArrivalRecordsTableData,
+        BaseReferences<
+          _$AppDatabase,
+          $ItizuArrivalRecordsTableTable,
+          ItizuArrivalRecordsTableData
+        >,
+      ),
+      ItizuArrivalRecordsTableData,
+      PrefetchHooks Function()
+    >;
+typedef $$ItizuTrackPointsTableTableCreateCompanionBuilder =
+    ItizuTrackPointsTableCompanion Function({
+      required String missionId,
+      required int seq,
+      required int timestampUtcMs,
+      required int elapsedMs,
+      required double lat,
+      required double lon,
+      required double elevationM,
+      required double speedMps,
+      required double accuracyM,
+      required bool isOfflineGnss,
+      required double cumulativeDistanceM,
+      Value<int> rowid,
+    });
+typedef $$ItizuTrackPointsTableTableUpdateCompanionBuilder =
+    ItizuTrackPointsTableCompanion Function({
+      Value<String> missionId,
+      Value<int> seq,
+      Value<int> timestampUtcMs,
+      Value<int> elapsedMs,
+      Value<double> lat,
+      Value<double> lon,
+      Value<double> elevationM,
+      Value<double> speedMps,
+      Value<double> accuracyM,
+      Value<bool> isOfflineGnss,
+      Value<double> cumulativeDistanceM,
+      Value<int> rowid,
+    });
+
+class $$ItizuTrackPointsTableTableFilterComposer
+    extends Composer<_$AppDatabase, $ItizuTrackPointsTableTable> {
+  $$ItizuTrackPointsTableTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get seq => $composableBuilder(
+    column: $table.seq,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get timestampUtcMs => $composableBuilder(
+    column: $table.timestampUtcMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get elapsedMs => $composableBuilder(
+    column: $table.elapsedMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get lat => $composableBuilder(
+    column: $table.lat,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get lon => $composableBuilder(
+    column: $table.lon,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get elevationM => $composableBuilder(
+    column: $table.elevationM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get speedMps => $composableBuilder(
+    column: $table.speedMps,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get accuracyM => $composableBuilder(
+    column: $table.accuracyM,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<bool> get isOfflineGnss => $composableBuilder(
+    column: $table.isOfflineGnss,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<double> get cumulativeDistanceM => $composableBuilder(
+    column: $table.cumulativeDistanceM,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ItizuTrackPointsTableTableOrderingComposer
+    extends Composer<_$AppDatabase, $ItizuTrackPointsTableTable> {
+  $$ItizuTrackPointsTableTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get seq => $composableBuilder(
+    column: $table.seq,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get timestampUtcMs => $composableBuilder(
+    column: $table.timestampUtcMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get elapsedMs => $composableBuilder(
+    column: $table.elapsedMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get lat => $composableBuilder(
+    column: $table.lat,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get lon => $composableBuilder(
+    column: $table.lon,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get elevationM => $composableBuilder(
+    column: $table.elevationM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get speedMps => $composableBuilder(
+    column: $table.speedMps,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get accuracyM => $composableBuilder(
+    column: $table.accuracyM,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<bool> get isOfflineGnss => $composableBuilder(
+    column: $table.isOfflineGnss,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<double> get cumulativeDistanceM => $composableBuilder(
+    column: $table.cumulativeDistanceM,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ItizuTrackPointsTableTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ItizuTrackPointsTableTable> {
+  $$ItizuTrackPointsTableTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get missionId =>
+      $composableBuilder(column: $table.missionId, builder: (column) => column);
+
+  GeneratedColumn<int> get seq =>
+      $composableBuilder(column: $table.seq, builder: (column) => column);
+
+  GeneratedColumn<int> get timestampUtcMs => $composableBuilder(
+    column: $table.timestampUtcMs,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get elapsedMs =>
+      $composableBuilder(column: $table.elapsedMs, builder: (column) => column);
+
+  GeneratedColumn<double> get lat =>
+      $composableBuilder(column: $table.lat, builder: (column) => column);
+
+  GeneratedColumn<double> get lon =>
+      $composableBuilder(column: $table.lon, builder: (column) => column);
+
+  GeneratedColumn<double> get elevationM => $composableBuilder(
+    column: $table.elevationM,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get speedMps =>
+      $composableBuilder(column: $table.speedMps, builder: (column) => column);
+
+  GeneratedColumn<double> get accuracyM =>
+      $composableBuilder(column: $table.accuracyM, builder: (column) => column);
+
+  GeneratedColumn<bool> get isOfflineGnss => $composableBuilder(
+    column: $table.isOfflineGnss,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<double> get cumulativeDistanceM => $composableBuilder(
+    column: $table.cumulativeDistanceM,
+    builder: (column) => column,
+  );
+}
+
+class $$ItizuTrackPointsTableTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ItizuTrackPointsTableTable,
+          ItizuTrackPointsTableData,
+          $$ItizuTrackPointsTableTableFilterComposer,
+          $$ItizuTrackPointsTableTableOrderingComposer,
+          $$ItizuTrackPointsTableTableAnnotationComposer,
+          $$ItizuTrackPointsTableTableCreateCompanionBuilder,
+          $$ItizuTrackPointsTableTableUpdateCompanionBuilder,
+          (
+            ItizuTrackPointsTableData,
+            BaseReferences<
+              _$AppDatabase,
+              $ItizuTrackPointsTableTable,
+              ItizuTrackPointsTableData
+            >,
+          ),
+          ItizuTrackPointsTableData,
+          PrefetchHooks Function()
+        > {
+  $$ItizuTrackPointsTableTableTableManager(
+    _$AppDatabase db,
+    $ItizuTrackPointsTableTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ItizuTrackPointsTableTableFilterComposer(
+                $db: db,
+                $table: table,
+              ),
+          createOrderingComposer: () =>
+              $$ItizuTrackPointsTableTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$ItizuTrackPointsTableTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<String> missionId = const Value.absent(),
+                Value<int> seq = const Value.absent(),
+                Value<int> timestampUtcMs = const Value.absent(),
+                Value<int> elapsedMs = const Value.absent(),
+                Value<double> lat = const Value.absent(),
+                Value<double> lon = const Value.absent(),
+                Value<double> elevationM = const Value.absent(),
+                Value<double> speedMps = const Value.absent(),
+                Value<double> accuracyM = const Value.absent(),
+                Value<bool> isOfflineGnss = const Value.absent(),
+                Value<double> cumulativeDistanceM = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuTrackPointsTableCompanion(
+                missionId: missionId,
+                seq: seq,
+                timestampUtcMs: timestampUtcMs,
+                elapsedMs: elapsedMs,
+                lat: lat,
+                lon: lon,
+                elevationM: elevationM,
+                speedMps: speedMps,
+                accuracyM: accuracyM,
+                isOfflineGnss: isOfflineGnss,
+                cumulativeDistanceM: cumulativeDistanceM,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String missionId,
+                required int seq,
+                required int timestampUtcMs,
+                required int elapsedMs,
+                required double lat,
+                required double lon,
+                required double elevationM,
+                required double speedMps,
+                required double accuracyM,
+                required bool isOfflineGnss,
+                required double cumulativeDistanceM,
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuTrackPointsTableCompanion.insert(
+                missionId: missionId,
+                seq: seq,
+                timestampUtcMs: timestampUtcMs,
+                elapsedMs: elapsedMs,
+                lat: lat,
+                lon: lon,
+                elevationM: elevationM,
+                speedMps: speedMps,
+                accuracyM: accuracyM,
+                isOfflineGnss: isOfflineGnss,
+                cumulativeDistanceM: cumulativeDistanceM,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $ItizuTrackPointsTableTable,
+                    ItizuTrackPointsTableData
+                  >(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ItizuTrackPointsTableTable,
+                    ItizuTrackPointsTableData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ItizuTrackPointsTableTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ItizuTrackPointsTableTable,
+      ItizuTrackPointsTableData,
+      $$ItizuTrackPointsTableTableFilterComposer,
+      $$ItizuTrackPointsTableTableOrderingComposer,
+      $$ItizuTrackPointsTableTableAnnotationComposer,
+      $$ItizuTrackPointsTableTableCreateCompanionBuilder,
+      $$ItizuTrackPointsTableTableUpdateCompanionBuilder,
+      (
+        ItizuTrackPointsTableData,
+        BaseReferences<
+          _$AppDatabase,
+          $ItizuTrackPointsTableTable,
+          ItizuTrackPointsTableData
+        >,
+      ),
+      ItizuTrackPointsTableData,
+      PrefetchHooks Function()
+    >;
+typedef $$ItizuSpotProgressTableTableCreateCompanionBuilder =
+    ItizuSpotProgressTableCompanion Function({
+      required int season,
+      required String spotId,
+      required String missionId,
+      required int completedAtUtcMs,
+      Value<int> rowid,
+    });
+typedef $$ItizuSpotProgressTableTableUpdateCompanionBuilder =
+    ItizuSpotProgressTableCompanion Function({
+      Value<int> season,
+      Value<String> spotId,
+      Value<String> missionId,
+      Value<int> completedAtUtcMs,
+      Value<int> rowid,
+    });
+
+class $$ItizuSpotProgressTableTableFilterComposer
+    extends Composer<_$AppDatabase, $ItizuSpotProgressTableTable> {
+  $$ItizuSpotProgressTableTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get completedAtUtcMs => $composableBuilder(
+    column: $table.completedAtUtcMs,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ItizuSpotProgressTableTableOrderingComposer
+    extends Composer<_$AppDatabase, $ItizuSpotProgressTableTable> {
+  $$ItizuSpotProgressTableTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get season => $composableBuilder(
+    column: $table.season,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get spotId => $composableBuilder(
+    column: $table.spotId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get missionId => $composableBuilder(
+    column: $table.missionId,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get completedAtUtcMs => $composableBuilder(
+    column: $table.completedAtUtcMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ItizuSpotProgressTableTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ItizuSpotProgressTableTable> {
+  $$ItizuSpotProgressTableTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get season =>
+      $composableBuilder(column: $table.season, builder: (column) => column);
+
+  GeneratedColumn<String> get spotId =>
+      $composableBuilder(column: $table.spotId, builder: (column) => column);
+
+  GeneratedColumn<String> get missionId =>
+      $composableBuilder(column: $table.missionId, builder: (column) => column);
+
+  GeneratedColumn<int> get completedAtUtcMs => $composableBuilder(
+    column: $table.completedAtUtcMs,
+    builder: (column) => column,
+  );
+}
+
+class $$ItizuSpotProgressTableTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ItizuSpotProgressTableTable,
+          ItizuSpotProgressTableData,
+          $$ItizuSpotProgressTableTableFilterComposer,
+          $$ItizuSpotProgressTableTableOrderingComposer,
+          $$ItizuSpotProgressTableTableAnnotationComposer,
+          $$ItizuSpotProgressTableTableCreateCompanionBuilder,
+          $$ItizuSpotProgressTableTableUpdateCompanionBuilder,
+          (
+            ItizuSpotProgressTableData,
+            BaseReferences<
+              _$AppDatabase,
+              $ItizuSpotProgressTableTable,
+              ItizuSpotProgressTableData
+            >,
+          ),
+          ItizuSpotProgressTableData,
+          PrefetchHooks Function()
+        > {
+  $$ItizuSpotProgressTableTableTableManager(
+    _$AppDatabase db,
+    $ItizuSpotProgressTableTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ItizuSpotProgressTableTableFilterComposer(
+                $db: db,
+                $table: table,
+              ),
+          createOrderingComposer: () =>
+              $$ItizuSpotProgressTableTableOrderingComposer(
+                $db: db,
+                $table: table,
+              ),
+          createComputedFieldComposer: () =>
+              $$ItizuSpotProgressTableTableAnnotationComposer(
+                $db: db,
+                $table: table,
+              ),
+          updateCompanionCallback:
+              ({
+                Value<int> season = const Value.absent(),
+                Value<String> spotId = const Value.absent(),
+                Value<String> missionId = const Value.absent(),
+                Value<int> completedAtUtcMs = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuSpotProgressTableCompanion(
+                season: season,
+                spotId: spotId,
+                missionId: missionId,
+                completedAtUtcMs: completedAtUtcMs,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required int season,
+                required String spotId,
+                required String missionId,
+                required int completedAtUtcMs,
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuSpotProgressTableCompanion.insert(
+                season: season,
+                spotId: spotId,
+                missionId: missionId,
+                completedAtUtcMs: completedAtUtcMs,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<
+                    $ItizuSpotProgressTableTable,
+                    ItizuSpotProgressTableData
+                  >(table),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ItizuSpotProgressTableTable,
+                    ItizuSpotProgressTableData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ItizuSpotProgressTableTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ItizuSpotProgressTableTable,
+      ItizuSpotProgressTableData,
+      $$ItizuSpotProgressTableTableFilterComposer,
+      $$ItizuSpotProgressTableTableOrderingComposer,
+      $$ItizuSpotProgressTableTableAnnotationComposer,
+      $$ItizuSpotProgressTableTableCreateCompanionBuilder,
+      $$ItizuSpotProgressTableTableUpdateCompanionBuilder,
+      (
+        ItizuSpotProgressTableData,
+        BaseReferences<
+          _$AppDatabase,
+          $ItizuSpotProgressTableTable,
+          ItizuSpotProgressTableData
+        >,
+      ),
+      ItizuSpotProgressTableData,
+      PrefetchHooks Function()
+    >;
+typedef $$ItizuPrefsTableTableCreateCompanionBuilder =
+    ItizuPrefsTableCompanion Function({
+      required String key,
+      required String value,
+      required int updatedAtMs,
+      Value<int> rowid,
+    });
+typedef $$ItizuPrefsTableTableUpdateCompanionBuilder =
+    ItizuPrefsTableCompanion Function({
+      Value<String> key,
+      Value<String> value,
+      Value<int> updatedAtMs,
+      Value<int> rowid,
+    });
+
+class $$ItizuPrefsTableTableFilterComposer
+    extends Composer<_$AppDatabase, $ItizuPrefsTableTable> {
+  $$ItizuPrefsTableTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<String> get key => $composableBuilder(
+    column: $table.key,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => ColumnFilters(column),
+  );
+}
+
+class $$ItizuPrefsTableTableOrderingComposer
+    extends Composer<_$AppDatabase, $ItizuPrefsTableTable> {
+  $$ItizuPrefsTableTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<String> get key => $composableBuilder(
+    column: $table.key,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get value => $composableBuilder(
+    column: $table.value,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+}
+
+class $$ItizuPrefsTableTableAnnotationComposer
+    extends Composer<_$AppDatabase, $ItizuPrefsTableTable> {
+  $$ItizuPrefsTableTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<String> get key =>
+      $composableBuilder(column: $table.key, builder: (column) => column);
+
+  GeneratedColumn<String> get value =>
+      $composableBuilder(column: $table.value, builder: (column) => column);
+
+  GeneratedColumn<int> get updatedAtMs => $composableBuilder(
+    column: $table.updatedAtMs,
+    builder: (column) => column,
+  );
+}
+
+class $$ItizuPrefsTableTableTableManager
+    extends
+        RootTableManager<
+          _$AppDatabase,
+          $ItizuPrefsTableTable,
+          ItizuPrefsTableData,
+          $$ItizuPrefsTableTableFilterComposer,
+          $$ItizuPrefsTableTableOrderingComposer,
+          $$ItizuPrefsTableTableAnnotationComposer,
+          $$ItizuPrefsTableTableCreateCompanionBuilder,
+          $$ItizuPrefsTableTableUpdateCompanionBuilder,
+          (
+            ItizuPrefsTableData,
+            BaseReferences<
+              _$AppDatabase,
+              $ItizuPrefsTableTable,
+              ItizuPrefsTableData
+            >,
+          ),
+          ItizuPrefsTableData,
+          PrefetchHooks Function()
+        > {
+  $$ItizuPrefsTableTableTableManager(
+    _$AppDatabase db,
+    $ItizuPrefsTableTable table,
+  ) : super(
+        TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$ItizuPrefsTableTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$ItizuPrefsTableTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$ItizuPrefsTableTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback:
+              ({
+                Value<String> key = const Value.absent(),
+                Value<String> value = const Value.absent(),
+                Value<int> updatedAtMs = const Value.absent(),
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuPrefsTableCompanion(
+                key: key,
+                value: value,
+                updatedAtMs: updatedAtMs,
+                rowid: rowid,
+              ),
+          createCompanionCallback:
+              ({
+                required String key,
+                required String value,
+                required int updatedAtMs,
+                Value<int> rowid = const Value.absent(),
+              }) => ItizuPrefsTableCompanion.insert(
+                key: key,
+                value: value,
+                updatedAtMs: updatedAtMs,
+                rowid: rowid,
+              ),
+          withReferenceMapper: (p0) => p0
+              .map(
+                (e) => (
+                  e.readTable<$ItizuPrefsTableTable, ItizuPrefsTableData>(
+                    table,
+                  ),
+                  BaseReferences<
+                    _$AppDatabase,
+                    $ItizuPrefsTableTable,
+                    ItizuPrefsTableData
+                  >(db, table, e),
+                ),
+              )
+              .toList(),
+          prefetchHooksCallback: null,
+        ),
+      );
+}
+
+typedef $$ItizuPrefsTableTableProcessedTableManager =
+    ProcessedTableManager<
+      _$AppDatabase,
+      $ItizuPrefsTableTable,
+      ItizuPrefsTableData,
+      $$ItizuPrefsTableTableFilterComposer,
+      $$ItizuPrefsTableTableOrderingComposer,
+      $$ItizuPrefsTableTableAnnotationComposer,
+      $$ItizuPrefsTableTableCreateCompanionBuilder,
+      $$ItizuPrefsTableTableUpdateCompanionBuilder,
+      (
+        ItizuPrefsTableData,
+        BaseReferences<
+          _$AppDatabase,
+          $ItizuPrefsTableTable,
+          ItizuPrefsTableData
+        >,
+      ),
+      ItizuPrefsTableData,
+      PrefetchHooks Function()
+    >;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -4359,4 +12081,20 @@ class $AppDatabaseManager {
         _db,
         _db.timelineDraftItemsTable,
       );
+  $$ItizuLockStateTableTableTableManager get itizuLockStateTable =>
+      $$ItizuLockStateTableTableTableManager(_db, _db.itizuLockStateTable);
+  $$ItizuArrivalRecordsTableTableTableManager get itizuArrivalRecordsTable =>
+      $$ItizuArrivalRecordsTableTableTableManager(
+        _db,
+        _db.itizuArrivalRecordsTable,
+      );
+  $$ItizuTrackPointsTableTableTableManager get itizuTrackPointsTable =>
+      $$ItizuTrackPointsTableTableTableManager(_db, _db.itizuTrackPointsTable);
+  $$ItizuSpotProgressTableTableTableManager get itizuSpotProgressTable =>
+      $$ItizuSpotProgressTableTableTableManager(
+        _db,
+        _db.itizuSpotProgressTable,
+      );
+  $$ItizuPrefsTableTableTableManager get itizuPrefsTable =>
+      $$ItizuPrefsTableTableTableManager(_db, _db.itizuPrefsTable);
 }

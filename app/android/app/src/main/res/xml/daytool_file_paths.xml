@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Least privilege: only the temporary plugin ZIP copies created for the share sheet are exposed. -->
+<!-- Least privilege: only temporary cache copies created for share sheets are exposed. -->
 <paths>
     <cache-path name="plugin_exports" path="plugin_exports/" />
+    <cache-path name="itizu_exports" path="itizu_exports/" />
 </paths>

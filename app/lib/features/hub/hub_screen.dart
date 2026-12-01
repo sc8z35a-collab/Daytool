@@ -12,6 +12,7 @@ import '../../core/theme/daytool_theme.dart';
 import '../ai_plugin/ai_plugin_screen.dart';
 import '../app_info/app_info_screen.dart';
 import '../auth/auth_controller.dart';
+import '../country_itizu/presentation/country_itizu_shell_screen.dart';
 import '../export_logs/export_logs_screen.dart';
 import '../media_concat/state/export_job_controller.dart';
 import '../pass/presentation/pass_shell_screen.dart';
@@ -31,6 +32,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenPass,
     this.onOpenRocinTime,
     this.onOpenRadio,
+    this.onOpenCountryItizu,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -47,6 +49,9 @@ class HubScreen extends ConsumerWidget {
 
   /// DAYTOOL Radio: isolated :radio_engine ephemeral generative broadcast route (API 36+/64-bit).
   final VoidCallback? onOpenRadio;
+
+  /// Country Itizu: rural Aichi offline GNSS cycling destination lock-in tool.
+  final VoidCallback? onOpenCountryItizu;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -120,6 +125,19 @@ class HubScreen extends ConsumerWidget {
           DaytoolPageRoute<void>(
             settings: const RouteSettings(name: RadioShellScreen.routeName),
             builder: (_) => const RadioShellScreen(),
+          ),
+        );
+      }
+    }
+
+    void openCountryItizu() {
+      if (onOpenCountryItizu != null) {
+        onOpenCountryItizu!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: CountryItizuShellScreen.routeName),
+            builder: (_) => const CountryItizuShellScreen(),
           ),
         );
       }
@@ -504,6 +522,16 @@ class HubScreen extends ConsumerWidget {
                                 onTap: openRadio,
                               ),
                             ),
+                            StaggeredEntrance(
+                              index: 5,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_country_itizu_card'),
+                                icon: Icons.explore_outlined,
+                                title: 'Country Itizu',
+                                subtitle: '愛知の田舎一途サイクリング（オフラインGNSS 300m・非リセット）',
+                                onTap: openCountryItizu,
+                              ),
+                            ),
                           ];
                           return SingleChildScrollView(
                             child: Wrap(
@@ -527,7 +555,7 @@ class HubScreen extends ConsumerWidget {
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 5,
+                      index: 6,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),

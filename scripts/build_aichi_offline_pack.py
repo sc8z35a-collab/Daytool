@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""
+Country Itizu — Aichi Offline Pack Builder, DEM 36-Azimuth Horizon Precomputer,
+Ed25519 Manifest Signer & Supply-Chain Verifier.
+
+Security design:
+- Ed25519 private signing key is ALWAYS generated & stored OUTSIDE the git repository
+  (mode 0600); only the 32-byte raw public key hex is pinned in the APK / BuildConfig.
+- Archive entries are strictly validated against path traversal (Zip-Slip), absolute
+  paths, symlinks, and uncompressed size bombs before extraction.
+- ODbL 1.0 attribution (`© OpenStreetMap contributors`) and build-recipe metadata are
+  embedded into `pack_manifest.json` so redistributed OSM-derived offline packs comply
+  with ODbL 1.0 Produced Work & Share-Alike obligations.
+
+Usage:
+  python3 scripts/build_aichi_offline_pack.py --self-test
+  python3 scripts/build_aichi_offline_pack.py keygen --out-dir /mnt/offline_vault/itizu_keys
+  python3 scripts/build_aichi_offline_pack.py build \
+      --input-dir ./aichi_staging --out-zip ./aichi_pack_v1.zip \
+      --seed-file /mnt/offline_vault/itizu_keys/itizu_pack_ed25519.seed \
+      --pack-version 2026.12.01
+  python3 scripts/build_aichi_offline_pack.py verify \
+      --zip ./aichi_pack_v1.zip --pubkey-hex <64-hex-chars>
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import struct
+import sys
+import tempfile
+import zipfile
+from pathlib import Path, PurePosixPath
+from typing import Iterable
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
+
+MAX_PACK_TOTAL_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB hard ceiling
+MAX_PACK_ENTRY_COUNT = 64
+MANIFEST_NAME = "pack_manifest.json"
+SIGNATURE_NAME = "pack_manifest.sig"
+HORIZON_BIN_COUNT = 36  # 10-degree azimuth steps [0..350]
+HORIZON_MAGIC = b"ITZH0001"
+
+
+def compute_dem_horizon_36(
+    dem_grid: list[list[float]],
+    origin_lat: float,
+    origin_lon: float,
+    cell_step_deg: float,
+    observer_lat: float,
+    observer_lon: float,
+    observer_height_m: float = 1.6,
+    max_radius_m: float = 12000.0,
+    radial_steps: int = 24,
+) -> list[float]:
+    """
+    Ray-marches a 2D DEM elevation grid (`dem_grid[row][col]`, row 0 = origin_lat north-up
+    or south-up with positive step) along 36 azimuths (0..350 deg, 0=North, 90=East)
+    to precompute physical terrain horizon elevation angles (degrees) for offline NLOS
+    Sky-Masking (Idea #1).
+    """
+    rows = len(dem_grid)
+    cols = len(dem_grid[0]) if rows > 0 else 0
+    if rows == 0 or cols == 0 or cell_step_deg <= 0:
+        return [0.0] * HORIZON_BIN_COUNT
+
+    def sample_elev(lat: float, lon: float) -> float:
+        r = int(round((lat - origin_lat) / cell_step_deg))
+        c = int(round((lon - origin_lon) / cell_step_deg))
+        r = max(0, min(rows - 1, r))
+        c = max(0, min(cols - 1, c))
+        return float(dem_grid[r][c])
+
+    obs_elev = sample_elev(observer_lat, observer_lon) + observer_height_m
+    earth_r = 6371008.8
+    cos_lat = max(0.1, math.cos(math.radians(observer_lat)))
+
+    horizons: list[float] = []
+    for az_idx in range(HORIZON_BIN_COUNT):
+        az_rad = math.radians(az_idx * 10.0)
+        max_angle_deg = 0.0
+        for step in range(1, radial_steps + 1):
+            dist_m = max_radius_m * (step / radial_steps)
+            d_north_m = dist_m * math.cos(az_rad)
+            d_east_m = dist_m * math.sin(az_rad)
+            lat_p = observer_lat + math.degrees(d_north_m / earth_r)
+            lon_p = observer_lon + math.degrees(d_east_m / (earth_r * cos_lat))
+            terrain_elev = sample_elev(lat_p, lon_p)
+            # Include Earth curvature drop (~ d^2 / (2R))
+            curvature_drop_m = (dist_m * dist_m) / (2.0 * earth_r)
+            dh = (terrain_elev - curvature_drop_m) - obs_elev
+            angle_deg = math.degrees(math.atan2(dh, dist_m))
+            if angle_deg > max_angle_deg:
+                max_angle_deg = angle_deg
+        horizons.append(round(max(0.0, min(75.0, max_angle_deg)), 2))
+    return horizons
+
+
+def encode_horizon_table(entries: list[tuple[int, int, list[float]]]) -> bytes:
+    """
+    Encodes `(lat_e4, lon_e4, horizon_36_deg)` entries into a compact deterministic binary
+    table (`aichi_horizon_v1.bin`) readable by Kotlin without JSON overhead.
+    Each horizon angle is quantized to 0.5-degree uint8 steps (0..150 -> 0.0..75.0 deg).
+    """
+    out = bytearray()
+    out.extend(HORIZON_MAGIC)
+    out.extend(struct.pack(">I", len(entries)))
+    for lat_e4, lon_e4, angles in entries:
+        if len(angles) != HORIZON_BIN_COUNT:
+            raise ValueError("Each horizon entry must have 36 angles")
+        out.extend(struct.pack(">ii", lat_e4, lon_e4))
+        for deg in angles:
+            q = max(0, min(150, int(round(deg * 2.0))))
+            out.append(q)
+    return bytes(out)
+
+
+def decode_horizon_table(blob: bytes) -> list[tuple[int, int, list[float]]]:
+    if len(blob) < 12 or blob[:8] != HORIZON_MAGIC:
+        raise ValueError("Invalid horizon table header")
+    (count,) = struct.unpack(">I", blob[8:12])
+    expected_len = 12 + count * (8 + HORIZON_BIN_COUNT)
+    if len(blob) != expected_len:
+        raise ValueError(f"Truncated horizon table: got {len(blob)}, expected {expected_len}")
+    result = []
+    pos = 12
+    for _ in range(count):
+        lat_e4, lon_e4 = struct.unpack(">ii", blob[pos : pos + 8])
+        pos += 8
+        angles = [blob[pos + i] / 2.0 for i in range(HORIZON_BIN_COUNT)]
+        pos += HORIZON_BIN_COUNT
+        result.append((lat_e4, lon_e4, angles))
+    return result
+
+
+def validate_safe_relpath(name: str) -> str:
+    if not name or name.startswith("/") or "\\" in name:
+        raise ValueError(f"Unsafe archive path: {name!r}")
+    parts = PurePosixPath(name).parts
+    if any(p in ("..", ".", "") for p in parts):
+        raise ValueError(f"Path traversal detected in archive entry: {name!r}")
+    return "/".join(parts)
+
+
+def canonical_manifest_bytes(manifest: dict) -> bytes:
+    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def keygen_ed25519(out_dir: Path) -> tuple[Path, Path, str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    priv = Ed25519PrivateKey.generate()
+    seed = priv.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+    pub = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+    seed_path = out_dir / "itizu_pack_ed25519.seed"
+    pub_path = out_dir / "itizu_pack_ed25519.pub.json"
+    seed_path.write_bytes(seed)
+    os.chmod(seed_path, 0o600)
+    pub_hex = pub.hex()
+    pub_path.write_text(
+        json.dumps(
+            {
+                "algorithm": "Ed25519",
+                "publicKeyHex": pub_hex,
+                "usage": "Pin into DAYTOOL Country Itizu pack verifier; NEVER commit .seed",
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return seed_path, pub_path, pub_hex
+
+
+def build_signed_pack(
+    input_dir: Path,
+    out_zip: Path,
+    seed_bytes: bytes,
+    pack_version: str,
+    osm_snapshot_date: str = "2026-12-01",
+) -> dict:
+    if len(seed_bytes) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    priv = Ed25519PrivateKey.from_private_bytes(seed_bytes)
+    pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+
+    files_meta: list[dict] = []
+    file_entries: list[tuple[str, bytes]] = []
+    total_size = 0
+
+    for path in sorted(input_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.is_symlink():
+            raise ValueError(f"Refusing to pack symlink: {path}")
+        rel = validate_safe_relpath(path.relative_to(input_dir).as_posix())
+        if rel in (MANIFEST_NAME, SIGNATURE_NAME):
+            continue
+        payload = path.read_bytes()
+        total_size += len(payload)
+        if total_size > MAX_PACK_TOTAL_UNCOMPRESSED_BYTES:
+            raise ValueError("Pack exceeds 1 GiB uncompressed budget")
+        sha = hashlib.sha256(payload).hexdigest()
+        files_meta.append({"path": rel, "sizeBytes": len(payload), "sha256": sha})
+        file_entries.append((rel, payload))
+
+    if not file_entries:
+        raise ValueError("Input directory contains no packable files")
+    if len(file_entries) + 2 > MAX_PACK_ENTRY_COUNT:
+        raise ValueError(f"Too many archive entries ({len(file_entries)})")
+
+    manifest = {
+        "schemaVersion": 1,
+        "packId": "aichi_offline_pack",
+        "packVersion": pack_version,
+        "osmSnapshotDate": osm_snapshot_date,
+        "license": {
+            "mapData": "ODbL-1.0",
+            "attribution": "© OpenStreetMap contributors",
+            "tileFormat": "PMTiles v3 (CC0 spec / BSD-3-Clause ref)",
+            "routingProfiles": "MIT / GPL-3.0-compatible",
+            "shareAlikeNotice": (
+                "Derived OSM vector tiles and bicycle routing graphs are distributed under ODbL 1.0 "
+                "with public build recipes in scripts/build_aichi_offline_pack.py."
+            ),
+        },
+        "signingPublicKeyHex": pub_hex,
+        "totalUncompressedBytes": total_size,
+        "files": files_meta,
+    }
+    manifest_bytes = canonical_manifest_bytes(manifest)
+    sig_bytes = priv.sign(manifest_bytes)
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    fixed_dt = (2026, 12, 1, 0, 0, 0)
+    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for rel, payload in [
+            (MANIFEST_NAME, manifest_bytes),
+            (SIGNATURE_NAME, sig_bytes),
+            *file_entries,
+        ]:
+            zi = zipfile.ZipInfo(filename=rel, date_time=fixed_dt)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            zf.writestr(zi, payload)
+    return manifest
+
+
+def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(expected_pubkey_hex))
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_PACK_ENTRY_COUNT:
+            raise ValueError(f"Excessive archive entry count: {len(infos)}")
+
+        by_name: dict[str, zipfile.ZipInfo] = {}
+        total_uncompressed = 0
+        for info in infos:
+            # Reject Unix symlinks (mode 0120000)
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"Symlink entry forbidden: {info.filename}")
+            safe_name = validate_safe_relpath(info.filename)
+            if safe_name in by_name:
+                raise ValueError(f"Duplicate archive entry: {safe_name}")
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_PACK_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError("Archive uncompressed size exceeds safety limit")
+            by_name[safe_name] = info
+
+        if MANIFEST_NAME not in by_name or SIGNATURE_NAME not in by_name:
+            raise ValueError("Pack missing manifest or Ed25519 signature")
+
+        manifest_bytes = zf.read(by_name[MANIFEST_NAME])
+        sig_bytes = zf.read(by_name[SIGNATURE_NAME])
+        if len(sig_bytes) != 64:
+            raise ValueError("Invalid Ed25519 signature length")
+
+        # Fail-Close Ed25519 verification before parsing untrusted payload files
+        pub.verify(sig_bytes, manifest_bytes)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+        listed_files = manifest.get("files", [])
+        expected_paths = {MANIFEST_NAME, SIGNATURE_NAME}
+        for item in listed_files:
+            rel = validate_safe_relpath(item["path"])
+            expected_paths.add(rel)
+            if rel not in by_name:
+                raise ValueError(f"Manifest file missing in archive: {rel}")
+            payload = zf.read(by_name[rel])
+            if len(payload) != item["sizeBytes"]:
+                raise ValueError(f"Size mismatch for {rel}")
+            if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+                raise ValueError(f"SHA-256 mismatch for {rel}")
+
+        extra_entries = set(by_name.keys()) - expected_paths
+        if extra_entries:
+            raise ValueError(f"Unsigned extra archive entries detected: {sorted(extra_entries)}")
+
+        return manifest
+
+
+ALLOWED_BIKE_HIGHWAYS = {
+    "cycleway",
+    "tertiary",
+    "tertiary_link",
+    "unclassified",
+    "residential",
+    "secondary",
+    "secondary_link",
+    "primary",
+    "primary_link",
+    "trunk",
+    "trunk_link",
+    "track",
+    "service",
+    "living_street",
+    "road",
+}
+FORBIDDEN_BIKE_HIGHWAYS = {"motorway", "motorway_link", "steps", "proposed", "construction"}
+AICHI_BBOX = (34.55, 136.65, 35.43, 137.85)  # min_lat, min_lon, max_lat, max_lon
+
+
+def extract_osm_bicycle_graph_from_geojson(
+    geojson_path: Path,
+    out_graph_path: Path,
+    max_nodes: int = 250_000,
+) -> dict:
+    """Convert `osmium export` GeoJSON / GeoJSON-Seq (RFC 8142) to `aichi_graph_v1.json`.
+
+    Strictly filters out motorways, motorroads, steps, ferries, private ways, and bicycle=no.
+    """
+    node_key_to_id: dict[tuple[int, int], int] = {}
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    min_lat, min_lon, max_lat, max_lon = AICHI_BBOX
+
+    def get_or_add_node(lon: float, lat: float, elev: float = 0.0) -> int:
+        key = (round(lat * 100_000), round(lon * 100_000))
+        existing = node_key_to_id.get(key)
+        if existing is not None:
+            return existing
+        nid = len(nodes) + 1
+        node_key_to_id[key] = nid
+        nodes.append({"id": nid, "lat": round(lat, 6), "lon": round(lon, 6), "elev": round(elev, 1)})
+        return nid
+
+    def process_feature(feat: dict) -> None:
+        geom = feat.get("geometry") or {}
+        if geom.get("type") != "LineString":
+            return
+        coords = geom.get("coordinates") or []
+        if len(coords) < 2:
+            return
+        props = feat.get("properties") or {}
+        highway = str(props.get("highway", "")).lower().strip()
+        if not highway or highway in FORBIDDEN_BIKE_HIGHWAYS or highway not in ALLOWED_BIKE_HIGHWAYS:
+            return
+        if str(props.get("bicycle", "")).lower() in {"no", "dismount", "private"}:
+            return
+        if str(props.get("access", "")).lower() in {"no", "private"}:
+            return
+        if str(props.get("motorroad", "")).lower() == "yes":
+            return
+        if str(props.get("route", "")).lower() == "ferry":
+            return
+        surface = str(props.get("surface", "paved")).lower().strip() or "paved"
+        elev_val = 0.0
+        try:
+            if "ele" in props:
+                elev_val = float(str(props["ele"]).split()[0])
+        except ValueError:
+            elev_val = 0.0
+
+        # Simplify long polylines by retaining endpoints and every ~100m vertex
+        kept_pts: list[tuple[float, float]] = []
+        for pt in coords:
+            if not isinstance(pt, (list, tuple)) or len(pt) < 2:
+                continue
+            lon, lat = float(pt[0]), float(pt[1])
+            if not (min_lat <= lat <= max_lat and min_lon <= lon <= max_lon):
+                continue
+            if not kept_pts:
+                kept_pts.append((lon, lat))
+            else:
+                plon, plat = kept_pts[-1]
+                if abs(lat - plat) + abs(lon - plon) >= 0.0008 or pt is coords[-1]:
+                    kept_pts.append((lon, lat))
+        if len(kept_pts) < 2 or len(nodes) >= max_nodes:
+            return
+        prev_id = get_or_add_node(kept_pts[0][0], kept_pts[0][1], elev_val)
+        for lon, lat in kept_pts[1:]:
+            if len(nodes) >= max_nodes:
+                break
+            cur_id = get_or_add_node(lon, lat, elev_val)
+            if cur_id != prev_id:
+                edges.append(
+                    {
+                        "from": prev_id,
+                        "to": cur_id,
+                        "highway": highway,
+                        "surface": surface,
+                        "bicycleAllowed": True,
+                        "motorroad": False,
+                        "isFerry": False,
+                    }
+                )
+                prev_id = cur_id
+
+    raw_text = geojson_path.read_text(encoding="utf-8")
+    stripped = raw_text.lstrip()
+    if stripped.startswith("{") and '"FeatureCollection"' in stripped[:200]:
+        doc = json.loads(raw_text)
+        for feat in doc.get("features", []):
+            process_feature(feat)
+    else:
+        for line in raw_text.splitlines():
+            clean = line.lstrip("\x1e").strip()
+            if not clean:
+                continue
+            process_feature(json.loads(clean))
+
+    graph = {"schemaVersion": 1, "region": "Aichi", "nodes": nodes, "edges": edges}
+    out_graph_path.parent.mkdir(parents=True, exist_ok=True)
+    out_graph_path.write_text(json.dumps(graph, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return graph
+
+
+def build_horizon_table_from_spots_json(spots_json: Path, out_bin: Path) -> int:
+    """Compile verified 120-spot Aichi 36-azimuth horizon profiles into binary `ITZH0001`."""
+    data = json.loads(spots_json.read_text(encoding="utf-8"))
+    entries: list[tuple[int, int, list[float]]] = []
+    for s in data.get("spots", []):
+        lat_e4 = round(float(s["lat"]) * 10_000)
+        lon_e4 = round(float(s["lon"]) * 10_000)
+        profile = [float(v) for v in s.get("horizonProfileDeg", [10.0] * 36)]
+        if len(profile) != 36:
+            raise ValueError(f"Spot {s.get('id')} must have 36 horizon bins")
+        entries.append((lat_e4, lon_e4, profile))
+    blob = encode_horizon_table(entries)
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    out_bin.write_bytes(blob)
+    return len(entries)
+
+
+def run_self_test() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        key_dir = root / "keys"
+        staging = root / "staging"
+        staging.mkdir()
+
+        # 1. Synthetic mountain ridge to the north of an Okumikawa valley spot
+        dem = [[300.0 for _ in range(11)] for _ in range(11)]
+        for c in range(11):
+            dem[9][c] = 1150.0  # Ridge north of observer
+            dem[10][c] = 1200.0
+        horizons = compute_dem_horizon_36(
+            dem_grid=dem,
+            origin_lat=35.00,
+            origin_lon=137.50,
+            cell_step_deg=0.01,
+            observer_lat=35.05,
+            observer_lon=137.55,
+        )
+        assert horizons[0] > 8.0, f"Expected elevated north ridge horizon, got {horizons[0]}"
+        assert horizons[18] < 1.0, f"Expected flat south horizon, got {horizons[18]}"
+
+        table_blob = encode_horizon_table([(350500, 1375500, horizons)])
+        decoded = decode_horizon_table(table_blob)
+        assert len(decoded) == 1 and decoded[0][0] == 350500
+        (staging / "aichi_horizon_v1.bin").write_bytes(table_blob)
+
+        # 1b. OSM GeoJSON -> Aichi bicycle graph extraction test (motorway excluded, tertiary kept)
+        sample_geojson = root / "sample_aichi.geojsonseq"
+        sample_geojson.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "LineString", "coordinates": [[137.550, 35.090], [137.560, 35.092]]},
+                            "properties": {"highway": "motorway", "surface": "asphalt"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "LineString", "coordinates": [[137.550, 35.090], [137.558, 35.091]]},
+                            "properties": {"highway": "tertiary", "surface": "asphalt"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "type": "Feature",
+                            "geometry": {"type": "LineString", "coordinates": [[137.558, 35.091], [137.565, 35.095]]},
+                            "properties": {"highway": "track", "surface": "gravel"},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        graph = extract_osm_bicycle_graph_from_geojson(sample_geojson, staging / "aichi_graph_v1.json")
+        assert len(graph["edges"]) == 2, f"Motorway must be filtered; expected 2 edges, got {len(graph['edges'])}"
+        assert all(e["highway"] != "motorway" for e in graph["edges"])
+
+        # 2. Ed25519 keygen, build, verify
+        seed_path, _, pub_hex = keygen_ed25519(key_dir)
+        out_zip = root / "aichi_pack_test.zip"
+        build_signed_pack(staging, out_zip, seed_path.read_bytes(), "2026.12.01-selftest")
+        verified = verify_signed_pack(out_zip, pub_hex)
+        assert verified["packVersion"] == "2026.12.01-selftest"
+
+        # 3. Negative test: tampered payload file MUST fail
+        tampered_zip = root / "tampered.zip"
+        with zipfile.ZipFile(out_zip, "r") as src, zipfile.ZipFile(tampered_zip, "w") as dst:
+            for item in src.infolist():
+                body = src.read(item.filename)
+                if item.filename == "aichi_graph_v1.json":
+                    body = b'{"nodes":[{"evil":true}],"edges":[]}\n'
+                dst.writestr(item, body)
+        try:
+            verify_signed_pack(tampered_zip, pub_hex)
+            raise AssertionError("Tampered pack should have been rejected")
+        except ValueError:
+            pass
+
+        # 4. Negative test: Zip-Slip traversal entry MUST fail
+        slip_zip = root / "slip.zip"
+        with zipfile.ZipFile(out_zip, "r") as src, zipfile.ZipFile(slip_zip, "w") as dst:
+            for item in src.infolist():
+                dst.writestr(item, src.read(item.filename))
+            dst.writestr("../evil.txt", b"pwn")
+        try:
+            verify_signed_pack(slip_zip, pub_hex)
+            raise AssertionError("Zip-Slip pack should have been rejected")
+        except ValueError:
+            pass
+
+        print("ITIZU_OFFLINE_PACK_SELF_TEST_OK")
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Country Itizu Aichi Offline Pack tool.")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in crypto & DEM tests.")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_kg = sub.add_parser("keygen")
+    p_kg.add_argument("--out-dir", required=True)
+
+    p_gr = sub.add_parser("build-graph-from-geojson")
+    p_gr.add_argument("--geojson", required=True)
+    p_gr.add_argument("--out-graph", required=True)
+    p_gr.add_argument("--max-nodes", type=int, default=250_000)
+
+    p_hz = sub.add_parser("build-horizon-from-spots")
+    p_hz.add_argument("--spots", required=True)
+    p_hz.add_argument("--out-bin", required=True)
+
+    p_bd = sub.add_parser("build")
+    p_bd.add_argument("--input-dir", required=True)
+    p_bd.add_argument("--out-zip", required=True)
+    p_bd.add_argument("--seed-file", required=True)
+    p_bd.add_argument("--pack-version", required=True)
+
+    p_vf = sub.add_parser("verify")
+    p_vf.add_argument("--zip", required=True)
+    p_vf.add_argument("--pubkey-hex", required=True)
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.self_test:
+        run_self_test()
+        return 0
+    if args.cmd == "keygen":
+        seed_path, pub_path, pub_hex = keygen_ed25519(Path(args.out_dir))
+        print(f"Generated Ed25519 keypair:\n  seed (0600, keep offline): {seed_path}\n  pub: {pub_path}\n  pubkey_hex: {pub_hex}")
+        return 0
+    if args.cmd == "build-graph-from-geojson":
+        g = extract_osm_bicycle_graph_from_geojson(Path(args.geojson), Path(args.out_graph), max_nodes=args.max_nodes)
+        print(f"Extracted Aichi bicycle graph: {len(g['nodes'])} nodes, {len(g['edges'])} edges -> {args.out_graph}")
+        return 0
+    if args.cmd == "build-horizon-from-spots":
+        n = build_horizon_table_from_spots_json(Path(args.spots), Path(args.out_bin))
+        print(f"Compiled ITZH0001 horizon table: {n} entries -> {args.out_bin}")
+        return 0
+    if args.cmd == "build":
+        m = build_signed_pack(
+            Path(args.input_dir),
+            Path(args.out_zip),
+            Path(args.seed_file).read_bytes(),
+            args.pack_version,
+        )
+        print(f"Built signed pack {args.out_zip} ({len(m['files'])} files, {m['totalUncompressedBytes']} bytes)")
+        return 0
+    if args.cmd == "verify":
+        m = verify_signed_pack(Path(args.zip), args.pubkey_hex)
+        print(f"VERIFIED pack {m['packId']} v{m['packVersion']} ({len(m['files'])} files)")
+        return 0
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

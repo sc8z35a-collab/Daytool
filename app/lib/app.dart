@@ -16,6 +16,8 @@ import 'features/ai_plugin/ai_plugin_screen.dart';
 import 'features/app_info/app_info_screen.dart';
 import 'features/auth/auth_controller.dart';
 import 'features/auth/login_screen.dart';
+import 'features/country_itizu/presentation/country_itizu_shell_screen.dart';
+import 'features/country_itizu/state/itizu_controller.dart';
 import 'features/device_info/device_info_screen.dart';
 import 'features/export_logs/export_logs_screen.dart';
 import 'features/hub/hub_screen.dart';
@@ -166,6 +168,16 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                             ),
                           );
                         },
+                        onOpenCountryItizu: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(
+                                name: CountryItizuShellScreen.routeName,
+                              ),
+                              builder: (_) => const CountryItizuShellScreen(),
+                            ),
+                          );
+                        },
                       ),
                     ),
                 },
@@ -195,7 +207,8 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
     final now = DateTime.now();
     final isExporting = ref.read(exportJobControllerProvider).running;
     final isRadioActive = ref.read(radioControllerProvider).isActiveBackgroundSession;
-    final keepInBackground = isExporting || isRadioActive;
+    final isItizuLocked = ref.read(itizuControllerProvider).isLocked;
+    final keepInBackground = isExporting || isRadioActive || isItizuLocked;
 
     if (_lastBackPressAt == null ||
         now.difference(_lastBackPressAt!) > const Duration(seconds: 2)) {
@@ -212,7 +225,9 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
                 ? 'もう一度戻るを押すとバックグラウンドへ移行します（書き出しは続行されます）'
                 : isRadioActive
                     ? 'もう一度戻るを押すとバックグラウンドへ移行します（Radio 再生は続行されます）'
-                    : 'もう一度戻るを押すとアプリを終了します',
+                    : isItizuLocked
+                        ? 'もう一度戻るを押すとバックグラウンドへ移行します（Country Itizu 測位は続行されます）'
+                        : 'もう一度戻るを押すとアプリを終了します',
           ),
         ),
       );

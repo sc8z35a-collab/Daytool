@@ -49,3 +49,9 @@ Statically linked Rust crates (exact versions in `rust/pass_core/Cargo.lock`), a
 - **Source**: `plugins/android-play-forge/` (packaged into `app/assets/plugins/*.zip` by `scripts/package_plugin.py`)
 - **License**: MIT — see `plugins/android-play-forge/LICENSE`. The plugin is a separate work that is only distributed alongside DAYTOOL (aggregation); DAYTOOL's GPL-3.0 does not apply to the plugin or to apps generated with it.
 - The plugin's templates reference third-party projects (AndroidX, OkHttp, Google Play libraries, Cloudflare Wrangler, TypeScript, Vitest, …) only as dependencies to be downloaded by the user's own build; none of them are bundled in the ZIPs.
+
+## Country Itizu (Offline Map, Geodesy & OpenStreetMap Data)
+- **maplibre** (`maplibre` / `maplibre_native` / `maplibre_native_ffi` — MapLibre Native) — BSD 2-Clause / BSD 3-Clause License (GPL-3.0 compatible).
+- **GeographicLib-Java** (`net.sf.geographiclib:GeographicLib-Java:2.1`) — MIT License (WGS84 Karney geodesic distance/azimuth).
+- **OpenStreetMap Offline Map Data** (user-imported on-demand offline packs, not bundled in APK) — © OpenStreetMap contributors, licensed under the **Open Database License (ODbL 1.0)** (`https://www.openstreetmap.org/copyright`).
+
