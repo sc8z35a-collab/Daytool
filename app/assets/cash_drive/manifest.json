@@ -1,7 +1,41 @@
 {
   "schemaVersion": 1,
-  "entryCount": 1,
+  "entryCount": 2,
   "entries": [
+    {
+      "id": "harun_call",
+      "title": "ハールーン・コール",
+      "version": "1.0.0",
+      "category": "homemade_game",
+      "runtime": "web_sandbox",
+      "status": "experimental",
+      "license": "GPL-3.0-or-later",
+      "thirdPartyNotices": "Voices pre-rendered offline via eSpeak NG (GPL-3.0-or-later) + custom DSP; drop-in replacement supported under src_assets/voices/. Voxel font atlas rasterized at build time from Noto Sans CJK (OFL-1.1).",
+      "entrypoint": "index.html",
+      "postMortem": {
+        "summary": "『あっらーやな』→ハールーン・アッラシード『呼んだ？』／ハールーヨ・ネツサマシート『こんにちは』の高速コール＆レスポンス 2.5D ボクセルリズムアクション。WebGL2 正投影 3D ボクセル MRT・2D Radiance Cascades GI・熱伝導セルオートマトン・音韻ドリフト召喚・64 KiB 決定論リプレイ・360度図鑑ビューアをゼロ外部依存・ホスト無変更で実装。",
+        "knownIssues": [
+          "初回バンドル音声は GPL-3.0 互換オフライン合成＋DSP 生成。自前収録や Apache-2.0 TTS（Qwen3-TTS 等）へ差し替える場合は src_assets/voices/ に同名 .ogg/.wav を配置して再ビルドしてください。",
+          "Bluetooth A2DP 遅延や HyperOS Game Turbo のフレーム介入がある場合はゲーム内オーディオキャリブレーション（±250ms）で補正してください。"
+        ],
+        "shelvedYear": 2026
+      },
+      "capabilities": {
+        "wasm": false,
+        "failureCapsule": true,
+        "targetFps": 120,
+        "orientation": "portrait",
+        "maxMemoryMb": 256,
+        "maxSaveMb": 16
+      },
+      "package": {
+        "assetPath": "assets/cash_drive/entries/harun_call.cdpak",
+        "sizeBytes": 2048123,
+        "uncompressedBytes": 5315539,
+        "fileCount": 24,
+        "sha256": "10ea09354d83f8c57fbef104faaa56461df4c48cccb2a7b802eea793043c346b"
+      }
+    },
     {
       "id": "muse_browser_plugin",
       "title": "MUSE Browser plugin",
