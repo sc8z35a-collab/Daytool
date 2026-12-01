@@ -21,6 +21,7 @@ import '../radio/presentation/radio_shell_screen.dart';
 import '../radio/state/radio_controller.dart';
 import '../rocintime/presentation/rocintime_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
+import '../ss_mangan/presentation/ss_mangan_shell_screen.dart';
 
 class HubScreen extends ConsumerWidget {
   const HubScreen({
@@ -35,6 +36,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenRadio,
     this.onOpenCountryItizu,
     this.onOpenCashDrive,
+    this.onOpenSsMangan,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -57,6 +59,9 @@ class HubScreen extends ConsumerWidget {
 
   /// Cash Drive APP v1.0: isolated archive & launcher for homemade games & shelved apps.
   final VoidCallback? onOpenCashDrive;
+
+  /// SS Mangan (Security Secret Mangan): ephemeral anonymous search & Airlock isolated WebView.
+  final VoidCallback? onOpenSsMangan;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -156,6 +161,19 @@ class HubScreen extends ConsumerWidget {
           DaytoolPageRoute<void>(
             settings: const RouteSettings(name: CashDriveShellScreen.routeName),
             builder: (_) => const CashDriveShellScreen(),
+          ),
+        );
+      }
+    }
+
+    void openSsMangan() {
+      if (onOpenSsMangan != null) {
+        onOpenSsMangan!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: SsManganShellScreen.routeName),
+            builder: (_) => const SsManganShellScreen(),
           ),
         );
       }
@@ -560,6 +578,16 @@ class HubScreen extends ConsumerWidget {
                                 onTap: openCashDrive,
                               ),
                             ),
+                            StaggeredEntrance(
+                              index: 7,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_ss_mangan_card'),
+                                icon: Icons.travel_explore_rounded,
+                                title: 'SS Mangan（匿名検索）',
+                                subtitle: 'セキュリティー・シークレット・マンガン（全揮発・Airlock・純フェイルクローズ）',
+                                onTap: openSsMangan,
+                              ),
+                            ),
                           ];
                           return SingleChildScrollView(
                             child: Wrap(
@@ -583,7 +611,7 @@ class HubScreen extends ConsumerWidget {
 
                     // Subtle enterprise security posture footer pill (tappable for instant audit)
                     StaggeredEntrance(
-                      index: 6,
+                      index: 8,
                       child: Center(
                         child: DaytoolPressable(
                           onTap: () => showForcedSecurityAuditModal(context),

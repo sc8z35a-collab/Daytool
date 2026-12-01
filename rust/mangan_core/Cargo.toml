@@ -1,0 +1,40 @@
+[package]
+name = "mangan_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+description = "SS Mangan (Security Secret Mangan) native core for DAYTOOL: strict URL/SSRF normalization, adblock-rust tracker filtering, offline threat-hash matching, ammonia Zero-JS Airlock HTML sanitization, uBlacklist on-device reranking, RFC 8484/9180/9230/9292/9458 DNS/ODoH/OHTTP framing, short-lived CONNECT loopback proxy, and explicit memory zeroization."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Pure-Rust GPL-3.0-compatible dependencies (MPL-2.0 isolated to adblock-rust via deny.toml).
+[dependencies]
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver"] }
+ammonia = "4.2.5"
+url = "2.5"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+hkdf = "0.13"
+sha2 = "0.11"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+zeroize = { version = "1.9", features = ["derive"] }
+subtle = "2.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+jni = "0.21"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+# Keep unwinding so JNI entry points convert panics into structured error frames.
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 3

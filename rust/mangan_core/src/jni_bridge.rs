@@ -1,0 +1,352 @@
+//! JNI entry points for `io.github.sc8z35a.daytool.mangan.SsManganNativeBridge`.
+//!
+//! Mirrors `pass_core/src/jni_bridge.rs` invariants:
+//! - Framed byte-array return `[status][payload]` (0 = OK JSON/bytes, 1 = zero-PII error JSON).
+//! - Panics are caught via `catch_unwind` and never cross FFI.
+//! - Sensitive byte arrays are zeroed in JVM heap immediately after copying to Rust.
+
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::jbyteArray;
+use jni::JNIEnv;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::adblock_engine::ManganAdblockEngine;
+use crate::airlock_sanitizer::sanitize_for_airlock;
+use crate::dns_wire::{build_dns_query, parse_dns_response_ips, DNS_TYPE_A, DNS_TYPE_AAAA};
+use crate::error::{error_json, ManganError, Result};
+use crate::local_proxy::UpstreamMode;
+use crate::reranker::{rerank_results, RawSearchResult};
+use crate::url_policy::{normalize_and_validate_url, validate_resolved_ip};
+use crate::zeroize_mem::constant_time_sha256_eq;
+
+fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::new());
+    match res {
+        Ok(Ok(v)) => {
+            let v = Zeroizing::new(v);
+            out.reserve(v.len() + 1);
+            out.push(0);
+            out.extend_from_slice(&v);
+        }
+        Ok(Err(e)) => {
+            out.push(1);
+            out.extend_from_slice(&error_json(&e));
+        }
+        Err(_) => {
+            out.push(1);
+            out.extend_from_slice(br#"{"code":"panic","reason":"internal_panic"}"#);
+        }
+    }
+    out
+}
+
+fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
+    match env.byte_array_from_slice(bytes) {
+        Ok(a) => a.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn jstr(env: &mut JNIEnv, s: &JString) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    env.get_string(s).map(|j| j.into()).unwrap_or_default()
+}
+
+fn take_and_wipe_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Zeroizing<Vec<u8>> {
+    if arr.is_null() {
+        return Zeroizing::new(Vec::new());
+    }
+    let v = Zeroizing::new(env.convert_byte_array(arr).unwrap_or_default());
+    if !v.is_empty() {
+        let zeros = vec![0i8; v.len()];
+        let _ = env.set_byte_array_region(arr, 0, &zeros);
+    }
+    v
+}
+
+#[derive(Deserialize)]
+struct NormalizeUrlReq {
+    url: String,
+    #[serde(default = "default_true")]
+    allow_http_upgrade: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CheckRequestReq {
+    url: String,
+    #[serde(default)]
+    source_url: String,
+    #[serde(default = "default_req_type")]
+    request_type: String,
+}
+
+fn default_req_type() -> String {
+    "document".to_string()
+}
+
+#[derive(Serialize)]
+struct CombinedCheckResp {
+    allowed: bool,
+    reason: String,
+    normalized_url: String,
+    host: String,
+    registrable_domain: String,
+    stripped_tracking_params: usize,
+    idn_warning: bool,
+}
+
+#[derive(Deserialize)]
+struct AirlockReq {
+    source_url: String,
+}
+
+#[derive(Deserialize)]
+struct RerankReq {
+    results: Vec<RawSearchResult>,
+    #[serde(default)]
+    ublacklist_rules: String,
+    #[serde(default = "default_true")]
+    hide_blocked: bool,
+}
+
+#[derive(Deserialize)]
+struct ProxyStartReq {
+    mode: String,
+    #[serde(default)]
+    proxy_host: String,
+    #[serde(default)]
+    proxy_port: u16,
+}
+
+#[derive(Deserialize)]
+struct DnsBuildReq {
+    host: String,
+    #[serde(default)]
+    aaaa: bool,
+}
+
+#[derive(Deserialize)]
+struct PutDohIpsReq {
+    host: String,
+    ips: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ShaVerifyReq {
+    expected: String,
+    actual: String,
+}
+
+fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
+    match method {
+        "normalizeUrl" => {
+            let req: NormalizeUrlReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let verdict = normalize_and_validate_url(&req.url, req.allow_http_upgrade)?;
+            serde_json::to_vec(&verdict).map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "checkRequest" => {
+            let req: CheckRequestReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let verdict = normalize_and_validate_url(&req.url, true)?;
+            let rt = crate::runtime()?;
+            let threat = rt
+                .threats
+                .read()
+                .map_err(|_| ManganError::Internal("threat_lock_poisoned"))?
+                .check(&verdict.host, Some(&verdict.normalized_url));
+            if threat.blocked {
+                return serde_json::to_vec(&CombinedCheckResp {
+                    allowed: false,
+                    reason: format!("threat:{}", threat.match_kind),
+                    normalized_url: verdict.normalized_url,
+                    host: verdict.host,
+                    registrable_domain: verdict.registrable_domain,
+                    stripped_tracking_params: verdict.stripped_tracking_params,
+                    idn_warning: verdict.idn_homograph_warning,
+                })
+                .map_err(|_| ManganError::Internal("json_encode_failed"));
+            }
+            let src = if req.source_url.is_empty() {
+                verdict.normalized_url.as_str()
+            } else {
+                req.source_url.as_str()
+            };
+            let filter = rt
+                .adblock
+                .read()
+                .map_err(|_| ManganError::Internal("adblock_lock_poisoned"))?
+                .check_network(&verdict.normalized_url, src, &req.request_type)?;
+            serde_json::to_vec(&CombinedCheckResp {
+                allowed: !filter.blocked,
+                reason: if filter.blocked {
+                    format!("adblock:{}", filter.category)
+                } else {
+                    "allow".to_string()
+                },
+                normalized_url: verdict.normalized_url,
+                host: verdict.host,
+                registrable_domain: verdict.registrable_domain,
+                stripped_tracking_params: verdict.stripped_tracking_params,
+                idn_warning: verdict.idn_homograph_warning,
+            })
+            .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "sanitizeAirlock" => {
+            let req: AirlockReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let html = std::str::from_utf8(payload)
+                .map_err(|_| ManganError::InvalidInput("airlock_invalid_utf8"))?;
+            let doc = sanitize_for_airlock(&req.source_url, html)?;
+            serde_json::to_vec(&doc).map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "rerankResults" => {
+            let req: RerankReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let summary = rerank_results(&req.results, &req.ublacklist_rules, req.hide_blocked);
+            serde_json::to_vec(&summary).map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "loadExtraFilters" => {
+            let rules = std::str::from_utf8(payload)
+                .map_err(|_| ManganError::InvalidInput("filter_invalid_utf8"))?;
+            let engine = ManganAdblockEngine::new(Some(rules))?;
+            let count = engine.rule_count();
+            let rt = crate::runtime()?;
+            let mut guard = rt
+                .adblock
+                .write()
+                .map_err(|_| ManganError::Internal("adblock_lock_poisoned"))?;
+            *guard = engine;
+            serde_json::to_vec(&serde_json::json!({ "ruleCount": count }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "loadThreatFeed" => {
+            let feed = std::str::from_utf8(payload)
+                .map_err(|_| ManganError::InvalidInput("threat_feed_invalid_utf8"))?;
+            let rt = crate::runtime()?;
+            let mut guard = rt
+                .threats
+                .write()
+                .map_err(|_| ManganError::Internal("threat_lock_poisoned"))?;
+            let added = guard.load_feed_lines(feed)?;
+            serde_json::to_vec(&serde_json::json!({ "added": added, "total": guard.len() }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "startLoopbackProxy" => {
+            let req: ProxyStartReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let mode = match req.mode.as_str() {
+                "vpn" => UpstreamMode::VerifiedVpnOnly,
+                "http_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                    UpstreamMode::HttpConnectProxy {
+                        host: req.proxy_host,
+                        port: req.proxy_port,
+                    }
+                }
+                "socks5_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                    UpstreamMode::Socks5Proxy {
+                        host: req.proxy_host,
+                        port: req.proxy_port,
+                    }
+                }
+                _ => UpstreamMode::FailClosed,
+            };
+            let rt = crate::runtime()?;
+            let port = rt.start_proxy(mode)?;
+            serde_json::to_vec(&serde_json::json!({ "port": port }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "stopProxyAndWipe" => {
+            let rt = crate::runtime()?;
+            rt.stop_proxy_and_wipe();
+            serde_json::to_vec(&serde_json::json!({ "stopped": true }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "proxyStats" => {
+            let rt = crate::runtime()?;
+            let guard = rt
+                .proxy
+                .lock()
+                .map_err(|_| ManganError::Internal("proxy_lock_poisoned"))?;
+            let (allowed, adblock, threat, policy, ssrf, active) = guard
+                .as_ref()
+                .map(|p| p.snapshot_counters())
+                .unwrap_or((0, 0, 0, 0, 0, 0));
+            serde_json::to_vec(&serde_json::json!({
+                "running": guard.is_some(),
+                "allowed": allowed,
+                "blockedAdblock": adblock,
+                "blockedThreat": threat,
+                "blockedPolicy": policy,
+                "blockedSsrf": ssrf,
+                "active": active,
+            }))
+            .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "buildDnsQuery" => {
+            let req: DnsBuildReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            build_dns_query(&req.host, if req.aaaa { DNS_TYPE_AAAA } else { DNS_TYPE_A })
+        }
+        "parseDnsResponse" => {
+            let ips = parse_dns_response_ips(payload)?;
+            let mut public_ips = Vec::new();
+            for ip in ips {
+                if validate_resolved_ip(ip).is_ok() {
+                    public_ips.push(ip.to_string());
+                }
+            }
+            serde_json::to_vec(&serde_json::json!({ "ips": public_ips }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "putDohIps" => {
+            let req: PutDohIpsReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let parsed: std::result::Result<Vec<_>, _> =
+                req.ips.iter().map(|s| s.parse()).collect();
+            let ips = parsed.map_err(|_| ManganError::InvalidInput("invalid_ip_string"))?;
+            let rt = crate::runtime()?;
+            let guard = rt
+                .proxy
+                .lock()
+                .map_err(|_| ManganError::Internal("proxy_lock_poisoned"))?;
+            if let Some(proxy) = guard.as_ref() {
+                proxy.put_doh_resolution(&req.host, ips)?;
+            }
+            serde_json::to_vec(&serde_json::json!({ "ok": true }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        "verifySha256ConstantTime" => {
+            let req: ShaVerifyReq =
+                serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            let ok = constant_time_sha256_eq(&req.expected, &req.actual);
+            serde_json::to_vec(&serde_json::json!({ "match": ok }))
+                .map_err(|_| ManganError::Internal("json_encode_failed"))
+        }
+        _ => Err(ManganError::InvalidInput("unknown_jni_method")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_github_sc8z35a_daytool_mangan_SsManganNativeBridge_nativeInvoke<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    method: JString<'local>,
+    json: JString<'local>,
+    payload: JByteArray<'local>,
+) -> jbyteArray {
+    let m = jstr(&mut env, &method);
+    let j = Zeroizing::new(jstr(&mut env, &json));
+    let p = take_and_wipe_bytes(&mut env, &payload);
+    let framed = frame(std::panic::catch_unwind(|| dispatch(&m, &j, &p)));
+    to_java(&mut env, &framed)
+}

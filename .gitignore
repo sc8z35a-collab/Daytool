@@ -52,9 +52,10 @@ app/android/app/release/
 __pycache__/
 *.pyc
 
-# Rust (Bucket PASS 2026 & Rocin'Time v1.0 native cores)
+# Rust (Bucket PASS 2026, SS Mangan & Rocin'Time v1.0 native cores)
 rust/daytool_crypto_common/target/
 rust/pass_core/target/
+rust/mangan_core/target/
 rust/rocintime_core/target/
 # Offline PQC & Country Itizu Ed25519 signing seeds (NEVER commit private keys/seeds)
 *.pqc.seed

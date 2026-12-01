@@ -39,6 +39,13 @@
 -keep class io.github.sc8z35a.daytool.cashdrive.CashDriveRunnerActivity { *; }
 -keep class io.github.sc8z35a.daytool.cashdrive.CashDriveBrokerService { *; }
 -keep class io.github.sc8z35a.daytool.cashdrive.CashDriveQuarantineService { *; }
+# SS Mangan (:ss_mangan isolated ephemeral browser, main broker, isolatedProcess quarantine & libmangan_core.so JNI)
+-keep class io.github.sc8z35a.daytool.mangan.SsManganActivity { *; }
+-keep class io.github.sc8z35a.daytool.mangan.SsManganBrokerService { *; }
+-keep class io.github.sc8z35a.daytool.mangan.SsManganQuarantineService { *; }
+-keep class io.github.sc8z35a.daytool.mangan.SsManganNativeBridge {
+    native <methods>;
+}
 -dontwarn androidx.webkit.**
 -keep class com.daytool.app.** { *; }
 -dontwarn com.daytool.app.**

@@ -21,6 +21,7 @@ class DaytoolApplication : Application() {
 
     companion object {
         const val CASH_DRIVE_PROCESS_SUFFIX = ":cash_drive"
+        const val SS_MANGAN_PROCESS_SUFFIX = ":ss_mangan"
 
         /** True when the main process successfully disabled WebView initialization (API 28+). */
         @Volatile
@@ -30,6 +31,11 @@ class DaytoolApplication : Application() {
         /** True when `:cash_drive` configured its dedicated WebView data directory suffix. */
         @Volatile
         var cashDriveWebViewSuffixApplied: Boolean = false
+            private set
+
+        /** True when `:ss_mangan` configured its dedicated WebView data directory suffix. */
+        @Volatile
+        var ssManganWebViewSuffixApplied: Boolean = false
             private set
 
         fun currentProcessName(context: Context): String {
@@ -52,11 +58,14 @@ class DaytoolApplication : Application() {
         val procName = currentProcessName(this)
         val isMainProcess = procName == packageName
         val isCashDriveProcess = procName == "$packageName$CASH_DRIVE_PROCESS_SUFFIX"
+        val isSsManganProcess = procName == "$packageName$SS_MANGAN_PROCESS_SUFFIX"
 
         if (isMainProcess) {
             CrashRecorder.installUncaughtExceptionHandler(this)
         } else if (isCashDriveProcess) {
             CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
+        } else if (isSsManganProcess) {
+            CrashRecorder.installSsManganUncaughtExceptionHandler(this)
         }
         super.onCreate()
 
@@ -75,6 +84,13 @@ class DaytoolApplication : Application() {
                     cashDriveWebViewSuffixApplied = true
                 } catch (_: Throwable) {
                     cashDriveWebViewSuffixApplied = false
+                }
+            } else if (isSsManganProcess) {
+                try {
+                    WebView.setDataDirectorySuffix("ss_mangan")
+                    ssManganWebViewSuffixApplied = true
+                } catch (_: Throwable) {
+                    ssManganWebViewSuffixApplied = false
                 }
             }
         }
