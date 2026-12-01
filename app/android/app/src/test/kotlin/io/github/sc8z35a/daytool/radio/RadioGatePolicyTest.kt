@@ -118,7 +118,11 @@ class RadioGatePolicyTest {
     @Test
     fun packValidation_rejectsTraversalAndInsecureUrls() {
         assertTrue(RadioGatePolicy.isSafePackFileName("station0_nocturne.rdpk"))
-        assertTrue(RadioGatePolicy.isSafePackFileName("radio_ultra_int4.onnx"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_starter_40inst_16bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_standard_40inst_16bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("daytool_radio_ultra_40inst_24bit.rdpk"))
+        assertTrue(RadioGatePolicy.isSafePackFileName("radio_ultra_int8.onnx"))
+        assertFalse(RadioGatePolicy.isSafePackFileName("pack_manifest.json"))
         assertFalse(RadioGatePolicy.isSafePackFileName("../evil.rdpk"))
         assertFalse(RadioGatePolicy.isSafePackFileName("dir/station0.rdpk"))
         assertFalse(RadioGatePolicy.isSafePackFileName("script.sh"))

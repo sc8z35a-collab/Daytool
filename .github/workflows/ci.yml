@@ -63,7 +63,11 @@ jobs:
 
       - name: Test
         working-directory: app
-        run: flutter test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Retry once to survive transient GitHub Releases CDN 618 jwt:expired during sqlite3 native-asset fetch.
+          flutter test || (echo "Retrying flutter test after transient failure..." && sleep 5 && flutter test)
 
   pass_core:
     name: PASS core (Rust) lint, SCA, test & Android cross-build
@@ -150,9 +154,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/.cargo/bin/cargo-ndk
+            ~/.cargo/bin/cargo-deny
             rust/rocintime_core/target
           key: rocintime-core-${{ runner.os }}-${{ hashFiles('rust/rocintime_core/Cargo.lock') }}
           restore-keys: rocintime-core-${{ runner.os }}-
+
+      - name: Supply-chain & license check (cargo-deny)
+        working-directory: rust/rocintime_core
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo-deny >/dev/null || cargo install cargo-deny --locked
+          cargo deny check advisories bans licenses sources
 
       - name: Format & Clippy (daytool_crypto_common + rocintime_core)
         shell: bash

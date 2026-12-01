@@ -57,7 +57,15 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **即時ロック**: 画面を離れる・電源ボタン・通知・着信・10 分の無操作・戻る 2 回（1 秒以内）でロック。3 回の誤入力ごとに 20 → 40 → 80 → 160 分のロックアウト（時計の変更・再起動では短縮不可）。
 - 仕様・運用手順・残存リスク: [`docs/BUCKET_PASS_2026_SPEC_JA.md`](docs/BUCKET_PASS_2026_SPEC_JA.md)
 
-### ツール：「Country Itizu」
+### ツール 4 作目：「Rocin'Time v1.0」（10 年固定タイムカプセル）
+- **完全オフライン暗号カプセル＋2036 年自立復号**: `drand quicknet` BLS12-381 IBE + Argon2id (512 MiB) + 3 層 AEAD + 100% RS-FEC + 純 Rust ZIP64 (`rust/rocintime_core`) に加え、2036 年に単体復号可能な `wasm32-wasip2` WASI バイナリ (`decryptor.wasm`, ML-DSA-65 + SLH-DSA 二重 PQC 署名) および純 Python 参照復号器 (`scripts/ref_decryptor.py`) を備えます。
+- 仕様書: [`docs/ROCINTIME_SPEC_V1_JA.md`](docs/ROCINTIME_SPEC_V1_JA.md)
+
+### ツール 5 作目：「DAYTOOL Radio」（エフェメラル生成ラジオ）
+- **巻き戻し不可ライブ生成＋24-bit FLAC エアチェック録音**: C++20 リアルタイム音響エンジン（`cpp/radio_core`, Oboe 1.11.2 + libFLAC 1.5.0 + ONNX Runtime 1.32.0 INT8 作曲モデル）を独立プロセス `:radio_engine` で動作させ、Standard（16-bit / 5–7%/時目安）と Ultra（24-bit / 10–16%/時目安 / RAM 上限 3.5 GB）の 2 ティアを提供。
+- **40 楽器実録スタジオパック（CC0-1.0 / CC-BY-3.0）**: スターター（3.3 MB）をリポジトリ・Play AAB に同梱し、フルオフライン直接配布 APK には GitHub Releases（`radio-packs-v1`）から SHA-256 検証済みの Standard（132 MB / 16-bit）＋ Ultra（463 MB / 24-bit）を同梱可能（詳細帰属: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+
+### ツール 6 作目：「Country Itizu」
 - **白基調ミニマリズム＋1 地点固定ロック**: 未ロック時は中央に青色 `GO` ボタンのみ。`GO` 押下で滑らかモーションから愛知の田舎（非 DID 公道 120 地点）のランダム 1 箇所と自転車ルートへ固定展開（キャンセル／引き直し UI なし）。7 つの名称由来（`Country` / `Count` / `Aichi（Iti）` / `愛知の地図` / `I TIZU` / `aichi's` / `一途（ITIZU）`）は右上極小 `...` メニューから常時確認可能。
 - **オフライン GNSS 300m 厳密判定＆天井最適化**: 純 AOSP `LocationManager` + `GeographicLib-Java 2.1`（WGS84 Karney 測地線）により機内モード単独で半径 300m・精度 50m 以内・3 エポック連続成立を判定。L1/L5・QZSS 重み付け、DEM 36 方位地平線 Sky-Masking による山壁 NLOS 棄却、適応 `setFullTracking(true)`、表示専用 GNSS+IMU EKF/HMM、POCO F7（気圧計非搭載）向け DEM 自動フォールバック、15 秒ストール Watchdog、`PowerManager` Thermal Headroom 保護を実装。
 - **多層非リセット永続化（完全ローカル・D1 非同期）**: 暗号化 Drift DB（スキーマ v3・Cloudflare D1 非接続）と Android Keystore（StrongBox 優先 / TEE）封印独立 `.seal` ファイルの 2 重アンカー照合により、タスクキル・Force-Stop・再起動・片側 DB 削除に対して自動自己修復し、両側改ざん時は Fail-Close 停止。
@@ -65,38 +73,63 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **GPL v3 クリーンオフライン地図＆純 Kotlin ルーター**: `maplibre` + Ed25519 署名検証済み愛知オフラインパック（PMTiles + OSM 自転車道路グラフ + `ITZH0001` DEM 地平線テーブル）＋外部 Google Maps Intent ハンドオフ。
 - 仕様書・POCO F7 実機検証ランブック: [`docs/COUNTRY_ITIZU_SPEC_V1_JA.md`](docs/COUNTRY_ITIZU_SPEC_V1_JA.md) / [`docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/country_itizu/POCO_F7_VERIFICATION_RUNBOOK.md)
 
+### ツール 7 作目：「Cash Drive APP v1.0」（隔離アーカイブ＆ランナー基盤・0 件シェル）
+- 自作ゲーム・お蔵入りアプリの隔離実行基盤（`:cash_drive` プロセス + `isolatedProcess` 検疫 + `CDSV1` 暗号スナップショット）。初期収容 0 件。
+- 仕様書: [`docs/CASH_DRIVE_SPEC_V1_JA.md`](docs/CASH_DRIVE_SPEC_V1_JA.md)
+
 ---
 
 ## ディレクトリ構成
 
 ```text
 Daytool/
-├── LICENSE                  # GNU General Public License v3.0（DAYTOOL 本体）
-├── NOTICE.md                # Third-party / FFmpegKit Full GPL notices
-├── backend/                 # Cloudflare Workers (TypeScript) + D1 + Vitest
-├── app/                     # Flutter Android App (io.github.sc8z35a.daytool) + Kotlin Channels
-│   ├── assets/plugins/      # 生成物: android-play-forge の ZIP 4 種 + manifest.json + MANUAL_JA.md
-│   └── assets/itizu/        # Country Itizu 愛知 120 地点カタログ + 自転車プロファイル
-├── plugins/android-play-forge/  # プラグインの単一ソース（MIT License）
-├── rust/pass_core/              # Bucket PASS 2026 の Rust 暗号コア（libpass_core.so）
-├── scripts/package_plugin.py    # 決定的 ZIP 生成と --verify
-├── scripts/build_pass_core.sh   # pass_core を Android 用にビルドし 16 KB アラインを検査
-├── scripts/country_itizu_spot_pin.py      # 愛知 120 地点カタログ検証 & SHA-256 ピン生成
-├── scripts/build_aichi_offline_pack.py    # 愛知オフラインパック生成・OSM グラフ・DEM 36方位・Ed25519 署名検証
-├── scripts/itizu_pack_ceremony.sh         # オフライン Ed25519 鍵セレモニー & パック署名スクリプト
-├── scripts/country_itizu_poco_f7_check.sh # POCO F7 ADB プローブ & ホスト 16 KB アライン検証
-└── docs/country_itizu/                    # Country Itizu POCO F7 実機検証ランブック
+├── LICENSE                          # GNU General Public License v3.0（DAYTOOL 本体）
+├── NOTICE.md                        # Third-party / FFmpegKit Full GPL / OSS notices
+├── THIRD_PARTY_NOTICES.md           # DAYTOOL Radio CC-BY-3.0 / CC0-1.0 音源帰属
+├── backend/                         # Cloudflare Workers (TypeScript) + D1 + Vitest
+├── app/                             # Flutter Android App (io.github.sc8z35a.daytool) + Kotlin Channels
+│   ├── assets/plugins/              # android-play-forge ZIP 4 種 + manifest.json + MANUAL_JA.md
+│   ├── assets/itizu/                # Country Itizu 愛知 120 地点カタログ + 自転車プロファイル
+│   ├── assets/radio/                # DAYTOOL Radio pack_manifest.json（SHA-256・帰属メタ）
+│   └── assets/cash_drive/           # Cash Drive 静的マニフェスト（0 件検証済み）
+├── plugins/android-play-forge/      # プラグインの単一ソース（MIT License）
+├── rust/daytool_crypto_common/      # PASS / Rocin'Time 共通暗号クレート
+├── rust/pass_core/                  # Bucket PASS 2026 + Cash Drive .cdsave コア（libpass_core.so）
+├── rust/rocintime_core/             # Rocin'Time v1.0 コア（librocintime_core.so + decryptor.wasm）
+├── cpp/radio_core/                  # DAYTOOL Radio C++20 エンジン（Oboe + libFLAC + ORT 1.32.0）
+├── tools/                           # Radio INT8 ONNX 学習・量子化 & 40 楽器 .rdpk ビルダー
+├── scripts/setup_dev_env.sh         # 全ツール統合の冪等開発環境セットアップ（apt/Python/ORT/Wasmtime/pmtiles/Rust/npm/Flutter）
+├── scripts/build_all_native.sh      # 全ネイティブ .so (16 KB) + decryptor.wasm + 任意フル音源パック一括ビルド
+├── scripts/fetch_radio_studio_packs.sh # GitHub Release radio-packs-v1 から SHA-256 検証取得 / --clean
+├── scripts/package_plugin.py        # 決定的プラグイン ZIP 生成と --verify
+├── scripts/package_cash_drive.py    # 決定的 Cash Drive マニフェスト生成と --verify
+└── docs/                            # 各ツール仕様書・監査レポート・POCO F7 実機ランブック
 ```
 
 ---
 
 ## セットアップ・テスト・ビルド手順
 
+### 0. 全ツール統合ワンコマンド環境セットアップ（推奨）
+
+```bash
+# apt (cmake/ninja/flac/clang-18/ffmpeg/sox/osmium-tool), Python (ONNX 1.32.0 / cryptography),
+# SHA-256 検証済み ONNX Runtime 1.32.0 SDK / Wasmtime v51.0.0 / go-pmtiles v1.31.2,
+# Rust 1.100.0 + Android/WASI ターゲット + cargo-ndk 4.1.2 + cargo-deny, backend npm, Flutter pub を冪等構築
+bash scripts/setup_dev_env.sh
+
+# 全ネイティブコア (PASS + Rocin'Time + WASI + Radio/ORT 1.32.0) を一括ビルド & 16 KB ELF 検証
+bash scripts/build_all_native.sh
+
+# オフライン完全版 APK 向けに 40 楽器スタジオ音源 Standard (132MB) + Ultra 24-bit (463MB) も同梱する場合:
+bash scripts/build_all_native.sh --with-studio-packs
+```
+
 ### 1. Cloudflare Workers Backend (`backend/`)
 
 ```bash
 cd backend
-npm install
+npm ci --no-fund
 cp .dev.vars.example .dev.vars
 # .dev.vars に GOOGLE_CLIENT_IDS と JWT_SECRET を設定
 # wrangler.jsonc の database_id に作成済み D1 ID を設定
@@ -128,11 +161,8 @@ cp env.example.json env.json
 # Drift コード生成（DB スキーマ変更時）
 dart run build_runner build
 
-# Bucket PASS 2026 の暗号コア（APK に含める .so）。未ビルドだと PASS は起動しません
-# 必要: Rust（rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android）、
-#       cargo install cargo-ndk --version 4.1.2 --locked、Android NDK
-../scripts/build_pass_core.sh
-(cd ../rust/pass_core && cargo test --locked --release)
+# 全ネイティブコア一括ビルド（PASS / Rocin'Time / Radio + ORT 1.32.0）
+../scripts/build_all_native.sh
 
 # 静的解析 & ユニット/Widget テスト
 flutter analyze

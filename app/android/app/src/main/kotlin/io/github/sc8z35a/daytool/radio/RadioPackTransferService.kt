@@ -39,36 +39,82 @@ class RadioPackTransferService : JobService() {
         private const val CHANNEL_ID = "daytool_radio_pack_transfer"
         private const val NOTIF_ID = 46199
         private const val MAX_REDIRECTS = 3
-        private val BUNDLED_ASSETS = arrayOf(
+        private val DEFAULT_BUNDLED_ASSETS = arrayOf(
             "radio_standard_int8.onnx",
             "radio_ultra_int8.onnx",
             "daytool_radio_starter_40inst_16bit.rdpk",
         )
+        private val extractLock = Any()
 
         fun packDirectory(context: Context): File =
             File(context.applicationContext.filesDir, "radio_packs").apply { mkdirs() }
 
         /**
-         * Idempotently extracts bundled quantized INT8 ONNX models and the compact 40-instrument
-         * starter `.rdpk` from APK assets into `filesDir/radio_packs/` so ONNX Runtime and real
-         * studio mmap playback are active immediately on first launch without overwriting any
-         * user-downloaded Studio Standard/Ultra `.rdpk` packs.
+         * Discovers all safe `.onnx` and `.rdpk` assets bundled under APK `assets/radio/`
+         * (e.g. Starter 3.3 MB in slim Play AABs, or Starter + Standard 132 MB + Ultra 463 MB
+         * in full offline standalone APKs).
          */
-        fun ensureBundledAssetsExtracted(context: Context): File {
+        fun discoverBundledAssetNames(context: Context): List<String> {
+            val assets = context.applicationContext.assets
+            val listed = runCatching { assets.list("radio")?.toList() }.getOrNull().orEmpty()
+            val safe = listed
+                .filter { RadioGatePolicy.isSafePackFileName(it) }
+                .distinct()
+                .sorted()
+            return if (safe.isNotEmpty()) safe else DEFAULT_BUNDLED_ASSETS.toList()
+        }
+
+        /**
+         * Returns the union of already-extracted packs in `filesDir/radio_packs/` and any
+         * bundled `.rdpk`/`.onnx` assets inside APK `assets/radio/` so the UI accurately
+         * reports bundled offline studio packs as installed even before first playback.
+         */
+        fun listAvailablePacks(context: Context): List<Pair<String, Long>> {
+            val merged = LinkedHashMap<String, Long>()
+            val dir = packDirectory(context)
+            dir.listFiles()
+                ?.filter { it.isFile && RadioGatePolicy.isSafePackFileName(it.name) && it.length() > 0L }
+                ?.sortedBy { it.name }
+                ?.forEach { merged[it.name] = it.length() }
+
+            val assets = context.applicationContext.assets
+            for (name in discoverBundledAssetNames(context)) {
+                if (!merged.containsKey(name)) {
+                    val assetLen = runCatching {
+                        assets.openFd("radio/$name").use { it.length }
+                    }.getOrDefault(0L)
+                    merged[name] = assetLen.coerceAtLeast(0L)
+                }
+            }
+            return merged.entries.sortedBy { it.key }.map { it.key to it.value }
+        }
+
+        /**
+         * Thread-safely and idempotently extracts all bundled INT8 ONNX models and `.rdpk`
+         * instrument packs from APK `assets/radio/` into `filesDir/radio_packs/` so ONNX Runtime
+         * and real studio mmap playback are active immediately on first launch without overwriting
+         * newer user-downloaded packs.
+         */
+        fun ensureBundledAssetsExtracted(context: Context): File = synchronized(extractLock) {
             val dir = packDirectory(context)
             val assets = context.applicationContext.assets
-            for (name in BUNDLED_ASSETS) {
+            for (name in discoverBundledAssetNames(context)) {
                 val dest = File(dir, name)
-                if (dest.isFile && dest.length() > 0L) continue
+                val expectedLen = runCatching {
+                    assets.openFd("radio/$name").use { it.length }
+                }.getOrDefault(-1L)
+                if (dest.isFile && dest.length() > 0L) {
+                    if (expectedLen <= 0L || dest.length() == expectedLen) continue
+                }
                 val tmp = File(dir, "$name.extract.tmp")
                 runCatching {
                     assets.open("radio/$name").use { input ->
                         FileOutputStream(tmp).use { output ->
-                            input.copyTo(output, bufferSize = 64 * 1024)
+                            input.copyTo(output, bufferSize = 256 * 1024)
                             output.flush()
                         }
                     }
-                    if (tmp.length() > 0L) {
+                    if (tmp.length() > 0L && (expectedLen <= 0L || tmp.length() == expectedLen)) {
                         if (dest.exists()) dest.delete()
                         tmp.renameTo(dest)
                     } else {
