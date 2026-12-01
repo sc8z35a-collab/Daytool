@@ -63,7 +63,11 @@ jobs:
 
       - name: Test
         working-directory: app
-        run: flutter test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Retry once to survive transient GitHub Releases CDN 618 jwt:expired during sqlite3 native-asset fetch.
+          flutter test || (echo "Retrying flutter test after transient failure..." && sleep 5 && flutter test)
 
   pass_core:
     name: PASS core (Rust) lint, SCA, test & Android cross-build

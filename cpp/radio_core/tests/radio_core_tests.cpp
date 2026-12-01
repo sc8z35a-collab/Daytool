@@ -10,6 +10,7 @@
 #include "rdpk/rdpk_loader.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Thread-local allocation hook verifying strictly ZERO heap allocations during RT audio render.
@@ -296,11 +298,16 @@ void testAircheckFlacAndChapters() {
     CHECK(radio_engine_start(h) == 0);
     CHECK(radio_engine_start_aircheck_path(h, flac_path.c_str(), "Midnight Jazz Lounge") == 0);
 
-    // Render 10 seconds of live audio into the aircheck FLAC recorder
+    // Render 10 seconds of live audio into the aircheck FLAC recorder.
+    // Pace offline fast-forward rendering slightly so the async libFLAC encoder thread
+    // drains the 2.7 s lock-free SPSC ring without dropping chunks under ASan on 2-vCPU runners.
     std::vector<float> buf(1024 * 2, 0.0f);
     const int blocks = (48000 * 10) / 1024;
     for (int i = 0; i < blocks; ++i) {
         CHECK(radio_engine_render_offline_block(h, buf.data(), 1024) == 0);
+        if ((i & 15) == 15) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
     }
 
     CHECK(radio_engine_stop_aircheck(h) == 0);
