@@ -10,6 +10,7 @@ pub mod anti_tamper;
 pub mod api;
 pub mod audit_log;
 pub mod backup;
+pub mod cash_drive_snapshot;
 pub mod crypto;
 pub mod error;
 pub mod integrity_kdf;

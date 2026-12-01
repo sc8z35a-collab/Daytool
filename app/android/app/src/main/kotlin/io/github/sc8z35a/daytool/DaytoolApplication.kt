@@ -5,18 +5,80 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
+import android.webkit.WebView
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.pass.jni.PassNativeBridge
+import java.io.File
 
 /**
- * Custom Application class registering the native UncaughtExceptionHandler
- * and applying early process hardening (`PR_SET_DUMPABLE=0` in release builds,
- * Secua Z2 L4, and audio capture block L16) at earliest process startup.
+ * Custom Application class registering process-scoped crash handling, enforcing
+ * WebView process boundaries (main process: `WebView.disableWebView()` so V8/WASM
+ * JIT `rwxp` pages can never trip Secua Z2 L6; `:cash_drive`: dedicated suffix
+ * `setDataDirectorySuffix("cash_drive")`), and applying early process hardening
+ * (`PR_SET_DUMPABLE=0` in release builds, Secua Z2 L4, and audio capture block L16).
  */
 class DaytoolApplication : Application() {
+
+    companion object {
+        const val CASH_DRIVE_PROCESS_SUFFIX = ":cash_drive"
+
+        /** True when the main process successfully disabled WebView initialization (API 28+). */
+        @Volatile
+        var mainProcessWebViewDisabled: Boolean = false
+            private set
+
+        /** True when `:cash_drive` configured its dedicated WebView data directory suffix. */
+        @Volatile
+        var cashDriveWebViewSuffixApplied: Boolean = false
+            private set
+
+        fun currentProcessName(context: Context): String {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val p = getProcessName()
+                if (!p.isNullOrBlank()) return p
+            }
+            return try {
+                File("/proc/self/cmdline").readText(Charsets.UTF_8)
+                    .substringBefore('\u0000')
+                    .trim()
+                    .ifEmpty { context.packageName }
+            } catch (_: Throwable) {
+                context.packageName
+            }
+        }
+    }
+
     override fun onCreate() {
-        CrashRecorder.installUncaughtExceptionHandler(this)
+        val procName = currentProcessName(this)
+        val isMainProcess = procName == packageName
+        val isCashDriveProcess = procName == "$packageName$CASH_DRIVE_PROCESS_SUFFIX"
+
+        if (isMainProcess) {
+            CrashRecorder.installUncaughtExceptionHandler(this)
+        } else if (isCashDriveProcess) {
+            CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
+        }
         super.onCreate()
+
+        // Enforce strict WebView process isolation before any library or component touches WebView.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (isMainProcess) {
+                try {
+                    WebView.disableWebView()
+                    mainProcessWebViewDisabled = true
+                } catch (_: Throwable) {
+                    mainProcessWebViewDisabled = false
+                }
+            } else if (isCashDriveProcess) {
+                try {
+                    WebView.setDataDirectorySuffix("cash_drive")
+                    cashDriveWebViewSuffixApplied = true
+                } catch (_: Throwable) {
+                    cashDriveWebViewSuffixApplied = false
+                }
+            }
+        }
+
         if (!BuildConfig.DEBUG && PassNativeBridge.isAvailable) {
             try {
                 PassNativeBridge.nativeHardenProcess()
@@ -31,11 +93,6 @@ class DaytoolApplication : Application() {
             } catch (_: Throwable) {
                 // Safe no-op in zero-privilege isolatedProcess workers.
             }
-        }
-        val isMainProcess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Application.getProcessName() == packageName
-        } else {
-            true
         }
         if (isMainProcess) {
             CrashRecorder.pruneExpiredDiagnostics(this)

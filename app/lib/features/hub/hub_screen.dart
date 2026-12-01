@@ -12,6 +12,7 @@ import '../../core/theme/daytool_theme.dart';
 import '../ai_plugin/ai_plugin_screen.dart';
 import '../app_info/app_info_screen.dart';
 import '../auth/auth_controller.dart';
+import '../cash_drive/presentation/cash_drive_shell_screen.dart';
 import '../country_itizu/presentation/country_itizu_shell_screen.dart';
 import '../export_logs/export_logs_screen.dart';
 import '../media_concat/state/export_job_controller.dart';
@@ -33,6 +34,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenRocinTime,
     this.onOpenRadio,
     this.onOpenCountryItizu,
+    this.onOpenCashDrive,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -52,6 +54,9 @@ class HubScreen extends ConsumerWidget {
 
   /// Country Itizu: rural Aichi offline GNSS cycling destination lock-in tool.
   final VoidCallback? onOpenCountryItizu;
+
+  /// Cash Drive APP v1.0: isolated archive & launcher for homemade games & shelved apps.
+  final VoidCallback? onOpenCashDrive;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -138,6 +143,19 @@ class HubScreen extends ConsumerWidget {
           DaytoolPageRoute<void>(
             settings: const RouteSettings(name: CountryItizuShellScreen.routeName),
             builder: (_) => const CountryItizuShellScreen(),
+          ),
+        );
+      }
+    }
+
+    void openCashDrive() {
+      if (onOpenCashDrive != null) {
+        onOpenCashDrive!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: CashDriveShellScreen.routeName),
+            builder: (_) => const CashDriveShellScreen(),
           ),
         );
       }
@@ -530,6 +548,16 @@ class HubScreen extends ConsumerWidget {
                                 title: 'Country Itizu',
                                 subtitle: '愛知の田舎一途サイクリング（オフラインGNSS 300m・非リセット）',
                                 onTap: openCountryItizu,
+                              ),
+                            ),
+                            StaggeredEntrance(
+                              index: 6,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_cash_drive_card'),
+                                icon: Icons.sports_esports_outlined,
+                                title: 'Cash Drive APP',
+                                subtitle: '自作ゲーム・お蔵入りアプリの隔離アーカイブ保管庫（完全オフライン）',
+                                onTap: openCashDrive,
                               ),
                             ),
                           ];

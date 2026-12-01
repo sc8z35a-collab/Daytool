@@ -1972,11 +1972,14 @@ class SecurityEngine(private val context: Context) {
 
     private fun checkMediaProcessIsolation(): Finding {
         val posture = io.github.sc8z35a.daytool.media.MediaIsolationCoordinator.verifyManifestIsolation(context)
-        val ok = posture.tier1IsolatedProcessVerified && posture.tier2HwWorkerVerified
+        val cashDrive = io.github.sc8z35a.daytool.cashdrive.CashDriveIsolationVerifier.verify(context)
+        val ok = posture.tier1IsolatedProcessVerified &&
+            posture.tier2HwWorkerVerified &&
+            cashDrive.allVerified
         return Finding(
             passed = ok,
             severity = if (ok) "safe" else "warning",
-            detail = posture.detailJa,
+            detail = "${posture.detailJa} / ${cashDrive.detailJa}",
         )
     }
 
