@@ -66,6 +66,12 @@
             android:exported="false"
             android:foregroundServiceType="mediaProcessing|dataSync" />
 
+        <!-- Rocin'Time v1.0 streaming time-capsule sealing/scrubbing/unlocking service -->
+        <service
+            android:name=".rocintime.RocinTimeForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProcessing" />
+
         <receiver
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />
