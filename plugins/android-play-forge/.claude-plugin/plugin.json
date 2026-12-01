@@ -1,7 +1,7 @@
 {
   "name": "android-play-forge",
-  "version": "2.1.0",
-  "description": "Converts any project or GitHub repository (3D/2D games, WebGL/WASM, learning, daily tools, AI/Python, SaaS, existing mobile apps) into a commercial Google Play Android app without losing original features, with Google sign-in, Cloudflare free tier + Google Cloud, 6-layer defense, long-term operations, Web-console-only setup guides and signed APK/AAB delivery.",
+  "version": "2.2.0",
+  "description": "Converts any project or GitHub repository (3D/2D games, WebGL/WASM, learning, daily tools, AI/Python, SaaS, existing mobile apps) into a commercial Google Play Android app without losing original features, with fail-closed Google sign-in & Play Integrity, Cloudflare Workers + D1 (Paid commercial baseline), Play Billing v2 + RTDN, 6-layer defense, long-term operations, Web-console-only setup guides and signed APK/AAB delivery.",
   "author": {
     "name": "DAYTOOL Project (sc8z35a-collab)",
     "url": "https://github.com/sc8z35a-collab"

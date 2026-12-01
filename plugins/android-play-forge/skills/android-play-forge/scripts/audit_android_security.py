@@ -34,7 +34,7 @@ from typing import Iterable, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guard_security_edit as guard  # noqa: E402
 
-TOOL_VERSION = "2.1.0"
+TOOL_VERSION = "2.2.0"
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 PLAY_REQUIRED_TARGET_SDK = 36   # new apps & updates since 2026-08-31 (extension until 2026-11-01)
 RECOMMENDED_TARGET_SDK = 37     # Android 17
@@ -359,22 +359,75 @@ def audit_code(report: Report, root: Path, patterns: list[str]) -> None:
         ("android17.content_capture", "WARN", r"setContentCaptureEnabled\(\s*false\s*\)", "Android 17 では setContentCaptureEnabled(false) が効かない（機密画面は FLAG_SECURE）", "MASVS-PLATFORM-3"),
         ("android17.bal_mode", "WARN", r"MODE_BACKGROUND_ACTIVITY_START_ALLOWED\b", "Android 17 で非推奨の BAL モード（ALLOW_IF_VISIBLE へ）", "MASVS-PLATFORM-1"),
         ("android17.native_dcl", "INFO", r"System\.load\(", "System.load を使用（Android 17: 読み込むファイルは読み取り専用である必要）", "MASVS-CODE-4"),
+        ("android17.localhost_cleartext", "WARN", r"http://(?:localhost|127\.0\.0\.1)(?::\d+)?", "localhost への平文 HTTP 参照（Android 17 では暗黙的に平文許可・CT 免除となるため本番コードに残さない）", "MASVS-NETWORK-1"),
     ]
     hits: dict[str, list[str]] = {}
     flag_secure = 0
+    uses_ml_npu = False
+    declares_npu = False
     for p in walk(root, patterns):
+        relp = rel(root, p)
+        if p.name == "AndroidManifest.xml":
+            if "android.hardware.npu" in read(p):
+                declares_npu = True
+        if p.suffix in {".kts", ".gradle", ".toml"}:
+            t = read(p)
+            if re.search(r"com\.google\.ai\.edge\.litert|org\.tensorflow:tensorflow-lite|litert", t, re.IGNORECASE):
+                uses_ml_npu = True
         if p.suffix not in CODE_SUFFIXES:
             continue
         text = read(p)
         flag_secure += text.count("FLAG_SECURE")
+        if re.search(r"\bANeuralNetworks|CompiledModel|LiteRt", text):
+            uses_ml_npu = True
+        is_test_file = bool(re.search(r"(?:^|/)(?:test|androidTest|tests)/", relp.replace("\\", "/")))
         for rid, _status, pattern, _title, _m in rules:
+            if rid == "android17.localhost_cleartext" and is_test_file:
+                continue
             for m in re.finditer(pattern, text):
-                hits.setdefault(rid, []).append(f"{rel(root, p)}:{line_of(text, m.start())}")
+                hits.setdefault(rid, []).append(f"{relp}:{line_of(text, m.start())}")
     for rid, status, _pattern, title, masvs in rules:
         if rid in hits:
             places = list(dict.fromkeys(hits[rid]))  # de-duplicate, keep order
             report.add(rid, status, title, f"{len(places)} 箇所", ", ".join(places[:8]), masvs)
+    if uses_ml_npu and not declares_npu:
+        report.add(
+            "android17.npu_feature",
+            "WARN",
+            "オンデバイス AI（LiteRT / NNAPI）を検出したが Android 17 NPU 宣言が見当たらない",
+            "Android 17+ で NPU を利用するには manifest 宣言が必要",
+            "",
+            "MASVS-PLATFORM-1",
+            '<uses-feature android:name="android.hardware.npu" android:required="false" /> を AndroidManifest.xml に追加',
+        )
     report.add("platform.flag_secure", "INFO", f"FLAG_SECURE の参照 {flag_secure} 箇所", "機密画面（認証・決済・秘密情報・有料試験）に限定されているか目視確認", "", "MASVS-PLATFORM-3")
+
+
+def audit_placeholders(report: Report, root: Path, patterns: list[str]) -> None:
+    placeholder_re = re.compile(r"(?<!\$)\{\{[A-Z][A-Z0-9_]{2,40}\}\}")
+    target_suffixes = CODE_SUFFIXES | {".kts", ".gradle", ".xml", ".json", ".jsonc", ".toml", ".yaml", ".yml"}
+    hits: list[str] = []
+    for p in walk(root, patterns):
+        if p.suffix not in target_suffixes:
+            continue
+        relp = rel(root, p).replace("\\", "/")
+        if relp.startswith(("docs/", ".github/")) and p.suffix in {".md", ".yml", ".yaml"}:
+            continue
+        text = read(p)
+        for m in placeholder_re.finditer(text):
+            hits.append(f"{relp}:{line_of(text, m.start())} {m.group(0)}")
+    if hits:
+        report.add(
+            "code.unresolved_placeholders",
+            "FAIL",
+            "未置換のテンプレートプレースホルダー（{{...}}）が残存",
+            "; ".join(hits[:10]),
+            hits[0].split(" ", 1)[0],
+            "MASVS-CODE-1",
+            "すべての {{...}} をプロジェクトの実値に置換してからビルドする",
+        )
+    else:
+        report.add("code.unresolved_placeholders", "PASS", "未置換の {{...}} プレースホルダーなし", "", "", "MASVS-CODE-1")
 
 
 def audit_secrets(report: Report, root: Path, patterns: list[str]) -> None:
@@ -427,27 +480,83 @@ def audit_licenses(report: Report, root: Path, patterns: list[str]) -> None:
 
 
 def audit_building_blocks(report: Report, root: Path, patterns: list[str]) -> None:
-    markers = {
-        "feature.google_auth": (r"GetSignInWithGoogleOption|GoogleIdTokenCredential|google_sign_in|credentials-play-services-auth|verifyGoogleIdToken", "Google アカウント認証"),
-        "feature.cloudflare_worker": (r"wrangler\.(?:jsonc|toml)", "Cloudflare Workers バックエンド"),
-        "feature.play_integrity": (r"IntegrityManagerFactory|com\.google\.android\.play:integrity|decodeIntegrityToken|play_integrity|PlayIntegrity", "Play Integrity"),
-        "feature.remote_control": (r"/v1/app-config|minVersionCode|killedVersionCodes|KillSwitch|kill_switch", "Kill Switch / 最小バージョン / Feature Flags"),
-        "feature.account_deletion": (r"/account/delete|deleteAccount|account_deletion|DELETE /v1/account|delete-web", "アカウント削除（アプリ内＋Web）"),
-        "feature.forced_update": (r"AppUpdateManager|in_app_update|ForcedUpdate|forcedUpdate|updatePolicy", "強制アップデート"),
+    """Distinguishes truly wired building blocks (called from app/router code) from copied-but-unused templates."""
+    blocks = {
+        "feature.google_auth": (
+            r"GetSignInWithGoogleOption|GoogleIdTokenCredential|google_sign_in|verifyGoogleIdToken",
+            r"handleGoogleSignIn|GetSignInWithGoogleOption|GoogleSignIn\.|signInWithGoogle",
+            "Google アカウント認証",
+        ),
+        "feature.cloudflare_worker": (
+            r"wrangler\.(?:jsonc|toml)",
+            r"routeRequest|export default",
+            "Cloudflare Workers バックエンド",
+        ),
+        "feature.play_integrity": (
+            r"PlayIntegrityStandardClient|IntegrityManagerFactory|decodeIntegrityToken",
+            r"PlayIntegrityStandardClient\(|requestToken\(|decodeIntegrityToken\(",
+            "Play Integrity",
+        ),
+        "feature.remote_control": (
+            r"KillSwitchAndCryptoShredder|AppConfigDecision|/v1/app-config|killedVersionCodes",
+            r"KillSwitchAndCryptoShredder\(|handleAppConfig\(|loadAppConfig\(",
+            "Kill Switch / 最小バージョン / Feature Flags",
+        ),
+        "feature.account_deletion": (
+            r"/account/delete|handleDeleteAccount|DELETE /v1/account|deleteAccountData",
+            r"handleDeleteAccountInApp\(|handleDeleteAccountWeb\(|deleteAccount",
+            "アカウント削除（アプリ内＋Web）",
+        ),
+        "feature.forced_update": (
+            r"ForcedUpdateManager|AppUpdateManager|in_app_update",
+            r"ForcedUpdateManager\(|\.apply\(|startImmediateUpdate|startUpdateFlowForResult",
+            "強制アップデート",
+        ),
     }
-    corpus_hits = {k: None for k in markers}
+    def_files: dict[str, set[str]] = {k: set() for k in blocks}
+    call_files: dict[str, set[str]] = {k: set() for k in blocks}
+    template_basenames = {
+        "RaspSecurityGuard.kt", "StrongBoxCryptoStore.kt", "KillSwitchAndCryptoShredder.kt",
+        "PlayIntegrityStandardClient.kt", "SecureHttpClientFactory.kt", "TamperEvidentAuditQueue.kt",
+        "PlayBillingManagerV9.kt", "ForcedUpdateManager.kt", "NativeAssetShellActivity.kt",
+    }
     for p in walk(root, patterns):
         if p.suffix not in CODE_SUFFIXES | {".kts", ".gradle", ".toml", ".yaml", ".json", ".jsonc", ".xml"} and p.name not in ("wrangler.jsonc", "wrangler.toml"):
             continue
+        relp = rel(root, p)
         text = p.name + "\n" + read(p)
-        for k, (pattern, _label) in markers.items():
-            if corpus_hits[k] is None and re.search(pattern, text):
-                corpus_hits[k] = rel(root, p)
-    for k, (_pattern, label) in markers.items():
-        if corpus_hits[k]:
-            report.add(k, "PASS", f"{label}: 組み込みを確認", "", corpus_hits[k], "")
+        is_template_only_def = p.name in template_basenames
+        for k, (def_pat, call_pat, _label) in blocks.items():
+            if re.search(def_pat, text):
+                def_files[k].add(relp)
+            if re.search(call_pat, text) and not is_template_only_def:
+                call_files[k].add(relp)
+
+    for k, (_dp, _cp, label) in blocks.items():
+        wired = sorted(call_files[k])
+        defined = sorted(def_files[k])
+        if wired:
+            report.add(k, "PASS", f"{label}: 呼び出し結線を確認", f"参照元 {len(wired)} ファイル", wired[0], "")
+        elif defined:
+            report.add(
+                k,
+                "WARN",
+                f"{label}: テンプレート定義はあるが呼び出し結線が見当たらない",
+                f"定義のみ: {', '.join(defined[:3])}",
+                defined[0],
+                "",
+                "Activity / ViewModel / Application または Worker ルーターから実際に呼び出すよう結線する",
+            )
         else:
             report.add(k, "WARN", f"{label}: 見当たらない", "android-play-forge の商用基盤として推奨", "", "", "templates/ から組み込む（不要なら decisions.md に理由を記録）")
+
+
+def detect_game_engine(root: Path) -> Optional[str]:
+    if (root / "ProjectSettings" / "ProjectVersion.txt").is_file() and (root / "Assets").is_dir():
+        return "Unity"
+    if (root / "project.godot").is_file():
+        return "Godot"
+    return None
 
 
 def run_audit(project: Path, excludes: list[str]) -> Report:
@@ -456,10 +565,28 @@ def run_audit(project: Path, excludes: list[str]) -> Report:
     modules = find_app_modules(root, excludes)
     report.modules = [rel(root, m) for m in modules]
     if not modules:
-        report.add("project.android_module", "FAIL", "Android アプリモジュール（com.android.application）が見つからない", "Phase 2 の変換前、またはパス違い", str(root))
+        engine = detect_game_engine(root)
+        if engine:
+            report.add(
+                "project.engine_detected",
+                "INFO",
+                f"{engine} プロジェクトを検出（Android Gradle エクスポート前）",
+                "エクスポート後の Android Gradle プロジェクト（または Godot Android Build Template）に対して再監査すること",
+                str(root),
+            )
+            report.add(
+                "project.android_module",
+                "WARN",
+                f"{engine} の Android エクスポートモジュールがまだ存在しない",
+                "Phase 2 で Android Build Template / Gradle Export を生成した後に --strict で再実行する",
+                str(root),
+            )
+        else:
+            report.add("project.android_module", "FAIL", "Android アプリモジュール（com.android.application）が見つからない", "Phase 2 の変換前、またはパス違い", str(root))
     for m in modules:
         audit_module(report, root, m, excludes)
     audit_code(report, root, excludes)
+    audit_placeholders(report, root, excludes)
     audit_secrets(report, root, excludes)
     audit_licenses(report, root, excludes)
     audit_building_blocks(report, root, excludes)

@@ -12,7 +12,8 @@ Google Play 商用 Android アプリにしてください。
 進め方:
 - SKILL.md の Phase 0〜5 に従い、各 Phase で指定された references を読んでください。
 - バージョンは check_latest_versions.py で一次ソースを確認し、プレリリースは使わないでください。
-- 棚卸し表（inventory.md）の全行を検証してから先へ進んでください。
+- 棚卸し表（inventory.md）の全行を検証し、Phase 3 で audit_android_security.py --strict・verify_forge_contracts.py・guard_security_edit.py --scan を全通過してから先へ進んでください。
+- 日本向け課金がある場合は SPECIFIED_COMMERCIAL_TRANSACTIONS_JA.md（特商法・資金決済法チェック）も作成してください。
 - 秘密情報はチャットに書かせず、Phase 4 で Web 画面の登録手順書（SETUP_GUIDE_JA.md）を出したら止まってください。
 - 実行できなかったテストやビルドは「未実行」と正直に報告してください。
 ```
@@ -24,7 +25,7 @@ android-play-forge で、このゲームを Google Play 向け Android 版にし
 - エンジンとシェーダー・物理・アニメーション・音は書き直さず 100% 維持してください（ツールチェーンはエンジン同梱版）。
 - Vulkan 優先、AGDK（Frame Pacing / Oboe / Thermal / Game Mode）、Play Asset Delivery で大容量アセットを配信してください。
 - android:appCategory="game" を設定し、ゲーム画面はスクショ・録画を妨げないでください（FLAG_SECURE 不要）。
-- 課金・ランキング・報酬だけサーバー権威＋Play Integrity で守ってください。
+- 課金・ランキング・報酬だけサーバー権威＋Play Integrity（Fail-Closed）＋RTDN で守ってください。
 ```
 
 ## 3. Web ゲーム・WebGL / WebGPU / WASM・シミュレータ
@@ -33,7 +34,7 @@ android-play-forge で、このゲームを Google Play 向け Android 版にし
 android-play-forge で、この Web ゲームを Android アプリにしてください。対象: <パス または URL>
 - Web ビルドを書き直さずアプリに完全同梱し、NativeAssetShellActivity（WebViewAssetLoader）でオフライン 60fps 以上で動かしてください。
 - ログイン・暗号化セーブ・課金・Play Integrity・ハプティクスは Kotlin 側で提供し、JS とはオリジン限定のブリッジでつないでください。
-- 外部 URL への遷移とリモートの JS 読み込みは禁止です。
+- 外部 URL への遷移を禁止し、非 APP_HOST のサブリソースは HTTP 403 で遮断＋厳格な Content-Security-Policy ヘッダを付与してください。
 ```
 
 ## 4. 学習・教育・語学・資格試験

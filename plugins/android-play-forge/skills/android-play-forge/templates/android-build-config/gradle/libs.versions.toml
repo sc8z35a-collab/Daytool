@@ -1,5 +1,5 @@
 # android-play-forge — Track N (native Kotlin / Compose) version catalog.
-# Verified against primary sources on 2026-11-29 (see references/01-2026-12-latest-stack.md).
+# Verified against primary sources on 2026-11-30 (see references/01-2026-12-latest-stack.md).
 # Re-verify with: python3 <SKILL_DIR>/scripts/check_latest_versions.py --catalog gradle/libs.versions.toml
 # Flutter apps: keep AGP/Gradle/KGP within the Flutter tooling range (Track F) instead.
 
@@ -81,6 +81,7 @@ androidx-datastore-preferences = { module = "androidx.datastore:datastore-prefer
 androidx-sqlite-ktx = { module = "androidx.sqlite:sqlite-ktx", version.ref = "sqlite" }
 sqlcipher-android = { module = "net.zetetic:sqlcipher-android", version.ref = "sqlcipher" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+okhttp-dnsoverhttps = { module = "com.squareup.okhttp3:okhttp-dnsoverhttps", version.ref = "okhttp" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-play-services = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-play-services", version.ref = "coroutines" }
 kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "serializationJson" }

@@ -296,7 +296,7 @@ def run_claude_cli(root: Path, r: Result) -> None:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=SCRIPT_DIR.parent.parent.parent, help="plugin root (default: this source tree)")
-    parser.add_argument("--layout", choices=("plugin", "claude-code", "skills-only"), default="plugin")
+    parser.add_argument("--layout", choices=("plugin", "claude-code", "antigravity", "skills-only"), default="plugin")
     parser.add_argument("--claude-cli", action="store_true", help="also run `claude plugin validate --strict`")
     args = parser.parse_args(argv)
 
@@ -306,15 +306,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     if skill_dir is None:
         print(f"ERROR: {root} に skills/{SKILL_DIR_NAME}/SKILL.md も .agents/skills/{SKILL_DIR_NAME}/SKILL.md もない")
         return 1
-    version = check_manifests(root, r) if args.layout != "skills-only" else None
+    version = check_manifests(root, r) if args.layout in ("plugin", "claude-code") else None
     check_skill(skill_dir, r)
-    if args.layout != "skills-only":
+    if args.layout in ("plugin", "claude-code", "antigravity"):
         check_hooks(root, r)
         check_agents(root, r)
     check_links(root, r)
     check_layout_rules(root, args.layout, r)
     check_versions(root, version, r)
-    if args.claude_cli and args.layout != "skills-only":
+    if args.claude_cli and args.layout in ("plugin", "claude-code"):
         run_claude_cli(root, r)
 
     for msg in r.passed:

@@ -43,7 +43,7 @@ PRERELEASE_RE = re.compile(
     r"(alpha|beta|\brc\b|-rc|\.rc|rc\d|\bcr\d|milestone|-m\d|preview|-dev|\.dev|snapshot|eap|-pre|\.pre|canary|nightly)",
     re.IGNORECASE,
 )
-USER_AGENT = "android-play-forge-version-check/2.1"
+USER_AGENT = "android-play-forge-version-check/2.2"
 
 
 def is_prerelease(version: str) -> bool:

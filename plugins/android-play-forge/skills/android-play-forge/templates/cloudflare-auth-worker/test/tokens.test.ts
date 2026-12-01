@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryStorage } from '../src/adapters/memory_storage.js';
-import { signAccessToken, verifyAccessToken } from '../src/auth/jwt.js';
+import { signAccessToken, signingKeysFromEnv, verifyAccessToken } from '../src/auth/jwt.js';
 import { issueRefreshToken, rotateRefreshToken } from '../src/auth/refresh.js';
 import { verifyDpopProof } from '../src/auth/dpop.js';
 import { HttpError } from '../src/env.js';
@@ -8,8 +8,26 @@ import { createDeviceKey } from './helpers.js';
 
 const S1 = 'secret-one-with-at-least-thirty-two-chars-aaaa';
 const S2 = 'secret-two-with-at-least-thirty-two-chars-bbbb';
+const S3 = 'secret-three-with-at-least-thirty-two-chars-cc';
 
-describe('dual-key (kid) access tokens', () => {
+describe('atomic JWT_KEYS_JSON & dual-key (kid) access tokens', () => {
+  it('rotates atomically with a single JWT_KEYS_JSON secret', async () => {
+    const now = 1_800_000_000;
+    const ring1 = signingKeysFromEnv({ JWT_KEYS_JSON: JSON.stringify([{ kid: 'k1', secret: S1 }]) });
+    const old = await signAccessToken({ iss: 'api', sub: 'u1', did: 'device-0000000001', ttlSeconds: 900, nowSeconds: now }, ring1);
+
+    const ring2 = signingKeysFromEnv({
+      JWT_KEYS_JSON: JSON.stringify([
+        { kid: 'k3', secret: S3 },
+        { kid: 'k2', secret: S2 },
+        { kid: 'k1', secret: S1 },
+      ]),
+    });
+    await expect(verifyAccessToken(old.token, ring2, 'api', now + 10)).resolves.toMatchObject({ sub: 'u1' });
+    const fresh = await signAccessToken({ iss: 'api', sub: 'u1', did: 'device-0000000001', ttlSeconds: 900, nowSeconds: now }, ring2);
+    await expect(verifyAccessToken(fresh.token, ring2, 'api', now + 10)).resolves.toMatchObject({ sub: 'u1' });
+  });
+
   it('keeps old tokens valid across a zero-downtime rotation', async () => {
     const now = 1_800_000_000;
     const old = await signAccessToken({ iss: 'api', sub: 'u1', did: 'device-0000000001', ttlSeconds: 900, nowSeconds: now }, { current: { kid: 'k1', secret: S1 } });

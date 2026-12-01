@@ -7,6 +7,9 @@
     and Android 17 (targetSdk 37) enforces Certificate Transparency by default. CT is NOT verified
     on connections that use custom trust anchors, so do not add custom <trust-anchors> here.
   - ECH (Encrypted Client Hello) is on by default for targetSdk 37 when the library/server support it.
+  - Android 17 implicit localhost note: Android 17 allows cleartext and skips CT for localhost/127.0.0.1
+    unless explicitly overridden. Do not connect to localhost in release builds; if unavoidable, declare
+    an explicit <domain-config> instead of relying on implicit exemptions.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
