@@ -6,6 +6,7 @@ import android.content.Context
 import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.PrintWriter
@@ -13,6 +14,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -31,13 +33,17 @@ object CrashRecorder {
     private const val NON_FATAL_FILE = "non_fatal_log.txt"
     private const val LAST_EXIT_TS_FILE = "last_exit_info_ts.txt"
     private const val CASH_DRIVE_CRASH_DIR = "cash_drive/runtime_crash"
+    private const val SIMBENCH_CRASH_DIR = "simbench/runtime_crash"
     private const val CASH_DRIVE_PENDING_EXITS_FILE = "pending_exits.jsonl"
     private const val MAX_EXIT_TRACE_BYTES = 8192
+    private const val MAX_EXPORT_STAGE_CHARS = 65_536
+    private const val MAX_NON_FATAL_CHARS = 32_768
+    private const val MAX_READ_SAFE_BYTES = 256 * 1024
 
     /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
     const val REASON_MEMORY_LIMITER_API37 = 16
 
-    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, SS_MANGAN_RUNNER, IGNORE }
+    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, SS_MANGAN_RUNNER, SIM_WORKER, IGNORE }
 
     data class ClassifiedExit(
         val bucket: ProcessExitBucket,
@@ -47,8 +53,8 @@ object CrashRecorder {
     )
 
     /**
-     * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`
-     * and `:ss_mangan` exits, recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
+     * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`,
+     * `:ss_mangan`, and `:sim_worker` exits, recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
      */
     fun classifyProcessExit(
         processName: String,
@@ -65,6 +71,7 @@ object CrashRecorder {
         val bucket = when {
             processName == "$mainPackage:cash_drive" -> ProcessExitBucket.CASH_DRIVE_RUNNER
             processName == "$mainPackage:ss_mangan" -> ProcessExitBucket.SS_MANGAN_RUNNER
+            processName == "$mainPackage:sim_worker" -> ProcessExitBucket.SIM_WORKER
             processName == mainPackage || processName == "$mainPackage:media_worker" -> ProcessExitBucket.MAIN_APP
             else -> ProcessExitBucket.IGNORE
         }
@@ -96,6 +103,7 @@ object CrashRecorder {
     private val installed = AtomicBoolean(false)
     private val cashDriveInstalled = AtomicBoolean(false)
     private val ssManganInstalled = AtomicBoolean(false)
+    private val simWorkerInstalled = AtomicBoolean(false)
     private val fileLock = Any()
 
     fun installUncaughtExceptionHandler(context: Context) {
@@ -154,6 +162,28 @@ object CrashRecorder {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             // Intentionally zero disk writes in `:ss_mangan` to guarantee zero forensic residue.
             previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    /**
+     * Scoped zero-PII uncaught exception handler for `:sim_worker` (SimBench v1.0).
+     * Isolates worker crashes from main DAYTOOL `last_crash.txt`.
+     */
+    fun installSimWorkerUncaughtExceptionHandler(context: Context) {
+        if (!simWorkerInstalled.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val dir = File(appContext.filesDir, "simbench/runtime_crash").apply { mkdirs() }
+                val outFile = File(dir, "worker_crash_${System.currentTimeMillis()}.txt")
+                val report = "SIM_WORKER_CRASH|${timestamp()}|${throwable::class.java.simpleName}\n"
+                writeSync(outFile, report, append = false)
+            } catch (_: Throwable) {
+                // Never interfere with default crash propagation
+            } finally {
+                previous?.uncaughtException(thread, throwable)
+            }
         }
     }
 
@@ -340,7 +370,17 @@ object CrashRecorder {
                 } else {
                     "[$ts] $stage\n"
                 }
-                writeSync(f, line, append = true)
+                if (f.exists() && f.length() >= MAX_EXPORT_STAGE_CHARS) {
+                    val combined = readSafe(f) + line
+                    val trimmed = if (combined.length > MAX_EXPORT_STAGE_CHARS) {
+                        combined.takeLast(MAX_EXPORT_STAGE_CHARS)
+                    } else {
+                        combined
+                    }
+                    writeSync(f, trimmed, append = false)
+                } else {
+                    writeSync(f, line, append = true)
+                }
             } catch (_: Throwable) {}
         }
     }
@@ -353,9 +393,15 @@ object CrashRecorder {
                 val sb = StringBuilder()
                 sb.append("[$ts] [$tag] ${throwable::class.java.name}: ${throwable.message}\n")
                 sb.append(stackTraceOf(throwable)).append("\n---\n")
-                // Keep log bounded to recent entries
-                val existing = if (f.exists() && f.length() < 32768) f.readText(Charsets.UTF_8) else ""
-                writeSync(f, existing + sb.toString(), append = false)
+                // Keep log bounded to recent entries without discarding recent tail
+                val existing = readSafe(f)
+                val combined = existing + sb.toString()
+                val bounded = if (combined.length > MAX_NON_FATAL_CHARS) {
+                    combined.takeLast(MAX_NON_FATAL_CHARS)
+                } else {
+                    combined
+                }
+                writeSync(f, bounded, append = false)
             } catch (_: Throwable) {}
         }
     }
@@ -581,6 +627,16 @@ object CrashRecorder {
                     }
                 } catch (_: Throwable) {}
             }
+            listOf(CASH_DRIVE_CRASH_DIR, SIMBENCH_CRASH_DIR).forEach { relDir ->
+                try {
+                    val subDir = File(dir, relDir)
+                    subDir.listFiles()?.forEach { f ->
+                        if (f.isFile && f.name != CASH_DRIVE_PENDING_EXITS_FILE && f.lastModified() in 1 until cutoff) {
+                            f.delete()
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -598,7 +654,30 @@ object CrashRecorder {
 
     private fun readSafe(file: File): String {
         return try {
-            if (file.exists()) file.readText(Charsets.UTF_8) else ""
+            if (!file.exists() || !file.isFile) return ""
+            val len = file.length()
+            if (len <= 0L) return ""
+            val toRead = minOf(len, MAX_READ_SAFE_BYTES.toLong()).toInt()
+            FileInputStream(file).use { fis ->
+                if (len > MAX_READ_SAFE_BYTES) {
+                    var skipRemaining = len - MAX_READ_SAFE_BYTES
+                    while (skipRemaining > 0L) {
+                        val skipped = fis.skip(skipRemaining)
+                        if (skipped <= 0L) break
+                        skipRemaining -= skipped
+                    }
+                }
+                val out = ByteArrayOutputStream(toRead)
+                val buf = ByteArray(4096)
+                var remaining = toRead
+                while (remaining > 0) {
+                    val n = fis.read(buf, 0, minOf(buf.size, remaining))
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    remaining -= n
+                }
+                String(out.toByteArray(), Charsets.UTF_8)
+            }
         } catch (_: Throwable) {
             ""
         }
@@ -613,6 +692,8 @@ object CrashRecorder {
     private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())
 
     private fun formatTimestamp(epochMs: Long): String {
-        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(epochMs))
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS 'UTC'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(epochMs))
     }
 }

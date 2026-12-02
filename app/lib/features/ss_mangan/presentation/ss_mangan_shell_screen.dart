@@ -72,6 +72,7 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
   }
 
   Future<void> _saveCurrentConfig() async {
+    if (ref.read(ssManganControllerProvider).busy) return;
     final port = int.tryParse(_proxyPortCtrl.text.trim()) ?? 0;
     final ok = await ref.read(ssManganControllerProvider.notifier).saveConfig(
           webSearchPreset: _webPreset,
@@ -122,7 +123,16 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
     );
     if (confirmed == true && mounted) {
       await ref.read(ssManganControllerProvider.notifier).wipeAllData();
-      _formHydrated = false;
+      if (!mounted) return;
+      _braveKeyCtrl.clear();
+      _searxngCtrl.clear();
+      _proxyHostCtrl.clear();
+      _proxyPortCtrl.clear();
+      _uBlacklistCtrl.clear();
+      setState(() {
+        _clearBraveKeyRequested = false;
+        _formHydrated = false;
+      });
     }
   }
 

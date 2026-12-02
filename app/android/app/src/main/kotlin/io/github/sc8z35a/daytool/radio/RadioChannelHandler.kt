@@ -163,20 +163,32 @@ class RadioChannelHandler(
         }
     }
 
+    private fun runIo(result: MethodChannel.Result, block: () -> Any?) {
+        try {
+            ioExecutor.execute {
+                try {
+                    val out = block()
+                    mainHandler.post { result.success(out) }
+                } catch (t: Throwable) {
+                    mainHandler.post { result.error("RADIO_ERROR", t.message ?: t.javaClass.simpleName, null) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            mainHandler.post { result.error("DISPOSED", "Radio チャンネルは終了しています", null) }
+        }
+    }
+
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "checkEnvironment" -> {
                 bindEngineIfNeeded()
-                ioExecutor.execute {
-                    val env = buildEnvironmentReport()
-                    mainHandler.post { result.success(env) }
-                }
+                runIo(result) { buildEnvironmentReport() }
             }
             "startRadio" -> {
                 val stationId = call.argument<Int>("stationId") ?: 0
                 val qualityTier = call.argument<Int>("qualityTier") ?: RadioGatePolicy.QUALITY_STANDARD
                 bindEngineIfNeeded()
-                ioExecutor.execute {
+                runIo(result) {
                     // Promote service with explicit startService from WIU UI action
                     runCatching {
                         val svcIntent = Intent(context, RadioMediaService::class.java)
@@ -187,58 +199,51 @@ class RadioChannelHandler(
                         }
                     }
                     val svc = waitForService()
-                    val rc = if (svc != null) {
+                    if (svc != null) {
                         runCatching { svc.startPlayback(stationId, qualityTier) }.getOrDefault(-99)
                     } else {
                         -98
                     }
-                    mainHandler.post { result.success(rc) }
                 }
             }
             "stopRadio" -> {
-                ioExecutor.execute {
-                    val rc = runCatching { engineService?.stopAndPurge() ?: 0 }.getOrDefault(-1)
-                    mainHandler.post { result.success(rc) }
+                runIo(result) {
+                    runCatching { engineService?.stopAndPurge() ?: 0 }.getOrDefault(-1)
                 }
             }
             "selectStation" -> {
                 val stationId = call.argument<Int>("stationId") ?: 0
-                ioExecutor.execute {
-                    val rc = runCatching { engineService?.selectStation(stationId) ?: 0 }.getOrDefault(-1)
-                    mainHandler.post { result.success(rc) }
+                runIo(result) {
+                    runCatching { engineService?.selectStation(stationId) ?: 0 }.getOrDefault(-1)
                 }
             }
             "setQualityTier" -> {
                 val tier = call.argument<Int>("qualityTier") ?: RadioGatePolicy.QUALITY_STANDARD
-                ioExecutor.execute {
-                    val rc = runCatching { engineService?.setQualityTier(tier) ?: 0 }.getOrDefault(-1)
-                    mainHandler.post { result.success(rc) }
+                runIo(result) {
+                    runCatching { engineService?.setQualityTier(tier) ?: 0 }.getOrDefault(-1)
                 }
             }
             "startAircheck" -> {
                 val label = call.argument<String>("stationLabel") ?: ""
-                ioExecutor.execute {
-                    val rc = runCatching {
+                runIo(result) {
+                    runCatching {
                         engineService?.startAircheckRecording(label) ?: -1
                     }.getOrDefault(-1)
-                    mainHandler.post { result.success(rc) }
                 }
             }
             "stopAircheck" -> {
-                ioExecutor.execute {
-                    val rc = runCatching { engineService?.stopAircheckRecording() ?: 0 }.getOrDefault(-1)
-                    mainHandler.post { result.success(rc) }
+                runIo(result) {
+                    runCatching { engineService?.stopAircheckRecording() ?: 0 }.getOrDefault(-1)
                 }
             }
             "pollTelemetry" -> {
-                ioExecutor.execute {
-                    val json = runCatching { engineService?.pollTelemetryJson() ?: "{}" }.getOrDefault("{}")
-                    mainHandler.post { result.success(json) }
+                runIo(result) {
+                    runCatching { engineService?.pollTelemetryJson() ?: "{}" }.getOrDefault("{}")
                 }
             }
             "listAirchecks" -> {
-                ioExecutor.execute {
-                    val list = aircheckStore.listSavedAirchecks().map { item ->
+                runIo(result) {
+                    aircheckStore.listSavedAirchecks().map { item ->
                         mapOf(
                             "displayName" to item.displayName,
                             "uri" to item.uriString,
@@ -246,18 +251,16 @@ class RadioChannelHandler(
                             "dateAddedSec" to item.dateAddedSec,
                         )
                     }
-                    mainHandler.post { result.success(list) }
                 }
             }
             "listPacks" -> {
-                ioExecutor.execute {
-                    val packs = RadioPackTransferService.listAvailablePacks(context).map { (name, size) ->
+                runIo(result) {
+                    RadioPackTransferService.listAvailablePacks(context).map { (name, size) ->
                         mapOf(
                             "name" to name,
                             "sizeBytes" to size,
                         )
                     }
-                    mainHandler.post { result.success(packs) }
                 }
             }
             "schedulePackDownload" -> {
@@ -283,9 +286,14 @@ class RadioChannelHandler(
     }
 
     private fun waitForService(): IRadioEngineService? {
-        val deadline = System.currentTimeMillis() + 2500L
-        while (engineService == null && System.currentTimeMillis() < deadline) {
-            Thread.sleep(40L)
+        val deadline = android.os.SystemClock.elapsedRealtime() + 2500L
+        while (engineService == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+            try {
+                Thread.sleep(40L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
         }
         return engineService
     }

@@ -21,6 +21,7 @@ import '../radio/presentation/radio_shell_screen.dart';
 import '../radio/state/radio_controller.dart';
 import '../rocintime/presentation/rocintime_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
+import '../simbench/presentation/simbench_shell_screen.dart';
 import '../ss_mangan/presentation/ss_mangan_shell_screen.dart';
 
 class HubScreen extends ConsumerWidget {
@@ -37,6 +38,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenCountryItizu,
     this.onOpenCashDrive,
     this.onOpenSsMangan,
+    this.onOpenSimBench,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -63,6 +65,9 @@ class HubScreen extends ConsumerWidget {
   /// SS Mangan (Security Secret Mangan): ephemeral anonymous search & Airlock isolated WebView.
   final VoidCallback? onOpenSsMangan;
 
+  /// SimBench v1.0 (Tool #9): offline integrated 2D physics, fluid/thermal, and 2D GI optics lab.
+  final VoidCallback? onOpenSimBench;
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Re-sign-in runs from here (notice bar, sync pill, menu). Its error was only shown on
@@ -77,6 +82,7 @@ class HubScreen extends ConsumerWidget {
       },
     );
     final auth = ref.watch(authControllerProvider);
+    final cloudSyncEnabled = ref.watch(cloudSyncEnabledProvider);
     final syncAsync = ref.watch(syncStatusProvider);
     final sync = syncAsync.asData?.value ?? const SyncStatusState(phase: SyncPhase.idle);
     final job = ref.watch(exportJobControllerProvider);
@@ -179,6 +185,19 @@ class HubScreen extends ConsumerWidget {
       }
     }
 
+    void openSimBench() {
+      if (onOpenSimBench != null) {
+        onOpenSimBench!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: SimBenchShellScreen.routeName),
+            builder: (_) => const SimBenchShellScreen(),
+          ),
+        );
+      }
+    }
+
     void openInfo() {
       if (onOpenAppInfo != null) {
         onOpenAppInfo!();
@@ -239,12 +258,14 @@ class HubScreen extends ConsumerWidget {
                 case 'sync':
                   await ref.read(syncServiceProvider).syncIfPossible(force: true);
                 case 'cloud_sync_toggle':
-                  final enabled = ref.read(cloudSyncEnabledProvider);
-                  await ref.read(cloudSyncEnabledProvider.notifier).setEnabled(!enabled);
+                  final prefsNotifier = ref.read(cloudSyncEnabledProvider.notifier);
+                  final syncService = ref.read(syncServiceProvider);
+                  final enabled = await prefsNotifier.ensureLoaded();
+                  await prefsNotifier.setEnabled(!enabled);
                   if (!enabled) {
-                    await ref.read(syncServiceProvider).syncIfPossible(force: true);
+                    await syncService.syncIfPossible(force: true);
                   } else {
-                    await ref.read(syncServiceProvider).syncIfPossible();
+                    await syncService.syncIfPossible();
                   }
                   if (context.mounted) {
                     final messenger = ScaffoldMessenger.maybeOf(context);
@@ -262,6 +283,7 @@ class HubScreen extends ConsumerWidget {
                 case 'reauth':
                   await ref.read(authControllerProvider.notifier).signInWithGoogle();
                 case 'logout':
+                  final authNotifier = ref.read(authControllerProvider.notifier);
                   final confirmed = await showDialog<bool>(
                     context: context,
                     builder: (dlgCtx) => AlertDialog(
@@ -289,7 +311,7 @@ class HubScreen extends ConsumerWidget {
                     ),
                   );
                   if (confirmed == true) {
-                    await ref.read(authControllerProvider.notifier).signOut();
+                    await authNotifier.signOut();
                   }
               }
             },
@@ -354,7 +376,7 @@ class HubScreen extends ConsumerWidget {
                 key: const ValueKey('hub_cloud_sync_toggle'),
                 value: 'cloud_sync_toggle',
                 child: Text(
-                  ref.read(cloudSyncEnabledProvider)
+                  cloudSyncEnabled
                       ? 'クラウド同期をオフにする'
                       : 'クラウド同期をオンにする',
                 ),
@@ -586,6 +608,16 @@ class HubScreen extends ConsumerWidget {
                                 title: 'SS Mangan（匿名検索）',
                                 subtitle: 'セキュリティー・シークレット・マンガン（全揮発・Airlock・純フェイルクローズ）',
                                 onTap: openSsMangan,
+                              ),
+                            ),
+                            StaggeredEntrance(
+                              index: 8,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_simbench_card'),
+                                icon: Icons.science_outlined,
+                                title: 'SimBench（物理・流体・光学ラボ）',
+                                subtitle: '24/30/60/120 Hz 切替・光熱連成・モーダル音響・30プリセット（完全オフライン）',
+                                onTap: openSimBench,
                               ),
                             ),
                           ];

@@ -325,10 +325,10 @@ class AppDatabase extends _$AppDatabase {
   /// account signs in on this device, the cursor is reset (full pull of the new
   /// account) and rows still pending from the previous account are kept local
   /// instead of being uploaded into the new account. Returns true when it changed.
-  Future<bool> bindSyncOwner(String userId) async {
-    final owner = await getMeta('sync_owner_user_id');
-    if (owner == userId) return false;
-    await transaction(() async {
+  Future<bool> bindSyncOwner(String userId) {
+    return transaction<bool>(() async {
+      final owner = await getMeta('sync_owner_user_id');
+      if (owner == userId) return false;
       if (owner != null) {
         await (update(userSettingsTable)
               ..where((t) => t.syncStatus.isNotValue(SyncFlag.synced)))
@@ -340,8 +340,8 @@ class AppDatabase extends _$AppDatabase {
       await setMeta('last_synced_at', '0');
       await (delete(syncMetaTable)..where((t) => t.key.equals('last_device_spec_hash'))).go();
       await setMeta('sync_owner_user_id', userId);
+      return true;
     });
-    return true;
   }
 
   // --- User Settings Helpers ---
@@ -387,11 +387,12 @@ class AppDatabase extends _$AppDatabase {
   ) async {
     await batch((b) {
       for (final item in remoteSettings) {
+        final remoteUpdatedAt = (item['updatedAt'] as num).toInt();
         final row = UserSettingsTableCompanion.insert(
           settingKey: item['settingKey'] as String,
           settingValue: item['settingValue'] as String,
-          updatedAt: item['updatedAt'] as int,
-          deletedAt: Value(item['deletedAt'] as int?),
+          updatedAt: remoteUpdatedAt,
+          deletedAt: Value((item['deletedAt'] as num?)?.toInt()),
           syncStatus: const Value(SyncFlag.synced),
         );
         b.insert(
@@ -399,7 +400,9 @@ class AppDatabase extends _$AppDatabase {
           row,
           onConflict: DoUpdate<$UserSettingsTableTable, UserSettingsTableData>(
             (_) => row,
-            where: (old) => old.syncStatus.equals(SyncFlag.synced),
+            where: (old) =>
+                old.syncStatus.equals(SyncFlag.synced) &
+                old.updatedAt.isSmallerOrEqualValue(remoteUpdatedAt),
           ),
         );
       }
@@ -494,37 +497,38 @@ class AppDatabase extends _$AppDatabase {
   ) async {
     await batch((b) {
       for (final log in remoteLogs) {
+        final remoteUpdatedAt = (log['updatedAt'] as num).toInt();
         final row = ExportLogsTableCompanion.insert(
           id: log['id'] as String,
           deviceId: log['deviceId'] as String,
           toolId: Value((log['toolId'] as String?) ?? 'media_concat'),
-          startedAt: log['startedAt'] as int,
-          finishedAt: log['finishedAt'] as int,
-          elapsedMs: log['elapsedMs'] as int,
-          itemCount: log['itemCount'] as int,
-          totalDurationMs: log['totalDurationMs'] as int,
+          startedAt: (log['startedAt'] as num).toInt(),
+          finishedAt: (log['finishedAt'] as num).toInt(),
+          elapsedMs: (log['elapsedMs'] as num).toInt(),
+          itemCount: (log['itemCount'] as num).toInt(),
+          totalDurationMs: (log['totalDurationMs'] as num).toInt(),
           aspectRatioLabel: log['aspectRatioLabel'] as String,
-          width: log['width'] as int,
-          height: log['height'] as int,
-          fps: log['fps'] as int,
+          width: (log['width'] as num).toInt(),
+          height: (log['height'] as num).toInt(),
+          fps: (log['fps'] as num).toInt(),
           fitMode: log['fitMode'] as String,
           container: log['container'] as String,
           videoCodec: log['videoCodec'] as String,
           encoderBackend: log['encoderBackend'] as String,
           encoderName: log['encoderName'] as String,
-          videoBitrateBps: log['videoBitrateBps'] as int,
-          audioBitrateBps: log['audioBitrateBps'] as int,
+          videoBitrateBps: (log['videoBitrateBps'] as num).toInt(),
+          audioBitrateBps: (log['audioBitrateBps'] as num).toInt(),
           audioCodec: log['audioCodec'] is String
               ? Value(log['audioCodec'] as String)
               : const Value.absent(),
-          predictedSizeBytes: log['predictedSizeBytes'] as int,
-          actualSizeBytes: Value(log['actualSizeBytes'] as int?),
+          predictedSizeBytes: (log['predictedSizeBytes'] as num).toInt(),
+          actualSizeBytes: Value((log['actualSizeBytes'] as num?)?.toInt()),
           status: log['status'] as String,
           errorMessage: Value(log['errorMessage'] as String?),
           outputDisplayName: Value(log['outputDisplayName'] as String?),
-          createdAt: log['createdAt'] as int,
-          updatedAt: log['updatedAt'] as int,
-          deletedAt: Value(log['deletedAt'] as int?),
+          createdAt: (log['createdAt'] as num).toInt(),
+          updatedAt: remoteUpdatedAt,
+          deletedAt: Value((log['deletedAt'] as num?)?.toInt()),
           syncStatus: const Value(SyncFlag.synced),
         );
         b.insert(
@@ -532,7 +536,9 @@ class AppDatabase extends _$AppDatabase {
           row,
           onConflict: DoUpdate<$ExportLogsTableTable, ExportLogsTableData>(
             (_) => row,
-            where: (old) => old.syncStatus.equals(SyncFlag.synced),
+            where: (old) =>
+                old.syncStatus.equals(SyncFlag.synced) &
+                old.updatedAt.isSmallerOrEqualValue(remoteUpdatedAt),
           ),
         );
       }
@@ -566,6 +572,13 @@ class AppDatabase extends _$AppDatabase {
     required List<MapEntry<String, String>> orderedClipJsonEntries,
   }) async {
     final now = DateTime.now().millisecondsSinceEpoch;
+    final seenIds = <String>{};
+    final dedupedEntries = <MapEntry<String, String>>[];
+    for (final entry in orderedClipJsonEntries) {
+      if (seenIds.add(entry.key)) {
+        dedupedEntries.add(entry);
+      }
+    }
     await transaction(() async {
       await into(timelineDraftsTable).insertOnConflictUpdate(
         TimelineDraftsTableCompanion.insert(
@@ -579,8 +592,8 @@ class AppDatabase extends _$AppDatabase {
         timelineDraftItemsTable,
       )..where((t) => t.draftId.equals(draftId))).go();
       await batch((b) {
-        for (var i = 0; i < orderedClipJsonEntries.length; i++) {
-          final entry = orderedClipJsonEntries[i];
+        for (var i = 0; i < dedupedEntries.length; i++) {
+          final entry = dedupedEntries[i];
           b.insert(
             timelineDraftItemsTable,
             TimelineDraftItemsTableCompanion.insert(
@@ -589,6 +602,7 @@ class AppDatabase extends _$AppDatabase {
               position: i,
               clipJson: entry.value,
             ),
+            mode: InsertMode.insertOrReplace,
           );
         }
       });

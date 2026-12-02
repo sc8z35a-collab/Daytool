@@ -29,6 +29,7 @@ import 'features/radio/presentation/radio_shell_screen.dart';
 import 'features/radio/state/radio_controller.dart';
 import 'features/rocintime/presentation/rocintime_shell_screen.dart';
 import 'features/security/security_lockdown_screen.dart';
+import 'features/simbench/presentation/simbench_shell_screen.dart';
 import 'features/ss_mangan/presentation/ss_mangan_shell_screen.dart';
 
 class DaytoolApp extends ConsumerStatefulWidget {
@@ -196,6 +197,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                             ),
                           );
                         },
+                        onOpenSimBench: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: SimBenchShellScreen.routeName),
+                              builder: (_) => const SimBenchShellScreen(),
+                            ),
+                          );
+                        },
                       ),
                     ),
                 },
@@ -219,18 +228,17 @@ class _DoubleBackExitGuard extends ConsumerStatefulWidget {
 }
 
 class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
-  DateTime? _lastBackPressAt;
+  Stopwatch? _lastBackStopwatch;
 
   Future<void> _handleRootBack() async {
-    final now = DateTime.now();
     final isExporting = ref.read(exportJobControllerProvider).running;
     final isRadioActive = ref.read(radioControllerProvider).isActiveBackgroundSession;
     final isItizuLocked = ref.read(itizuControllerProvider).isLocked;
     final keepInBackground = isExporting || isRadioActive || isItizuLocked;
 
-    if (_lastBackPressAt == null ||
-        now.difference(_lastBackPressAt!) > const Duration(seconds: 2)) {
-      _lastBackPressAt = now;
+    final sw = _lastBackStopwatch;
+    if (sw == null || sw.elapsed > const Duration(seconds: 2)) {
+      _lastBackStopwatch = Stopwatch()..start();
       HapticFeedback.selectionClick();
       if (!mounted) return;
       final messenger = ScaffoldMessenger.maybeOf(context);
@@ -252,7 +260,7 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
       return;
     }
 
-    _lastBackPressAt = null;
+    _lastBackStopwatch = null;
     final exportService = ref.read(exportServiceChannelProvider);
     if (keepInBackground) {
       // Keep Activity + Foreground Services alive in background
@@ -341,12 +349,14 @@ class _DaytoolLifecycleAndCrashHostState
     _checked = true;
 
     final channel = ref.read(diagnosticsChannelProvider);
+    final securityChannel = ref.read(securityChannelProvider);
     final report = await channel.getDiagnostics();
     if (!mounted || !report.hasUnreadCrash || report.lastCrashText.isEmpty) {
       return;
     }
 
     final copyText = report.buildCopyText();
+    var closing = false;
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -430,9 +440,9 @@ class _DaytoolLifecycleAndCrashHostState
         actions: [
           OutlinedButton.icon(
             onPressed: () async {
-              await ref.read(securityChannelProvider).copyDiagnosticText(copyText);
+              await securityChannel.copyDiagnosticText(copyText);
               if (dlgCtx.mounted) {
-                ScaffoldMessenger.of(dlgCtx).showSnackBar(
+                ScaffoldMessenger.maybeOf(dlgCtx)?.showSnackBar(
                   const SnackBar(content: Text('クラッシュログをコピーしました')),
                 );
               }
@@ -442,9 +452,15 @@ class _DaytoolLifecycleAndCrashHostState
           ),
           FilledButton(
             onPressed: () async {
+              if (closing) return;
+              closing = true;
               await channel.markCrashRead();
-              ref.invalidate(diagnosticsReportProvider);
-              if (dlgCtx.mounted) Navigator.of(dlgCtx).pop();
+              if (mounted) {
+                ref.invalidate(diagnosticsReportProvider);
+              }
+              if (dlgCtx.mounted && (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
+                Navigator.of(dlgCtx).pop();
+              }
             },
             child: const Text('閉じる'),
           ),

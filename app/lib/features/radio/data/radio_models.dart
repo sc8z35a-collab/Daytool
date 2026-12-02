@@ -257,6 +257,18 @@ class RadioTelemetry {
   double get anonPoolMb => anonPoolKb / 1024.0;
   double get mmapActiveMb => mmapActiveKb / 1024.0;
 
+  static int _nonNegInt(Object? v, [int fallback = 0]) {
+    if (v is! num || !v.isFinite) return fallback;
+    final i = v.toInt();
+    return i < 0 ? 0 : i;
+  }
+
+  static double _finiteDouble(Object? v, double fallback) {
+    if (v is! num) return fallback;
+    final d = v.toDouble();
+    return d.isFinite ? d : fallback;
+  }
+
   factory RadioTelemetry.fromJsonString(String rawJson) {
     if (rawJson.trim().isEmpty || rawJson.trim() == '{}') {
       return const RadioTelemetry();
@@ -268,30 +280,31 @@ class RadioTelemetry {
       }
       final rawInst = (decoded['activeInstrumentIds'] as List?) ?? const [];
       return RadioTelemetry(
-        xrunCount: (decoded['xrunCount'] as num?)?.toInt() ?? 0,
-        totalFrames: (decoded['totalFrames'] as num?)?.toInt() ?? 0,
-        activeVoices: (decoded['activeVoices'] as num?)?.toInt() ?? 0,
-        bufferedScoreMs: (decoded['bufferedScoreMs'] as num?)?.toInt() ?? 0,
-        lastInferMs: (decoded['lastInferMs'] as num?)?.toInt() ?? 0,
-        anonPoolKb: (decoded['anonPoolKb'] as num?)?.toInt() ?? 0,
-        mmapActiveKb: (decoded['mmapActiveKb'] as num?)?.toInt() ?? 0,
-        pitReadyCount: (decoded['pitReadyCount'] as num?)?.toInt() ?? 0,
-        recordedSeconds: (decoded['recordedSeconds'] as num?)?.toInt() ?? 0,
-        recordedChapters: (decoded['recordedChapters'] as num?)?.toInt() ?? 0,
-        peakDbfs: (decoded['peakDbfs'] as num?)?.toDouble() ?? -96.0,
-        shortTermLufs: (decoded['shortTermLufs'] as num?)?.toDouble() ?? -24.0,
-        outputMode: (decoded['outputMode'] as num?)?.toInt() ?? 0,
+        xrunCount: _nonNegInt(decoded['xrunCount']),
+        totalFrames: _nonNegInt(decoded['totalFrames']),
+        activeVoices: _nonNegInt(decoded['activeVoices']),
+        bufferedScoreMs: _nonNegInt(decoded['bufferedScoreMs']),
+        lastInferMs: _nonNegInt(decoded['lastInferMs']),
+        anonPoolKb: _nonNegInt(decoded['anonPoolKb']),
+        mmapActiveKb: _nonNegInt(decoded['mmapActiveKb']),
+        pitReadyCount: _nonNegInt(decoded['pitReadyCount']),
+        recordedSeconds: _nonNegInt(decoded['recordedSeconds']),
+        recordedChapters: _nonNegInt(decoded['recordedChapters']),
+        peakDbfs: _finiteDouble(decoded['peakDbfs'], -96.0),
+        shortTermLufs: _finiteDouble(decoded['shortTermLufs'], -24.0),
+        outputMode: _nonNegInt(decoded['outputMode']),
         recordingActive: decoded['recordingActive'] == true,
         fallbackActive: decoded['fallbackActive'] == true,
-        thermalTier: (decoded['thermalTier'] as num?)?.toInt() ?? 0,
-        qualityTier: (decoded['qualityTier'] as num?)?.toInt() ?? 0,
+        thermalTier: _nonNegInt(decoded['thermalTier']),
+        qualityTier: _nonNegInt(decoded['qualityTier']),
         onnxActive: decoded['onnxActive'] == true,
-        stationId: (decoded['stationId'] as num?)?.toInt() ?? 0,
-        bpmX10: (decoded['bpmX10'] as num?)?.toInt() ?? 800,
+        stationId: _nonNegInt(decoded['stationId']),
+        bpmX10: _nonNegInt(decoded['bpmX10'], 800),
         keyPc: (decoded['keyPc'] as num?)?.toInt() ?? 9,
-        formSection: (decoded['formSection'] as num?)?.toInt() ?? 0,
+        formSection: _nonNegInt(decoded['formSection']),
         activeInstrumentIds: rawInst
             .whereType<num>()
+            .where((e) => e.isFinite)
             .map((e) => e.toInt())
             .toList(growable: false),
       );
@@ -315,11 +328,15 @@ class SavedAircheck {
   final int dateAddedSec;
 
   factory SavedAircheck.fromMap(Map<Object?, Object?> map) {
+    final rawSize = map['sizeBytes'];
+    final safeSize = rawSize is num && rawSize.isFinite && rawSize >= 0 ? rawSize.toInt() : 0;
+    final rawDate = map['dateAddedSec'];
+    final safeDate = rawDate is num && rawDate.isFinite && rawDate >= 0 ? rawDate.toInt() : 0;
     return SavedAircheck(
       displayName: map['displayName']?.toString() ?? 'aircheck.flac',
       uri: map['uri']?.toString() ?? '',
-      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
-      dateAddedSec: (map['dateAddedSec'] as num?)?.toInt() ?? 0,
+      sizeBytes: safeSize,
+      dateAddedSec: safeDate,
     );
   }
 }

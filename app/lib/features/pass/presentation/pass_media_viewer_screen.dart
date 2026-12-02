@@ -240,19 +240,25 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
 
   void _wipe() {
     _ticker?.cancel();
+    final id = _textureId;
     _textureId = null;
+    if (id != null) unawaited(_channel.videoDispose(id).catchError((_) {}));
   }
 
   Future<void> _open() async {
     try {
-      final r = await ref.read(passChannelProvider).videoOpen(widget.item.id);
+      final r = await _channel.videoOpen(widget.item.id);
+      final id = (r['textureId'] as num?)?.toInt();
       if (!mounted) {
-        final id = (r['textureId'] as num?)?.toInt();
-        if (id != null) unawaited(ref.read(passChannelProvider).videoDispose(id));
+        if (id != null && id >= 0) unawaited(_channel.videoDispose(id).catchError((_) {}));
+        return;
+      }
+      if (id == null || id < 0) {
+        setState(() => _error = '動画を再生できません（無効なテクスチャID）');
         return;
       }
       setState(() {
-        _textureId = (r['textureId'] as num?)?.toInt();
+        _textureId = id;
         _muted = (r['muted'] as bool?) ?? true;
         _privateOutput = (r['privateOutput'] as bool?) ?? false;
         _softwareDecode = (r['softwareDecode'] as bool?) ?? false;
@@ -267,8 +273,8 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
     final id = _textureId;
     if (id == null) return;
     try {
-      final s = await ref.read(passChannelProvider).videoStatus(id);
-      if (!mounted) return;
+      final s = await _channel.videoStatus(id);
+      if (!mounted || _textureId != id) return;
       setState(() {
         _positionMs = (s['positionMs'] as num?)?.toInt() ?? _positionMs;
         _durationMs = (s['durationMs'] as num?)?.toInt() ?? _durationMs;
@@ -285,7 +291,9 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
         final w = (e['width'] as num?)?.toDouble() ?? 16;
         final h = (e['height'] as num?)?.toDouble() ?? 9;
         final rot = (e['rotation'] as num?)?.toInt() ?? 0;
-        if (w > 0 && h > 0) setState(() => _aspect = rot == 90 || rot == 270 ? h / w : w / h);
+        if (w.isFinite && h.isFinite && w > 0 && h > 0) {
+          setState(() => _aspect = rot == 90 || rot == 270 ? h / w : w / h);
+        }
       case 'videoError':
         setState(() => _error = '再生できません（${e['message']}）');
       case 'audioOutputs':
@@ -305,6 +313,7 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
     _ticker?.cancel();
     _events?.cancel();
     final id = _textureId;
+    _textureId = null;
     if (id != null) unawaited(_channel.videoDispose(id).catchError((_) {}));
     super.dispose();
   }
@@ -319,16 +328,19 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
         body: 'イヤホンがつながっていません。ミュートを解除すると、周りの人に音声が聞こえる可能性があります。',
         confirm: 'ミュート解除',
       );
-      if (!ok || !mounted) return;
+      if (!ok || !mounted || _textureId != id) return;
     }
-    await ref.read(passChannelProvider).videoSetMuted(id, !_muted);
-    if (mounted) setState(() => _muted = !_muted);
+    try {
+      await _channel.videoSetMuted(id, !_muted);
+      if (mounted && _textureId == id) setState(() => _muted = !_muted);
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final id = _textureId;
-    final ch = ref.read(passChannelProvider);
     return PassScaffold(
       title: widget.item.name,
       actions: [
@@ -349,7 +361,7 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
                   ),
                 ),
               );
-              if (picked != null) setState(() => _sideNote = picked);
+              if (picked != null && mounted) setState(() => _sideNote = picked);
             },
           ),
       ],
@@ -378,18 +390,24 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
                   onPressed: id == null
                       ? null
                       : () async {
-                          if (_playing) {
-                            await ch.videoPause(id);
-                          } else {
-                            await ch.videoPlay(id);
+                          try {
+                            if (_playing) {
+                              await _channel.videoPause(id);
+                            } else {
+                              await _channel.videoPlay(id);
+                            }
+                            if (mounted && _textureId == id) setState(() => _playing = !_playing);
+                          } catch (e) {
+                            if (context.mounted) showPassSnack(context, passErrorMessage(e));
                           }
-                          if (mounted) setState(() => _playing = !_playing);
                         },
                 ),
                 Expanded(
                   child: Slider(
                     value: _durationMs > 0 ? (_positionMs / _durationMs).clamp(0.0, 1.0) : 0,
-                    onChanged: id == null || _durationMs == 0 ? null : (v) => unawaited(ch.videoSeek(id, (v * _durationMs).round())),
+                    onChanged: id == null || _durationMs == 0
+                        ? null
+                        : (v) => unawaited(_channel.videoSeek(id, (v * _durationMs).round()).catchError((_) {})),
                   ),
                 ),
                 IconButton(
@@ -416,7 +434,7 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
               child: Container(
                 margin: const EdgeInsets.all(12),
                 decoration: BoxDecoration(border: Border.all(color: DaytoolColors.border), borderRadius: BorderRadius.circular(8)),
-                child: PassTextView(item: _sideNote!, embedded: true),
+                child: PassTextView(key: ValueKey(_sideNote!.id), item: _sideNote!, embedded: true),
               ),
             ),
         ],

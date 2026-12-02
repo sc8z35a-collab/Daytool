@@ -205,9 +205,17 @@ class RadioPackTransferService : JobService() {
             )
         }
 
-        executor.execute {
-            val success = downloadAndVerify(params, url, fileName, expectedSha256)
-            jobFinished(params, !success && !cancelled.get())
+        try {
+            executor.execute {
+                var success = false
+                try {
+                    success = downloadAndVerify(params, url, fileName, expectedSha256)
+                } finally {
+                    jobFinished(params, !success && !cancelled.get())
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            return false
         }
         return true
     }
@@ -223,12 +231,13 @@ class RadioPackTransferService : JobService() {
         super.onDestroy()
     }
 
-    private fun openWithSafeRedirects(initialUrl: String): HttpURLConnection? {
+    private fun openWithSafeRedirects(initialUrl: String): javax.net.ssl.HttpsURLConnection? {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
             if (!RadioGatePolicy.isAllowedPackUrl(currentUrl)) return null
             val parsed = URL(currentUrl)
-            val conn = (parsed.openConnection() as HttpURLConnection).apply {
+            if (!RadioGatePolicy.isAllowedRedirectHost(parsed.host)) return null
+            val conn = (parsed.openConnection() as? javax.net.ssl.HttpsURLConnection ?: return null).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 20_000
                 readTimeout = 30_000
@@ -263,13 +272,16 @@ class RadioPackTransferService : JobService() {
         fileName: String,
         expectedSha256: String,
     ): Boolean {
+        val maxPackDownloadBytes = 1024L * 1024L * 1024L // 1 GiB ceiling against disk exhaustion
         val dir = packDirectory(this)
-        val tmpFile = File(dir, "$fileName.part")
+        val tmpFile = File(dir, "$fileName.${System.nanoTime()}.part")
         val targetFile = File(dir, fileName)
         var conn: HttpURLConnection? = null
         try {
             conn = openWithSafeRedirects(urlString) ?: return false
-            val totalLen = conn.contentLengthLong.coerceAtLeast(1L)
+            val rawLen = conn.contentLengthLong
+            if (rawLen > maxPackDownloadBytes) return false
+            val totalLen = rawLen.coerceAtLeast(1L)
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L
             var lastPct = -1
@@ -280,9 +292,12 @@ class RadioPackTransferService : JobService() {
                     while (!cancelled.get()) {
                         val n = input.read(buf)
                         if (n <= 0) break
+                        written += n
+                        if (written > maxPackDownloadBytes) {
+                            throw IllegalStateException("Pack download exceeded size limit")
+                        }
                         digest.update(buf, 0, n)
                         output.write(buf, 0, n)
-                        written += n
                         val pct = ((written * 100L) / totalLen).toInt().coerceIn(0, 100)
                         if (pct != lastPct && pct % 5 == 0 &&
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
@@ -303,13 +318,18 @@ class RadioPackTransferService : JobService() {
                 }
             }
 
-            if (cancelled.get()) {
+            if (cancelled.get() || written <= 0L) {
                 runCatching { tmpFile.delete() }
                 return false
             }
 
             val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualHex.equals(expectedSha256, ignoreCase = true)) {
+            val expectedLower = expectedSha256.trim().lowercase()
+            if (!MessageDigest.isEqual(
+                    actualHex.toByteArray(Charsets.US_ASCII),
+                    expectedLower.toByteArray(Charsets.US_ASCII),
+                )
+            ) {
                 runCatching { tmpFile.delete() }
                 return false
             }
@@ -325,6 +345,7 @@ class RadioPackTransferService : JobService() {
             return false
         } finally {
             conn?.disconnect()
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
     }
 

@@ -107,7 +107,11 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
     );
     if (dir == null || !mounted) return;
     final secrets = await collectPassCapsuleSecrets(context);
-    if (secrets == null || !mounted) return;
+    if (secrets == null) return;
+    if (!mounted) {
+      secrets.wipe();
+      return;
+    }
     setState(() => _busy = true);
     try {
       final r = await runWithPassProgress(
@@ -142,22 +146,33 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
       ),
     );
     if (path == null || !mounted) return;
-    final master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
-    if (master == null || !mounted) return;
-    final pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars);
-    if (pass == null || !mounted) {
-      master.fillRange(0, master.length, 0);
-      return;
-    }
-    final ch = ref.read(passChannelProvider);
-    setState(() => _busy = true);
+    Uint8List? master;
+    Uint8List? pass;
+    var busySet = false;
     try {
+      master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
+      if (master == null || !mounted) return;
+      pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars);
+      if (pass == null || !mounted) return;
+      final ch = ref.read(passChannelProvider);
+      final masterBytes = master;
+      final passBytes = pass;
+      setState(() => _busy = true);
+      busySet = true;
       // The channel wipes what it sends: verify with copies, restore with the originals.
-      final manifest = await runWithPassProgress(
-        context,
-        'カプセルを検証中…',
-        () => ch.backupVerify(path, Uint8List.fromList(master), Uint8List.fromList(pass)),
-      );
+      final verifyMaster = Uint8List.fromList(masterBytes);
+      final verifyPass = Uint8List.fromList(passBytes);
+      final Map<Object?, Object?> manifest;
+      try {
+        manifest = await runWithPassProgress(
+          context,
+          'カプセルを検証中…',
+          () => ch.backupVerify(path, verifyMaster, verifyPass),
+        );
+      } finally {
+        verifyMaster.fillRange(0, verifyMaster.length, 0);
+        verifyPass.fillRange(0, verifyPass.length, 0);
+      }
       if (!mounted) return;
       final kind = manifest['kind'] == 'share' ? '共有カプセル' : 'バックアップ';
       final ok = await showPassConfirm(
@@ -171,14 +186,14 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
         confirm: '復元する',
       );
       if (!ok || !mounted) return;
-      final report = await runWithPassProgress(context, '復元中…', () => ch.backupRestore(path, master, pass));
+      final report = await runWithPassProgress(context, '復元中…', () => ch.backupRestore(path, masterBytes, passBytes));
       if (mounted) setState(() => _restored = report);
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
-      master.fillRange(0, master.length, 0);
-      pass.fillRange(0, pass.length, 0);
-      if (mounted) setState(() => _busy = false);
+      master?.fillRange(0, master.length, 0);
+      pass?.fillRange(0, pass.length, 0);
+      if (busySet && mounted) setState(() => _busy = false);
     }
   }
 

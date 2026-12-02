@@ -94,7 +94,7 @@ class TimelineController extends Notifier<TimelineState> {
 
   Timer? _draftSaveTimer;
   bool _disposed = false;
-  final Set<String> _probingIds = <String>{};
+  final Map<String, Future<MediaClip?>> _probingFutures = <String, Future<MediaClip?>>{};
   final List<List<MediaClip>> _undoStack = [];
   final List<List<MediaClip>> _redoStack = [];
 
@@ -149,27 +149,45 @@ class TimelineController extends Notifier<TimelineState> {
   Future<void> startFreshSession({bool resetSettings = true}) async {
     if (_disposed) return;
     _draftSaveTimer?.cancel();
-    if (state.clips.isNotEmpty) {
-      await _persistAutoSaveSnapshot(state.clips);
-      if (_disposed) return;
-    }
+    final prevClips = state.clips;
+    final prevDraftId = _activeSessionDraftId;
+    final prevSettings = ref.read(exportSettingsControllerProvider);
 
+    endEditGesture();
     _undoStack.clear();
     _redoStack.clear();
-    _activeSessionDraftId =
-        '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
+    var nextMs = DateTime.now().millisecondsSinceEpoch;
+    if ('$_autosavePrefix$nextMs' == prevDraftId) {
+      nextMs++;
+    }
+    _activeSessionDraftId = '$_autosavePrefix$nextMs';
 
     if (resetSettings) {
       ref.read(exportSettingsControllerProvider.notifier).resetToForcedDefaults();
     }
 
-    final summaries = await _queryAutoSaveSummaries();
-    if (_disposed) return;
+    // Clear active state before awaiting persistence so clips added immediately
+    // after entering Media Concat are not overwritten when persistence completes.
     state = state.copyWith(
       clips: const [],
       selectedIds: const {},
       canUndo: false,
       canRedo: false,
+      draftLoaded: true,
+    );
+
+    if (prevClips.isNotEmpty) {
+      await _persistAutoSaveSnapshot(
+        prevClips,
+        draftId: prevDraftId,
+        settingsOverride: prevSettings,
+      );
+      if (_disposed) return;
+    }
+
+    final summaries = await _queryAutoSaveSummaries();
+    if (_disposed) return;
+    state = state.copyWith(
       availableAutoSaves: summaries,
       draftLoaded: true,
     );
@@ -191,10 +209,12 @@ class TimelineController extends Notifier<TimelineState> {
 
   /// Restores a previously auto-saved session (clips + export settings) so work resumes seamlessly.
   Future<bool> restoreAutoSave(String draftId) async {
+    if (_disposed) return false;
     try {
       final db = ref.read(appDatabaseProvider);
+      final settingsNotifier = ref.read(exportSettingsControllerProvider.notifier);
       final loaded = await db.loadTimelineDraft(draftId);
-      if (loaded.draft == null || loaded.items.isEmpty) return false;
+      if (_disposed || loaded.draft == null || loaded.items.isEmpty) return false;
 
       final restoredClips = <MediaClip>[];
       for (final row in loaded.items) {
@@ -211,12 +231,11 @@ class TimelineController extends Notifier<TimelineState> {
         final meta = jsonDecode(loaded.draft!.settingsJson) as Map<String, dynamic>;
         final rawSettings = meta['exportSettings'];
         if (rawSettings is Map<String, dynamic>) {
-          ref
-              .read(exportSettingsControllerProvider.notifier)
-              .applyRestoredSettings(ExportSettings.fromJson(rawSettings));
+          settingsNotifier.applyRestoredSettings(ExportSettings.fromJson(rawSettings));
         }
       } catch (_) {}
 
+      endEditGesture();
       _pushUndoSnapshot();
       _activeSessionDraftId = draftId;
       state = state.copyWith(
@@ -236,9 +255,12 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   Future<void> deleteAutoSave(String draftId) async {
+    if (_disposed) return;
     try {
       await ref.read(appDatabaseProvider).deleteTimelineDraft(draftId);
+      if (_disposed) return;
       final summaries = await _queryAutoSaveSummaries();
+      if (_disposed) return;
       state = state.copyWith(availableAutoSaves: summaries);
     } catch (_) {}
   }
@@ -273,6 +295,7 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   bool undo() {
+    endEditGesture();
     if (_undoStack.isEmpty) return false;
     _redoStack.add(List<MediaClip>.unmodifiable(state.clips));
     final previous = _undoStack.removeLast();
@@ -289,6 +312,7 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   bool redo() {
+    endEditGesture();
     if (_redoStack.isEmpty) return false;
     _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
     final next = _redoStack.removeLast();
@@ -325,45 +349,63 @@ class TimelineController extends Notifier<TimelineState> {
 
   /// Pathway 1: SAF Multi-Select (`ACTION_OPEN_DOCUMENT` + `EXTRA_ALLOW_MULTIPLE`)
   Future<int> importFromSafFiles() async {
-    if (state.importing) return 0;
+    if (_disposed || state.importing) return 0;
+    final picker = ref.read(mediaPickerChannelProvider);
     state = state.copyWith(importing: true, importMessage: 'ファイルを選択中...');
     try {
-      final picker = ref.read(mediaPickerChannelProvider);
       final session = await picker.pickDocuments();
       if (session == null || session.totalCount == 0) {
-        state = state.copyWith(importing: false, clearImportMessage: true);
+        if (session != null) {
+          try {
+            await picker.closeImportSession(session.sessionId);
+          } catch (_) {}
+        }
         return 0;
       }
-      state = state.copyWith(
-        importMessage: '${session.totalCount}件を取り込み中...',
-      );
+      if (!_disposed) {
+        state = state.copyWith(
+          importMessage: '${session.totalCount}件を取り込み中...',
+        );
+      }
       final nativeItems = await picker.drainImportSession(session);
+      if (_disposed) return 0;
       appendNativeItems(nativeItems);
       return nativeItems.length;
     } finally {
-      state = state.copyWith(importing: false, clearImportMessage: true);
+      if (!_disposed) {
+        state = state.copyWith(importing: false, clearImportMessage: true);
+      }
     }
   }
 
   /// Pathway 2: SAF Folder Tree Bulk Import (`ACTION_OPEN_DOCUMENT_TREE`)
   Future<int> importFromSafFolder() async {
-    if (state.importing) return 0;
+    if (_disposed || state.importing) return 0;
+    final picker = ref.read(mediaPickerChannelProvider);
     state = state.copyWith(importing: true, importMessage: 'フォルダを走査中...');
     try {
-      final picker = ref.read(mediaPickerChannelProvider);
       final session = await picker.pickFolderTree();
       if (session == null || session.totalCount == 0) {
-        state = state.copyWith(importing: false, clearImportMessage: true);
+        if (session != null) {
+          try {
+            await picker.closeImportSession(session.sessionId);
+          } catch (_) {}
+        }
         return 0;
       }
-      state = state.copyWith(
-        importMessage: '${session.totalCount}件を読み込み中...',
-      );
+      if (!_disposed) {
+        state = state.copyWith(
+          importMessage: '${session.totalCount}件を読み込み中...',
+        );
+      }
       final nativeItems = await picker.drainImportSession(session);
+      if (_disposed) return 0;
       appendNativeItems(nativeItems);
       return nativeItems.length;
     } finally {
-      state = state.copyWith(importing: false, clearImportMessage: true);
+      if (!_disposed) {
+        state = state.copyWith(importing: false, clearImportMessage: true);
+      }
     }
   }
 
@@ -400,64 +442,94 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   /// Lazily probes exact video duration / rotation / HDR / EXIF orientation on demand.
-  Future<MediaClip?> ensureMetadataProbed(String clipId) async {
+  Future<MediaClip?> ensureMetadataProbed(String clipId) {
+    if (_disposed) return Future.value(null);
     final idx = state.clips.indexWhere((c) => c.id == clipId);
-    if (idx < 0) return null;
+    if (idx < 0) return Future.value(null);
     final clip = state.clips[idx];
-    if (clip.metadataProbed) return clip;
-    if (!_probingIds.add(clipId)) return clip;
+    if (clip.metadataProbed) return Future.value(clip);
+    final inFlight = _probingFutures[clipId];
+    if (inFlight != null) return inFlight;
 
-    try {
-      final picker = ref.read(mediaPickerChannelProvider);
-      final probed = await picker.probeClipMetadata(
-        clip.uri,
-        mediaTypeHint: clip.isVideo ? 'video' : 'image',
-      );
-      final currentIdx = state.clips.indexWhere((c) => c.id == clipId);
-      if (currentIdx < 0) return null;
-      final updatedClip = state.clips[currentIdx].applyProbedMetadata(probed);
-      final copy = [...state.clips];
-      copy[currentIdx] = updatedClip;
-      // Metadata probe enriches existing clip without cluttering user Undo history
-      _commitClips(copy, recordHistory: false);
-      return updatedClip;
-    } catch (_) {
-      return clip;
-    } finally {
-      _probingIds.remove(clipId);
-    }
+    final picker = ref.read(mediaPickerChannelProvider);
+    final future = () async {
+      try {
+        final probed = await picker.probeClipMetadata(
+          clip.uri,
+          mediaTypeHint: clip.isVideo ? 'video' : 'image',
+        );
+        if (_disposed) return null;
+        final currentIdx = state.clips.indexWhere((c) => c.id == clipId);
+        if (currentIdx < 0) return null;
+        final updatedClip = state.clips[currentIdx].applyProbedMetadata(probed);
+        final copy = [...state.clips];
+        copy[currentIdx] = updatedClip;
+        // Metadata probe enriches existing clip without cluttering user Undo history
+        _commitClips(copy, recordHistory: false);
+        return updatedClip;
+      } catch (_) {
+        return clip;
+      } finally {
+        _probingFutures.remove(clipId);
+      }
+    }();
+    _probingFutures[clipId] = future;
+    return future;
   }
 
   /// Ensures all unprobed clips (or a selected subset) are probed right before export.
   Future<List<MediaClip>> probeAllUnprobedBeforeExport({
     List<MediaClip>? targetClips,
     void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     final source = targetClips ?? state.clips;
     final unprobed = source.where((c) => !c.metadataProbed).toList();
     if (unprobed.isEmpty) return source;
 
     final picker = ref.read(mediaPickerChannelProvider);
-    final updatedById = <String, MediaClip>{};
+    final probedMetaById = <String, NativeMediaItem?>{};
     var done = 0;
 
     for (final clip in unprobed) {
+      if (_disposed || (isCancelled?.call() ?? false)) break;
       try {
         final probed = await picker.probeClipMetadata(
           clip.uri,
           mediaTypeHint: clip.isVideo ? 'video' : 'image',
         );
-        updatedById[clip.id] = clip.applyProbedMetadata(probed);
+        probedMetaById[clip.id] = probed;
       } catch (_) {
-        updatedById[clip.id] = clip.copyWith(metadataProbed: true);
+        probedMetaById[clip.id] = null;
       }
       done++;
       onProgress?.call(done, unprobed.length);
     }
 
-    final mergedAll = state.clips.map((c) => updatedById[c.id] ?? c).toList();
-    _commitClips(mergedAll, recordHistory: false);
-    return source.map((c) => updatedById[c.id] ?? c).toList();
+    if (!_disposed && probedMetaById.isNotEmpty) {
+      // Merge freshly probed metadata onto LIVE state clips so concurrent trims are preserved.
+      final mergedAll = state.clips.map((c) {
+        if (!probedMetaById.containsKey(c.id)) return c;
+        final meta = probedMetaById[c.id];
+        return meta != null
+            ? c.applyProbedMetadata(meta)
+            : c.copyWith(metadataProbed: true);
+      }).toList();
+      _commitClips(mergedAll, recordHistory: false);
+    }
+
+    final liveById = _disposed
+        ? const <String, MediaClip>{}
+        : {for (final c in state.clips) c.id: c};
+    return source.map((c) {
+      final live = liveById[c.id];
+      if (live != null) return live;
+      if (!probedMetaById.containsKey(c.id)) return c;
+      final meta = probedMetaById[c.id];
+      return meta != null
+          ? c.applyProbedMetadata(meta)
+          : c.copyWith(metadataProbed: true);
+    }).toList();
   }
 
   /// Reorders using Flutter 3.41+ `onReorderItem` semantics (newIndex is already adjusted).
@@ -496,7 +568,9 @@ class TimelineController extends Notifier<TimelineState> {
     if (idx < 0) return;
     final clip = state.clips[idx];
     if (!clip.isVideo) return;
-    final maxT = clip.sourceTotalTicks;
+    final maxT = clip.sourceTotalTicks < kMinClipTicks
+        ? kMinClipTicks
+        : clip.sourceTotalTicks;
     final s = startTicks.clamp(0, maxT - kMinClipTicks);
     final e = endTicks.clamp(s + kMinClipTicks, maxT);
     if (clip.trimStartTicks == s && clip.trimEndTicks == e) return;
@@ -507,6 +581,7 @@ class TimelineController extends Notifier<TimelineState> {
 
   /// Applies 0.05s-precision duration ticks to ALL image clips & saves as default preference.
   Future<void> applyDurationTicksToAllImages(int ticks) async {
+    if (_disposed) return;
     final clamped = ticks.clamp(kMinClipTicks, kMaxImageTicks);
     final next = state.clips.map((c) {
       if (c.isVideo) return c;
@@ -516,12 +591,13 @@ class TimelineController extends Notifier<TimelineState> {
 
     try {
       final db = ref.read(appDatabaseProvider);
+      final sync = ref.read(syncServiceProvider);
       await db.upsertLocalSetting(
         _defaultImageTicksSettingKey,
         clamped.toString(),
       );
-      await ref.read(syncServiceProvider).refreshPendingCount();
-      unawaited(ref.read(syncServiceProvider).syncIfPossible(force: false));
+      await sync.refreshPendingCount();
+      unawaited(sync.syncIfPossible(force: false));
     } catch (_) {}
   }
 
@@ -534,12 +610,15 @@ class TimelineController extends Notifier<TimelineState> {
       if (!c.isVideo) {
         return c.copyWith(durationTicks: clamped);
       }
-      final maxT = c.sourceTotalTicks;
-      final targetEnd = (c.trimStartTicks + clamped).clamp(
-        c.trimStartTicks + kMinClipTicks,
+      final maxT = c.sourceTotalTicks < kMinClipTicks
+          ? kMinClipTicks
+          : c.sourceTotalTicks;
+      final safeStart = c.trimStartTicks.clamp(0, maxT - kMinClipTicks);
+      final targetEnd = (safeStart + clamped).clamp(
+        safeStart + kMinClipTicks,
         maxT,
       );
-      return c.copyWith(trimEndTicks: targetEnd);
+      return c.copyWith(trimStartTicks: safeStart, trimEndTicks: targetEnd);
     }).toList();
     _commitClips(next);
   }
@@ -592,11 +671,16 @@ class TimelineController extends Notifier<TimelineState> {
     });
   }
 
-  Future<void> _persistAutoSaveSnapshot(List<MediaClip> clips) async {
+  Future<void> _persistAutoSaveSnapshot(
+    List<MediaClip> clips, {
+    String? draftId,
+    ExportSettings? settingsOverride,
+  }) async {
     if (clips.isEmpty) return;
     try {
       final db = ref.read(appDatabaseProvider);
-      final settings = ref.read(exportSettingsControllerProvider);
+      final ExportSettings settings =
+          settingsOverride ?? ref.read(exportSettingsControllerProvider);
       final totalMs = clips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs);
       final metaJson = jsonEncode({
         'clipCount': clips.length,
@@ -606,7 +690,7 @@ class TimelineController extends Notifier<TimelineState> {
       });
       final entries = clips.map((c) => MapEntry(c.id, c.encode())).toList();
       await db.saveTimelineDraft(
-        draftId: _activeSessionDraftId,
+        draftId: draftId ?? _activeSessionDraftId,
         title: clips.first.displayName,
         settingsJson: metaJson,
         orderedClipJsonEntries: entries,

@@ -82,4 +82,8 @@ Statically linked Rust crates (exact versions in `rust/mangan_core/Cargo.lock`),
 - **Built-in / Optional Filter Rules**: EasyList / EasyPrivacy syntax compatible filter rules — dual-licensed under **GNU GPL v3.0+** and **CC BY-SA 3.0+** (`https://easylist.to/pages/licence.html`).
 - **AndroidX WebKit (`androidx.webkit:webkit:1.18.0`)** — Apache License 2.0.
 
-
+## SimBench v1.0 native cores (`cpp/sim_core` & `rust/sim_codec`, shipped as `libsim_core.so` & `libsim_codec.so`)
+All dependencies are GPL-3.0 compatible and verified via `cargo-deny`:
+- **Box2D** (`v3.2.0`, optional CMake Android build target) — MIT License.
+- **Google Oboe** (`v1.11.2`, Android output-only modal audio stream) — Apache License 2.0.
+- **Rust `sim_codec` crates** (`ml-dsa`, `aes-gcm`, `chacha20poly1305`, `hkdf`, `hmac`, `sha2`, `zeroize`, `subtle`, `crc32fast`, `png`, `serde`, `serde_json`, `getrandom`, `rand_core`, `libc`, `jni`) — MIT OR Apache-2.0 / BSD-3-Clause (exact locked versions in `rust/sim_codec/Cargo.lock`).

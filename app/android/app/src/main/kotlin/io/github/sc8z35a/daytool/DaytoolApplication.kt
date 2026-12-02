@@ -22,6 +22,7 @@ class DaytoolApplication : Application() {
     companion object {
         const val CASH_DRIVE_PROCESS_SUFFIX = ":cash_drive"
         const val SS_MANGAN_PROCESS_SUFFIX = ":ss_mangan"
+        const val SIM_WORKER_PROCESS_SUFFIX = ":sim_worker"
 
         /** True when the main process successfully disabled WebView initialization (API 28+). */
         @Volatile
@@ -38,16 +39,33 @@ class DaytoolApplication : Application() {
         var ssManganWebViewSuffixApplied: Boolean = false
             private set
 
+        /** True when `:sim_worker` disabled WebView initialization (API 28+). */
+        @Volatile
+        var simWorkerWebViewDisabled: Boolean = false
+            private set
+
         fun currentProcessName(context: Context): String {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val p = getProcessName()
-                if (!p.isNullOrBlank()) return p
+                val p = try {
+                    getProcessName()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (!p.isNullOrBlank()) return p.trim()
             }
             return try {
-                File("/proc/self/cmdline").readText(Charsets.UTF_8)
-                    .substringBefore('\u0000')
-                    .trim()
-                    .ifEmpty { context.packageName }
+                val buf = ByteArray(512)
+                val read = File("/proc/self/cmdline").inputStream().use { it.read(buf) }
+                if (read <= 0) {
+                    context.packageName
+                } else {
+                    var end = 0
+                    while (end < read && buf[end] != 0.toByte()) end++
+                    String(buf, 0, end, Charsets.UTF_8)
+                        .filter { it.code >= 0x20 }
+                        .trim()
+                        .ifEmpty { context.packageName }
+                }
             } catch (_: Throwable) {
                 context.packageName
             }
@@ -59,13 +77,18 @@ class DaytoolApplication : Application() {
         val isMainProcess = procName == packageName
         val isCashDriveProcess = procName == "$packageName$CASH_DRIVE_PROCESS_SUFFIX"
         val isSsManganProcess = procName == "$packageName$SS_MANGAN_PROCESS_SUFFIX"
+        val isSimWorkerProcess = procName == "$packageName$SIM_WORKER_PROCESS_SUFFIX"
 
-        if (isMainProcess) {
-            CrashRecorder.installUncaughtExceptionHandler(this)
-        } else if (isCashDriveProcess) {
-            CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
-        } else if (isSsManganProcess) {
-            CrashRecorder.installSsManganUncaughtExceptionHandler(this)
+        runCatching {
+            if (isMainProcess) {
+                CrashRecorder.installUncaughtExceptionHandler(this)
+            } else if (isCashDriveProcess) {
+                CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
+            } else if (isSsManganProcess) {
+                CrashRecorder.installSsManganUncaughtExceptionHandler(this)
+            } else if (isSimWorkerProcess) {
+                CrashRecorder.installSimWorkerUncaughtExceptionHandler(this)
+            }
         }
         super.onCreate()
 
@@ -77,6 +100,13 @@ class DaytoolApplication : Application() {
                     mainProcessWebViewDisabled = true
                 } catch (_: Throwable) {
                     mainProcessWebViewDisabled = false
+                }
+            } else if (isSimWorkerProcess) {
+                try {
+                    WebView.disableWebView()
+                    simWorkerWebViewDisabled = true
+                } catch (_: Throwable) {
+                    simWorkerWebViewDisabled = false
                 }
             } else if (isCashDriveProcess) {
                 try {
@@ -111,8 +141,8 @@ class DaytoolApplication : Application() {
             }
         }
         if (isMainProcess) {
-            CrashRecorder.pruneExpiredDiagnostics(this)
-            CrashRecorder.captureHistoricalExitIfNeeded(this)
+            runCatching { CrashRecorder.pruneExpiredDiagnostics(this) }
+            runCatching { CrashRecorder.captureHistoricalExitIfNeeded(this) }
         }
     }
 }

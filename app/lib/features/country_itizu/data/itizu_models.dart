@@ -162,7 +162,11 @@ class ItizuSpotCatalog {
   static Future<ItizuSpotCatalog> loadVerifiedAsset({
     String assetPath = 'assets/itizu/aichi_spots_v1.json',
   }) async {
-    final bytes = (await rootBundle.load(assetPath)).buffer.asUint8List();
+    final byteData = await rootBundle.load(assetPath);
+    final bytes = byteData.buffer.asUint8List(
+      byteData.offsetInBytes,
+      byteData.lengthInBytes,
+    );
     return parseAndVerifyBytes(bytes);
   }
 
@@ -325,12 +329,15 @@ class ItizuSatellitePoint {
 
   bool get isQzss => constellation == 4;
 
+  static double _round1(double v) =>
+      v.isFinite ? double.parse(v.toStringAsFixed(1)) : 0.0;
+
   Map<String, dynamic> toJson() => {
         'c': constellation,
         's': svid,
-        'az': double.parse(azimuthDeg.toStringAsFixed(1)),
-        'el': double.parse(elevationDeg.toStringAsFixed(1)),
-        'cn0': double.parse(cn0DbHz.toStringAsFixed(1)),
+        'az': _round1(azimuthDeg),
+        'el': _round1(elevationDeg),
+        'cn0': _round1(cn0DbHz),
         'l5': isL5,
         'u': usedInFix,
         'adr': adrValid,
@@ -538,20 +545,23 @@ class ItizuExportFormatter {
     bool applyPrivacyTrim = true,
     double trimMeters = defaultPrivacyTrimMeters,
   }) {
+    final safeTrim = trimMeters.isFinite && trimMeters >= 0 ? trimMeters : defaultPrivacyTrimMeters;
     final kept = applyPrivacyTrim
-        ? points.where((p) => p.cumulativeDistanceM >= trimMeters).toList()
+        ? points.where((p) => p.cumulativeDistanceM.isFinite && p.cumulativeDistanceM >= safeTrim).toList()
         : points;
     final escaped = trackName
         .replaceAll('&', '&amp;')
         .replaceAll('<', '&lt;')
-        .replaceAll('>', '&gt;');
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&apos;');
     final buf = StringBuffer()
       ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
       ..writeln('<gpx version="1.1" creator="DAYTOOL Country Itizu" xmlns="http://www.topografix.com/GPX/1/1">')
       ..writeln('  <metadata>')
       ..writeln('    <name>$escaped</name>');
     if (applyPrivacyTrim) {
-      buf.writeln('    <desc>Start privacy mask applied (${trimMeters.round()}m trimmed)</desc>');
+      buf.writeln('    <desc>Start privacy mask applied (${safeTrim.round()}m trimmed)</desc>');
     }
     buf
       ..writeln('  </metadata>')
@@ -559,10 +569,12 @@ class ItizuExportFormatter {
       ..writeln('    <name>$escaped</name>')
       ..writeln('    <trkseg>');
     for (final p in kept) {
+      if (!p.lat.isFinite || !p.lon.isFinite) continue;
+      final ele = p.elevationM.isFinite ? p.elevationM : 0.0;
       final iso = DateTime.fromMillisecondsSinceEpoch(p.timestampUtcMs, isUtc: true).toIso8601String();
       buf
         ..writeln('      <trkpt lat="${p.lat.toStringAsFixed(6)}" lon="${p.lon.toStringAsFixed(6)}">')
-        ..writeln('        <ele>${p.elevationM.toStringAsFixed(1)}</ele>')
+        ..writeln('        <ele>${ele.toStringAsFixed(1)}</ele>')
         ..writeln('        <time>$iso</time>')
         ..writeln('      </trkpt>');
     }
@@ -581,15 +593,19 @@ class ItizuExportFormatter {
     int segments = 64,
   }) {
     const earthR = 6371008.8;
-    final latRad = centerLat * math.pi / 180.0;
+    final safeSegments = segments < 3 ? 3 : segments;
+    final safeRadius = radiusMeters.isFinite && radiusMeters >= 0 ? radiusMeters : 300.0;
+    final safeLat = centerLat.isFinite ? centerLat.clamp(-89.9, 89.9) : 35.1709;
+    final safeLon = centerLon.isFinite ? centerLon.clamp(-180.0, 180.0) : 136.8815;
+    final latRad = safeLat * math.pi / 180.0;
     final cosLat = math.max(0.1, math.cos(latRad));
     final ring = <List<double>>[];
-    for (var i = 0; i <= segments; i++) {
-      final theta = (2.0 * math.pi * i) / segments;
-      final dNorth = radiusMeters * math.cos(theta);
-      final dEast = radiusMeters * math.sin(theta);
-      final lat = centerLat + (dNorth / earthR) * (180.0 / math.pi);
-      final lon = centerLon + (dEast / (earthR * cosLat)) * (180.0 / math.pi);
+    for (var i = 0; i <= safeSegments; i++) {
+      final theta = (2.0 * math.pi * i) / safeSegments;
+      final dNorth = safeRadius * math.cos(theta);
+      final dEast = safeRadius * math.sin(theta);
+      final lat = safeLat + (dNorth / earthR) * (180.0 / math.pi);
+      final lon = safeLon + (dEast / (earthR * cosLat)) * (180.0 / math.pi);
       ring.add([lon, lat]);
     }
     return ring;

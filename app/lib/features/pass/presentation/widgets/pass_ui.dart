@@ -166,6 +166,7 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
   final _buffer = PassSecureBuffer();
   PassJudgeWatcher? _watcher;
   PassJudgeResult? _judge;
+  bool _submitted = false;
 
   @override
   void initState() {
@@ -178,7 +179,9 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
     }
   }
 
-  void _rebuild() => setState(() {});
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {
@@ -189,7 +192,7 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
   }
 
   bool get _canSubmit {
-    if (_buffer.charLength < widget.minChars) return false;
+    if (_submitted || _buffer.charLength < widget.minChars) return false;
     if (widget.judge) return _judge?.canRegister ?? false;
     return true;
   }
@@ -222,6 +225,8 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
             submitLabel: widget.submitLabel,
             submitEnabled: _canSubmit,
             onSubmit: () {
+              if (_submitted) return;
+              _submitted = true;
               final copy = _buffer.takeCopy();
               _buffer.clear();
               Navigator.of(context).pop(copy);
@@ -236,26 +241,37 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
 /// Small progress overlay for slow native work (Argon2id, backups).
 Future<T> runWithPassProgress<T>(BuildContext context, String label, Future<T> Function() work) async {
   final nav = Navigator.of(context, rootNavigator: true);
+  Route<dynamic>? dialogRoute;
   var shown = true;
   unawaited(showDialog<void>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => PopScope(
-      canPop: false,
-      child: AlertDialog(
-        content: Row(
-          children: [
-            const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)),
-            const SizedBox(width: 14),
-            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
-          ],
+    builder: (dlgCtx) {
+      dialogRoute = ModalRoute.of(dlgCtx);
+      return PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)),
+              const SizedBox(width: 14),
+              Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+            ],
+          ),
         ),
-      ),
-    ),
+      );
+    },
   ).whenComplete(() => shown = false));
   try {
     return await work();
   } finally {
-    if (shown && nav.mounted) nav.pop();
+    if (shown && nav.mounted) {
+      final r = dialogRoute;
+      if (r != null) {
+        if (r.isActive) nav.removeRoute(r);
+      } else if (nav.canPop()) {
+        nav.pop();
+      }
+    }
   }
 }

@@ -34,6 +34,7 @@ class PassSecureClipboard(private val context: Context) {
         const val CLEAR_AFTER_MS = 30_000L
     }
 
+    private val stateLock = Any()
     private val handler = Handler(Looper.getMainLooper())
     private var pendingClear: Runnable? = null
     private var ourHash: ByteArray? = null
@@ -45,7 +46,7 @@ class PassSecureClipboard(private val context: Context) {
     private val clipboard: ClipboardManager?
         get() = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
-    fun copy(text: CharSequence, label: String = "PASS"): Boolean {
+    fun copy(text: CharSequence, label: String = "PASS"): Boolean = synchronized(stateLock) {
         val cm = clipboard ?: return false
         val clip = ClipData.newPlainText(label, text)
         clip.description.extras = PersistableBundle().apply {
@@ -60,20 +61,27 @@ class PassSecureClipboard(private val context: Context) {
         }
         ensureListener(cm)
         ignoreNextChange = true
-        cm.setPrimaryClip(clip)
+        try {
+            cm.setPrimaryClip(clip)
+        } catch (_: Throwable) {
+            ignoreNextChange = false
+            return false
+        }
         ourHash = ClipboardClearPolicy.hash(text)
         changedSinceCopy = false
         schedule()
-        return true
+        true
     }
 
     private fun ensureListener(cm: ClipboardManager) {
         if (listener != null) return
         val l = ClipboardManager.OnPrimaryClipChangedListener {
-            if (ignoreNextChange) {
-                ignoreNextChange = false
-            } else {
-                changedSinceCopy = true
+            synchronized(stateLock) {
+                if (ignoreNextChange) {
+                    ignoreNextChange = false
+                } else {
+                    changedSinceCopy = true
+                }
             }
         }
         cm.addPrimaryClipChangedListener(l)
@@ -89,34 +97,38 @@ class PassSecureClipboard(private val context: Context) {
 
     /** Runs the 30 s check now (also used when the vault locks). */
     fun clearIfOurs() {
-        pendingClear?.let { handler.removeCallbacks(it) }
-        pendingClear = null
-        val hash = ourHash ?: return
-        val cm = clipboard ?: return
-        val current = try {
-            cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
-        } catch (_: Throwable) {
-            null
+        synchronized(stateLock) {
+            pendingClear?.let { handler.removeCallbacks(it) }
+            pendingClear = null
+            val hash = ourHash ?: return
+            val cm = clipboard ?: run {
+                ourHash = null
+                return
+            }
+            val current = try {
+                cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)
+            } catch (_: Throwable) {
+                null
+            }
+            val currentHash = current?.let { ClipboardClearPolicy.hash(it) }
+            if (ClipboardClearPolicy.shouldClear(currentHash, hash, changedSinceCopy)) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    } else {
+                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                } catch (_: Throwable) {}
+            }
+            ourHash = null
         }
-        val currentHash = current?.let { ClipboardClearPolicy.hash(it) }
-        if (ClipboardClearPolicy.shouldClear(currentHash, hash, changedSinceCopy)) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("", ""))
-                }
-            } catch (_: Throwable) {}
-        }
-        ourHash = null
     }
 
-    fun pendingClearScheduled(): Boolean = pendingClear != null
+    fun pendingClearScheduled(): Boolean = synchronized(stateLock) { pendingClear != null }
 
-    fun release() {
-        pendingClear?.let { handler.removeCallbacks(it) }
-        pendingClear = null
-        listener?.let { l -> clipboard?.removePrimaryClipChangedListener(l) }
+    fun release() = synchronized(stateLock) {
+        clearIfOurs()
+        listener?.let { l -> runCatching { clipboard?.removePrimaryClipChangedListener(l) } }
         listener = null
     }
 }

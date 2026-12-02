@@ -4,6 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -17,8 +22,10 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
@@ -48,52 +55,107 @@ class SandboxedWebRunner(
     private val onRpcRequest: (method: String, key: String, value: String, reply: (String) -> Unit) -> Unit,
     private val onRendererTerminated: (didCrash: Boolean) -> Unit,
 ) {
+    companion object {
+        private const val MAX_CDPAK_ENTRIES = 1024
+        private const val MAX_CDPAK_TOTAL_UNCOMPRESSED_BYTES = 128L * 1024L * 1024L
+    }
+
     private var webView: WebView? = null
     private var ephemeralProfileName: String? = null
     private val verifiedFiles = linkedMapOf<String, ByteArray>()
 
+    private fun validateAssetPath(path: String) {
+        if (path.isBlank() ||
+            path.startsWith("/") ||
+            path.contains("\\") ||
+            path.any { it.code <= 0x1F || it.code == 0x7F } ||
+            path.split("/").any { it.isEmpty() || it == "." || it == ".." }
+        ) {
+            throw SecurityException("CDPAK_UNSAFE_ASSET_PATH")
+        }
+    }
+
     /** Loads and SHA-256 verifies the single `.cdpak` archive into read-only memory map. */
     private fun loadAndVerifyCdpak() {
+        validateAssetPath(cdpakAssetPath)
+        val normExpectedPkgSha = expectedCdpakSha256.trim().lowercase(Locale.US)
+        if (normExpectedPkgSha.length != 64) {
+            throw SecurityException("CDPAK_SHA256_MISMATCH")
+        }
         val raw = context.assets.open("flutter_assets/$cdpakAssetPath").use(InputStream::readBytes)
         val actualSha = sha256Hex(raw)
         if (!MessageDigest.isEqual(
                 actualSha.toByteArray(Charsets.US_ASCII),
-                expectedCdpakSha256.lowercase().toByteArray(Charsets.US_ASCII),
+                normExpectedPkgSha.toByteArray(Charsets.US_ASCII),
             )
         ) {
             throw SecurityException("CDPAK_SHA256_MISMATCH")
         }
         val indexDigests = mutableMapOf<String, String>()
         val rawEntries = linkedMapOf<String, ByteArray>()
+        var entryCount = 0
+        var totalUncompressedBytes = 0L
+        val readBuf = ByteArray(16 * 1024)
         ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory) {
+                    entryCount += 1
+                    if (entryCount > MAX_CDPAK_ENTRIES) {
+                        throw SecurityException("CDPAK_TOO_MANY_ENTRIES")
+                    }
                     val name = entry.name
-                    if (name.contains("..") || name.startsWith("/") || name.contains("\\")) {
+                    if (name.isEmpty() ||
+                        name.startsWith("/") ||
+                        name.contains("\\") ||
+                        name.split("/").any { it.isEmpty() || it == "." || it == ".." }
+                    ) {
                         throw SecurityException("CDPAK_UNSAFE_PATH")
                     }
-                    val bytes = zis.readBytes()
+                    val bos = ByteArrayOutputStream()
+                    while (true) {
+                        val n = zis.read(readBuf)
+                        if (n <= 0) break
+                        totalUncompressedBytes += n
+                        if (totalUncompressedBytes > MAX_CDPAK_TOTAL_UNCOMPRESSED_BYTES) {
+                            throw SecurityException("CDPAK_SIZE_BOMB_REJECTED")
+                        }
+                        bos.write(readBuf, 0, n)
+                    }
+                    val bytes = bos.toByteArray()
                     if (name == "__cdpak_index.json") {
                         val idx = JSONObject(String(bytes, Charsets.UTF_8))
                         val arr = idx.optJSONArray("files")
                         if (arr != null) {
                             for (i in 0 until arr.length()) {
                                 val f = arr.getJSONObject(i)
-                                indexDigests[f.getString("path")] = f.getString("sha256")
+                                indexDigests[f.getString("path")] = f.getString("sha256").trim().lowercase(Locale.US)
                             }
                         }
                     } else {
+                        if (name in rawEntries) {
+                            throw SecurityException("CDPAK_DUPLICATE_ENTRY:$name")
+                        }
                         rawEntries[name] = bytes
                     }
                 }
+                zis.closeEntry()
                 entry = zis.nextEntry
             }
         }
+        if (indexDigests.isEmpty() || rawEntries.keys != indexDigests.keys) {
+            throw SecurityException("CDPAK_INDEX_MISMATCH")
+        }
+        verifiedFiles.clear()
         for ((path, data) in rawEntries) {
             val expected = indexDigests[path]
                 ?: throw SecurityException("CDPAK_UNINDEXED_FILE:$path")
-            if (sha256Hex(data) != expected) {
+            val actual = sha256Hex(data)
+            if (expected.length != 64 || !MessageDigest.isEqual(
+                    actual.toByteArray(Charsets.US_ASCII),
+                    expected.toByteArray(Charsets.US_ASCII),
+                )
+            ) {
                 throw SecurityException("CDPAK_FILE_DIGEST_MISMATCH:$path")
             }
             verifiedFiles[path] = data
@@ -192,13 +254,23 @@ class SandboxedWebRunner(
                     rawJson = raw,
                 )
                 if (!validation.allowed) {
-                    replyProxy.postMessage(
-                        JSONObject().put("ok", false).put("error", validation.errorCode).toString(),
-                    )
+                    runCatching {
+                        replyProxy.postMessage(
+                            JSONObject().put("ok", false).put("error", validation.errorCode).toString(),
+                        )
+                    }
                     return@addWebMessageListener
                 }
-                val parsed = JSONObject(raw)
-                val value = parsed.optString("value", "")
+                val value = try {
+                    JSONObject(raw).optString("value", "")
+                } catch (_: Throwable) {
+                    runCatching {
+                        replyProxy.postMessage(
+                            JSONObject().put("ok", false).put("error", "INVALID_JSON").toString(),
+                        )
+                    }
+                    return@addWebMessageListener
+                }
                 onRpcRequest(validation.method, validation.key, value) { responseJson ->
                     runCatching { replyProxy.postMessage(responseJson) }
                 }
@@ -209,6 +281,40 @@ class SandboxedWebRunner(
         val pacingScript = CashDriveFrameGovernor.buildDocumentStartPacingScript(effectiveFps)
         if (pacingScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(wv, pacingScript, setOf(origin))
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                runCatching { request?.deny() }
+            }
+
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?,
+            ) {
+                runCatching { callback?.invoke(origin, false, false) }
+            }
+
+            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?,
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {

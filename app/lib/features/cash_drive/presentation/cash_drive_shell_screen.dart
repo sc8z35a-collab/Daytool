@@ -47,76 +47,16 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
     required String title,
     required String hint,
     required bool requireMinLength,
-  }) async {
-    final ctrl = TextEditingController();
-    String? validationError;
-    final result = await showDialog<String>(
+  }) {
+    if (!mounted) return Future.value(null);
+    return showDialog<String>(
       context: context,
-      builder: (dlgCtx) {
-        return StatefulBuilder(
-          builder: (ctx, setLocal) {
-            return AlertDialog(
-              scrollable: true,
-              title: Text(
-                title,
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    hint,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      height: 1.45,
-                      color: DaytoolColors.inkMuted,
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  TextField(
-                    key: const ValueKey('cdsave_passphrase_field'),
-                    controller: ctrl,
-                    obscureText: true,
-                    enableSuggestions: false,
-                    autocorrect: false,
-                    decoration: InputDecoration(
-                      labelText: 'スナップショット用パスフレーズ',
-                      errorText: validationError,
-                    ),
-                  ),
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.of(dlgCtx).pop(),
-                  child: const Text('キャンセル'),
-                ),
-                FilledButton(
-                  key: const ValueKey('cdsave_passphrase_confirm_btn'),
-                  onPressed: () {
-                    final v = ctrl.text;
-                    if (v.isEmpty || (requireMinLength && v.length < 8)) {
-                      setLocal(() {
-                        validationError = requireMinLength
-                            ? '8 文字以上のパスフレーズを入力してください'
-                            : 'パスフレーズを入力してください';
-                      });
-                      return;
-                    }
-                    Navigator.of(dlgCtx).pop(v);
-                  },
-                  child: const Text('実行'),
-                ),
-              ],
-            );
-          },
-        );
-      },
+      builder: (_) => _CashDrivePassphraseDialog(
+        title: title,
+        hint: hint,
+        requireMinLength: requireMinLength,
+      ),
     );
-    ctrl.clear();
-    ctrl.dispose();
-    return result;
   }
 
   bool _isMusePluginModule(CashDriveEntry entry) =>
@@ -927,6 +867,99 @@ class _MinimalCard extends StatelessWidget {
           child,
         ],
       ),
+    );
+  }
+}
+
+class _CashDrivePassphraseDialog extends StatefulWidget {
+  const _CashDrivePassphraseDialog({
+    required this.title,
+    required this.hint,
+    required this.requireMinLength,
+  });
+
+  final String title;
+  final String hint;
+  final bool requireMinLength;
+
+  @override
+  State<_CashDrivePassphraseDialog> createState() => _CashDrivePassphraseDialogState();
+}
+
+class _CashDrivePassphraseDialogState extends State<_CashDrivePassphraseDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+  String? _validationError;
+  bool _closed = false;
+
+  @override
+  void dispose() {
+    _ctrl.clear();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _close([String? value]) {
+    if (_closed || !(ModalRoute.of(context)?.isCurrent ?? false)) return;
+    _closed = true;
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      title: Text(
+        widget.title,
+        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            widget.hint,
+            style: const TextStyle(
+              fontSize: 12,
+              height: 1.45,
+              color: DaytoolColors.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            key: const ValueKey('cdsave_passphrase_field'),
+            controller: _ctrl,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            decoration: InputDecoration(
+              labelText: 'スナップショット用パスフレーズ',
+              errorText: _validationError,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: _close,
+          child: const Text('キャンセル'),
+        ),
+        FilledButton(
+          key: const ValueKey('cdsave_passphrase_confirm_btn'),
+          onPressed: () {
+            final v = _ctrl.text;
+            if (v.isEmpty || (widget.requireMinLength && v.length < 8)) {
+              setState(() {
+                _validationError = widget.requireMinLength
+                    ? '8 文字以上のパスフレーズを入力してください'
+                    : 'パスフレーズを入力してください';
+              });
+              return;
+            }
+            _close(v);
+          },
+          child: const Text('実行'),
+        ),
+      ],
     );
   }
 }

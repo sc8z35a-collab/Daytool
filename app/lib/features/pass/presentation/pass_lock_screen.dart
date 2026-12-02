@@ -40,7 +40,10 @@ class _PassLockScreenState extends ConsumerState<PassLockScreen> {
       } else {
         await ctrl.unlock(bytes);
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      bytes.fillRange(0, bytes.length, 0);
+    }
   }
 
   @override
@@ -139,7 +142,7 @@ class PassLockoutView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final total = (remainingMs / 1000).ceil();
+    final total = remainingMs <= 0 ? 0 : (remainingMs / 1000).ceil();
     final mm = (total ~/ 60).toString().padLeft(2, '0');
     final ss = (total % 60).toString().padLeft(2, '0');
     return Scaffold(
@@ -237,7 +240,10 @@ class _PassTamperViewState extends ConsumerState<PassTamperView> {
                     _buffer.clear();
                     try {
                       await ref.read(passControllerProvider.notifier).unlockWithRecovery(bytes);
-                    } catch (_) {}
+                    } catch (_) {
+                    } finally {
+                      bytes.fillRange(0, bytes.length, 0);
+                    }
                   },
                 ),
               ),
@@ -308,8 +314,12 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
             PassStrengthMeter(
               result: _judge,
               onGenerate: () async {
-                final pw = await ref.read(passChannelProvider).generatePassword();
-                _buffer.setText(pw);
+                try {
+                  final pw = await ref.read(passChannelProvider).generatePassword();
+                  if (mounted) _buffer.setText(pw);
+                } catch (e) {
+                  if (mounted) setState(() => _error = passErrorMessage(e));
+                }
               },
             ),
             if (_error != null) ...[
@@ -324,16 +334,19 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
                 submitLabel: '設定する',
                 submitEnabled: !_saving && (_judge?.canRegister ?? false),
                 onSubmit: () async {
+                  if (_saving) return;
                   setState(() {
                     _saving = true;
                     _error = null;
                   });
+                  final copy = _buffer.takeCopy();
                   try {
-                    await runWithPassProgress(context, 'マスターパスワードを再設定中…', () => ref.read(passControllerProvider.notifier).changePassword(_buffer.takeCopy()));
-                    _buffer.clear();
+                    await runWithPassProgress(context, 'マスターパスワードを再設定中…', () => ref.read(passControllerProvider.notifier).changePassword(copy));
+                    if (mounted) _buffer.clear();
                   } catch (e) {
                     if (mounted) setState(() => _error = passErrorMessage(e));
                   } finally {
+                    copy.fillRange(0, copy.length, 0);
                     if (mounted) setState(() => _saving = false);
                   }
                 },

@@ -8,14 +8,15 @@ final radioChannelProvider = Provider<RadioChannel>((ref) => RadioChannel());
 class RadioChannel {
   static const MethodChannel _method = MethodChannel('io.github.sc8z35a.daytool/radio');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/radio_events');
+  static Stream<RadioEngineEvent>? _eventStream;
 
   Stream<RadioEngineEvent> events() {
-    return _events.receiveBroadcastStream().map((raw) {
+    return _eventStream ??= _events.receiveBroadcastStream().map((raw) {
       if (raw is Map) {
         return RadioEngineEvent.fromMap(raw);
       }
       return const RadioEngineEvent(type: 'unknown');
-    });
+    }).asBroadcastStream();
   }
 
   Future<RadioEnvironment> checkEnvironment() async {

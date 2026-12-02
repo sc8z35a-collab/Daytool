@@ -9,7 +9,7 @@ package io.github.sc8z35a.daytool.diagnostics
 object CrashRedactor {
 
     private val AUTH_HEADER_REGEX = Regex(
-        """(?i)(authorization\s*[:=]\s*)(bearer|dpop)\s+[A-Za-z0-9._~+/=-]+""",
+        """(?i)(["']?authorization["']?\s*[:=]\s*["']?)(bearer|dpop)\s+[A-Za-z0-9._~+/=-]+""",
     )
     private val TOKEN_SCHEME_REGEX = Regex(
         """(?i)\b(bearer|dpop)\s+[A-Za-z0-9._~+/=-]{12,}""",
@@ -21,7 +21,7 @@ object CrashRedactor {
         """\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""",
     )
     private val SECRET_KV_REGEX = Regex(
-        """(?i)\b(password|passphrase|secret|access_token|refresh_token|id_token|api_key|private_key|hmac_key|token)\s*([:=])\s*[^\s,;\]}"']+""",
+        """(?i)(["']?\b(?:password|passphrase|secret|access_token|refresh_token|id_token|session_token|client_secret|api_key|brave_api_key|private_key|hmac_key|master_key|recovery_key|dpop_jkt|token)\b["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;\]}"']+)""",
     )
     private val LONG_HEX_REGEX = Regex(
         """\b[0-9a-fA-F]{48,}\b""",
@@ -37,7 +37,7 @@ object CrashRedactor {
         out = TOKEN_SCHEME_REGEX.replace(out) { "${it.groupValues[1]} [REDACTED_TOKEN]" }
         out = JWT_REGEX.replace(out, "[REDACTED_JWT]")
         out = EMAIL_REGEX.replace(out, "[REDACTED_EMAIL]")
-        out = SECRET_KV_REGEX.replace(out) { "${it.groupValues[1]}${it.groupValues[2]}[REDACTED_SECRET]" }
+        out = SECRET_KV_REGEX.replace(out) { "${it.groupValues[1]}[REDACTED_SECRET]" }
         out = PASS_VAULT_PATH_REGEX.replace(out, "/[REDACTED_PASS_PATH]")
         out = LONG_HEX_REGEX.replace(out, "[REDACTED_HEX]")
         return out

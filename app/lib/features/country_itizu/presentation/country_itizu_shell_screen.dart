@@ -47,7 +47,7 @@ class _CountryItizuShellScreenState
   static const Color _goBlue = Color(0xFF1565C0);
 
   late final AnimationController _revealCtrl;
-  late final Animation<double> _revealCurve;
+  late final CurvedAnimation _revealCurve;
   bool _prevLocked = false;
 
   @override
@@ -63,6 +63,7 @@ class _CountryItizuShellScreenState
       reverseCurve: Curves.easeInCubic,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       unawaited(
         ref.read(itizuControllerProvider.notifier).initialize(
               overrideCatalog: widget.overrideCatalog,
@@ -74,6 +75,7 @@ class _CountryItizuShellScreenState
 
   @override
   void dispose() {
+    _revealCurve.dispose();
     _revealCtrl.dispose();
     super.dispose();
   }

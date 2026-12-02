@@ -53,9 +53,10 @@ class ItizuMapLibreCanvas extends StatelessWidget {
     ];
 
     if (pmtilesPath != null && pmtilesPath.isNotEmpty) {
+      final fileUri = Uri.file(pmtilesPath).toString();
       sources['aichi_osm'] = {
         'type': 'vector',
-        'url': 'pmtiles://file://$pmtilesPath',
+        'url': 'pmtiles://$fileUri',
         'attribution': '© OpenStreetMap contributors',
       };
       layers.addAll([
@@ -121,9 +122,11 @@ class ItizuMapLibreCanvas extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeTargetLat = targetLat.isFinite ? targetLat.clamp(-90.0, 90.0) : 35.1709;
+    final safeTargetLon = targetLon.isFinite ? targetLon.clamp(-180.0, 180.0) : 136.8815;
     final ringCoords = ItizuExportFormatter.circleRingLonLat(
-      centerLat: targetLat,
-      centerLon: targetLon,
+      centerLat: safeTargetLat,
+      centerLon: safeTargetLon,
       radiusMeters: 300.0,
     );
     final ringPositions = ringCoords
@@ -131,8 +134,16 @@ class ItizuMapLibreCanvas extends StatelessWidget {
         .toList(growable: false);
 
     final routePositions = routePoints
+        .where((p) => p.length >= 2 && p[0].isFinite && p[1].isFinite)
         .map((p) => Geographic(lon: p[1], lat: p[0]))
         .toList(growable: false);
+
+    final validRider = riderDisplayLat != null &&
+        riderDisplayLon != null &&
+        riderDisplayLat!.isFinite &&
+        riderDisplayLon!.isFinite &&
+        riderDisplayLat != 0.0 &&
+        riderDisplayLon != 0.0;
 
     final layers = <Layer<Feature<Geometry>>>[
       // 300m unlock zone ring
@@ -165,7 +176,7 @@ class ItizuMapLibreCanvas extends StatelessWidget {
         id: 'itizu_target_pin',
         points: [
           Feature<Point>(
-            geometry: Point(Geographic(lon: targetLon, lat: targetLat)),
+            geometry: Point(Geographic(lon: safeTargetLon, lat: safeTargetLat)),
           ),
         ],
         radius: const Expression.literal(8.5),
@@ -174,10 +185,7 @@ class ItizuMapLibreCanvas extends StatelessWidget {
         strokeColor: const Expression.literal(DaytoolColors.background),
       ),
       // HMM-snapped display rider position (strictly separate from raw unlock coordinates)
-      if (riderDisplayLat != null &&
-          riderDisplayLon != null &&
-          riderDisplayLat != 0.0 &&
-          riderDisplayLon != 0.0)
+      if (validRider)
         CircleLayer(
           id: 'itizu_rider_dot',
           points: [
@@ -197,7 +205,7 @@ class ItizuMapLibreCanvas extends StatelessWidget {
       options: MapOptions(
         style: MapStyle.json(buildOfflineMinimalStyleJson(localPmtilesPath)),
         initCamera: CameraUpdate.position(
-          center: Geographic(lon: targetLon, lat: targetLat),
+          center: Geographic(lon: safeTargetLon, lat: safeTargetLat),
           zoom: 12.2,
         ),
         minZoom: 7,

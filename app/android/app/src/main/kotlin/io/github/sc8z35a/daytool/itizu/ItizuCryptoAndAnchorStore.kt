@@ -530,18 +530,31 @@ class ItizuAnchorFileStore(
         val body = encode(snapshot).toString().toByteArray(Charsets.UTF_8)
         val mac = keys.seal(body)
         val ecdsaSig = keys.signEcdsaP256Base64(body)
-        val tmp = File(dir, "itizu_state.seal.tmp")
-        FileOutputStream(tmp).use { out ->
-            out.write(ByteBuffer.allocate(4).putInt(body.size).array())
-            out.write(body)
-            out.write(mac)
-            out.fd.sync()
+        val nonce = System.nanoTime()
+        val tmp = File(dir, "itizu_state.seal.$nonce.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(ByteBuffer.allocate(4).putInt(body.size).array())
+                out.write(body)
+                out.write(mac)
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(sealFile)) {
+                val backup = File(dir, "itizu_state.seal.$nonce.bak")
+                val backedUp = sealFile.exists() && sealFile.renameTo(backup)
+                if (tmp.renameTo(sealFile)) {
+                    if (backedUp) backup.delete()
+                } else {
+                    if (backedUp) backup.renameTo(sealFile)
+                    throw java.io.IOException("Failed to atomically replace itizu_state.seal")
+                }
+            }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
-        if (!tmp.renameTo(sealFile)) {
-            sealFile.delete()
-            tmp.renameTo(sealFile)
-        }
-        val macHex = mac.joinToString("") { "%02x".format(it) }
+        val macHex = mac.joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
         return macHex to ecdsaSig
     }
 
@@ -559,8 +572,8 @@ class ItizuAnchorFileStore(
         put("spotName", s.spotName)
         put("municipality", s.municipality)
         put("areaGroup", s.areaGroup)
-        put("targetLat", s.targetLat)
-        put("targetLon", s.targetLon)
+        put("targetLat", if (s.targetLat.isFinite()) s.targetLat else 0.0)
+        put("targetLon", if (s.targetLon.isFinite()) s.targetLon else 0.0)
         put("drawnAtUtcMs", s.drawnAtUtcMs)
         put("drawnElapsedMs", s.drawnElapsedMs)
         put("drawnBootCount", s.drawnBootCount)
@@ -570,27 +583,31 @@ class ItizuAnchorFileStore(
         put("lastBootCount", s.lastBootCount)
     }
 
-    private fun decode(o: JSONObject): ItizuAnchorSnapshot = ItizuAnchorSnapshot(
-        stateSeq = o.optLong("stateSeq"),
-        isLocked = o.optBoolean("isLocked"),
-        tamperHalted = o.optBoolean("tamperHalted"),
-        tamperReason = o.optString("tamperReason"),
-        missionId = o.optString("missionId"),
-        season = o.optInt("season", 1),
-        seasonCommitRoot = o.optString("seasonCommitRoot"),
-        spotIndex = o.optInt("spotIndex"),
-        spotId = o.optString("spotId"),
-        spotName = o.optString("spotName"),
-        municipality = o.optString("municipality"),
-        areaGroup = o.optString("areaGroup"),
-        targetLat = o.optDouble("targetLat"),
-        targetLon = o.optDouble("targetLon"),
-        drawnAtUtcMs = o.optLong("drawnAtUtcMs"),
-        drawnElapsedMs = o.optLong("drawnElapsedMs"),
-        drawnBootCount = o.optInt("drawnBootCount", -1),
-        chainHeadSeq = o.optLong("chainHeadSeq"),
-        chainHeadSha512 = o.optString("chainHeadSha512", ItizuHashChainAndProof.GENESIS_HASH_SHA512),
-        lastElapsedMs = o.optLong("lastElapsedMs"),
-        lastBootCount = o.optInt("lastBootCount", -1),
-    )
+    private fun decode(o: JSONObject): ItizuAnchorSnapshot {
+        val rawLat = o.optDouble("targetLat", 0.0)
+        val rawLon = o.optDouble("targetLon", 0.0)
+        return ItizuAnchorSnapshot(
+            stateSeq = o.optLong("stateSeq"),
+            isLocked = o.optBoolean("isLocked"),
+            tamperHalted = o.optBoolean("tamperHalted"),
+            tamperReason = o.optString("tamperReason"),
+            missionId = o.optString("missionId"),
+            season = o.optInt("season", 1),
+            seasonCommitRoot = o.optString("seasonCommitRoot"),
+            spotIndex = o.optInt("spotIndex"),
+            spotId = o.optString("spotId"),
+            spotName = o.optString("spotName"),
+            municipality = o.optString("municipality"),
+            areaGroup = o.optString("areaGroup"),
+            targetLat = if (rawLat.isFinite()) rawLat else 0.0,
+            targetLon = if (rawLon.isFinite()) rawLon else 0.0,
+            drawnAtUtcMs = o.optLong("drawnAtUtcMs"),
+            drawnElapsedMs = o.optLong("drawnElapsedMs"),
+            drawnBootCount = o.optInt("drawnBootCount", -1),
+            chainHeadSeq = o.optLong("chainHeadSeq"),
+            chainHeadSha512 = o.optString("chainHeadSha512", ItizuHashChainAndProof.GENESIS_HASH_SHA512),
+            lastElapsedMs = o.optLong("lastElapsedMs"),
+            lastBootCount = o.optInt("lastBootCount", -1),
+        )
+    }
 }

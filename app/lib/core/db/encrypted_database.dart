@@ -77,10 +77,21 @@ class DatabaseKeyManager {
 
   final DatabaseSeedStore _seedStore;
   final SecurityChannel? _securityChannel;
+  Future<String>? _inFlightKey;
 
-  Future<String> getOrCreateKeyHex() async {
+  Future<String> getOrCreateKeyHex() {
+    final existing = _inFlightKey;
+    if (existing != null) return existing;
+    final next = _getOrCreateKeyHexInternal();
+    _inFlightKey = next;
+    return next.whenComplete(() {
+      if (identical(_inFlightKey, next)) _inFlightKey = null;
+    });
+  }
+
+  Future<String> _getOrCreateKeyHexInternal() async {
     var seedHex = await _seedStore.read(_seedKey);
-    if (seedHex == null || !_isValidHex64(seedHex)) {
+    if (seedHex == null || !isValidHex64(seedHex)) {
       final rng = Random.secure();
       final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
       seedHex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
@@ -93,9 +104,12 @@ class DatabaseKeyManager {
         ikmHex: seedHex,
         domain: _kdfDomain,
       );
-      if (coupled != null && _isValidHex64(coupled)) {
-        return coupled.toLowerCase();
+      if (coupled == null || !isValidHex64(coupled)) {
+        throw const EncryptedDatabaseException(
+          'Failed to derive Tier-1 persistent database key (Fail-Close).',
+        );
       }
+      return coupled.toLowerCase();
     }
 
     // Deterministic domain-separated fallback when native channel is unavailable (host tests).
@@ -105,7 +119,7 @@ class DatabaseKeyManager {
     return fallbackDigest.toString().toLowerCase();
   }
 
-  static bool _isValidHex64(String value) =>
+  static bool isValidHex64(String value) =>
       value.length == 64 && RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(value);
 }
 
@@ -122,7 +136,7 @@ void assertSqliteEncryptionActive(sqlite.Database db) {
 /// Applies the 256-bit raw hex key to an opened `SQLite3MultipleCiphers` database
 /// and verifies the key can read the schema (Fail-Close on wrong key or missing cipher).
 void applyDatabaseKey(sqlite.Database db, String keyHex) {
-  if (keyHex.length != 64 || !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(keyHex)) {
+  if (!DatabaseKeyManager.isValidHex64(keyHex)) {
     throw const EncryptedDatabaseException('Invalid 256-bit hex key');
   }
   assertSqliteEncryptionActive(db);
@@ -147,6 +161,9 @@ void migratePlaintextToEncryptedIfNeeded({
   required File encryptedFile,
   required String keyHex,
 }) {
+  if (!DatabaseKeyManager.isValidHex64(keyHex)) {
+    throw const EncryptedDatabaseException('Invalid 256-bit hex key');
+  }
   if (encryptedFile.existsSync()) {
     _secureDeleteSqliteSet(plaintextFile);
     return;
@@ -189,6 +206,7 @@ void migratePlaintextToEncryptedIfNeeded({
 
     // 4. Atomic swap into final encrypted path and clean up legacy plaintext files.
     tmpFile.renameSync(encryptedFile.path);
+    _secureDeleteSqliteSet(tmpFile);
     _secureDeleteSqliteSet(plaintextFile);
   } catch (e) {
     _secureDeleteSqliteSet(tmpFile);
@@ -202,7 +220,7 @@ void _secureDeleteSqliteSet(File base) {
     try {
       if (f.existsSync()) {
         final len = f.lengthSync();
-        if (len > 0 && len <= 16 * 1024 * 1024) {
+        if (len > 0) {
           final raf = f.openSync(mode: FileMode.writeOnly);
           try {
             final zeros = List<int>.filled(len < 65536 ? len : 65536, 0);

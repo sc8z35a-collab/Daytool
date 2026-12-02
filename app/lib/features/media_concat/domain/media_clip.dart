@@ -137,12 +137,19 @@ class MediaClip {
       final totalTicks =
           ((nextSourceMs + kTickDurationMs ~/ 2) ~/ kTickDurationMs)
               .clamp(kMinClipTicks, 720000);
-      if (!metadataProbed || sourceDurationMs <= 0) {
+      final wasUntrimmed = sourceDurationMs <= 0 ||
+          (trimStartTicks == 0 && trimEndTicks == sourceTotalTicks);
+      if (wasUntrimmed) {
         nextTrimStart = 0;
         nextTrimEnd = totalTicks;
       } else {
-        nextTrimStart = nextTrimStart.clamp(0, totalTicks - kMinClipTicks);
-        nextTrimEnd = nextTrimEnd.clamp(nextTrimStart + kMinClipTicks, totalTicks);
+        final maxStart =
+            totalTicks > kMinClipTicks ? totalTicks - kMinClipTicks : 0;
+        nextTrimStart = nextTrimStart.clamp(0, maxStart);
+        final minEnd = nextTrimStart + kMinClipTicks <= totalTicks
+            ? nextTrimStart + kMinClipTicks
+            : totalTicks;
+        nextTrimEnd = nextTrimEnd.clamp(minEnd, totalTicks);
       }
     }
 

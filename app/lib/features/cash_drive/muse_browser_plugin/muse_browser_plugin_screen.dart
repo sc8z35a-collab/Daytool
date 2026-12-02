@@ -49,6 +49,7 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
   }
 
   Future<void> _verifyBundledPayload() async {
+    if (_busyAction != null) return;
     setState(() {
       _loading = true;
       _integrityError = null;
@@ -82,20 +83,21 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
       );
   }
 
-  Future<void> _runBusy(String id, Future<void> Function() body) async {
-    if (_busyAction != null || _verifiedBytes == null) return;
+  Future<void> _runBusy(String id, Future<void> Function(Uint8List verifiedBytes) body) async {
+    final bytes = _verifiedBytes;
+    if (_busyAction != null || bytes == null) return;
     setState(() => _busyAction = id);
     try {
-      await body();
+      await body(bytes);
     } finally {
       if (mounted) setState(() => _busyAction = null);
     }
   }
 
-  String _buildMarkdown() {
+  String _buildMarkdown(Uint8List verifiedBytes) {
     return MusePluginBundler.buildBootstrapMarkdown(
       entry: widget.entry,
-      verifiedCdpakBytes: _verifiedBytes!,
+      verifiedCdpakBytes: verifiedBytes,
       preset: _preset,
     );
   }
@@ -107,8 +109,8 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
     );
   }
 
-  Future<void> _saveMarkdown() => _runBusy('save_md', () async {
-        final mdBytes = Uint8List.fromList(utf8.encode(_buildMarkdown()));
+  Future<void> _saveMarkdown() => _runBusy('save_md', (verifiedBytes) async {
+        final mdBytes = Uint8List.fromList(utf8.encode(_buildMarkdown(verifiedBytes)));
         try {
           final saved = await ref.read(pluginExporterChannelProvider).saveToDownloads(
                 bytes: mdBytes,
@@ -120,8 +122,8 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
         }
       });
 
-  Future<void> _shareMarkdown() => _runBusy('share_md', () async {
-        final mdBytes = Uint8List.fromList(utf8.encode(_buildMarkdown()));
+  Future<void> _shareMarkdown() => _runBusy('share_md', (verifiedBytes) async {
+        final mdBytes = Uint8List.fromList(utf8.encode(_buildMarkdown(verifiedBytes)));
         try {
           await ref.read(pluginExporterChannelProvider).share(
                 bytes: mdBytes,
@@ -134,10 +136,10 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
         }
       });
 
-  Future<void> _saveZip() => _runBusy('save_zip', () async {
+  Future<void> _saveZip() => _runBusy('save_zip', (verifiedBytes) async {
         try {
           final saved = await ref.read(pluginExporterChannelProvider).saveToDownloads(
-                bytes: _verifiedBytes!,
+                bytes: verifiedBytes,
                 fileName: MusePluginBundler.zipFileName,
               );
           _snack('保存しました: ${saved.relativePath}（起動プロンプトと一緒に Muse チャットへ添付）');
@@ -146,10 +148,10 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
         }
       });
 
-  Future<void> _shareZip() => _runBusy('share_zip', () async {
+  Future<void> _shareZip() => _runBusy('share_zip', (verifiedBytes) async {
         try {
           await ref.read(pluginExporterChannelProvider).share(
-                bytes: _verifiedBytes!,
+                bytes: verifiedBytes,
                 fileName: MusePluginBundler.zipFileName,
                 subject: 'MUSE Browser plugin v${widget.entry.version} (.zip)',
                 text: _buildZipPrompt(),
@@ -160,16 +162,27 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
       });
 
   Future<void> _copyFullBootstrap() async {
-    if (_verifiedBytes == null) return;
-    await Clipboard.setData(ClipboardData(text: _buildMarkdown()));
-    HapticFeedback.selectionClick();
-    _snack('単一ブートストラップ（.md 全文）をコピーしました。Muse AI チャットに貼り付けて送信してください');
+    final bytes = _verifiedBytes;
+    if (bytes == null) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: _buildMarkdown(bytes)));
+      if (!mounted) return;
+      HapticFeedback.selectionClick();
+      _snack('単一ブートストラップ（.md 全文）をコピーしました。Muse AI チャットに貼り付けて送信してください');
+    } catch (_) {
+      _snack('クリップボードへのコピーに失敗しました', error: true);
+    }
   }
 
   Future<void> _copyZipPrompt() async {
-    await Clipboard.setData(ClipboardData(text: _buildZipPrompt()));
-    HapticFeedback.selectionClick();
-    _snack('ZIP 添付用の起動プロンプトをコピーしました');
+    try {
+      await Clipboard.setData(ClipboardData(text: _buildZipPrompt()));
+      if (!mounted) return;
+      HapticFeedback.selectionClick();
+      _snack('ZIP 添付用の起動プロンプトをコピーしました');
+    } catch (_) {
+      _snack('クリップボードへのコピーに失敗しました', error: true);
+    }
   }
 
   @override
@@ -190,7 +203,7 @@ class _MuseBrowserPluginScreenState extends ConsumerState<MuseBrowserPluginScree
           IconButton(
             tooltip: 'SHA-256 再検証',
             icon: const Icon(Icons.verified_user_outlined, size: 19),
-            onPressed: _loading ? null : _verifyBundledPayload,
+            onPressed: (_loading || _busyAction != null) ? null : _verifyBundledPayload,
           ),
           const SizedBox(width: 4),
         ],

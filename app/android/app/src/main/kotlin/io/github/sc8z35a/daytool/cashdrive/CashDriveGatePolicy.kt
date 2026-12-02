@@ -1,5 +1,7 @@
 package io.github.sc8z35a.daytool.cashdrive
 
+import java.util.Locale
+
 /**
  * Pure JVM-testable security, runtime gating, CSP, JSON-RPC, auto-quarantine, and
  * Auto-Epitaph policy core for **Cash Drive APP** (Q8:A, Q9:A, Q16:A, Q18:A, Q19:A, Idea #3).
@@ -13,6 +15,8 @@ object CashDriveGatePolicy {
     const val SESSION_NONCE_TTL_MS = 15_000L // 15 seconds single-use launch nonce
     const val MAX_ENTRY_KV_BYTES = 16L * 1024L * 1024L // 16 MiB per entry
     const val MAX_STAGE_CACHE_BYTES = 256L * 1024L * 1024L // 256 MiB LRU staging cap
+
+    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
 
     val ENTRY_ID_REGEX = Regex("^[a-z0-9][a-z0-9_-]{1,31}$")
 
@@ -52,12 +56,15 @@ object CashDriveGatePolicy {
     fun evaluate(input: GateInput): GateOutcome {
         val platformSupported = input.apiLevel >= MIN_REQUIRED_API && input.is64Bit
         val reasons = mutableListOf<String>()
+        val normalizedTier = input.trustTier.trim().lowercase(Locale.US)
 
         if (!platformSupported) {
             reasons.add("作品実行には Android 16 (API 36+) かつ 64-bit 端末が必要です（現在: API ${input.apiLevel}／閲覧専用モード）")
         }
-        if (input.trustTier == "tier_d") {
+        if (normalizedTier == "tier_d") {
             reasons.add("Secua Z2 Tier-D（縮退/遮断）のため Cash Drive 実行を停止しています")
+        } else if (normalizedTier !in ALLOWED_TRUST_TIERS) {
+            reasons.add("Secua Z2 信頼ティアが不明なため Cash Drive 実行を停止しています（Fail-Close）")
         }
         if (!input.manifestPinVerified) {
             reasons.add("Cash Drive マニフェストの SHA-256 ルートピン検証に失敗しました（Fail-Close）")
@@ -75,7 +82,7 @@ object CashDriveGatePolicy {
             reasons.add("連続異常終了により自動隔離（QUARANTINED）中です。セーフモード解除後に起動してください")
         }
 
-        val catalogReadable = input.trustTier != "tier_d"
+        val catalogReadable = normalizedTier in ALLOWED_TRUST_TIERS
         return GateOutcome(
             platformSupported = platformSupported,
             catalogReadable = catalogReadable,
@@ -120,11 +127,20 @@ object CashDriveGatePolicy {
     /** Fail-closed URL check for `shouldInterceptRequest` / `shouldOverrideUrlLoading`. */
     fun isAllowedVirtualRequest(entryId: String, rawUrl: String): Boolean {
         if (!isValidEntryId(entryId)) return false
+        if (rawUrl.any { it.code <= 0x1F || it.code == 0x7F }) return false
         val trimmed = rawUrl.trim()
         val expectedPrefix = "${virtualOriginFor(entryId)}/"
         if (!trimmed.startsWith(expectedPrefix)) return false
         val pathPart = trimmed.substring(expectedPrefix.length).substringBefore('?').substringBefore('#')
-        if (pathPart.contains("..") || pathPart.contains("\\") || pathPart.contains('\u0000')) {
+        val lowerPath = pathPart.lowercase(Locale.US)
+        if (pathPart.contains("..") ||
+            pathPart.contains("\\") ||
+            pathPart.contains('\u0000') ||
+            lowerPath.contains("%2e") ||
+            lowerPath.contains("%2f") ||
+            lowerPath.contains("%5c") ||
+            lowerPath.contains("%00")
+        ) {
             return false
         }
         return true
@@ -199,10 +215,12 @@ object CashDriveGatePolicy {
         if (m.launchCount <= 0) {
             return "未起動（生存記録なし）"
         }
-        val avgSec = (m.totalSurvivalMs / m.launchCount) / 1000L
+        val safeSurvivalMs = m.totalSurvivalMs.coerceAtLeast(0L)
+        val avgSec = (safeSurvivalMs / m.launchCount) / 1000L
         val avgLabel = if (avgSec >= 60) "${avgSec / 60}分${avgSec % 60}秒" else "${avgSec}秒"
-        val peakMb = m.peakRssKb / 1024L
+        val peakMb = m.peakRssKb.coerceAtLeast(0L) / 1024L
+        val safeQuarantineCount = m.quarantineCount.coerceAtLeast(0)
         val cause = m.lastExitReason.ifBlank { "正常終了" }
-        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${m.quarantineCount}回"
+        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${safeQuarantineCount}回"
     }
 }

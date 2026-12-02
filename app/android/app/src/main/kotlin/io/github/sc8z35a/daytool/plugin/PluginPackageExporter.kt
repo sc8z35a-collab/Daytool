@@ -42,7 +42,12 @@ class PluginPackageExporter(private val context: Context) {
         /** Pure sanitizer for plugin export file names (.zip / .md allowlist, no path traversal). */
         fun sanitizeFileName(fileName: String): String {
             val trimmed = fileName.trim()
-            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || !SAFE_NAME.matches(trimmed)) {
+            if (trimmed.startsWith('.') ||
+                trimmed.contains('/') ||
+                trimmed.contains('\\') ||
+                trimmed.contains("..") ||
+                !SAFE_NAME.matches(trimmed)
+            ) {
                 return "android-play-forge.zip"
             }
             return trimmed
@@ -95,14 +100,17 @@ class PluginPackageExporter(private val context: Context) {
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         val dir = File(downloads, "DAYTOOL").apply { mkdirs() }
         val dest = File(dir, name)
-        val partial = File(dir, "$name.part")
-        partial.writeBytes(bytes)
-        if (!partial.renameTo(dest)) {
-            dest.delete()
+        val partial = File(dir, "$name.${System.nanoTime()}.part")
+        try {
+            partial.writeBytes(bytes)
             if (!partial.renameTo(dest)) {
-                partial.delete()
-                throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
+                dest.delete()
+                if (!partial.renameTo(dest)) {
+                    throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
+                }
             }
+        } finally {
+            if (partial.exists()) partial.delete()
         }
         MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
         return mapOf(
@@ -126,7 +134,15 @@ class PluginPackageExporter(private val context: Context) {
         val dir = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
         sweepStaleExports(dir)
         val file = File(dir, name)
-        file.writeBytes(bytes)
+        val tmp = File(dir, "$name.${System.nanoTime()}.tmp")
+        try {
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(bytes)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
+        }
 
         val uri = FileProvider.getUriForFile(context, authority(context), file)
         val send = Intent(Intent.ACTION_SEND).apply {
