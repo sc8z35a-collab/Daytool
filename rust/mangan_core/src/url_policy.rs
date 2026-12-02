@@ -112,7 +112,17 @@ pub fn normalize_and_validate_url(
         _ => return Err(ManganError::BlockedPolicy("disallowed_url_scheme")),
     }
 
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    // Reject any userinfo including empty userinfo (`https://@example.com`), which `url` parses
+    // with empty username and `password() == None` while still containing `@` in the authority.
+    let after_scheme = trimmed
+        .find("://")
+        .map(|i| &trimmed[i + 3..])
+        .unwrap_or(trimmed);
+    let authority_raw = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    if !parsed.username().is_empty() || parsed.password().is_some() || authority_raw.contains('@') {
         return Err(ManganError::BlockedPolicy(
             "embedded_credentials_prohibited",
         ));
@@ -184,11 +194,16 @@ pub fn normalize_and_validate_url(
         }
     }
 
+    let normalized_url: String = parsed.into();
+    if normalized_url.len() > MAX_URL_LEN {
+        return Err(ManganError::InvalidInput("url_empty_or_too_long"));
+    }
+
     let idn_warning = has_punycode_label(&host_str);
     let registrable = approximate_registrable_domain(&host_str);
 
     Ok(SanitizedUrlVerdict {
-        normalized_url: parsed.into(),
+        normalized_url,
         host: host_str,
         registrable_domain: registrable,
         upgraded_from_http: upgraded,
@@ -338,7 +353,10 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || o[0] == 0 // 0.0.0.0/8 "this host"
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT (RFC 6598)
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 31 && o[2] == 196) // 192.31.196.0/24 AS112-v4 (RFC 7535)
+        || (o[0] == 192 && o[1] == 52 && o[2] == 193) // 192.52.193.0/24 AMT (RFC 7450)
         || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 deprecated 6to4 relay (RFC 7526)
+        || (o[0] == 192 && o[1] == 175 && o[2] == 48) // 192.175.48.0/24 Direct Delegation AS112 (RFC 7534)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
         || o[0] >= 240 // 240.0.0.0/4 reserved
 }
@@ -357,13 +375,23 @@ fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
     }
     let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000; // 2001::/32 Teredo tunneling
     let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000; // 2001:2::/48
+    let is_amt = segs[0] == 0x2001 && segs[1] == 0x0003; // 2001:3::/32 AMT (RFC 7450)
+    let is_as112_v6 = segs[0] == 0x2001 && segs[1] == 0x0004 && segs[2] == 0x0112; // 2001:4:112::/48 AS112-v6
+    let is_eid = segs[0] == 0x2001 && segs[1] == 0x0005; // 2001:5::/32 EID Space
     let is_orchid =
         segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020); // 2001:10::/28 & 2001:20::/28
     let is_documentation = (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32
         || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000); // 3fff::/20 (RFC 9637)
     let is_6to4 = segs[0] == 0x2002; // 2002::/16 deprecated 6to4 relay
 
-    is_teredo || is_benchmarking || is_orchid || is_documentation || is_6to4
+    is_teredo
+        || is_benchmarking
+        || is_amt
+        || is_as112_v6
+        || is_eid
+        || is_orchid
+        || is_documentation
+        || is_6to4
 }
 
 fn is_tracking_param(lower_key: &str) -> bool {
@@ -388,8 +416,10 @@ pub fn approximate_registrable_domain(host: &str) -> String {
     // Common Japanese and international two-level public suffixes.
     let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
     const MULTI_PART_SUFFIXES: &[&str] = &[
-        "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "co.uk", "org.uk",
-        "gov.uk", "ac.uk", "com.au", "net.au", "org.au", "com.br", "com.cn", "co.kr", "com.tw",
+        "co.jp", "ne.jp", "or.jp", "org.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "co.uk",
+        "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz",
+        "com.br", "com.cn", "co.kr", "com.tw", "com.hk", "com.sg", "co.in", "co.za", "com.mx",
+        "com.id", "com.tr", "com.ar",
     ];
     if MULTI_PART_SUFFIXES.contains(&last2.as_str()) && parts.len() >= 3 {
         format!(

@@ -61,12 +61,20 @@ pub fn compute_capsule_merkle_root(super_stripe_roots: &[[u8; 32]]) -> [u8; 32] 
     h.finalize().into()
 }
 
+const MAX_MERGE_COPIES: usize = 32;
+const MAX_INTERLEAVE_STRIPES: usize = 64;
+const MAX_TOTAL_SHARDS: usize = 262_144;
+
 fn checked_super_stripe_dims(
     interleave_stripes: usize,
     k_per_stripe: usize,
     shard_len: usize,
 ) -> Result<(usize, usize, usize, usize)> {
-    if interleave_stripes == 0 || k_per_stripe == 0 || k_per_stripe > 32_768 {
+    if interleave_stripes == 0
+        || interleave_stripes > MAX_INTERLEAVE_STRIPES
+        || k_per_stripe == 0
+        || k_per_stripe > 32_768
+    {
         return Err(RocinError::InvalidInput(
             "invalid FEC interleave_stripes or k_per_stripe".into(),
         ));
@@ -82,6 +90,11 @@ fn checked_super_stripe_dims(
     let total_shards = interleave_stripes
         .checked_mul(shards_per_stripe)
         .ok_or_else(|| RocinError::Format("FEC total_shards overflow".into()))?;
+    if total_shards > MAX_TOTAL_SHARDS {
+        return Err(RocinError::Format(
+            "FEC total_shards exceeds safety limit".into(),
+        ));
+    }
     let data_region_len = total_shards
         .checked_mul(shard_len)
         .ok_or_else(|| RocinError::Format("FEC data_region_len overflow".into()))?;
@@ -201,13 +214,16 @@ pub fn recover_tmr_hash_table(
     total_shards: usize,
     expected_root: Option<&[u8; 32]>,
 ) -> Result<(Vec<[u8; 32]>, bool)> {
+    if total_shards == 0 || total_shards > MAX_TOTAL_SHARDS {
+        return Err(RocinError::Format("invalid TMR total_shards count".into()));
+    }
     let table_len = total_shards
         .checked_mul(32)
         .ok_or_else(|| RocinError::Format("TMR hash table size overflow".into()))?;
     let expected_tmr_len = table_len
         .checked_mul(3)
         .ok_or_else(|| RocinError::Format("TMR hash table size overflow".into()))?;
-    if total_shards == 0 || tmr_bytes.len() != expected_tmr_len {
+    if tmr_bytes.len() != expected_tmr_len {
         return Err(RocinError::Format("invalid TMR hash table size".into()));
     }
     let c0 = &tmr_bytes[0..table_len];
@@ -220,14 +236,18 @@ pub fn recover_tmr_hash_table(
         let all_equal = c0 == c1 && c1 == c2;
         for copy in copies {
             let parsed = parse_hashes(copy, total_shards);
-            if &compute_hash_table_root(&parsed) == root {
+            if daytool_crypto_common::secure::ct_eq(&compute_hash_table_root(&parsed), root) {
                 return Ok((parsed, !all_equal));
             }
         }
     }
 
     // Bitwise majority vote across the 3 copies: (a & b) | (b & c) | (a & c).
-    let mut voted = vec![0u8; table_len];
+    let mut voted = Vec::new();
+    voted
+        .try_reserve_exact(table_len)
+        .map_err(|_| RocinError::Format("TMR hash table allocation failed".into()))?;
+    voted.resize(table_len, 0u8);
     let mut any_diff = false;
     for i in 0..table_len {
         let a = c0[i];
@@ -240,7 +260,7 @@ pub fn recover_tmr_hash_table(
     }
     let parsed = parse_hashes(&voted, total_shards);
     if let Some(root) = expected_root {
-        if &compute_hash_table_root(&parsed) != root {
+        if !daytool_crypto_common::secure::ct_eq(&compute_hash_table_root(&parsed), root) {
             return Err(RocinError::Tampered(
                 "Super-Stripe TMR hash table failed Merkle root check".into(),
             ));
@@ -334,9 +354,9 @@ pub fn decode_or_merge_super_stripe(
     shard_len: usize,
     expected_root: Option<&[u8; 32]>,
 ) -> Result<(Vec<Vec<u8>>, usize)> {
-    if copies.is_empty() {
+    if copies.is_empty() || copies.len() > MAX_MERGE_COPIES {
         return Err(RocinError::InvalidInput(
-            "at least one Super-Stripe copy is required".into(),
+            "Super-Stripe copies count out of bounds (1..=32)".into(),
         ));
     }
     let (shards_per_stripe, total_shards, data_region_len, expected_wire) =
@@ -490,7 +510,7 @@ pub fn scrub_and_repair_super_stripe(
         Some(expected_root),
     )?;
     let rebuilt = encode_super_stripe(&data_shards, interleave_stripes, k_per_stripe, shard_len)?;
-    if &rebuilt.super_stripe_root != expected_root {
+    if !daytool_crypto_common::secure::ct_eq(&rebuilt.super_stripe_root, expected_root) {
         return Err(RocinError::Tampered(
             "rebuilt Super-Stripe Merkle root mismatch after scrub".into(),
         ));

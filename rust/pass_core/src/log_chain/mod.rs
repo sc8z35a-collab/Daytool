@@ -332,6 +332,19 @@ impl LogStore {
         self.log_path().exists()
     }
 
+    fn read_capped_file(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+        let mut f = File::open(path)?;
+        if f.metadata()?.len() > limit {
+            return Err(PassError::Format(format!("{what} exceeds size limit")));
+        }
+        let mut data = Vec::new();
+        Read::take(&mut f, limit.saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() as u64 > limit {
+            return Err(PassError::Format(format!("{what} exceeds size limit")));
+        }
+        Ok(data)
+    }
+
     fn write_headers(&self, keys: &LogKeys) -> Result<()> {
         fs::create_dir_all(&self.dir)?;
         let mut w = ByteWriter::new();
@@ -339,19 +352,26 @@ impl LogStore {
             .u16(1)
             .bytes32(&keys.mldsa_pk)
             .bytes32(&keys.ecdsa_pk);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(self.log_path())?;
+        let mut log_opts = OpenOptions::new();
+        log_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.mode(0o600);
+        }
+        let mut f = log_opts.open(self.log_path())?;
         f.write_all(&w.buf)?;
         f.sync_all()?;
         let mut w = ByteWriter::new();
         w.raw(CKP_MAGIC).u16(1);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(self.ckp_path())?;
+        let mut ckp_opts = OpenOptions::new();
+        ckp_opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            ckp_opts.mode(0o600);
+        }
+        let mut f = ckp_opts.open(self.ckp_path())?;
         f.write_all(&w.buf)?;
         f.sync_all()?;
         Ok(())
@@ -360,9 +380,9 @@ impl LogStore {
     /// Reads the whole chain. Parsing stops at the first structurally broken record, which
     /// is reported as a break (so a damaged file is still shown up to the damage).
     pub fn load(&self) -> Result<LoadedChain> {
+        const MAX_LOG_FILE_BYTES: u64 = 128 * 1024 * 1024;
         let mut breaks = Vec::new();
-        let mut data = Vec::new();
-        File::open(self.log_path())?.read_to_end(&mut data)?;
+        let data = Self::read_capped_file(&self.log_path(), MAX_LOG_FILE_BYTES, "log_chain.db")?;
         let mut r = ByteReader::new(&data);
         if r.raw(8)? != LOG_MAGIC || r.u16()? != 1 {
             return Err(PassError::Tampered("log header".into()));
@@ -406,40 +426,51 @@ impl LogStore {
             }
         }
         let mut checkpoints = Vec::new();
-        if let Ok(mut f) = File::open(self.ckp_path()) {
-            let mut cdata = Vec::new();
-            f.read_to_end(&mut cdata)?;
-            let mut r = ByteReader::new(&cdata);
-            if r.raw(8).map(|m| m == CKP_MAGIC).unwrap_or(false) && r.u16().unwrap_or(0) == 1 {
-                while !r.is_empty() {
-                    let parsed = (|| -> Result<Checkpoint> {
-                        Ok(Checkpoint {
-                            id: r.u64()?,
-                            first_seq: r.u64()?,
-                            last_seq: r.u64()?,
-                            prev_checkpoint_hash: r.array()?,
-                            merkle_root: r.array()?,
-                            checkpoint_hash: r.array()?,
-                            sig_ecdsa: r.array()?,
-                            sig_mldsa: r.raw(MLDSA65_SIG_LEN)?.to_vec(),
-                        })
-                    })();
-                    match parsed {
-                        Ok(c) => checkpoints.push(c),
-                        Err(_) => {
-                            breaks.push(Break {
-                                seq_no: 0,
-                                reason: "unreadable checkpoint record".into(),
-                            });
-                            break;
+        if self.ckp_path().exists() {
+            match Self::read_capped_file(&self.ckp_path(), MAX_LOG_FILE_BYTES, "log_checkpoints.db")
+            {
+                Ok(cdata) => {
+                    let mut r = ByteReader::new(&cdata);
+                    if r.raw(8).map(|m| m == CKP_MAGIC).unwrap_or(false)
+                        && r.u16().unwrap_or(0) == 1
+                    {
+                        while !r.is_empty() {
+                            let parsed = (|| -> Result<Checkpoint> {
+                                Ok(Checkpoint {
+                                    id: r.u64()?,
+                                    first_seq: r.u64()?,
+                                    last_seq: r.u64()?,
+                                    prev_checkpoint_hash: r.array()?,
+                                    merkle_root: r.array()?,
+                                    checkpoint_hash: r.array()?,
+                                    sig_ecdsa: r.array()?,
+                                    sig_mldsa: r.raw(MLDSA65_SIG_LEN)?.to_vec(),
+                                })
+                            })();
+                            match parsed {
+                                Ok(c) => checkpoints.push(c),
+                                Err(_) => {
+                                    breaks.push(Break {
+                                        seq_no: 0,
+                                        reason: "unreadable checkpoint record".into(),
+                                    });
+                                    break;
+                                }
+                            }
                         }
+                    } else {
+                        breaks.push(Break {
+                            seq_no: 0,
+                            reason: "checkpoint file header".into(),
+                        });
                     }
                 }
-            } else {
-                breaks.push(Break {
-                    seq_no: 0,
-                    reason: "checkpoint file header".into(),
-                });
+                Err(_) => {
+                    breaks.push(Break {
+                        seq_no: 0,
+                        reason: "checkpoint file unreadable or oversized".into(),
+                    });
+                }
             }
         } else if !entries.is_empty() {
             breaks.push(Break {
@@ -465,7 +496,7 @@ impl LogStore {
                 }
             }
         }
-        let (keys, entries, ckps, _) = self.load()?;
+        let (keys, entries, ckps, breaks) = self.load()?;
         let last_seq = entries.last().map(|e| e.event.seq_no).unwrap_or(0);
         let seg_start = ((last_seq / CHECKPOINT_INTERVAL) * CHECKPOINT_INTERVAL) as usize;
         let state = TailState {
@@ -482,7 +513,11 @@ impl LogStore {
             ckp_count: ckps.len() as u64,
         };
         if let Ok(mut cache) = tail_cache().lock() {
-            cache.insert(self.dir.clone(), state.clone());
+            if breaks.is_empty() {
+                cache.insert(self.dir.clone(), state.clone());
+            } else {
+                cache.remove(&self.dir);
+            }
         }
         Ok(state)
     }
@@ -511,6 +546,15 @@ impl LogStore {
 
     /// Phase 1: builds the next entry (and the checkpoint it completes, if any).
     pub fn prepare(&self, mut event: LogEvent, keys_if_new: &LogKeys) -> Result<Prepared> {
+        if event.result.len() > 1024
+            || event.vault_name.len() > 256
+            || event.item_id.len() > 256
+            || event.result.contains('\0')
+            || event.vault_name.contains('\0')
+            || event.item_id.contains('\0')
+        {
+            return Err(PassError::InvalidInput("invalid log event fields".into()));
+        }
         let tail = if self.exists() {
             let t = self.tail()?;
             if t.keys != *keys_if_new {
@@ -735,12 +779,13 @@ impl LogStore {
 
     /// Raw files for backups (log + checkpoints).
     pub fn raw_files(&self) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut a = Vec::new();
-        File::open(self.log_path())?.read_to_end(&mut a)?;
-        let mut b = Vec::new();
-        if let Ok(mut f) = File::open(self.ckp_path()) {
-            f.read_to_end(&mut b)?;
-        }
+        const MAX_LOG_FILE_BYTES: u64 = 128 * 1024 * 1024;
+        let a = Self::read_capped_file(&self.log_path(), MAX_LOG_FILE_BYTES, "log_chain.db")?;
+        let b = if self.ckp_path().exists() {
+            Self::read_capped_file(&self.ckp_path(), MAX_LOG_FILE_BYTES, "log_checkpoints.db")?
+        } else {
+            Vec::new()
+        };
         Ok((a, b))
     }
 

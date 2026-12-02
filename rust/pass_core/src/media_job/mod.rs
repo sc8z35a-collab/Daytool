@@ -111,7 +111,11 @@ pub fn seal_meta(meta_root: &SecureBuf, meta: &ResumeMeta) -> Result<Vec<u8>> {
 }
 
 pub fn open_meta(meta_root: &SecureBuf, bytes: &[u8]) -> Result<ResumeMeta> {
-    if bytes.len() < 8 + 32 + 16 + 32 || &bytes[..8] != META_MAGIC {
+    const MAX_RESUME_META_BYTES: usize = 1024 * 1024;
+    if bytes.len() > MAX_RESUME_META_BYTES
+        || bytes.len() < 8 + 32 + 16 + 32
+        || &bytes[..8] != META_MAGIC
+    {
         return Err(PassError::Format("not a resume checkpoint".into()));
     }
     let salt = &bytes[8..40];
@@ -232,10 +236,18 @@ fn mtime_ms(path: &Path) -> i64 {
 
 /// Detects the type by magic bytes (never by extension alone).
 pub fn probe_kind(path: &Path, name: &str) -> Result<MediaKind> {
-    let mut head = [0u8; 32];
+    let mut head = [0u8; 128];
     let mut f = File::open(path)?;
-    let n = f.read(&mut head)?;
-    ms::detect_kind(&head[..n], name)
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match f.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    ms::detect_kind(&head[..filled], name)
         .ok_or_else(|| PassError::Unsupported("対応していないファイル形式です".into()))
 }
 
@@ -276,10 +288,14 @@ pub fn prepare_new(
     fs::create_dir_all(blobs_dir)?;
     let resume_path = blobs_dir.join(format!("{item_id}.vp26.resume"));
     let final_path = blobs_dir.join(format!("{item_id}.vp26"));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&resume_path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&resume_path)?;
     let writer = match ContainerWriter::create(file, root_dek.as_slice(), raw_id) {
         Ok(w) => w,
         Err(e) => {
@@ -573,7 +589,11 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
                     let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
                     let mut copied = 0u64;
                     loop {
-                        let n = src.read(&mut buf)?;
+                        let n = match src.read(&mut buf) {
+                            Ok(n) => n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e.into()),
+                        };
                         if n == 0 {
                             break Ok(copied);
                         }

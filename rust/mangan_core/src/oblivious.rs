@@ -25,6 +25,10 @@ const HPKE_MAX_NK_NN: usize = 16;
 const AES_GCM_TAG_LEN: usize = 16;
 const MAX_HPKE_EXPORT_LEN: usize = 255 * HPKE_NH;
 const MAX_BHTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BHTTP_PADDING_BYTES: usize = 65_536;
+const MAX_OHTTP_PAYLOAD_BYTES: usize = MAX_BHTTP_BODY_BYTES + 128 * 1024;
+/// NIST SP 800-38D AES-GCM single-message plaintext cap (2^36 - 32 bytes; capped to usize on 32-bit).
+const MAX_HPKE_PLAINTEXT_BYTES: u64 = (1u64 << 36) - 32;
 const MIN_DNS_WIRE_BYTES: usize = 12;
 
 fn kem_suite_id() -> [u8; 5] {
@@ -109,6 +113,15 @@ pub struct HpkeContext {
     seq: u64,
 }
 
+impl std::fmt::Debug for HpkeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HpkeContext")
+            .field("seq", &self.seq)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
 impl HpkeContext {
     fn from_key_schedule(shared_secret: &[u8; 32], info: &[u8]) -> Result<Self> {
         if shared_secret.iter().all(|&b| b == 0) {
@@ -162,11 +175,11 @@ impl HpkeContext {
         })
     }
 
-    fn peek_nonce(&self) -> Result<[u8; HPKE_NN]> {
+    fn peek_nonce(&self) -> Result<Zeroizing<[u8; HPKE_NN]>> {
         if self.seq == u64::MAX {
             return Err(ManganError::CryptoFailed("hpke_seq_overflow"));
         }
-        let mut n = *self.base_nonce;
+        let mut n = Zeroizing::new(*self.base_nonce);
         let seq_be = self.seq.to_be_bytes();
         for i in 0..8 {
             n[HPKE_NN - 8 + i] ^= seq_be[i];
@@ -175,19 +188,26 @@ impl HpkeContext {
     }
 
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        if (plaintext.len() as u64) > MAX_HPKE_PLAINTEXT_BYTES {
+            return Err(ManganError::PayloadTooLarge("hpke_plaintext_too_large"));
+        }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or(ManganError::CryptoFailed("hpke_seq_overflow"))?;
         let nonce_bytes = self.peek_nonce()?;
         let cipher = Aes128Gcm::new_from_slice(self.key.as_slice())
             .map_err(|_| ManganError::CryptoFailed("aes_key_init_failed"))?;
         let ct = cipher
             .encrypt(
-                &Nonce::from(nonce_bytes),
+                &Nonce::from(*nonce_bytes),
                 Payload {
                     msg: plaintext,
                     aad,
                 },
             )
             .map_err(|_| ManganError::CryptoFailed("hpke_seal_failed"))?;
-        self.seq += 1;
+        self.seq = next_seq;
         Ok(ct)
     }
 
@@ -195,12 +215,19 @@ impl HpkeContext {
         if ciphertext.len() < AES_GCM_TAG_LEN {
             return Err(ManganError::CryptoFailed("hpke_ciphertext_too_short"));
         }
+        if ((ciphertext.len() - AES_GCM_TAG_LEN) as u64) > MAX_HPKE_PLAINTEXT_BYTES {
+            return Err(ManganError::PayloadTooLarge("hpke_ciphertext_too_large"));
+        }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or(ManganError::CryptoFailed("hpke_seq_overflow"))?;
         let nonce_bytes = self.peek_nonce()?;
         let cipher = Aes128Gcm::new_from_slice(self.key.as_slice())
             .map_err(|_| ManganError::CryptoFailed("aes_key_init_failed"))?;
         let pt = cipher
             .decrypt(
-                &Nonce::from(nonce_bytes),
+                &Nonce::from(*nonce_bytes),
                 Payload {
                     msg: ciphertext,
                     aad,
@@ -208,7 +235,7 @@ impl HpkeContext {
             )
             .map_err(|_| ManganError::CryptoFailed("hpke_open_failed"))?;
         // RFC 9180 §5.2: IncrementSeq only after decryption succeeds.
-        self.seq += 1;
+        self.seq = next_seq;
         Ok(pt)
     }
 
@@ -236,6 +263,10 @@ pub fn hpke_setup_base_sender_with_sk(
     pk_r: &[u8; 32],
     info: &[u8],
 ) -> Result<([u8; 32], HpkeContext)> {
+    if pk_r.iter().all(|&b| b == 0) {
+        sk_e_bytes.zeroize();
+        return Err(ManganError::CryptoFailed("x25519_zero_public_key"));
+    }
     let sk_e = StaticSecret::from(sk_e_bytes);
     sk_e_bytes.zeroize();
     let pk_e = PublicKey::from(&sk_e);
@@ -260,6 +291,9 @@ pub fn hpke_setup_base_recipient(
     sk_r_bytes: &[u8; 32],
     info: &[u8],
 ) -> Result<HpkeContext> {
+    if enc.iter().all(|&b| b == 0) {
+        return Err(ManganError::CryptoFailed("x25519_zero_public_key"));
+    }
     let sk_r = StaticSecret::from(*sk_r_bytes);
     let pk_r = PublicKey::from(&sk_r);
     let pk_e = PublicKey::from(*enc);
@@ -377,6 +411,9 @@ fn read_field_section(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, String
             .ok_or(ManganError::InvalidInput("bhttp_header_name_overflow"))?;
         let k = String::from_utf8(buf[*pos..kend].to_vec())
             .map_err(|_| ManganError::InvalidInput("bhttp_header_utf8"))?;
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+            return Err(ManganError::InvalidInput("bhttp_invalid_header"));
+        }
         *pos = kend;
 
         let vlen = usize::try_from(read_quic_varint(buf, pos)?)
@@ -387,6 +424,9 @@ fn read_field_section(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, String
             .ok_or(ManganError::InvalidInput("bhttp_header_val_overflow"))?;
         let v = String::from_utf8(buf[*pos..vend].to_vec())
             .map_err(|_| ManganError::InvalidInput("bhttp_header_utf8"))?;
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(ManganError::InvalidInput("bhttp_invalid_header"));
+        }
         *pos = vend;
         headers.push((k, v));
     }
@@ -448,7 +488,11 @@ pub fn decode_bhttp_response(bytes: &[u8]) -> Result<BhttpResponse> {
     pos = body_end;
     if pos < bytes.len() {
         let _trailers = read_field_section(bytes, &mut pos)?;
-        if bytes[pos..].iter().any(|&b| b != 0) {
+        let padding = &bytes[pos..];
+        if padding.len() > MAX_BHTTP_PADDING_BYTES {
+            return Err(ManganError::PayloadTooLarge("bhttp_excessive_padding"));
+        }
+        if padding.iter().any(|&b| b != 0) {
             return Err(ManganError::InvalidInput("bhttp_nonzero_padding"));
         }
     }
@@ -461,6 +505,12 @@ pub fn decode_bhttp_response(bytes: &[u8]) -> Result<BhttpResponse> {
 
 /// Encodes a Known-Length Response Message (RFC 9292 §3.3, for gateway/testing).
 pub fn encode_bhttp_response(resp: &BhttpResponse) -> Result<Vec<u8>> {
+    if !(100..=599).contains(&resp.status) {
+        return Err(ManganError::InvalidInput("bhttp_invalid_status"));
+    }
+    if resp.body.len() > MAX_BHTTP_BODY_BYTES {
+        return Err(ManganError::PayloadTooLarge("bhttp_body_too_large"));
+    }
     let mut out = Vec::new();
     write_quic_varint(&mut out, 1)?;
     write_quic_varint(&mut out, resp.status as u64)?;
@@ -476,8 +526,16 @@ pub fn encode_bhttp_response(resp: &BhttpResponse) -> Result<Vec<u8>> {
 // ============================================================================
 
 pub struct OhttpClientState {
-    enc: [u8; 32],
+    enc: Zeroizing<[u8; 32]>,
     ctx: HpkeContext,
+}
+
+impl std::fmt::Debug for OhttpClientState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OhttpClientState")
+            .field("ctx", &self.ctx)
+            .finish()
+    }
 }
 
 /// Encapsulates a Binary HTTP request into an RFC 9458 `message/ohttp-req` payload.
@@ -486,6 +544,9 @@ pub fn ohttp_encapsulate_request(
     gateway_pk: &[u8; 32],
     bhttp_request: &[u8],
 ) -> Result<(Vec<u8>, OhttpClientState)> {
+    if bhttp_request.is_empty() || bhttp_request.len() > MAX_OHTTP_PAYLOAD_BYTES {
+        return Err(ManganError::PayloadTooLarge("ohttp_request_invalid_len"));
+    }
     let hdr: [u8; 7] = [
         key_id,
         (HPKE_KEM_X25519_SHA256 >> 8) as u8,
@@ -507,7 +568,13 @@ pub fn ohttp_encapsulate_request(
     wire.extend_from_slice(&enc);
     wire.extend_from_slice(&ct);
 
-    Ok((wire, OhttpClientState { enc, ctx }))
+    Ok((
+        wire,
+        OhttpClientState {
+            enc: Zeroizing::new(enc),
+            ctx,
+        },
+    ))
 }
 
 /// Decapsulates an RFC 9458 `message/ohttp-res` payload using the matching client state.
@@ -518,6 +585,9 @@ pub fn ohttp_decapsulate_response(
     if enc_response.len() < HPKE_MAX_NK_NN + AES_GCM_TAG_LEN {
         return Err(ManganError::CryptoFailed("ohttp_response_too_short"));
     }
+    if enc_response.len() > MAX_OHTTP_PAYLOAD_BYTES + HPKE_MAX_NK_NN + AES_GCM_TAG_LEN {
+        return Err(ManganError::PayloadTooLarge("ohttp_response_too_large"));
+    }
     let response_nonce = &enc_response[..HPKE_MAX_NK_NN];
     let ct = &enc_response[HPKE_MAX_NK_NN..];
 
@@ -525,7 +595,7 @@ pub fn ohttp_decapsulate_response(
         .ctx
         .export(b"message/bhttp response", HPKE_MAX_NK_NN)?;
     let mut salt = Zeroizing::new(Vec::with_capacity(32 + HPKE_MAX_NK_NN));
-    salt.extend_from_slice(&state.enc);
+    salt.extend_from_slice(state.enc.as_slice());
     salt.extend_from_slice(response_nonce);
 
     let (_, prk) = Hkdf::<Sha256>::extract(Some(&salt), &secret);
@@ -553,6 +623,11 @@ pub fn ohttp_gateway_roundtrip(
     if enc_request.len() < 7 + 32 + AES_GCM_TAG_LEN {
         return Err(ManganError::CryptoFailed("ohttp_req_too_short"));
     }
+    if enc_request.len() > MAX_OHTTP_PAYLOAD_BYTES + 7 + 32 + AES_GCM_TAG_LEN
+        || bhttp_response.len() > MAX_OHTTP_PAYLOAD_BYTES
+    {
+        return Err(ManganError::PayloadTooLarge("ohttp_payload_too_large"));
+    }
     let hdr = &enc_request[..7];
     let expected_hdr: [u8; 7] = [
         expected_key_id,
@@ -578,16 +653,16 @@ pub fn ohttp_gateway_roundtrip(
     info.extend_from_slice(hdr);
 
     let mut ctx = hpke_setup_base_recipient(&enc, gateway_sk, &info)?;
-    let req_pt = ctx.open(b"", ct)?;
+    let req_pt = Zeroizing::new(ctx.open(b"", ct)?);
 
-    let mut response_nonce = [0u8; HPKE_MAX_NK_NN];
-    getrandom::fill(&mut response_nonce)
+    let mut response_nonce = Zeroizing::new([0u8; HPKE_MAX_NK_NN]);
+    getrandom::fill(response_nonce.as_mut())
         .map_err(|_| ManganError::CryptoFailed("csprng_unavailable"))?;
 
     let secret = ctx.export(b"message/bhttp response", HPKE_MAX_NK_NN)?;
     let mut salt = Zeroizing::new(Vec::with_capacity(32 + HPKE_MAX_NK_NN));
     salt.extend_from_slice(&enc);
-    salt.extend_from_slice(&response_nonce);
+    salt.extend_from_slice(response_nonce.as_slice());
 
     let (_, prk) = Hkdf::<Sha256>::extract(Some(&salt), &secret);
     let mut aead_key = Zeroizing::new([0u8; HPKE_NK]);
@@ -610,9 +685,9 @@ pub fn ohttp_gateway_roundtrip(
         .map_err(|_| ManganError::CryptoFailed("ohttp_res_encrypt_failed"))?;
 
     let mut wire_resp = Vec::with_capacity(response_nonce.len() + resp_ct.len());
-    wire_resp.extend_from_slice(&response_nonce);
+    wire_resp.extend_from_slice(response_nonce.as_slice());
     wire_resp.extend_from_slice(&resp_ct);
-    Ok((req_pt, wire_resp))
+    Ok((req_pt.to_vec(), wire_resp))
 }
 
 // ============================================================================
@@ -625,6 +700,15 @@ pub const ODOH_MSG_TYPE_RESPONSE: u8 = 0x02;
 pub struct OdohClientState {
     query_plaintext: Zeroizing<Vec<u8>>,
     ctx: HpkeContext,
+}
+
+impl std::fmt::Debug for OdohClientState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OdohClientState")
+            .field("query_len", &self.query_plaintext.len())
+            .field("ctx", &self.ctx)
+            .finish()
+    }
 }
 
 fn parse_odoh_plaintext(pt: &[u8]) -> Result<Vec<u8>> {
@@ -782,19 +866,19 @@ pub fn odoh_target_roundtrip(
     resp_pt.extend_from_slice(dns_response);
     resp_pt.extend_from_slice(&0u16.to_be_bytes());
 
-    let mut response_nonce = [0u8; HPKE_MAX_NK_NN];
-    getrandom::fill(&mut response_nonce)
+    let mut response_nonce = Zeroizing::new([0u8; HPKE_MAX_NK_NN]);
+    getrandom::fill(response_nonce.as_mut())
         .map_err(|_| ManganError::CryptoFailed("csprng_unavailable"))?;
 
     let mut resp_aad = Vec::with_capacity(1 + 2 + response_nonce.len());
     resp_aad.push(ODOH_MSG_TYPE_RESPONSE);
     resp_aad.extend_from_slice(&(response_nonce.len() as u16).to_be_bytes());
-    resp_aad.extend_from_slice(&response_nonce);
+    resp_aad.extend_from_slice(response_nonce.as_slice());
 
     let odoh_secret = ctx.export(b"odoh response", HPKE_NK)?;
     let mut salt = Zeroizing::new(Vec::with_capacity(query_pt.len() + response_nonce.len()));
     salt.extend_from_slice(&query_pt);
-    salt.extend_from_slice(&response_nonce);
+    salt.extend_from_slice(response_nonce.as_slice());
 
     let (_, prk) = Hkdf::<Sha256>::extract(Some(&salt), &odoh_secret);
     let mut aead_key = Zeroizing::new([0u8; HPKE_NK]);

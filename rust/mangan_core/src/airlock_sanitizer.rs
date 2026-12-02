@@ -237,13 +237,27 @@ fn find_html_tag_close(lower: &str, tag: &str) -> Option<usize> {
     None
 }
 
+fn find_tag_close_gt(slice: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in slice.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
 fn extract_html_title(html: &str) -> Option<String> {
     let cleaned = strip_non_title_containers(html);
     let lower = cleaned.to_ascii_lowercase();
     let mut search_from = 0usize;
     while let Some(rel) = find_html_tag_open(&lower[search_from..], "title") {
         let start_tag = search_from + rel;
-        let gt_rel = cleaned[start_tag..].find('>')?;
+        let gt_rel = find_tag_close_gt(&cleaned[start_tag..])?;
         let open_tag = &cleaned[start_tag..start_tag + gt_rel + 1];
         let after_open = start_tag + gt_rel + 1;
         // Skip self-closing `<title/>` tags instead of consuming the rest of the document.
@@ -260,7 +274,8 @@ fn extract_html_title(html: &str) -> Option<String> {
             .collect();
         let collapsed: String = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() {
-            return None;
+            search_from = after_open + end_rel + 1;
+            continue;
         }
         return Some(collapsed.chars().take(180).collect());
     }
@@ -327,22 +342,28 @@ fn html_to_readable_text(sanitized_html: &str) -> String {
 fn extract_validated_links(sanitized_html: &str, base_url: &Url) -> Vec<AirlockLink> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut cursor = sanitized_html;
+    let lower = sanitized_html.to_ascii_lowercase();
+    let mut pos = 0usize;
 
-    while let Some(pos) = cursor.find("<a ") {
-        cursor = &cursor[pos + 3..];
-        let Some(tag_end) = cursor.find('>') else {
+    while let Some(rel) = find_html_tag_open(&lower[pos..], "a") {
+        let tag_start = pos + rel;
+        let Some(gt_rel) = find_tag_close_gt(&sanitized_html[tag_start..]) else {
             break;
         };
-        let attrs = &cursor[..tag_end];
-        cursor = &cursor[tag_end + 1..];
-        let label_raw = if let Some(close) = cursor.find("</a>") {
-            let s = &cursor[..close];
-            cursor = &cursor[close + 4..];
-            s
-        } else {
-            ""
-        };
+        let attrs = &sanitized_html[tag_start + 2..tag_start + gt_rel];
+        let after_open = tag_start + gt_rel + 1;
+        let (label_raw, next_pos) =
+            if let Some(close_rel) = find_html_tag_close(&lower[after_open..], "a") {
+                let close_start = after_open + close_rel;
+                let close_end = lower[close_start..]
+                    .find('>')
+                    .map(|g| close_start + g + 1)
+                    .unwrap_or(sanitized_html.len());
+                (&sanitized_html[after_open..close_start], close_end)
+            } else {
+                ("", after_open)
+            };
+        pos = next_pos;
 
         if let Some(href) = extract_href_attr(attrs) {
             let resolved = match base_url.join(decode_basic_entities(href).trim()) {
@@ -374,16 +395,36 @@ fn extract_validated_links(sanitized_html: &str, base_url: &Url) -> Vec<AirlockL
 }
 
 fn extract_href_attr(attrs: &str) -> Option<&str> {
+    let lower = attrs.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel) = attrs[search_from..].find("href=\"") {
+    while let Some(rel) = lower[search_from..].find("href") {
         let idx = search_from + rel;
-        let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
-        if boundary_ok {
-            let rest = &attrs[idx + 6..];
-            let end = rest.find('"')?;
-            return Some(&rest[..end]);
+        let boundary_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        search_from = idx + 4;
+        if !boundary_ok {
+            continue;
         }
-        search_from = idx + 6;
+        let mut cur = idx + 4;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        if bytes.get(cur) != Some(&b'=') {
+            continue;
+        }
+        cur += 1;
+        while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+            cur += 1;
+        }
+        match bytes.get(cur).copied() {
+            Some(q @ (b'"' | b'\'')) => {
+                let start = cur + 1;
+                let rest = &attrs[start..];
+                let end = rest.find(q as char)?;
+                return Some(&rest[..end]);
+            }
+            _ => continue,
+        }
     }
     None
 }
@@ -392,10 +433,18 @@ fn decode_basic_entities(input: &str) -> String {
     input
         .replace("&lt;", "<")
         .replace("&#60;", "<")
+        .replace("&#x3c;", "<")
+        .replace("&#X3C;", "<")
+        .replace("&#x3C;", "<")
         .replace("&gt;", ">")
         .replace("&#62;", ">")
+        .replace("&#x3e;", ">")
+        .replace("&#X3E;", ">")
+        .replace("&#x3E;", ">")
         .replace("&quot;", "\"")
         .replace("&#34;", "\"")
+        .replace("&#x22;", "\"")
+        .replace("&#X22;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
         .replace("&#X27;", "'")
@@ -407,5 +456,7 @@ fn decode_basic_entities(input: &str) -> String {
         .replace("&nbsp;", " ")
         .replace("&#160;", " ")
         .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+        .replace("&#X26;", "&")
         .replace("&amp;", "&")
 }
