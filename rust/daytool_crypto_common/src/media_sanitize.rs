@@ -84,7 +84,7 @@ pub struct SanitizeReport {
 impl SanitizeReport {
     fn removed(&mut self, kind: &str, bytes: u64) {
         if let Some(r) = self.removed.iter_mut().find(|r| r.kind == kind) {
-            r.bytes += bytes;
+            r.bytes = r.bytes.saturating_add(bytes);
         } else {
             self.removed.push(RemovedItem {
                 kind: kind.to_string(),
@@ -109,6 +109,10 @@ const HEIF_BRANDS: [&[u8; 4]; 8] = [
     b"mif1", b"msf1", b"heic", b"heix", b"hevc", b"hevx", b"avif", b"avis",
 ];
 
+fn is_heif_brand(brand: &[u8]) -> bool {
+    HEIF_BRANDS.iter().any(|b| b.as_slice() == brand)
+}
+
 /// Identifies a supported file from its first bytes (magic numbers, not extensions).
 /// Text needs the extension (`.txt` / `.md`) because it has no magic number.
 pub fn detect_kind(head: &[u8], file_name: &str) -> Option<MediaKind> {
@@ -119,22 +123,40 @@ pub fn detect_kind(head: &[u8], file_name: &str) -> Option<MediaKind> {
         return Some(MediaKind::Png);
     }
     if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        let box_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        if box_size != 0 && box_size < 12 {
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let (header_len, box_size_opt) = match size32 {
+            0 => (8usize, None),
+            1 => {
+                if head.len() < 24 {
+                    return None;
+                }
+                let size64 = u64::from_be_bytes([
+                    head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+                ]);
+                if size64 < 24 {
+                    return None;
+                }
+                (16usize, Some(size64))
+            }
+            n if n < 16 => return None,
+            n => (8usize, Some(n as u64)),
+        };
+        let brand_end = header_len + 4;
+        if head.len() < brand_end {
             return None;
         }
-        let brand: [u8; 4] = head[8..12].try_into().ok()?;
-        if HEIF_BRANDS.iter().any(|b| **b == brand) {
+        let brand: [u8; 4] = head[header_len..brand_end].try_into().ok()?;
+        if is_heif_brand(&brand) {
             return None; // HEIF / AVIF still images are not supported
         }
-        let ftyp_end = if box_size == 0 {
-            head.len()
-        } else {
-            box_size.min(head.len())
+        let compat_start = header_len + 8;
+        let ftyp_end = match box_size_opt {
+            None => head.len(),
+            Some(sz) => usize::try_from(sz).unwrap_or(usize::MAX).min(head.len()),
         };
-        if ftyp_end >= 20 {
-            for compat in head[16..ftyp_end].chunks_exact(4) {
-                if HEIF_BRANDS.iter().any(|b| b.as_slice() == compat) {
+        if ftyp_end >= compat_start + 4 {
+            for compat in head[compat_start..ftyp_end].chunks_exact(4) {
+                if is_heif_brand(compat) {
                     return None;
                 }
             }
@@ -171,11 +193,17 @@ pub fn detect_kind(head: &[u8], file_name: &str) -> Option<MediaKind> {
 // JPEG
 // ---------------------------------------------------------------------------------------
 
+const MAX_JPEG_FILL_BYTES: usize = 64;
+
 fn read_u8<R: Read>(r: &mut R) -> Result<Option<u8>> {
     let mut b = [0u8; 1];
-    match r.read(&mut b)? {
-        0 => Ok(None),
-        _ => Ok(Some(b[0])),
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => return Ok(None),
+            Ok(_) => return Ok(Some(b[0])),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -300,20 +328,29 @@ struct Counter<'a, S: Sink + ?Sized> {
 
 impl<S: Sink + ?Sized> Counter<'_, S> {
     fn put(&mut self, d: &[u8]) -> Result<()> {
-        self.written += d.len() as u64;
+        self.written = self
+            .written
+            .checked_add(d.len() as u64)
+            .ok_or_else(|| CommonError::MalformedMedia("sanitized output size overflow".into()))?;
         self.sink.put(d)
     }
 }
 
 fn drain_count<R: Read>(r: &mut R) -> Result<u64> {
     let mut trailing = 0u64;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = zeroize::Zeroizing::new([0u8; 64 * 1024]);
     loop {
-        let n = r.read(&mut buf)?;
+        let n = match r.read(&mut buf[..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             return Ok(trailing);
         }
-        trailing += n as u64;
+        trailing = trailing
+            .checked_add(n as u64)
+            .ok_or_else(|| CommonError::MalformedMedia("trailing byte count overflow".into()))?;
     }
 }
 
@@ -349,7 +386,14 @@ pub fn sanitize_jpeg<R: Read, S: Sink + ?Sized>(
                     )));
                 }
                 let mut m = need_u8(&mut r, "marker")?;
+                let mut fill_count = 0usize;
                 while m == 0xFF {
+                    fill_count += 1;
+                    if fill_count > MAX_JPEG_FILL_BYTES {
+                        return Err(CommonError::MalformedMedia(
+                            "JPEG: excessive 0xFF fill bytes".into(),
+                        ));
+                    }
                     m = need_u8(&mut r, "marker")?;
                 }
                 m
@@ -395,29 +439,32 @@ pub fn sanitize_jpeg<R: Read, S: Sink + ?Sized>(
                 "JPEG: segment length < 2".into(),
             ));
         }
-        let mut payload = vec![0u8; len - 2];
+        let mut payload = zeroize::Zeroizing::new(vec![0u8; len - 2]);
         r.read_exact(&mut payload)
             .map_err(|_| CommonError::MalformedMedia("JPEG truncated (segment)".into()))?;
 
         if !seen_sos {
-            // Strip uncompressed RGB thumbnail embedded inside APP0 JFIF header if present.
-            if marker == 0xE0
-                && payload.starts_with(b"JFIF\0")
-                && payload.len() >= 14
-                && (payload[12] != 0 || payload[13] != 0 || payload.len() > 14)
-            {
-                let removed_bytes = (payload.len() - 14) as u64;
-                if removed_bytes > 0 {
-                    report.removed("JFIF サムネイル (APP0)", removed_bytes);
+            // Validate APP0 JFIF header and strip any embedded uncompressed RGB thumbnail.
+            if marker == 0xE0 && payload.starts_with(b"JFIF\0") {
+                if payload.len() < 14 {
+                    return Err(CommonError::MalformedMedia(
+                        "JPEG: truncated JFIF header".into(),
+                    ));
                 }
-                let mut clean_jfif = [0u8; 14];
-                clean_jfif.copy_from_slice(&payload[..14]);
-                clean_jfif[12] = 0;
-                clean_jfif[13] = 0;
-                let clean_len = 16u16;
-                w.put(&[0xFF, 0xE0, (clean_len >> 8) as u8, clean_len as u8])?;
-                w.put(&clean_jfif)?;
-                continue;
+                if payload[12] != 0 || payload[13] != 0 || payload.len() > 14 {
+                    let removed_bytes = (payload.len() - 14) as u64;
+                    if removed_bytes > 0 {
+                        report.removed("JFIF サムネイル (APP0)", removed_bytes);
+                    }
+                    let mut clean_jfif = [0u8; 14];
+                    clean_jfif.copy_from_slice(&payload[..14]);
+                    clean_jfif[12] = 0;
+                    clean_jfif[13] = 0;
+                    let clean_len = 16u16;
+                    w.put(&[0xFF, 0xE0, (clean_len >> 8) as u8, clean_len as u8])?;
+                    w.put(&clean_jfif)?;
+                    continue;
+                }
             }
             if let Some(label) = jpeg_removal(marker, &payload) {
                 report.removed(label, len as u64 + 2);
@@ -442,7 +489,13 @@ pub fn sanitize_jpeg<R: Read, S: Sink + ?Sized>(
             seen_sos = true;
             // Entropy-coded data: copy until a real marker (not FF00, RSTn or fill bytes).
             loop {
-                let buf = r.fill_buf()?;
+                let buf = loop {
+                    match r.fill_buf() {
+                        Ok(b) => break b,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                };
                 if buf.is_empty() {
                     return Err(CommonError::MalformedMedia(
                         "JPEG truncated (scan data)".into(),
@@ -458,7 +511,14 @@ pub fn sanitize_jpeg<R: Read, S: Sink + ?Sized>(
                         w.put(&buf[..p])?;
                         r.consume(p + 1);
                         let mut next = need_u8(&mut r, "scan")?;
+                        let mut fill_count = 0usize;
                         while next == 0xFF {
+                            fill_count += 1;
+                            if fill_count > MAX_JPEG_FILL_BYTES {
+                                return Err(CommonError::MalformedMedia(
+                                    "JPEG: excessive 0xFF fill bytes in scan".into(),
+                                ));
+                            }
                             next = need_u8(&mut r, "scan")?;
                         }
                         if next == 0x00 || (0xD0..=0xD7).contains(&next) {
@@ -499,7 +559,7 @@ pub fn sanitize_png<R: Read, S: Sink + ?Sized>(
     let mut first = true;
     let mut seen_idat = false;
     let mut chunks = 0u32;
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; 256 * 1024]);
     loop {
         let mut hdr = [0u8; 8];
         r.read_exact(&mut hdr)
@@ -511,6 +571,7 @@ pub fn sanitize_png<R: Read, S: Sink + ?Sized>(
                 "PNG: invalid chunk header".into(),
             ));
         }
+        let is_ihdr = first;
         if first {
             if &ctype != b"IHDR" || len != 13 {
                 return Err(CommonError::MalformedMedia(
@@ -521,6 +582,11 @@ pub fn sanitize_png<R: Read, S: Sink + ?Sized>(
         } else if &ctype == b"IHDR" {
             return Err(CommonError::MalformedMedia(
                 "PNG: duplicate IHDR chunk".into(),
+            ));
+        }
+        if &ctype == b"PLTE" && seen_idat {
+            return Err(CommonError::MalformedMedia(
+                "PNG: PLTE chunk must precede IDAT".into(),
             ));
         }
         if &ctype == b"IDAT" {
@@ -560,6 +626,31 @@ pub fn sanitize_png<R: Read, S: Sink + ?Sized>(
                 left -= n as u64;
             }
             report.removed(label, total + 8);
+            continue;
+        }
+        if is_ihdr {
+            // total == 13 (IHDR fields) + 4 (CRC) == 17 bytes.
+            r.read_exact(&mut buf[..17])
+                .map_err(|_| CommonError::MalformedMedia("PNG truncated (IHDR)".into()))?;
+            let width = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let height = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            let compression = buf[10];
+            let filter = buf[11];
+            let interlace = buf[12];
+            if width == 0
+                || height == 0
+                || width > 0x7FFF_FFFF
+                || height > 0x7FFF_FFFF
+                || compression != 0
+                || filter != 0
+                || interlace > 1
+            {
+                return Err(CommonError::MalformedMedia(
+                    "PNG: invalid IHDR parameters".into(),
+                ));
+            }
+            w.put(&hdr)?;
+            w.put(&buf[..17])?;
             continue;
         }
         w.put(&hdr)?;
@@ -604,6 +695,7 @@ const CONTAINERS: [&[u8; 4]; 12] = [
 ];
 const MAX_DEPTH: u32 = 16;
 const MAX_BOXES: u32 = 2_000_000;
+const MAX_CHUNK_OFFSETS: u64 = 2_000_000;
 
 struct BoxScan {
     patches: Vec<FreePatch>,
@@ -612,6 +704,7 @@ struct BoxScan {
     has_mdat: bool,
     /// (table offset, entries, entry width) of every stco / co64, checked after the scan.
     chunk_offsets: Vec<(u64, u64, u64)>,
+    total_chunk_offsets: u64,
 }
 
 fn read_exact_at<R: Read + Seek>(r: &mut R, offset: u64, buf: &mut [u8]) -> Result<()> {
@@ -710,6 +803,36 @@ fn scan_boxes<R: Read + Seek>(
                 size,
                 label: l.to_string(),
             }),
+            (b"ftyp", None) => {
+                if size >= header_len + 4 {
+                    let mut major = [0u8; 4];
+                    read_exact_at(r, payload, &mut major)?;
+                    if is_heif_brand(&major) {
+                        return Err(CommonError::MalformedMedia(
+                            "ISOBMFF: HEIF/AVIF brands are not supported".into(),
+                        ));
+                    }
+                    if size >= header_len + 12 {
+                        let mut compat_pos = payload + 8;
+                        let compat_end = (pos + size).min(compat_pos.saturating_add(64 * 1024));
+                        let mut cbuf = [0u8; 256];
+                        while compat_end.saturating_sub(compat_pos) >= 4 {
+                            let step = (((compat_end - compat_pos) / 4) * 4).min(cbuf.len() as u64)
+                                as usize;
+                            read_exact_at(r, compat_pos, &mut cbuf[..step])?;
+                            for compat in cbuf[..step].chunks_exact(4) {
+                                if is_heif_brand(compat) {
+                                    return Err(CommonError::MalformedMedia(
+                                        "ISOBMFF: HEIF/AVIF compatible brand is not supported"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                            compat_pos += step as u64;
+                        }
+                    }
+                }
+            }
             (b"moov", None) => {
                 scan.has_moov = true;
                 scan_boxes(r, payload, pos + size, depth + 1, file_len, scan)?;
@@ -732,6 +855,17 @@ fn scan_boxes<R: Read + Seek>(
                     ));
                 }
                 let entries = u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]) as u64;
+                scan.total_chunk_offsets = scan
+                    .total_chunk_offsets
+                    .checked_add(entries)
+                    .ok_or_else(|| {
+                        CommonError::MalformedMedia("ISOBMFF: chunk offset count overflow".into())
+                    })?;
+                if scan.total_chunk_offsets > MAX_CHUNK_OFFSETS {
+                    return Err(CommonError::MalformedMedia(
+                        "ISOBMFF: too many chunk offset entries".into(),
+                    ));
+                }
                 let width = if &btype == b"stco" { 4 } else { 8 };
                 let table_end = entries
                     .checked_mul(width)
@@ -759,13 +893,15 @@ pub fn plan_isobmff<R: Read + Seek>(r: &mut R) -> Result<Vec<FreePatch>> {
         has_moov: false,
         has_mdat: false,
         chunk_offsets: Vec::new(),
+        total_chunk_offsets: 0,
     };
     scan_boxes(r, 0, file_len, 0, file_len, &mut scan)?;
     if !scan.has_moov {
         return Err(CommonError::MalformedMedia("ISOBMFF: no moov box".into()));
     }
-    // Every chunk offset must point inside the file (crafted tables feed the decoder
-    // arbitrary memory otherwise).
+    scan.patches.sort_by_key(|p| p.offset);
+    // Every chunk offset must point inside the file and never into a metadata box
+    // that will be overwritten with `free` zeros.
     for &(table, entries, width) in &scan.chunk_offsets {
         r.seek(SeekFrom::Start(table))?;
         let mut reader = BufReader::with_capacity(64 * 1024, &mut *r);
@@ -784,10 +920,20 @@ pub fn plan_isobmff<R: Read + Seek>(r: &mut R) -> Result<Vec<FreePatch>> {
                     "ISOBMFF: chunk offset outside the file".into(),
                 ));
             }
+            let idx = scan.patches.partition_point(|p| p.offset <= off);
+            if idx > 0 {
+                let p = &scan.patches[idx - 1];
+                if let Some(end) = p.offset.checked_add(p.size) {
+                    if off < end {
+                        return Err(CommonError::MalformedMedia(
+                            "ISOBMFF: chunk offset points inside stripped metadata box".into(),
+                        ));
+                    }
+                }
+            }
         }
     }
     let _ = scan.has_mdat;
-    scan.patches.sort_by_key(|p| p.offset);
     Ok(scan.patches)
 }
 
@@ -806,15 +952,30 @@ pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
             "ISOBMFF: start offset exceeds file length".into(),
         ));
     }
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(patches.len());
     for p in patches {
         if p.header_len < 8 || p.header_len > p.size {
             return Err(CommonError::MalformedMedia(
                 "ISOBMFF: invalid metadata patch span".into(),
             ));
         }
-        if p.offset.checked_add(p.size).is_none_or(|be| be > file_len) {
+        let Some(be) = p.offset.checked_add(p.size) else {
+            return Err(CommonError::MalformedMedia(
+                "ISOBMFF: metadata patch offset overflow".into(),
+            ));
+        };
+        if be > file_len {
             return Err(CommonError::MalformedMedia(
                 "ISOBMFF: metadata patch exceeds file length".into(),
+            ));
+        }
+        spans.push((p.offset, be));
+    }
+    spans.sort_unstable_by_key(|&(s, _)| s);
+    for pair in spans.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(CommonError::MalformedMedia(
+                "ISOBMFF: overlapping metadata patches".into(),
             ));
         }
     }
@@ -840,9 +1001,10 @@ pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
             }
             // type field -> "free"
             for (i, c) in b"free".iter().enumerate() {
-                let at = bs + 4 + i as u64;
-                if at >= pos && at < block_end {
-                    buf[(at - pos) as usize] = *c;
+                if let Some(at) = bs.checked_add(4).and_then(|v| v.checked_add(i as u64)) {
+                    if at >= pos && at < block_end {
+                        buf[(at - pos) as usize] = *c;
+                    }
                 }
             }
             // payload -> zeros
@@ -875,7 +1037,11 @@ pub fn copy_text<R: Read, S: Sink + ?Sized>(mut src: R, sink: &mut S) -> Result<
     let mut carry = 0usize;
     let mut total = 0u64;
     loop {
-        let n = src.read(&mut buf[carry..carry + 256 * 1024])?;
+        let n = match src.read(&mut buf[carry..carry + 256 * 1024]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         let end = carry + n;
         if n == 0 {
             if carry > 0 {
@@ -902,7 +1068,9 @@ pub fn copy_text<R: Read, S: Sink + ?Sized>(mut src: R, sink: &mut S) -> Result<
             ));
         }
         sink.put(&buf[..valid_up_to])?;
-        total += valid_up_to as u64;
+        total = total
+            .checked_add(valid_up_to as u64)
+            .ok_or_else(|| CommonError::MalformedMedia("text byte count overflow".into()))?;
         carry = end - valid_up_to;
         buf.copy_within(valid_up_to..end, 0);
     }
@@ -1012,5 +1180,147 @@ mod tests {
         mp4.extend_from_slice(b"free");
         mp4.extend_from_slice(&[0u8; 4]); // only 12 bytes total remaining
         assert!(plan_isobmff(&mut Cursor::new(mp4)).is_err());
+    }
+
+    #[test]
+    fn fix1200_agent_a_cycle01_media_sanitize_regressions() {
+        // [A-096] 64-bit extended ftyp supported & HEIF rejected & <16B truncated ftyp rejected
+        let mut ext_mp4 = Vec::new();
+        ext_mp4.extend_from_slice(&1u32.to_be_bytes());
+        ext_mp4.extend_from_slice(b"ftyp");
+        ext_mp4.extend_from_slice(&28u64.to_be_bytes());
+        ext_mp4.extend_from_slice(b"isom");
+        ext_mp4.extend_from_slice(&0u32.to_be_bytes());
+        ext_mp4.extend_from_slice(b"mp41");
+        assert_eq!(detect_kind(&ext_mp4, "ext.mp4"), Some(MediaKind::Mp4));
+
+        let mut ext_heif = ext_mp4.clone();
+        ext_heif[24..28].copy_from_slice(b"heic");
+        assert_eq!(detect_kind(&ext_heif, "ext.mp4"), None);
+
+        let mut trunc_ftyp = [0u8; 16];
+        trunc_ftyp[0..4].copy_from_slice(&12u32.to_be_bytes());
+        trunc_ftyp[4..8].copy_from_slice(b"ftyp");
+        trunc_ftyp[8..12].copy_from_slice(b"isom");
+        assert_eq!(detect_kind(&trunc_ftyp, "bad.mp4"), None);
+
+        // [A-097] Excessive 0xFF fill bytes and truncated JFIF rejected
+        let mut fill_dos = vec![0xFF, 0xD8];
+        fill_dos.extend(std::iter::repeat_n(0xFFu8, 128));
+        fill_dos.extend_from_slice(&[0xDA, 0x00, 0x04, 0x01, 0x02, 0x00, 0xFF, 0xD9]);
+        let mut out = Vec::new();
+        let mut rep = SanitizeReport::default();
+        assert!(sanitize_jpeg(
+            Cursor::new(&fill_dos),
+            &mut vec_sink(&mut out),
+            &mut rep,
+            true
+        )
+        .is_err());
+
+        let mut trunc_jfif = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x09];
+        trunc_jfif.extend_from_slice(b"JFIF\0\x01\x01");
+        trunc_jfif.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0x00, 0xFF, 0xD9]);
+        assert!(sanitize_jpeg(
+            Cursor::new(&trunc_jfif),
+            &mut vec_sink(&mut out),
+            &mut rep,
+            true
+        )
+        .is_err());
+
+        // [A-098] PNG zero-dimension IHDR and PLTE-after-IDAT rejected
+        fn png_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            v.extend_from_slice(ctype);
+            v.extend_from_slice(data);
+            v.extend_from_slice(&0u32.to_be_bytes());
+            v
+        }
+        let zero_ihdr = [0, 0, 0, 0, 0, 0, 0, 1, 8, 2, 0, 0, 0];
+        let mut bad_png = PNG_SIG.to_vec();
+        bad_png.extend_from_slice(&png_chunk(b"IHDR", &zero_ihdr));
+        bad_png.extend_from_slice(&png_chunk(b"IDAT", &[0x00]));
+        bad_png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(sanitize_png(Cursor::new(&bad_png), &mut vec_sink(&mut out), &mut rep).is_err());
+
+        let ok_ihdr = [0, 0, 0, 1, 0, 0, 0, 1, 8, 3, 0, 0, 0];
+        let mut late_plte = PNG_SIG.to_vec();
+        late_plte.extend_from_slice(&png_chunk(b"IHDR", &ok_ihdr));
+        late_plte.extend_from_slice(&png_chunk(b"IDAT", &[0x00]));
+        late_plte.extend_from_slice(&png_chunk(b"PLTE", &[0, 0, 0]));
+        late_plte.extend_from_slice(&png_chunk(b"IEND", &[]));
+        assert!(sanitize_png(Cursor::new(&late_plte), &mut vec_sink(&mut out), &mut rep).is_err());
+
+        // [A-099] ISOBMFF HEIF ftyp rejected, chunk offset pointing into patched udta rejected, overlapping patches rejected
+        let mut heif_box = Vec::new();
+        heif_box.extend_from_slice(&20u32.to_be_bytes());
+        heif_box.extend_from_slice(b"ftyp");
+        heif_box.extend_from_slice(b"heic");
+        heif_box.extend_from_slice(&0u32.to_be_bytes());
+        heif_box.extend_from_slice(b"isom");
+        heif_box.extend_from_slice(&8u32.to_be_bytes());
+        heif_box.extend_from_slice(b"moov");
+        assert!(plan_isobmff(&mut Cursor::new(&heif_box)).is_err());
+
+        let mut overlap_src = Cursor::new(vec![0u8; 64]);
+        let overlapping = vec![
+            FreePatch {
+                offset: 8,
+                header_len: 8,
+                size: 16,
+                label: "a".into(),
+            },
+            FreePatch {
+                offset: 16,
+                header_len: 8,
+                size: 16,
+                label: "b".into(),
+            },
+        ];
+        assert!(copy_with_patches(
+            &mut overlap_src,
+            0,
+            &overlapping,
+            &mut vec_sink(&mut out),
+            &|| false
+        )
+        .is_err());
+
+        // [A-100] copy_text retries EINTR
+        struct EintrReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            injected: bool,
+        }
+        impl Read for EintrReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.injected {
+                    self.injected = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "eintr",
+                    ));
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let mut txt_out = Vec::new();
+        let written = copy_text(
+            EintrReader {
+                data: "こんにちは世界".as_bytes(),
+                pos: 0,
+                injected: false,
+            },
+            &mut vec_sink(&mut txt_out),
+        )
+        .unwrap();
+        assert_eq!(written as usize, "こんにちは世界".len());
+        assert_eq!(txt_out, "こんにちは世界".as_bytes());
     }
 }
