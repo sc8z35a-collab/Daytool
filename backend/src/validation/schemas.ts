@@ -90,10 +90,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const NUL_CHAR_RE = /\x00/;
+
 function requireString(
   obj: Record<string, unknown>,
   field: string,
   maxLength = 4096,
+  allowMultiline = false,
 ): string {
   const val = obj[field];
   if (typeof val !== 'string' || val.trim().length === 0) {
@@ -102,22 +106,32 @@ function requireString(
   if (val.length > maxLength) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' exceeds max length ${maxLength}.`);
   }
+  if (allowMultiline ? NUL_CHAR_RE.test(val) : CONTROL_CHAR_RE.test(val)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' contains invalid control characters.`);
+  }
   return val;
 }
 
-/** Absent, null or empty -> undefined; otherwise a string of at most [maxLength]. */
+/** Absent, null or empty -> undefined; otherwise a non-blank string of at most [maxLength]. */
 function optionalString(
   obj: Record<string, unknown>,
   field: string,
   maxLength: number,
+  allowMultiline = false,
 ): string | undefined {
   const val = obj[field];
   if (val === undefined || val === null || val === '') return undefined;
   if (typeof val !== 'string') {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be a string.`);
   }
+  if (val.trim().length === 0) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must not be whitespace-only.`);
+  }
   if (val.length > maxLength) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' exceeds max length ${maxLength}.`);
+  }
+  if (allowMultiline ? NUL_CHAR_RE.test(val) : CONTROL_CHAR_RE.test(val)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' contains invalid control characters.`);
   }
   return val;
 }
@@ -133,6 +147,7 @@ function optionalNullableString(
   obj: Record<string, unknown>,
   field: string,
   maxLength = 2048,
+  allowMultiline = true,
 ): string | null {
   const val = obj[field];
   if (val === undefined || val === null) return null;
@@ -142,6 +157,9 @@ function optionalNullableString(
   if (val.length > maxLength) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' exceeds max length ${maxLength}.`);
   }
+  if (allowMultiline ? NUL_CHAR_RE.test(val) : CONTROL_CHAR_RE.test(val)) {
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' contains invalid control characters.`);
+  }
   return val;
 }
 
@@ -149,10 +167,17 @@ function requireInt(
   obj: Record<string, unknown>,
   field: string,
   min = 0,
+  max?: number,
 ): number {
   const val = obj[field];
-  if (typeof val !== 'number' || !Number.isInteger(val) || val < min) {
-    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be an integer >= ${min}.`);
+  if (
+    typeof val !== 'number' ||
+    !Number.isSafeInteger(val) ||
+    val < min ||
+    (max !== undefined && val > max)
+  ) {
+    const bound = max !== undefined ? `between ${min} and ${max}` : `>= ${min}`;
+    throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be an integer ${bound}.`);
   }
   return val;
 }
@@ -164,7 +189,7 @@ function optionalNullableInt(
 ): number | null {
   const val = obj[field];
   if (val === undefined || val === null) return null;
-  if (typeof val !== 'number' || !Number.isInteger(val) || val < min) {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < min) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be an integer >= ${min} or null.`);
   }
   return val;
@@ -191,21 +216,62 @@ const MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KB DoS guard
 export async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
-    const declaredBytes = Number.parseInt(contentLength, 10);
-    if (Number.isFinite(declaredBytes) && declaredBytes > MAX_JSON_BODY_BYTES) {
+    const trimmedLen = contentLength.trim();
+    if (!/^\d+$/.test(trimmedLen)) {
+      throw new HttpError(400, 'INVALID_CONTENT_LENGTH', 'Invalid Content-Length header.');
+    }
+    const declaredBytes = Number.parseInt(trimmedLen, 10);
+    if (!Number.isSafeInteger(declaredBytes) || declaredBytes > MAX_JSON_BODY_BYTES) {
       throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
     }
   }
 
   let rawText: string;
-  try {
-    rawText = await request.text();
-  } catch {
-    throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
-  }
-
-  if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
-    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_JSON_BODY_BYTES) {
+            await reader.cancel();
+            throw new HttpError(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds maximum allowed size.',
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    try {
+      rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(merged);
+    } catch {
+      throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid UTF-8.');
+    }
+  } else {
+    try {
+      rawText = await request.text();
+    } catch {
+      throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+    }
+    if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
+      throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+    }
   }
 
   let raw: unknown;
@@ -233,15 +299,24 @@ export function validateGoogleAuthRequest(body: Record<string, unknown>): Google
   }
   let attestationChain: string[] | undefined;
   if (body.attestationChain !== undefined && body.attestationChain !== null) {
-    if (!Array.isArray(body.attestationChain) || body.attestationChain.length > 8) {
+    if (
+      !Array.isArray(body.attestationChain) ||
+      body.attestationChain.length === 0 ||
+      body.attestationChain.length > 8
+    ) {
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
-        "Field 'attestationChain' must be an array of at most 8 base64 certificates.",
+        "Field 'attestationChain' must be a non-empty array of at most 8 base64 certificates.",
       );
     }
     attestationChain = body.attestationChain.map((item, idx) => {
-      if (typeof item !== 'string' || item.length === 0 || item.length > 8192) {
+      if (
+        typeof item !== 'string' ||
+        item.length === 0 ||
+        item.length > 8192 ||
+        /[\s\x00-\x1f\x7f]/.test(item)
+      ) {
         throw new HttpError(
           400,
           'VALIDATION_ERROR',
@@ -292,15 +367,25 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
       throw new HttpError(400, 'VALIDATION_ERROR', 'deviceProfile must be an object or null.');
     }
     const dp = body.deviceProfile;
+    const codecCapabilitiesJson = requireString(dp, 'codecCapabilitiesJson', 65536, true);
+    try {
+      JSON.parse(codecCapabilitiesJson);
+    } catch {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        "Field 'codecCapabilitiesJson' must be valid JSON.",
+      );
+    }
     deviceProfile = {
       deviceId: requireString(dp, 'deviceId', 128),
       manufacturer: requireString(dp, 'manufacturer', 128),
       model: requireString(dp, 'model', 128),
       socModel: requireString(dp, 'socModel', 128),
       androidVersion: requireString(dp, 'androidVersion', 64),
-      sdkInt: requireInt(dp, 'sdkInt', 1),
+      sdkInt: requireInt(dp, 'sdkInt', 1, 1000),
       totalRamBytes: requireInt(dp, 'totalRamBytes', 0),
-      codecCapabilitiesJson: requireString(dp, 'codecCapabilitiesJson', 65536),
+      codecCapabilitiesJson,
       specHash: requireString(dp, 'specHash', 128),
       updatedAt: requireInt(dp, 'updatedAt', 0),
     };
@@ -316,7 +401,7 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
     }
     return {
       settingKey: requireString(item, 'settingKey', 128),
-      settingValue: requireString(item, 'settingValue', 8192),
+      settingValue: requireString(item, 'settingValue', 8192, true),
       updatedAt: requireInt(item, 'updatedAt', 0),
       deletedAt: optionalNullableInt(item, 'deletedAt', 0),
     };
@@ -330,22 +415,44 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
     if (!isObject(item)) {
       throw new HttpError(400, 'VALIDATION_ERROR', `exportLogs[${idx}] must be an object.`);
     }
+    let toolId = 'media_concat';
+    if (item.toolId !== undefined && item.toolId !== null) {
+      if (
+        typeof item.toolId !== 'string' ||
+        item.toolId.trim().length === 0 ||
+        item.toolId.length > 64 ||
+        CONTROL_CHAR_RE.test(item.toolId)
+      ) {
+        throw new HttpError(
+          400,
+          'VALIDATION_ERROR',
+          `Field 'exportLogs[${idx}].toolId' must be a valid non-empty string (<= 64 chars).`,
+        );
+      }
+      toolId = item.toolId;
+    }
+    const startedAt = requireInt(item, 'startedAt', 0);
+    const finishedAt = requireInt(item, 'finishedAt', 0);
+    if (finishedAt < startedAt) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Field 'exportLogs[${idx}].finishedAt' must be >= startedAt.`,
+      );
+    }
     return {
       id: requireString(item, 'id', 128),
       deviceId: requireString(item, 'deviceId', 128),
-      toolId:
-        typeof item.toolId === 'string' && item.toolId.length > 0
-          ? item.toolId.slice(0, 64)
-          : 'media_concat',
-      startedAt: requireInt(item, 'startedAt', 0),
-      finishedAt: requireInt(item, 'finishedAt', 0),
+      toolId,
+      startedAt,
+      finishedAt,
       elapsedMs: requireInt(item, 'elapsedMs', 0),
       itemCount: requireInt(item, 'itemCount', 0),
       totalDurationMs: requireInt(item, 'totalDurationMs', 0),
       aspectRatioLabel: requireString(item, 'aspectRatioLabel', 64),
-      width: requireInt(item, 'width', 1),
-      height: requireInt(item, 'height', 1),
-      fps: requireInt(item, 'fps', 1),
+      width: requireInt(item, 'width', 1, 16384),
+      height: requireInt(item, 'height', 1, 16384),
+      fps: requireInt(item, 'fps', 1, 1000),
       fitMode: requireEnum(item, 'fitMode', FIT_MODES),
       container: requireEnum(item, 'container', CONTAINERS),
       videoCodec: requireEnum(item, 'videoCodec', VIDEO_CODECS),
@@ -356,8 +463,8 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
       predictedSizeBytes: requireInt(item, 'predictedSizeBytes', 0),
       actualSizeBytes: optionalNullableInt(item, 'actualSizeBytes', 0),
       status: requireEnum(item, 'status', LOG_STATUSES),
-      errorMessage: optionalNullableString(item, 'errorMessage', 2048),
-      outputDisplayName: optionalNullableString(item, 'outputDisplayName', 256),
+      errorMessage: optionalNullableString(item, 'errorMessage', 2048, true),
+      outputDisplayName: optionalNullableString(item, 'outputDisplayName', 256, false),
       createdAt: requireInt(item, 'createdAt', 0),
       updatedAt: requireInt(item, 'updatedAt', 0),
       deletedAt: optionalNullableInt(item, 'deletedAt', 0),

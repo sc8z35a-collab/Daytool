@@ -32,7 +32,14 @@ pub fn constant_time_sha256_eq(a: &str, b: &str) -> bool {
     if ab.len() != 64 || bb.len() != 64 {
         return false;
     }
-    bool::from(ab.as_bytes().ct_eq(bb.as_bytes()))
+    let a_hex = ab
+        .bytes()
+        .fold(1u8, |acc, c| acc & u8::from(c.is_ascii_hexdigit()));
+    let b_hex = bb
+        .bytes()
+        .fold(1u8, |acc, c| acc & u8::from(c.is_ascii_hexdigit()));
+    let valid_hex = (a_hex & b_hex).ct_eq(&1u8);
+    bool::from(ab.as_bytes().ct_eq(bb.as_bytes()) & valid_hex)
 }
 
 /// Holds transient secret material (e.g., BYOK API key or query buffer) with automatic drop wipe.

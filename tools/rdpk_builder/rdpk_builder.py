@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import struct
 import wave
 from pathlib import Path
@@ -42,21 +43,47 @@ assert REGION_STRUCT.size == 76
 
 
 def align_up(value: int, align: int = PAGE_ALIGN) -> int:
+    if align <= 0:
+        raise ValueError(f"align must be positive, got {align}")
+    if value < 0:
+        raise ValueError(f"value must be non-negative, got {value}")
     rem = value % align
     return value if rem == 0 else value + (align - rem)
+
+
+def encode_utf8_fixed_name(name: str, max_bytes: int = 31, total_bytes: int = 32) -> bytes:
+    """Truncates a UTF-8 string on a valid codepoint boundary so C strings never split multi-byte chars."""
+    encoded = bytearray()
+    for ch in name:
+        ch_bytes = ch.encode("utf-8")
+        if len(encoded) + len(ch_bytes) > max_bytes:
+            break
+        encoded.extend(ch_bytes)
+    return bytes(encoded).ljust(total_bytes, b"\x00")
+
+
+def _finite_float(val: object, field: str) -> float:
+    f = float(val)  # type: ignore[arg-type]
+    if not math.isfinite(f):
+        raise ValueError(f"Non-finite float for {field}: {val!r}")
+    return f
 
 
 def encode_stereo_pcm(frames_lr: List[Tuple[float, float]], sample_format: int) -> bytes:
     out = bytearray()
     if sample_format == FMT_PCM16_STEREO:
         for l_val, r_val in frames_lr:
-            l16 = max(-32767, min(32767, int(round(l_val * 32767.0))))
-            r16 = max(-32767, min(32767, int(round(r_val * 32767.0))))
+            lf = l_val if math.isfinite(l_val) else 0.0
+            rf = r_val if math.isfinite(r_val) else 0.0
+            l16 = max(-32767, min(32767, int(round(lf * 32767.0))))
+            r16 = max(-32767, min(32767, int(round(rf * 32767.0))))
             out += struct.pack("<hh", l16, r16)
     elif sample_format == FMT_PCM24_STEREO:
         for l_val, r_val in frames_lr:
-            l24 = max(-8388607, min(8388607, int(round(l_val * 8388607.0))))
-            r24 = max(-8388607, min(8388607, int(round(r_val * 8388607.0))))
+            lf = l_val if math.isfinite(l_val) else 0.0
+            rf = r_val if math.isfinite(r_val) else 0.0
+            l24 = max(-8388607, min(8388607, int(round(lf * 8388607.0))))
+            r24 = max(-8388607, min(8388607, int(round(rf * 8388607.0))))
             out += struct.pack("<i", l24)[:3]
             out += struct.pack("<i", r24)[:3]
     else:
@@ -71,10 +98,18 @@ def read_wav_stereo_float(path: Path) -> List[Tuple[float, float]]:
         nch = wf.getnchannels()
         sw = wf.getsampwidth()
         nframes = wf.getnframes()
+        if nch <= 0:
+            raise ValueError(f"{path}: invalid channel count {nch}")
+        if nframes <= 0:
+            raise ValueError(f"{path}: empty WAV file (0 frames)")
         raw = wf.readframes(nframes)
 
     frames: List[Tuple[float, float]] = []
     stride = nch * sw
+    if len(raw) < nframes * stride:
+        raise ValueError(
+            f"{path}: truncated WAV data (got {len(raw)} bytes, expected {nframes * stride})"
+        )
     for i in range(nframes):
         off = i * stride
         if sw == 2:
@@ -125,20 +160,32 @@ def build_rdpk_pack(
     instruments_spec: List[dict],
     hot_head_ms: int = 120,
 ) -> dict:
+    if not instruments_spec:
+        raise ValueError("instruments_spec must not be empty")
+    if hot_head_ms < 0:
+        raise ValueError(f"hot_head_ms must be non-negative, got {hot_head_ms}")
     hot_head_frames_target = int((SAMPLE_RATE_HZ * hot_head_ms) / 1000)
     inst_entries: List[bytes] = []
     reg_entries: List[bytes] = []
     hot_blob = bytearray()
     body_blob = bytearray()
+    seen_inst_ids: set[int] = set()
 
     region_cursor = 0
     for inst in instruments_spec:
         inst_id = int(inst["instrument_id"])
+        if inst_id in seen_inst_ids:
+            raise ValueError(f"Duplicate instrument_id in pack spec: {inst_id}")
+        seen_inst_ids.add(inst_id)
         regions = inst["regions"]
+        if not regions:
+            raise ValueError(f"Instrument {inst_id} has no regions")
         first_region = region_cursor
         for reg in regions:
             pcm_frames: List[Tuple[float, float]] = reg["pcm_frames"]
             total_frames = len(pcm_frames)
+            if total_frames == 0:
+                raise ValueError(f"Instrument {inst_id} has an empty PCM region")
             hh_frames = min(total_frames, hot_head_frames_target)
             hh_bytes = encode_stereo_pcm(pcm_frames[:hh_frames], sample_format)
             body_bytes = encode_stereo_pcm(pcm_frames[hh_frames:], sample_format)
@@ -149,9 +196,10 @@ def build_rdpk_pack(
             body_blob += body_bytes
 
             loop_mode = int(reg.get("loop_mode", 1))
-            loop_start = int(reg.get("loop_start_frame", min(total_frames - 2, hh_frames + 64)))
+            default_loop_start = max(0, min(total_frames - 2, hh_frames + 64))
+            loop_start = int(reg.get("loop_start_frame", default_loop_start))
             loop_end = int(reg.get("loop_end_frame", max(loop_start + 16, total_frames - 32)))
-            if loop_mode != 0 and (loop_start >= loop_end or loop_end > total_frames):
+            if loop_mode != 0 and (loop_start < 0 or loop_start >= loop_end or loop_end > total_frames):
                 loop_mode = 0
                 loop_start = 0
                 loop_end = 0
@@ -177,18 +225,18 @@ def build_rdpk_pack(
                     loop_end,
                     hh_offset,
                     body_offset,
-                    float(reg.get("attack_sec", 0.006)),
-                    float(reg.get("hold_sec", 0.01)),
-                    float(reg.get("decay_sec", 0.9)),
-                    float(reg.get("sustain_level", 0.65)),
-                    float(reg.get("release_sec", 0.45)),
-                    float(reg.get("filter_cutoff_hz", 11000.0)),
-                    float(reg.get("region_gain_linear", 1.0)),
+                    _finite_float(reg.get("attack_sec", 0.006), "attack_sec"),
+                    _finite_float(reg.get("hold_sec", 0.01), "hold_sec"),
+                    _finite_float(reg.get("decay_sec", 0.9), "decay_sec"),
+                    _finite_float(reg.get("sustain_level", 0.65), "sustain_level"),
+                    _finite_float(reg.get("release_sec", 0.45), "release_sec"),
+                    _finite_float(reg.get("filter_cutoff_hz", 11000.0), "filter_cutoff_hz"),
+                    _finite_float(reg.get("region_gain_linear", 1.0), "region_gain_linear"),
                 )
             )
             region_cursor += 1
 
-        name_bytes = str(inst.get("name", f"Instrument {inst_id}")).encode("utf-8")[:31].ljust(32, b"\x00")
+        name_bytes = encode_utf8_fixed_name(str(inst.get("name", f"Instrument {inst_id}")))
         inst_entries.append(
             INST_STRUCT.pack(
                 inst_id,
@@ -200,7 +248,7 @@ def build_rdpk_pack(
                 int(inst.get("default_reverb_send", 52)),
                 first_region,
                 len(regions),
-                float(inst.get("gain_db", 0.0)),
+                _finite_float(inst.get("gain_db", 0.0), "gain_db"),
                 name_bytes,
             )
         )
@@ -242,16 +290,20 @@ def build_rdpk_pack(
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("wb") as f:
-        f.write(header)
-        f.write(inst_table)
-        f.write(reg_table)
-        f.write(b"\x00" * (hot_offset - f.tell()))
-        f.write(hot_blob)
-        f.write(b"\x00" * (body_offset - f.tell()))
-        f.write(body_blob)
+    file_hasher = hashlib.sha256()
+    tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+    pad1 = b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table)))
+    pad2 = b"\x00" * (body_offset - (hot_offset + len(hot_blob)))
+    try:
+        with tmp_path.open("wb") as f:
+            for chunk in (header, inst_table, reg_table, pad1, hot_blob, pad2, body_blob):
+                f.write(chunk)
+                file_hasher.update(chunk)
+        os.replace(tmp_path, output_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
-    file_sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
+    file_sha256 = file_hasher.hexdigest()
     return {
         "file": output_path.name,
         "station_id": station_id,
@@ -325,7 +377,14 @@ def main() -> int:
 
     meta = build_rdpk_pack(Path(args.out), args.station_id, fmt, specs)
     if args.manifest_out:
-        Path(args.manifest_out).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        manifest_path = Path(args.manifest_out)
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
+        try:
+            tmp_manifest.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_manifest, manifest_path)
+        finally:
+            tmp_manifest.unlink(missing_ok=True)
     print(json.dumps(meta, indent=2))
     return 0
 

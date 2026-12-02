@@ -101,7 +101,7 @@ private:
     };
     std::vector<RetiredBank> retired_banks_;
     std::unique_ptr<RdpkBank> owned_active_bank_;
-    std::mutex bank_mutex_;
+    mutable std::mutex bank_mutex_;
 
     // Composer components (accessed strictly off-RT)
     DualEntropySource     rng_;
@@ -120,6 +120,7 @@ private:
     // RT Audio state (accessed strictly on RT thread when running)
     RadioSynthCore   synth_;
     AutoSpatialMixer mixer_;
+    const RdpkBank*  rt_active_bank_{nullptr};
     bool             has_pending_note_{false};
     NoteEvent        pending_note_{};
     bool             has_pending_cue_{false};

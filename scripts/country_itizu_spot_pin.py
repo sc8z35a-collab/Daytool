@@ -67,6 +67,10 @@ MAX_SPOT_COUNT = 250
 MIN_INTER_SPOT_DISTANCE_M = 400.0
 
 
+def _is_finite_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     r = 6371008.8
     phi1 = math.radians(lat1)
@@ -74,15 +78,19 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     dphi = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dl / 2.0) ** 2
+    a = max(0.0, min(1.0, a))
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
 def validate_spot_db(raw_bytes: bytes) -> tuple[dict, str]:
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
     data = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Spot DB JSON root must be an object")
 
-    if data.get("schemaVersion") != 1:
-        raise ValueError(f"Unexpected schemaVersion: {data.get('schemaVersion')}")
+    schema_ver = data.get("schemaVersion")
+    if isinstance(schema_ver, bool) or schema_ver != 1:
+        raise ValueError(f"Unexpected schemaVersion: {schema_ver}")
     if data.get("prefecture") != "Aichi":
         raise ValueError(f"Expected prefecture 'Aichi', got: {data.get('prefecture')}")
 
@@ -121,9 +129,9 @@ def validate_spot_db(raw_bytes: bytes) -> tuple[dict, str]:
         lat = spot.get("lat")
         lon = spot.get("lon")
         elev = spot.get("elevationM")
-        if not isinstance(lat, (int, float)) or not isinstance(lon, (int, float)):
+        if not _is_finite_number(lat) or not _is_finite_number(lon):
             raise ValueError(f"Spot {sid} has non-numeric coordinates")
-        if not isinstance(elev, (int, float)) or not (-5 <= elev <= 1450):
+        if not _is_finite_number(elev) or not (-5 <= elev <= 1450):
             raise ValueError(f"Spot {sid} has implausible elevationM: {elev}")
 
         if not (AICHI_LAT_MIN <= lat <= AICHI_LAT_MAX and AICHI_LON_MIN <= lon <= AICHI_LON_MAX):
@@ -149,7 +157,7 @@ def validate_spot_db(raw_bytes: bytes) -> tuple[dict, str]:
         if not isinstance(horizon, list) or len(horizon) != 36:
             raise ValueError(f"Spot {sid} must have 36-bin horizonProfileDeg (10-deg steps)")
         for h in horizon:
-            if not isinstance(h, (int, float)) or not (0.0 <= h <= 75.0):
+            if not _is_finite_number(h) or not (0.0 <= h <= 75.0):
                 raise ValueError(f"Spot {sid} has out-of-range horizon angle: {h}")
 
         coords.append((sid, float(lat), float(lon)))

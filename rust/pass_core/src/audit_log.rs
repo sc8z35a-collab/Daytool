@@ -9,8 +9,9 @@
 //! log so rolling back or truncating either chain independently breaks mutual consistency.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,46 @@ type HmacSha256 = Hmac<sha2::Sha256>;
 const CHAIN_CTX: &[u8] = b"SECUA-Z2-AUDIT-v1";
 const ZERO_HASH_HEX: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 const MAX_DETAIL_CHARS: usize = 256;
+const MAX_AUDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_META_FIELD_LEN: usize = 64;
+const MAX_ANCHOR_LEN: usize = 256;
+
+fn append_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(unix)]
+struct FlockGuard(std::os::unix::io::RawFd);
+
+#[cfg(unix)]
+impl FlockGuard {
+    fn lock(file: &File) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        loop {
+            // SAFETY: valid open file descriptor for exclusive advisory lock.
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self(fd));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: fd remains open until caller drops File after guard drops.
+        unsafe {
+            libc::flock(self.0, libc::LOCK_UN);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,29 +105,48 @@ pub fn redact_audit_detail(raw: &str) -> String {
             cleaned.push(ch);
         }
     }
-    // Strip JWT-like 3-part tokens, emails, and long hex secrets (token-by-token, zero regex cost).
-    let redacted_tokens: Vec<String> = cleaned
-        .split_whitespace()
-        .map(|tok| {
-            let trimmed =
-                tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'));
-            if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
-                "[REDACTED_JWT]".to_string()
-            } else if trimmed.contains('@') && trimmed.contains('.') {
-                "[REDACTED_EMAIL]".to_string()
-            } else if trimmed.len() >= 48 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-                "[REDACTED_HEX]".to_string()
-            } else if trimmed.to_ascii_lowercase().starts_with("bearer")
-                || trimmed.to_ascii_lowercase().contains("password=")
-                || trimmed.to_ascii_lowercase().contains("token=")
-                || trimmed.to_ascii_lowercase().contains("secret=")
-            {
-                "[REDACTED_SECRET]".to_string()
-            } else {
-                tok.to_string()
+    // Strip JWT-like 3-part tokens, emails, bearer/auth secrets, and long hex secrets.
+    let mut redacted_tokens: Vec<String> = Vec::new();
+    let mut redact_next_as_secret = false;
+    for tok in cleaned.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'));
+        let lower = trimmed.to_ascii_lowercase();
+        if redact_next_as_secret {
+            redact_next_as_secret = false;
+            if lower == "bearer" || lower == "basic" {
+                redact_next_as_secret = true;
             }
-        })
-        .collect();
+            redacted_tokens.push("[REDACTED_SECRET]".to_string());
+            continue;
+        }
+        if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+            redacted_tokens.push("[REDACTED_JWT]".to_string());
+        } else if trimmed.contains('@') && trimmed.contains('.') {
+            redacted_tokens.push("[REDACTED_EMAIL]".to_string());
+        } else if trimmed.len() >= 48 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            redacted_tokens.push("[REDACTED_HEX]".to_string());
+        } else if lower == "bearer"
+            || lower == "authorization:"
+            || lower == "x-api-key:"
+            || lower == "cookie:"
+        {
+            redact_next_as_secret = true;
+            redacted_tokens.push("[REDACTED_SECRET]".to_string());
+        } else if lower.starts_with("bearer")
+            || lower.contains("password=")
+            || lower.contains("passwd=")
+            || lower.contains("token=")
+            || lower.contains("secret=")
+            || lower.contains("api_key=")
+            || lower.contains("apikey=")
+            || lower.contains("cookie=")
+            || lower.contains("authorization=")
+        {
+            redacted_tokens.push("[REDACTED_SECRET]".to_string());
+        } else {
+            redacted_tokens.push(tok.to_string());
+        }
+    }
     let joined = redacted_tokens.join(" ");
     joined.chars().take(MAX_DETAIL_CHARS).collect()
 }
@@ -133,12 +193,12 @@ fn compute_mac(hmac_key: &[u8], entry_hash: &[u8; 64]) -> Result<[u8; 32]> {
     Ok(mac.finalize().into_bytes().into())
 }
 
-pub fn load_entries(path: &Path) -> Result<Vec<SecuaAuditEntry>> {
-    if !path.exists() {
-        return Ok(Vec::new());
+fn load_entries_from_file(f: &File) -> Result<Vec<SecuaAuditEntry>> {
+    let len = f.metadata()?.len();
+    if len > MAX_AUDIT_FILE_BYTES {
+        return Err(PassError::Format("audit log exceeds size limit".into()));
     }
-    let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let reader = BufReader::new(f.take(MAX_AUDIT_FILE_BYTES));
     let mut entries = Vec::new();
     for (idx, line_res) in reader.lines().enumerate() {
         let line = line_res?;
@@ -150,6 +210,14 @@ pub fn load_entries(path: &Path) -> Result<Vec<SecuaAuditEntry>> {
         entries.push(entry);
     }
     Ok(entries)
+}
+
+pub fn load_entries(path: &Path) -> Result<Vec<SecuaAuditEntry>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let f = File::open(path)?;
+    load_entries_from_file(&f)
 }
 
 /// Appends one zero-PII, hash-chained, HMAC-authenticated entry to [path].
@@ -165,16 +233,45 @@ pub fn append_entry(
     raw_detail: &str,
     pass_anchor_hex: &str,
 ) -> Result<SecuaAuditEntry> {
-    if event_code.is_empty() || event_code.len() > 64 {
+    if event_code.is_empty() || event_code.len() > MAX_META_FIELD_LEN {
         return Err(PassError::InvalidInput("invalid event_code".into()));
     }
-    let existing = load_entries(path)?;
+    if severity.len() > MAX_META_FIELD_LEN || layer.len() > MAX_META_FIELD_LEN {
+        return Err(PassError::InvalidInput(
+            "invalid audit metadata length".into(),
+        ));
+    }
+    let anchor = pass_anchor_hex.trim().to_ascii_lowercase();
+    if anchor.len() > MAX_ANCHOR_LEN || !anchor.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PassError::InvalidInput("invalid pass_anchor_hex".into()));
+    }
+    if hmac_key.len() < 16 {
+        return Err(PassError::InvalidInput("audit hmac key too short".into()));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let _proc_guard = append_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let mut f = OpenOptions::new()
+        .read(true)
+        .create(true)
+        .append(true)
+        .open(path)?;
+    #[cfg(unix)]
+    let _file_lock = FlockGuard::lock(&f)?;
+
+    let existing = load_entries_from_file(&f)?;
     let (seq_no, prev_hash_hex) = match existing.last() {
-        Some(last) => (last.seq_no + 1, last.entry_hash_hex.clone()),
+        Some(last) => (
+            last.seq_no
+                .checked_add(1)
+                .ok_or_else(|| PassError::Format("audit sequence overflow".into()))?,
+            last.entry_hash_hex.clone(),
+        ),
         None => (1, ZERO_HASH_HEX.to_string()),
     };
     let detail = redact_audit_detail(raw_detail);
-    let anchor = pass_anchor_hex.trim().to_ascii_lowercase();
     let hash_bytes = compute_entry_hash(
         seq_no,
         wall_time_ms,
@@ -200,10 +297,6 @@ pub fn append_entry(
         entry_hash_hex: hex(&hash_bytes),
         mac_hex: hex(&mac_bytes),
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let line = serde_json::to_string(&entry).map_err(|e| PassError::Format(e.to_string()))?;
     f.write_all(line.as_bytes())?;
     f.write_all(b"\n")?;
@@ -219,6 +312,16 @@ pub fn verify_chain(
     expected_min_seq: Option<u64>,
     expected_pass_anchor_hex: Option<&str>,
 ) -> SecuaAuditVerifyReport {
+    if hmac_key.len() < 16 {
+        return SecuaAuditVerifyReport {
+            ok: false,
+            count: 0,
+            last_hash_hex: String::new(),
+            last_pass_anchor_hex: String::new(),
+            break_seq_no: Some(0),
+            break_reason: Some("invalid_hmac_key".into()),
+        };
+    }
     let entries = match load_entries(path) {
         Ok(e) => e,
         Err(err) => {
@@ -250,7 +353,7 @@ pub fn verify_chain(
                 )),
             };
         }
-        if e.prev_hash_hex != expected_prev {
+        if !bool::from(e.prev_hash_hex.as_bytes().ct_eq(expected_prev.as_bytes())) {
             return SecuaAuditVerifyReport {
                 ok: false,
                 count: entries.len() as u64,
@@ -316,7 +419,7 @@ pub fn verify_chain(
     }
     if let Some(exp_anchor) = expected_pass_anchor_hex {
         let norm = exp_anchor.trim().to_ascii_lowercase();
-        if !norm.is_empty() && last_pass_anchor != norm {
+        if !norm.is_empty() && !bool::from(last_pass_anchor.as_bytes().ct_eq(norm.as_bytes())) {
             return SecuaAuditVerifyReport {
                 ok: false,
                 count,
@@ -424,6 +527,60 @@ mod tests {
         assert!(!tam.ok);
         assert_eq!(tam.break_reason.as_deref(), Some("entry_hash_mismatch"));
 
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn redacts_bearer_and_cookie_headers_and_fails_close_on_short_key() {
+        let out = redact_audit_detail(
+            "Authorization: Bearer tok_live_abc123 Cookie: sid=secret999 api_key=sk_12345",
+        );
+        assert!(!out.contains("tok_live_abc123"), "{out}");
+        assert!(!out.contains("secret999"), "{out}");
+        assert!(!out.contains("sk_12345"), "{out}");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "secua_audit_empty_{}.db",
+            crate::util::new_id().unwrap()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let rep = verify_chain(&tmp, &[0u8; 4], None, None);
+        assert!(!rep.ok);
+        assert_eq!(rep.break_reason.as_deref(), Some("invalid_hmac_key"));
+    }
+
+    #[test]
+    fn concurrent_append_preserves_valid_chain() {
+        let tmp = std::env::temp_dir().join(format!(
+            "secua_audit_conc_{}.db",
+            crate::util::new_id().unwrap()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let key = [0x42u8; 32];
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let p = tmp.clone();
+                s.spawn(move || {
+                    for i in 0..5 {
+                        append_entry(
+                            &p,
+                            &key,
+                            1000 + i,
+                            i,
+                            "CONC_EVT",
+                            "safe",
+                            "L1",
+                            &format!("t{t}-{i}"),
+                            "",
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let rep = verify_chain(&tmp, &key, Some(20), None);
+        assert!(rep.ok, "{rep:?}");
+        assert_eq!(rep.count, 20);
         let _ = fs::remove_file(&tmp);
     }
 }

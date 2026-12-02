@@ -39,24 +39,52 @@ pub const PINNED_RELEASE_SLH_DSA_PK_HEX: Option<&str> =
 /// Total seed length for an offline Dual PQC keypair (`32 B ML-DSA + 48 B SLH-DSA = 80 B`).
 pub const DUAL_PQ_PACKED_SEED_LEN: usize = 80;
 
+/// Parses compile-time pinned release public key hex strings with fail-closed semantics:
+/// - Both absent/empty -> `Ok(None)` (unpinned development build).
+/// - Partial, invalid hex, or wrong key length -> `Err(RocinError::SignatureInvalid)` (fail closed).
+pub fn parse_pinned_release_keys(
+    ml_env: Option<&str>,
+    slh_env: Option<&str>,
+) -> Result<Option<DualPqPublicKey>> {
+    let ml_hex = ml_env.map(str::trim).filter(|s| !s.is_empty());
+    let slh_hex = slh_env.map(str::trim).filter(|s| !s.is_empty());
+    match (ml_hex, slh_hex) {
+        (None, None) => Ok(None),
+        (Some(ml), Some(slh)) => {
+            let mldsa65_pk = crate::capsule::hex_decode(ml).map_err(|_| {
+                RocinError::SignatureInvalid("malformed pinned ML-DSA-65 public key hex")
+            })?;
+            let slh_dsa_pk = crate::capsule::hex_decode(slh).map_err(|_| {
+                RocinError::SignatureInvalid("malformed pinned SLH-DSA public key hex")
+            })?;
+            if mldsa65_pk.len() != MLDSA65_PK_LEN || slh_dsa_pk.len() != SLH_DSA_SHA2_128S_PK_LEN {
+                return Err(RocinError::SignatureInvalid(
+                    "pinned release public key length mismatch",
+                ));
+            }
+            Ok(Some(DualPqPublicKey {
+                mldsa65_pk,
+                slh_dsa_pk,
+            }))
+        }
+        _ => Err(RocinError::SignatureInvalid(
+            "incomplete compile-time pinned release public key pair",
+        )),
+    }
+}
+
+/// Fail-closed accessor for the compile-time pinned release public key pair injected via
+/// `ROCINTIME_RELEASE_MLDSA65_PK_HEX` and `ROCINTIME_RELEASE_SLH_DSA_PK_HEX`.
+pub fn pinned_release_public_key_checked() -> Result<Option<DualPqPublicKey>> {
+    parse_pinned_release_keys(PINNED_RELEASE_MLDSA65_PK_HEX, PINNED_RELEASE_SLH_DSA_PK_HEX)
+}
+
 /// Parses the compile-time pinned release public key pair injected via
 /// `ROCINTIME_RELEASE_MLDSA65_PK_HEX` and `ROCINTIME_RELEASE_SLH_DSA_PK_HEX`.
-/// Returns `None` in unpinned development builds (fail-closed if malformed).
+/// Returns `None` in unpinned development builds; prefer [`pinned_release_public_key_checked`]
+/// for fail-closed error reporting.
 pub fn pinned_release_public_key() -> Option<DualPqPublicKey> {
-    let ml_hex = PINNED_RELEASE_MLDSA65_PK_HEX?.trim();
-    let slh_hex = PINNED_RELEASE_SLH_DSA_PK_HEX?.trim();
-    if ml_hex.is_empty() || slh_hex.is_empty() {
-        return None;
-    }
-    let mldsa65_pk = crate::capsule::hex_decode(ml_hex).ok()?;
-    let slh_dsa_pk = crate::capsule::hex_decode(slh_hex).ok()?;
-    if mldsa65_pk.len() != MLDSA65_PK_LEN || slh_dsa_pk.len() != SLH_DSA_SHA2_128S_PK_LEN {
-        return None;
-    }
-    Some(DualPqPublicKey {
-        mldsa65_pk,
-        slh_dsa_pk,
-    })
+    pinned_release_public_key_checked().ok().flatten()
 }
 
 /// Public verification key bundle containing both ML-DSA-65 and SLH-DSA-SHA2-128s keys.
@@ -147,12 +175,11 @@ impl DualPqKeypair {
             .sign_randomized(msg, ctx, &mut rng)
             .map_err(|_| RocinError::Crypto("ML-DSA-65 sign failed"))?;
 
-        let mut opt_rand: [u8; 16] = random_array()?;
+        let opt_rand = zeroize::Zeroizing::new(random_array::<16>()?);
         let slh_sig = self
             .slh
-            .try_sign_with_context(msg, ctx, Some(&opt_rand))
+            .try_sign_with_context(msg, ctx, Some(&*opt_rand))
             .map_err(|_| RocinError::Crypto("SLH-DSA sign failed"))?;
-        opt_rand.zeroize();
 
         Ok(DualPqSignature {
             mldsa65_sig: ml_sig.encode().to_vec(),
@@ -242,33 +269,69 @@ pub fn verify_wasm_for_embed(
         ));
     }
 
-    let parsed_sig: Option<(Option<String>, crate::capsule::DualPqSigHex)> = match sig_json {
+    let parsed_sig: Option<(
+        Option<String>,
+        crate::capsule::DualPqSigHex,
+        DualPqSignature,
+    )> = match sig_json {
         Some(raw) if !raw.trim().is_empty() => {
             let v: serde_json::Value = serde_json::from_str(raw)
                 .map_err(|e| RocinError::Format(format!("invalid wasm sig json: {e}")))?;
-            let ml_hex = v["mldsa65_sig_hex"]
-                .as_str()
+            let obj = v
+                .as_object()
+                .ok_or_else(|| RocinError::Format("wasm sig json must be an object".into()))?;
+            let ml_hex = obj
+                .get("mldsa65_sig_hex")
+                .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| RocinError::Format("missing mldsa65_sig_hex".into()))?
                 .to_string();
-            let slh_hex = v["slh_dsa_sha2_128s_sig_hex"]
-                .as_str()
+            let slh_hex = obj
+                .get("slh_dsa_sha2_128s_sig_hex")
+                .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| RocinError::Format("missing slh_dsa_sha2_128s_sig_hex".into()))?
                 .to_string();
-            let sha_opt = v["wasm_sha512_hex"].as_str().map(str::to_string);
+            let mldsa65_sig = crate::capsule::hex_decode(&ml_hex)?;
+            let slh_dsa_sig = crate::capsule::hex_decode(&slh_hex)?;
+            if mldsa65_sig.len() != MLDSA65_SIG_LEN
+                || slh_dsa_sig.len() != SLH_DSA_SHA2_128S_SIG_LEN
+            {
+                return Err(RocinError::SignatureInvalid(
+                    "bundled decryptor.wasm PQC signature length mismatch",
+                ));
+            }
+            let sha_opt = match obj.get("wasm_sha512_hex") {
+                Some(val) => {
+                    let s = val.as_str().ok_or_else(|| {
+                        RocinError::Format("wasm_sha512_hex must be a string".into())
+                    })?;
+                    if s.len() != 128 {
+                        return Err(RocinError::SignatureInvalid(
+                            "bundled decryptor.wasm SHA-512 hex length invalid",
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+                None => None,
+            };
             Some((
                 sha_opt,
                 crate::capsule::DualPqSigHex {
                     mldsa65_sig_hex: ml_hex,
                     slh_dsa_sha2_128s_sig_hex: slh_hex,
                 },
+                DualPqSignature {
+                    mldsa65_sig,
+                    slh_dsa_sig,
+                },
             ))
         }
         _ => None,
     };
 
-    if let Some((Some(expected_sha), _)) = &parsed_sig {
+    if let Some((Some(expected_sha), _, _)) = &parsed_sig {
         let actual_sha: [u8; 64] = Sha512::digest(wasm_bytes).into();
-        if crate::capsule::hex_encode(&actual_sha) != *expected_sha {
+        let actual_hex = crate::capsule::hex_encode(&actual_sha);
+        if !daytool_crypto_common::secure::ct_eq(actual_hex.as_bytes(), expected_sha.as_bytes()) {
             return Err(RocinError::SignatureInvalid(
                 "bundled decryptor.wasm SHA-512 mismatch",
             ));
@@ -277,13 +340,9 @@ pub fn verify_wasm_for_embed(
 
     match pinned_pk {
         Some(pk) => {
-            let (_, sig_hex) = parsed_sig.ok_or(RocinError::SignatureInvalid(
+            let (_, sig_hex, sig) = parsed_sig.ok_or(RocinError::SignatureInvalid(
                 "pinned release build requires Dual PQC signature for decryptor.wasm",
             ))?;
-            let sig = DualPqSignature {
-                mldsa65_sig: crate::capsule::hex_decode(&sig_hex.mldsa65_sig_hex)?,
-                slh_dsa_sig: crate::capsule::hex_decode(&sig_hex.slh_dsa_sha2_128s_sig_hex)?,
-            };
             if !pk.verify(wasm_bytes, CTX_WASM_V1, &sig) {
                 return Err(RocinError::SignatureInvalid(
                     "bundled decryptor.wasm Dual PQC signature verification failed",
@@ -291,7 +350,7 @@ pub fn verify_wasm_for_embed(
             }
             Ok(Some(sig_hex))
         }
-        None => Ok(parsed_sig.map(|(_, s)| s)),
+        None => Ok(parsed_sig.map(|(_, s, _)| s)),
     }
 }
 

@@ -30,11 +30,31 @@ case "${cmd}" in
       echo "=== 3. 16 KB ELF Page Alignment Check (${APK_CANDIDATE}) ==="
       TMP_SO="$(mktemp -d "${TMPDIR:-/tmp}/itizu_so_check_XXXXXX")"
       trap 'rm -rf "${TMP_SO}"' EXIT
-      unzip -q -o "${APK_CANDIDATE}" 'lib/arm64-v8a/*.so' -d "${TMP_SO}" || true
+      if ! unzip -q -o "${APK_CANDIDATE}" 'lib/arm64-v8a/*.so' -d "${TMP_SO}"; then
+        echo "FAIL: unable to extract lib/arm64-v8a/*.so from ${APK_CANDIDATE}" >&2
+        exit 1
+      fi
       FAILED=0
+      CHECKED=0
+      shopt -s nullglob
       for so in "${TMP_SO}"/lib/arm64-v8a/*.so; do
         [[ -f "${so}" ]] || continue
-        bad="$(readelf -lW "${so}" | awk '/LOAD/ {a=$NF; if (a != "0x4000" && a != "0x10000" && a != "0x20000" && a != "0x40000" && a != "0x100000" && a != "0x200000") print a}')"
+        CHECKED=$((CHECKED + 1))
+        bad="$(readelf -lW "${so}" | awk '
+          /LOAD/ {
+            raw = $NF
+            val = 0
+            if (raw ~ /^0[xX][0-9a-fA-F]+$/) {
+              h = tolower(substr(raw, 3))
+              for (i = 1; i <= length(h); i++) {
+                val = val * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1
+              }
+            } else if (raw ~ /^[0-9]+$/) {
+              val = raw + 0
+            }
+            if (val < 16384 || (val % 16384) != 0) print raw
+          }
+        ')"
         if [[ -n "${bad}" ]]; then
           echo "FAIL 16KB align: $(basename "${so}") has LOAD align: ${bad}" >&2
           FAILED=1
@@ -42,6 +62,11 @@ case "${cmd}" in
           echo "OK 16KB align: $(basename "${so}")"
         fi
       done
+      shopt -u nullglob
+      if [[ "${CHECKED}" -eq 0 ]]; then
+        echo "FAIL: no lib/arm64-v8a/*.so libraries found in ${APK_CANDIDATE}" >&2
+        exit 1
+      fi
       [[ "${FAILED}" -eq 0 ]] || exit 1
     else
       echo "INFO: No built APK found yet; skipped APK 16 KB .so scan."

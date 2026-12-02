@@ -7,7 +7,7 @@ import {
 import { verifyAccessToken } from './jwt.js';
 
 const REQUEST_TIMESTAMP_MAX_SKEW_MS = 60_000;
-const REQUEST_NONCE_TTL_MS = 2 * 60 * 1000;
+const REQUEST_NONCE_TTL_MS = 3 * 60 * 1000;
 
 /**
  * L19 replay defense: when `x-daytool-timestamp` / `x-daytool-nonce` headers are sent
@@ -19,10 +19,21 @@ export async function verifyRequestFreshnessHeaders(
   nowMs: number = Date.now(),
 ): Promise<void> {
   const rawTs = request.headers.get('x-daytool-timestamp')?.trim();
+  const nonce = request.headers.get('x-daytool-nonce')?.trim();
+  if (nonce && !rawTs) {
+    throw new HttpError(
+      400,
+      'INVALID_TIMESTAMP',
+      'x-daytool-timestamp is required when x-daytool-nonce is provided.',
+    );
+  }
   if (rawTs) {
+    if (!/^\d+$/.test(rawTs)) {
+      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive integer.');
+    }
     const parsed = Number(rawTs);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive number.');
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive integer.');
     }
     const tsMs = parsed > 1_000_000_000_000 ? parsed : parsed * 1000;
     if (Math.abs(nowMs - tsMs) > REQUEST_TIMESTAMP_MAX_SKEW_MS) {
@@ -32,10 +43,9 @@ export async function verifyRequestFreshnessHeaders(
         'Request timestamp is outside the allowed 60-second skew window.',
       );
     }
-    const nonce = request.headers.get('x-daytool-nonce')?.trim();
     if (nonce) {
-      if (nonce.length > 128) {
-        throw new HttpError(400, 'INVALID_NONCE', 'x-daytool-nonce exceeds max length.');
+      if (nonce.length > 128 || /[\x00-\x1f\x7f]/.test(nonce)) {
+        throw new HttpError(400, 'INVALID_NONCE', 'x-daytool-nonce is invalid or exceeds max length.');
       }
       const fresh = await consumeSingleUseToken(env, 'hdr_nonce', nonce, REQUEST_NONCE_TTL_MS, nowMs);
       if (!fresh) {
@@ -79,15 +89,16 @@ export async function authenticateRequest(
 
   // L17 RFC 9449 DPoP sender-constrained token enforcement
   const boundJkt = payload.cnf?.jkt;
+  const requiredJkt = boundJkt ?? session?.jkt ?? undefined;
   const dpopHeader = request.headers.get('dpop');
   let dpopVerified = false;
 
-  if (boundJkt) {
-    if (!dpopHeader) {
+  if (requiredJkt) {
+    if (scheme !== 'dpop' || !dpopHeader) {
       throw new HttpError(
         401,
         'DPOP_REQUIRED',
-        'This access token is sender-constrained and requires a valid DPoP proof header.',
+        'This access token is sender-constrained and requires a valid DPoP scheme and proof header.',
       );
     }
     await verifyDpopProof(dpopHeader, {
@@ -95,9 +106,15 @@ export async function authenticateRequest(
       url: request.url,
       env,
       expectedAccessToken: rawToken,
-      expectedJkt: boundJkt,
+      expectedJkt: requiredJkt,
     });
     dpopVerified = true;
+  } else if (env.REQUIRE_DPOP === 'true') {
+    throw new HttpError(
+      401,
+      'DPOP_REQUIRED',
+      'Server policy requires DPoP sender-constrained tokens.',
+    );
   } else if (scheme === 'dpop' || dpopHeader) {
     if (!dpopHeader) {
       throw new HttpError(401, 'DPOP_REQUIRED', 'DPoP authorization scheme requires a DPoP header.');
@@ -107,21 +124,16 @@ export async function authenticateRequest(
       url: request.url,
       env,
       expectedAccessToken: rawToken,
+      expectedJkt: undefined,
     });
     dpopVerified = true;
-  } else if (env.REQUIRE_DPOP === 'true') {
-    throw new HttpError(
-      401,
-      'DPOP_REQUIRED',
-      'Server policy requires DPoP sender-constrained tokens.',
-    );
   }
 
   return {
     userId: payload.sub,
     deviceId: payload.deviceId,
     email: payload.email,
-    jkt: boundJkt,
+    jkt: requiredJkt,
     epoch: payload.epoch,
     dpopVerified,
   };

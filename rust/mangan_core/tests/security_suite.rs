@@ -408,4 +408,206 @@ fn zeroize_and_constant_time_digest_helpers_work() {
     assert_eq!(h1.len(), 64);
     assert!(constant_time_sha256_eq(&h1, &h1.to_uppercase()));
     assert!(!constant_time_sha256_eq(&h1, &"0".repeat(64)));
+    assert!(!constant_time_sha256_eq(&"z".repeat(64), &"z".repeat(64)));
+}
+
+#[test]
+fn cycle_1_security_regressions() {
+    // 1. Non-canonical IPv4, bare home.arpa, double trailing dots, and non-global IPv6
+    for bad in [
+        "https://0177.0.0.1/",
+        "https://127.1/",
+        "https://0x7f.0.0.1/",
+        "https://home.arpa/",
+        "https://example.com../",
+        "https://[::127.0.0.1]/",
+        "https://[2001:db8::1]/",
+        "https://[3fff::1]/",
+        "https://[2002:7f00:1::1]/",
+        "https://[100::1]/",
+    ] {
+        assert!(
+            normalize_and_validate_url(bad, true).is_err(),
+            "Expected blocked URL: {bad}"
+        );
+    }
+    let canon = normalize_and_validate_url("https://Example.COM./path", false).unwrap();
+    assert_eq!(canon.normalized_url, "https://example.com/path");
+    assert_eq!(canon.host, "example.com");
+
+    // 2. Airlock strips <script> containing "<body>" and removes SSRF hrefs from sanitized_html
+    let tricky_html = r#"<html><head><script>var s="<body>";alert(1)</script></head><body><p>Safe</p><a href="http://127.0.0.1/admin">loop</a><a href="http://example.com/a?utm_source=x">ok</a></body></html>"#;
+    let doc = sanitize_for_airlock("https://example.com/", tricky_html).unwrap();
+    assert!(!doc.sanitized_html.contains("alert(1)"));
+    assert!(!doc.sanitized_html.contains("127.0.0.1"));
+    assert!(!doc.sanitized_html.contains("utm_source"));
+    assert!(doc.sanitized_html.contains("https://example.com/a"));
+
+    // 3. threat_hash rejects non-ASCII sha256p without panicking, stages atomically, and strips #fragment
+    let mut store = LocalThreatHashStore::new();
+    let before_len = store.len();
+    assert!(store
+        .load_feed_lines("host:good.example\nsha256p:あいうえおかきくけこさ\n")
+        .is_err());
+    assert_eq!(store.len(), before_len);
+    assert_eq!(
+        store
+            .load_feed_lines("url:https://phish.example/login\n")
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .check("phish.example", Some("https://phish.example./login#frag"))
+            .blocked
+    );
+
+    // 4. reranker handles usize::MAX rank_index without overflow and ignores whitespace-padded snippets
+    let reranked = rerank_results(
+        &[
+            RawSearchResult {
+                title: "A".into(),
+                url: "https://example.com/1".into(),
+                snippet: "real snippet".into(),
+                engine: "brave".into(),
+                rank_index: usize::MAX,
+            },
+            RawSearchResult {
+                title: "A".into(),
+                url: "https://example.com/1".into(),
+                snippet: "                    ".into(),
+                engine: "searxng".into(),
+                rank_index: 1,
+            },
+        ],
+        "",
+        true,
+    );
+    assert_eq!(reranked.results.len(), 1);
+    assert_eq!(reranked.results[0].snippet, "real snippet");
+
+    // 5. DNS wire rejects IP literals and TC=1 truncated responses
+    assert!(build_dns_query("1.1.1.1", DNS_TYPE_A).is_err());
+    let tc_pkt = vec![0x00, 0x00, 0x83, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(parse_dns_response_ips(&tc_pkt).is_err());
+}
+
+#[test]
+fn cycle_4_security_regressions() {
+    // [A-161][A-162] adblock_engine rejects double trailing dots, control chars, and NUL rules
+    let engine = ManganAdblockEngine::new(None).unwrap();
+    assert!(engine.check_host("example.com..").is_err());
+    assert!(engine.check_host("example.com/evil").is_err());
+    assert!(engine.check_host("example.com\r\n").is_err());
+    assert!(ManganAdblockEngine::new(Some("||bad.example^\0")).is_err());
+
+    // [A-163][A-164][A-165] airlock_sanitizer ignores commented/scripted <title>, data-href, and rejects NUL
+    let html_c4 = r#"<html><head><!-- <title>Fake Comment Title</title> --><script>var t="<title>Fake Script</title>";</script><title>Real &#x27;Title&#x27;</title ></head><body><a data-href="https://evil.example/x" href="https://docs.rs/ok">Link</a></body></html>"#;
+    let doc = sanitize_for_airlock("https://example.com/", html_c4).unwrap();
+    assert_eq!(doc.title, "Real 'Title'");
+    assert_eq!(doc.links.len(), 1);
+    assert_eq!(doc.links[0].url, "https://docs.rs/ok");
+    assert!(sanitize_for_airlock("https://example.com/", "<html>\0</html>").is_err());
+
+    // [A-166][A-167] dns_wire rejects double trailing dots, non-zero OPCODE, and forward pointers
+    assert!(build_dns_query("example.com..", DNS_TYPE_A).is_err());
+    let bad_opcode = vec![0x00, 0x00, 0x89, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(parse_dns_response_ips(&bad_opcode).is_err());
+    let fwd_ptr = vec![
+        0x00, 0x00, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0e, 0x00,
+        0x01, 0x00, 0x01,
+    ];
+    assert!(parse_dns_response_ips(&fwd_ptr).is_err());
+
+    // [A-168][A-169][A-170] url_policy preserves %20 when no trackers stripped and blocks backslash/.intranet/192.88.99.1/[1.1.1.1]
+    let kept = normalize_and_validate_url("https://example.com/search?q=hello%20world&flag", false)
+        .unwrap();
+    assert_eq!(
+        kept.normalized_url,
+        "https://example.com/search?q=hello%20world&flag"
+    );
+    for bad in [
+        "https://example.com\\@evil.example/",
+        "https://portal.intranet/",
+        "https://wiki.corp/",
+        "https://192.88.99.1/",
+        "https://[1.1.1.1]/",
+    ] {
+        assert!(
+            normalize_and_validate_url(bad, true).is_err(),
+            "Expected blocked URL: {bad}"
+        );
+    }
+
+    // [A-171][A-172] threat_hash preserves path case and never walks IPv4 octets
+    let mut store = LocalThreatHashStore::new();
+    store
+        .load_feed_lines("url:https://Case.Example/PathA\nhost:1.1.1\n")
+        .unwrap();
+    assert!(
+        store
+            .check("case.example", Some("https://case.example/PathA"))
+            .blocked
+    );
+    assert!(
+        !store
+            .check("case.example", Some("https://case.example/patha"))
+            .blocked
+    );
+    assert!(!store.check("9.1.1.1", None).blocked);
+
+    // [A-174][A-176] reranker excludes query from path rules and strips :port in uBlacklist rules
+    let rr = rerank_results(
+        &[RawSearchResult {
+            title: "Docs".into(),
+            url: "https://example.com/safe?next=/blocked".into(),
+            snippet: "clean".into(),
+            engine: "brave".into(),
+            rank_index: 1,
+        }],
+        "*://example.com/blocked*\n*://spam.example:443/*\n",
+        true,
+    );
+    assert_eq!(rr.hidden_count, 0);
+    assert_eq!(rr.results.len(), 1);
+
+    // [A-178][A-180] local_proxy rejects non-exact HTTP version/lowercase connect and invalid DoH inputs
+    let ab = Arc::new(RwLock::new(ManganAdblockEngine::new(None).unwrap()));
+    let th = Arc::new(RwLock::new(LocalThreatHashStore::new()));
+    let mut proxy = LoopbackConnectProxy::start(ab, th, UpstreamMode::FailClosed).unwrap();
+    assert!(proxy
+        .put_doh_resolution("example.com..", vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))])
+        .is_err());
+    assert!(proxy
+        .put_doh_resolution(
+            "example.com",
+            vec![IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)); 17],
+        )
+        .is_err());
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"CONNECT example.com:443 HTTP/9.9\r\nHost: example.com:443\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap_or(0);
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("400 Bad Request"));
+    }
+    proxy.stop();
+
+    // [A-182]-[A-185] oblivious rejects non-zero BHTTP trailing padding, short AEAD tags, and <12B DNS
+    let mut bhttp_bad = encode_bhttp_response(&BhttpResponse {
+        status: 200,
+        headers: vec![],
+        body: b"ok".to_vec(),
+    })
+    .unwrap();
+    bhttp_bad.push(0x01); // non-zero trailing byte after empty trailers
+    assert!(decode_bhttp_response(&bhttp_bad).is_err());
+
+    let sk_bytes = [0x33u8; 32];
+    let sk = StaticSecret::from(sk_bytes);
+    let pk = *PublicKey::from(&sk).as_bytes();
+    assert!(odoh_encapsulate_query(&[1, 2], &pk, &[0u8; 11]).is_err());
+    assert!(ohttp_gateway_roundtrip(1, &sk_bytes, &[0u8; 45], b"x").is_err());
 }

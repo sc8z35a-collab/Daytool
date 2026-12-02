@@ -1,4 +1,4 @@
-import { Env, jsonResponse } from '../env.js';
+import { Env, HttpError, jsonResponse } from '../env.js';
 import { authenticateRequest } from '../auth/middleware.js';
 import { parseJsonBody, validateSyncRequest } from '../validation/schemas.js';
 
@@ -41,6 +41,7 @@ interface ExportLogRow {
 
 /** Maximum rows returned per table in one delta page. */
 export const DELTA_PAGE_LIMIT = 500;
+const SAME_TS_DRAIN_LIMIT = 2000;
 
 /** Bound client clock skew ahead of server time to prevent cursor/LWW poisoning. */
 export const MAX_CLIENT_FUTURE_SKEW_MS = 60_000;
@@ -48,6 +49,11 @@ export const MAX_CLIENT_FUTURE_SKEW_MS = 60_000;
 function clampSyncTimestamp(clientUpdatedAt: number, serverTimeMs: number): number {
   const upperBound = serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS;
   return Math.min(Math.max(clientUpdatedAt, serverTimeMs), upperBound);
+}
+
+function clampDeletedAt(clientDeletedAt: number | null, serverTimeMs: number): number | null {
+  if (clientDeletedAt === null) return null;
+  return Math.min(clientDeletedAt, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS);
 }
 
 export async function handleSync(request: Request, env: Env): Promise<Response> {
@@ -61,6 +67,13 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
   // 1. Upsert device profile only when spec_hash differs (saves D1 write quota)
   if (body.deviceProfile) {
     const dp = body.deviceProfile;
+    if (dp.deviceId !== auth.deviceId) {
+      throw new HttpError(
+        403,
+        'DEVICE_ID_MISMATCH',
+        'deviceProfile.deviceId must match the authenticated deviceId.',
+      );
+    }
     const existingDevice = await env.DB.prepare(
       'SELECT spec_hash FROM user_devices WHERE user_id = ?1 AND device_id = ?2',
     )
@@ -107,6 +120,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
   // 2. LWW upsert for user settings (only overwrites when incoming updated_at >= stored updated_at)
   for (const s of body.settings) {
     const effectiveUpdatedAt = clampSyncTimestamp(s.updatedAt, serverTimeMs);
+    const effectiveDeletedAt = clampDeletedAt(s.deletedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
@@ -116,13 +130,14 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at
          WHERE excluded.updated_at >= user_settings.updated_at`,
-      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, s.deletedAt),
+      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, effectiveDeletedAt),
     );
   }
 
   // 3. Idempotent upsert for export logs (owned strictly by authenticated user)
   for (const log of body.exportLogs) {
     const effectiveUpdatedAt = clampSyncTimestamp(log.updatedAt, serverTimeMs);
+    const effectiveDeletedAt = clampDeletedAt(log.deletedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO export_logs (
@@ -178,7 +193,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         log.outputDisplayName,
         log.createdAt,
         effectiveUpdatedAt,
-        log.deletedAt,
+        effectiveDeletedAt,
       ),
     );
   }
@@ -188,15 +203,16 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
     await env.DB.batch(statements);
   }
 
-  // 4. Delta read using composite indexes (user_id, updated_at) in one batch
+  // 4. Delta read using composite indexes (user_id, updated_at) in one batch.
+  // Fetch DELTA_PAGE_LIMIT + 1 rows so an exact full page does not falsely report hasMore=true.
   const [settingsResult, logsResult] = await env.DB.batch([
     env.DB.prepare(
       `SELECT setting_key, setting_value, updated_at, deleted_at
        FROM user_settings
        WHERE user_id = ?1 AND updated_at > ?2
-       ORDER BY updated_at ASC
+       ORDER BY updated_at ASC, setting_key ASC
        LIMIT ?3`,
-    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT),
+    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT + 1),
     env.DB.prepare(
       `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
               item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
@@ -205,19 +221,23 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
               status, error_message, output_display_name, created_at, updated_at, deleted_at
        FROM export_logs
        WHERE user_id = ?1 AND updated_at > ?2
-       ORDER BY updated_at ASC
+       ORDER BY updated_at ASC, id ASC
        LIMIT ?3`,
-    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT),
+    ).bind(auth.userId, body.lastSyncedAt, DELTA_PAGE_LIMIT + 1),
   ]);
 
-  const remoteSettings = ((settingsResult?.results ?? []) as unknown as SettingRow[]).map((r) => ({
+  const rawSettings = (settingsResult?.results ?? []) as unknown as SettingRow[];
+  const hasMoreSettings = rawSettings.length > DELTA_PAGE_LIMIT;
+  const remoteSettings = rawSettings.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
     settingKey: r.setting_key,
     settingValue: r.setting_value,
     updatedAt: r.updated_at,
     deletedAt: r.deleted_at,
   }));
 
-  const remoteLogs = ((logsResult?.results ?? []) as unknown as ExportLogRow[]).map((r) => ({
+  const rawLogs = (logsResult?.results ?? []) as unknown as ExportLogRow[];
+  const hasMoreLogs = rawLogs.length > DELTA_PAGE_LIMIT;
+  const remoteLogs = rawLogs.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
     id: r.id,
     deviceId: r.device_id,
     toolId: r.tool_id,
@@ -255,20 +275,101 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
     if (l.updatedAt > nextSyncedAt) nextSyncedAt = l.updatedAt;
   }
 
-  // A full page means rows newer than the last returned one may remain. Jumping the
-  // cursor to "now" would skip them forever, so resume just before the earliest cut
-  // point instead (rows sharing that timestamp are re-sent; the client upserts them
-  // idempotently) and tell the client to pull again.
+  // More rows exist beyond this page. Jumping the cursor to "now" would skip them
+  // forever, so resume just before the earliest cut point instead (rows sharing that
+  // timestamp are re-sent; the client upserts them idempotently) and tell the client
+  // to pull again. If an entire page shares one timestamp (so cut - 1 <= lastSyncedAt),
+  // fetch all remaining rows at that timestamp and advance past it to avoid an
+  // infinite pagination loop.
   const cutPoints: number[] = [];
-  if (remoteSettings.length >= DELTA_PAGE_LIMIT) {
+  if (hasMoreSettings && remoteSettings.length > 0) {
     cutPoints.push(remoteSettings[remoteSettings.length - 1]!.updatedAt);
   }
-  if (remoteLogs.length >= DELTA_PAGE_LIMIT) {
+  if (hasMoreLogs && remoteLogs.length > 0) {
     cutPoints.push(remoteLogs[remoteLogs.length - 1]!.updatedAt);
   }
-  const hasMore = cutPoints.length > 0;
+  let hasMore = cutPoints.length > 0;
   if (hasMore) {
-    nextSyncedAt = Math.max(body.lastSyncedAt, Math.min(...cutPoints) - 1);
+    const minCut = Math.min(...cutPoints);
+    if (minCut - 1 <= body.lastSyncedAt) {
+      // Entire page shares timestamp `minCut`: drain remaining rows at `minCut` and advance cursor to `minCut`.
+      const [extraSettingsRes, extraLogsRes, moreSettingsRes, moreLogsRes] = await env.DB.batch([
+        env.DB.prepare(
+          `SELECT setting_key, setting_value, updated_at, deleted_at
+           FROM user_settings
+           WHERE user_id = ?1 AND updated_at = ?2
+           ORDER BY setting_key ASC
+           LIMIT ?3`,
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
+        env.DB.prepare(
+          `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
+                  item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
+                  fit_mode, container, video_codec, encoder_backend, encoder_name,
+                  video_bitrate_bps, audio_bitrate_bps, predicted_size_bytes, actual_size_bytes,
+                  status, error_message, output_display_name, created_at, updated_at, deleted_at
+           FROM export_logs
+           WHERE user_id = ?1 AND updated_at = ?2
+           ORDER BY id ASC
+           LIMIT ?3`,
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
+        env.DB.prepare(
+          `SELECT 1 AS has_row FROM user_settings WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
+        ).bind(auth.userId, minCut),
+        env.DB.prepare(
+          `SELECT 1 AS has_row FROM export_logs WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
+        ).bind(auth.userId, minCut),
+      ]);
+      const seenKeys = new Set(remoteSettings.map((s) => s.settingKey));
+      for (const r of (extraSettingsRes?.results ?? []) as unknown as SettingRow[]) {
+        if (!seenKeys.has(r.setting_key)) {
+          remoteSettings.push({
+            settingKey: r.setting_key,
+            settingValue: r.setting_value,
+            updatedAt: r.updated_at,
+            deletedAt: r.deleted_at,
+          });
+        }
+      }
+      const seenLogIds = new Set(remoteLogs.map((l) => l.id));
+      for (const r of (extraLogsRes?.results ?? []) as unknown as ExportLogRow[]) {
+        if (!seenLogIds.has(r.id)) {
+          remoteLogs.push({
+            id: r.id,
+            deviceId: r.device_id,
+            toolId: r.tool_id,
+            startedAt: r.started_at,
+            finishedAt: r.finished_at,
+            elapsedMs: r.elapsed_ms,
+            itemCount: r.item_count,
+            totalDurationMs: r.total_duration_ms,
+            aspectRatioLabel: r.aspect_ratio_label,
+            width: r.width,
+            height: r.height,
+            fps: r.fps,
+            fitMode: r.fit_mode,
+            container: r.container,
+            videoCodec: r.video_codec,
+            encoderBackend: r.encoder_backend,
+            encoderName: r.encoder_name,
+            videoBitrateBps: r.video_bitrate_bps,
+            audioBitrateBps: r.audio_bitrate_bps,
+            predictedSizeBytes: r.predicted_size_bytes,
+            actualSizeBytes: r.actual_size_bytes,
+            status: r.status,
+            errorMessage: r.error_message,
+            outputDisplayName: r.output_display_name,
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+            deletedAt: r.deleted_at,
+          });
+        }
+      }
+      nextSyncedAt = minCut;
+      hasMore =
+        (moreSettingsRes?.results?.length ?? 0) > 0 || (moreLogsRes?.results?.length ?? 0) > 0;
+    } else {
+      nextSyncedAt = minCut - 1;
+    }
   }
 
   return jsonResponse({

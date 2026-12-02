@@ -420,6 +420,179 @@ void testOnnxRuntimeRealInference() {
 #endif
 }
 
+void testBag500Cycle02Regressions() {
+    // [A-077] nextRange across full INT32_MIN..INT32_MAX span without signed overflow UB.
+    {
+        DualEntropySource rng(0x12345678ULL);
+        for (int i = 0; i < 100; ++i) {
+            const int32_t v = rng.nextRange(std::numeric_limits<int32_t>::min(),
+                                            std::numeric_limits<int32_t>::max());
+            (void)v;
+        }
+    }
+
+    // [A-078] [A-079] [A-081] RDPK validation rejects NaN hold_sec/decay_sec & bad flags,
+    // and builtin bank succeeds at low sample rate without loop_end underflow.
+    {
+        auto pack = buildValidTestRdpk();
+        RdpkHeader hdr{};
+        std::memcpy(&hdr, pack.data(), sizeof(hdr));
+        // Non-zero flags must be rejected.
+        auto bad_flags = pack;
+        RdpkHeader hdr2 = hdr;
+        hdr2.flags = 1U;
+        std::memcpy(bad_flags.data(), &hdr2, sizeof(hdr2));
+        CHECK(!RdpkLoader::validateBuffer(bad_flags.data(), bad_flags.size()).ok);
+
+        // NaN hold_sec must be rejected.
+        auto bad_hold = pack;
+        RdpkRegionDesc reg{};
+        std::memcpy(&reg, bad_hold.data() + hdr.regions_offset, sizeof(reg));
+        reg.hold_sec = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(bad_hold.data() + hdr.regions_offset, &reg, sizeof(reg));
+        CHECK(!RdpkLoader::validateBuffer(bad_hold.data(), bad_hold.size()).ok);
+
+        // Pcm32FloatStereo NaN samples must be sanitized to 0.0f.
+        RuntimeRegion rr{};
+        rr.format = RdpkSampleFormat::Pcm32FloatStereo;
+        rr.desc.total_frames = 1;
+        rr.desc.hot_head_frames = 1;
+        float bad_floats[2] = {std::numeric_limits<float>::quiet_NaN(),
+                               std::numeric_limits<float>::infinity()};
+        rr.hot_head_ptr = reinterpret_cast<const uint8_t*>(bad_floats);
+        rr.hot_head_byte_len = sizeof(bad_floats);
+        float out_l = 1.0f, out_r = 1.0f;
+        RdpkBank::readStereoFrame(rr, 0, out_l, out_r);
+        CHECK(std::isfinite(out_l) && out_l == 0.0f);
+        CHECK(std::isfinite(out_r) && out_r == 0.0f);
+
+        // Low sample rate builtin bank must keep loop bounds strictly inside total_frames.
+        auto low_bank = RdpkLoader::buildBuiltinBank(8000, false);
+        CHECK(low_bank != nullptr);
+        const RuntimeRegion* low_reg = low_bank->findRegion(0, 24, 100, 0, 0);
+        CHECK(low_reg != nullptr);
+        CHECK(low_reg->desc.loop_end_frame < low_reg->desc.total_frames);
+    }
+
+    // [A-087] [A-088] AutoSpatialMixer handles low sample rate, nullptr bus array, NaN inputs & NaN ducking.
+    {
+        AutoSpatialMixer mixer(100); // clamped safely to >= 8000 Hz
+        mixer.setDuckingTarget(std::numeric_limits<float>::quiet_NaN());
+        std::vector<float> out(64 * 2, 1.0f);
+        mixer.processBlock(nullptr, nullptr, 64, out.data());
+        for (float s : out) CHECK(std::isfinite(s));
+
+        std::vector<float> nan_bus(64 * 2, std::numeric_limits<float>::quiet_NaN());
+        float* ptrs[RadioSynthCore::kBusCount] = {
+            nan_bus.data(), nan_bus.data(), nan_bus.data(), nan_bus.data(), nan_bus.data()
+        };
+        mixer.processBlock(ptrs, nan_bus.data(), 64, out.data());
+        for (float s : out) CHECK(std::isfinite(s));
+    }
+
+    // [A-089] [A-090] sampleMaskedInstrument NaN/zero-mask safety & SEVERE thermal lead_density_u8 reset.
+    {
+        DualEntropySource rng(0xCAFEULL);
+        std::array<float, 64> nan_logits{};
+        nan_logits.fill(std::numeric_limits<float>::quiet_NaN());
+        CHECK(EnsemblePitController::sampleMaskedInstrument(nan_logits, 0ULL, rng, 1.0f) == 0U);
+        CHECK(EnsemblePitController::sampleMaskedInstrument(nan_logits, (1ULL << 7U), rng, 1.0f) == 7U);
+        OnnxMicroRunner runner;
+        EnsemblePitController pit;
+        pit.reset(0, 0, rng);
+        GeneratedBarOutput bar{};
+        bar.mix_cue.lead_density_u8 = 250U;
+        pit.generateNextBar(runner, rng, 0xFFFFULL, 0U, RADIO_QUALITY_STANDARD, RADIO_THERMAL_SEVERE, bar);
+        CHECK(bar.mix_cue.lead_density_u8 == 64U);
+    }
+
+    // [A-093] [A-094] [A-095] Bank hot-swap while voices are actively playing must NOT UAF under ASan
+    // and must maintain 0 RT heap allocations.
+    {
+        RadioEngineConfig cfg{};
+        cfg.sample_rate_hz = 48000;
+        cfg.initial_quality = RADIO_QUALITY_STANDARD;
+        cfg.deterministic_seed = 0x7777ULL;
+        cfg.headless_mode = 1;
+
+        RadioOrchestrator orch(cfg);
+        CHECK(orch.start() == 0);
+        std::vector<float> buf(512 * 2, 0.0f);
+        // Trigger voices on the initial bank.
+        for (int i = 0; i < 8; ++i) {
+            orch.renderAudioRt(buf.data(), 512);
+        }
+        // Hot-swap bank multiple times while voices are active and pump retirement.
+        CHECK(orch.setQuality(RADIO_QUALITY_ULTRA) == 0);
+        g_rt_alloc_count = 0;
+        g_rt_alloc_guard = true;
+        for (int i = 0; i < 6; ++i) {
+            orch.renderAudioRt(buf.data(), 512);
+        }
+        g_rt_alloc_guard = false;
+        CHECK(g_rt_alloc_count == 0);
+
+        CHECK(orch.setQuality(RADIO_QUALITY_STANDARD) == 0);
+        orch.pumpComposerOffRt(8.0); // triggers retireOldBanksOffRt()
+        for (int i = 0; i < 6; ++i) {
+            orch.renderAudioRt(buf.data(), 512);
+            for (float s : buf) CHECK(std::isfinite(s));
+        }
+        CHECK(orch.stopAndPurge() == 0);
+    }
+
+    // [A-097] [A-098] AircheckFlacRecorder sanitizes NaN PCM samples and filters pre-origin chapters.
+    {
+        const auto flac_path = std::filesystem::temp_directory_path() / "daytool_radio_nan_test.flac";
+        std::filesystem::remove(flac_path);
+        AircheckFlacRecorder rec;
+        CHECK(rec.startFromPath(flac_path.string(), 48000, 100000ULL, "Test\nStation\x01"));
+        AircheckChapterEvent stale{};
+        stale.frame_position = 50000ULL; // before engine_frame_origin_
+        std::snprintf(stale.title, sizeof(stale.title), "Stale Chapter");
+        rec.pushChapterRt(stale);
+
+        std::vector<float> nan_pcm(512 * 2, std::numeric_limits<float>::quiet_NaN());
+        rec.pushAudioRt(nan_pcm.data(), 512);
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        CHECK(rec.stopAndFinalize());
+        CHECK(rec.recordedChapters() == 1U); // only opening chapter, stale pre-origin ignored
+        std::filesystem::remove(flac_path);
+    }
+}
+
+void testBag500Cycle04Regressions() {
+    // [A-214] Dominant 7th chords (Major V7, Dorian IV7, Lydian II7) must be classified as dom7 (3), not maj7 (4).
+    {
+        const ChordSpec maj_i7 = MacroFormPlanner::buildChord(0, ScaleMode::Major, 0, true);
+        CHECK(maj_i7.quality == 4); // Cmaj7
+        const ChordSpec maj_v7 = MacroFormPlanner::buildChord(0, ScaleMode::Major, 4, true);
+        CHECK(maj_v7.quality == 3); // G7 (dom7)
+        const ChordSpec dor_iv7 = MacroFormPlanner::buildChord(0, ScaleMode::Dorian, 3, true);
+        CHECK(dor_iv7.quality == 3); // F7 (dom7)
+        const ChordSpec lyd_ii7 = MacroFormPlanner::buildChord(0, ScaleMode::Lydian, 1, true);
+        CHECK(lyd_ii7.quality == 3); // D7 (dom7)
+        const ChordSpec min_v7 = MacroFormPlanner::buildChord(0, ScaleMode::Minor, 4, true);
+        CHECK(min_v7.quality == 3); // G7 (raised leading tone dom7)
+    }
+
+    // [A-215] LockFreeSpscRing::resetAndZero zeroes storage and resets ring indices cleanly.
+    {
+        LockFreeSpscRing<uint32_t, 16> ring;
+        for (uint32_t i = 1; i <= 8; ++i) {
+            CHECK(ring.tryPush(0xA5A50000U | i));
+        }
+        CHECK(ring.sizeApprox() == 8U);
+        ring.resetAndZero();
+        CHECK(ring.sizeApprox() == 0U);
+        uint32_t out = 0xDEADBEEFU;
+        CHECK(!ring.tryPop(out));
+        CHECK(ring.tryPush(42U));
+        CHECK(ring.tryPop(out));
+        CHECK(out == 42U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -431,11 +604,13 @@ int main() {
     testAircheckFlacAndChapters();
     testRdpkMutationFuzz();
     testOnnxRuntimeRealInference();
+    testBag500Cycle02Regressions();
+    testBag500Cycle04Regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "radio_core_tests FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT)\n");
+    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT + Cycle02/Cycle04 regressions)\n");
     return 0;
 }

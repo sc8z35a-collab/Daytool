@@ -59,15 +59,29 @@ impl DualKey {
         let (n_aes, n_chacha) = self.nonces(counter);
         let aes =
             Aes256Gcm::new_from_slice(&self.k_aes).map_err(|_| CommonError::Crypto("aes key"))?;
-        let tag1 = aes
-            .encrypt_inout_detached(&n_aes.into(), aad, buf.as_mut_slice().into())
-            .map_err(|_| CommonError::Crypto("aes-gcm seal"))?;
+        let tag1 = match aes.encrypt_inout_detached(&n_aes.into(), aad, buf.as_mut_slice().into()) {
+            Ok(t) => t,
+            Err(_) => {
+                buf.zeroize();
+                return Err(CommonError::Crypto("aes-gcm seal"));
+            }
+        };
         buf.extend_from_slice(&tag1);
-        let chacha = ChaCha20Poly1305::new_from_slice(&self.k_chacha)
-            .map_err(|_| CommonError::Crypto("chacha key"))?;
-        let tag2 = chacha
-            .encrypt_inout_detached(&n_chacha.into(), aad, buf.as_mut_slice().into())
-            .map_err(|_| CommonError::Crypto("chacha seal"))?;
+        let chacha = match ChaCha20Poly1305::new_from_slice(&self.k_chacha) {
+            Ok(c) => c,
+            Err(_) => {
+                buf.zeroize();
+                return Err(CommonError::Crypto("chacha key"));
+            }
+        };
+        let tag2 =
+            match chacha.encrypt_inout_detached(&n_chacha.into(), aad, buf.as_mut_slice().into()) {
+                Ok(t) => t,
+                Err(_) => {
+                    buf.zeroize();
+                    return Err(CommonError::Crypto("chacha seal"));
+                }
+            };
         buf.extend_from_slice(&tag2);
         Ok(())
     }
@@ -84,17 +98,28 @@ impl DualKey {
         let outer_len = buf.len() - TAG_LEN;
         let mut tag2 = [0u8; TAG_LEN];
         tag2.copy_from_slice(&buf[outer_len..]);
-        chacha
+        if chacha
             .decrypt_inout_detached(
                 &n_chacha.into(),
                 aad,
                 (&mut buf[..outer_len]).into(),
                 &tag2.into(),
             )
-            .map_err(|_| CommonError::Tampered("outer ChaCha20-Poly1305 tag mismatch".into()))?;
+            .is_err()
+        {
+            buf.zeroize();
+            return Err(CommonError::Tampered(
+                "outer ChaCha20-Poly1305 tag mismatch".into(),
+            ));
+        }
         buf.truncate(outer_len);
-        let aes =
-            Aes256Gcm::new_from_slice(&self.k_aes).map_err(|_| CommonError::Crypto("aes key"))?;
+        let aes = match Aes256Gcm::new_from_slice(&self.k_aes) {
+            Ok(a) => a,
+            Err(_) => {
+                buf.zeroize();
+                return Err(CommonError::Crypto("aes key"));
+            }
+        };
         let inner_len = buf.len() - TAG_LEN;
         let mut tag1 = [0u8; TAG_LEN];
         tag1.copy_from_slice(&buf[inner_len..]);
@@ -118,9 +143,16 @@ impl DualKey {
 
 /// One-shot helpers for small secrets (key slots): returns ciphertext || tags.
 pub fn seal_small(key: &DualKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD);
+    let cap = plaintext
+        .len()
+        .checked_add(DUAL_OVERHEAD)
+        .ok_or(CommonError::Crypto("plaintext length overflow"))?;
+    let mut buf = Vec::with_capacity(cap);
     buf.extend_from_slice(plaintext);
-    key.seal_in_place(0, aad, &mut buf)?;
+    if let Err(e) = key.seal_in_place(0, aad, &mut buf) {
+        buf.zeroize();
+        return Err(e);
+    }
     Ok(buf)
 }
 

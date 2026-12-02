@@ -334,6 +334,11 @@ def export_and_quantize(
 
 
 def evaluate_model(onnx_path: Path, X_val: np.ndarray, Y_val: np.ndarray) -> dict:
+    n = len(X_val)
+    if n == 0:
+        raise ValueError("X_val must contain at least one validation sample")
+    if len(Y_val) != n:
+        raise ValueError(f"X_val ({n}) and Y_val ({len(Y_val)}) lengths must match")
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     mse_pitch = 0.0
     mse_dur = 0.0
@@ -341,12 +346,13 @@ def evaluate_model(onnx_path: Path, X_val: np.ndarray, Y_val: np.ndarray) -> dic
     top3_hits = 0
 
     t0 = time.perf_counter()
-    for i in range(len(X_val)):
+    for i in range(n):
         p, d, v = sess.run(
             ["pitch_logits", "duration_logits", "velocity_logits"],
             {"features": X_val[i : i + 1]},
         )
-        assert np.all(np.isfinite(p)) and np.all(np.isfinite(d)) and np.all(np.isfinite(v))
+        if not (np.all(np.isfinite(p)) and np.all(np.isfinite(d)) and np.all(np.isfinite(v))):
+            raise ValueError(f"Non-finite ONNX model output detected at validation index {i}")
         yt_p = Y_val[i, 0:12]
         yt_d = Y_val[i, 12:16]
         yt_v = Y_val[i, 16:20]
@@ -356,7 +362,6 @@ def evaluate_model(onnx_path: Path, X_val: np.ndarray, Y_val: np.ndarray) -> dic
         if int(np.argmax(p[0])) in np.argsort(yt_p)[-3:]:
             top3_hits += 1
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    n = len(X_val)
     return {
         "val_samples": n,
         "mse_pitch": round(mse_pitch / n, 5),
@@ -374,6 +379,10 @@ def main() -> int:
     parser.add_argument("--epochs", type=int, default=28, help="Training epochs")
     parser.add_argument("--seed", type=int, default=20261201, help="Deterministic RNG seed")
     args = parser.parse_args()
+    if args.samples <= 0:
+        raise ValueError(f"--samples must be positive, got {args.samples}")
+    if args.epochs <= 0:
+        raise ValueError(f"--epochs must be positive, got {args.epochs}")
 
     out_dir = Path(args.out_dir)
     X_all, Yp, Yd, Yv = build_training_corpus(args.samples + 1000, args.seed)

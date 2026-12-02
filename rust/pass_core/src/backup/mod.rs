@@ -241,10 +241,34 @@ impl Read for SubFile {
 
 impl Seek for SubFile {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let abs = match pos {
-            SeekFrom::Start(o) => self.f.seek(SeekFrom::Start(self.base + o))?,
-            other => self.f.seek(other)?,
+        let target = match pos {
+            SeekFrom::Start(o) => self.base.checked_add(o).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek overflow")
+            })?,
+            SeekFrom::End(delta) => {
+                let end = self.f.seek(SeekFrom::End(0))?;
+                let abs = (end as i128) + (delta as i128);
+                if abs < self.base as i128 || abs > u64::MAX as i128 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "seek before subfile base",
+                    ));
+                }
+                abs as u64
+            }
+            SeekFrom::Current(delta) => {
+                let cur = self.f.stream_position()?;
+                let abs = (cur as i128) + (delta as i128);
+                if abs < self.base as i128 || abs > u64::MAX as i128 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "seek before subfile base",
+                    ));
+                }
+                abs as u64
+            }
         };
+        let abs = self.f.seek(SeekFrom::Start(target))?;
         Ok(abs.saturating_sub(self.base))
     }
 }
@@ -331,16 +355,22 @@ pub struct CreateRequest<'a> {
 }
 
 /// Writes a capsule to `dest` (new file only), then reopens it with the confirmation
-/// values. On any failure the partial file is removed.
+/// values. On any failure after creating `dest`, the partial file is removed (an existing
+/// file at `dest` is never deleted).
 pub fn create(session: &Session, req: &CreateRequest) -> Result<CreateReport> {
-    let res = create_inner(session, req);
-    if res.is_err() {
+    let mut created_file = false;
+    let res = create_inner(session, req, &mut created_file);
+    if res.is_err() && created_file {
         let _ = fs::remove_file(req.dest);
     }
     res
 }
 
-fn create_inner(session: &Session, req: &CreateRequest) -> Result<CreateReport> {
+fn create_inner(
+    session: &Session,
+    req: &CreateRequest,
+    created_file: &mut bool,
+) -> Result<CreateReport> {
     let capsule_id: [u8; 16] = random_array()?;
     let salt: [u8; 32] = random_array()?;
     let slot_salt: [u8; 32] = random_array()?;
@@ -375,6 +405,7 @@ fn create_inner(session: &Session, req: &CreateRequest) -> Result<CreateReport> 
         .write(true)
         .create_new(true)
         .open(req.dest)?;
+    *created_file = true;
     let hb = h.to_bytes();
     f.write_all(CAPSULE_MAGIC)?;
     f.write_all(&CAPSULE_VERSION.to_be_bytes())?;
@@ -527,6 +558,7 @@ fn with_label(name: &str, label: &str) -> String {
 }
 
 /// Restores a capsule into the unlocked vault. `label` is the localized「復元 YYYY-MM-DD」.
+/// Stages all index changes and newly created files so a mid-stream error rolls back cleanly.
 pub fn restore(
     session: &mut Session,
     path: &Path,
@@ -534,23 +566,60 @@ pub fn restore(
     passphrase: &[u8],
     label: &str,
 ) -> Result<MergeReport> {
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let res = restore_staged(
+        session,
+        path,
+        master_pw,
+        passphrase,
+        label,
+        &mut created_files,
+        &mut created_dirs,
+    );
+    if res.is_err() {
+        for f in created_files {
+            let _ = fs::remove_file(f);
+        }
+        for d in created_dirs {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+    res
+}
+
+const MAX_SECRETS_RECORD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LOG_RECORD_BYTES: u64 = 256 * 1024 * 1024;
+
+fn restore_staged(
+    session: &mut Session,
+    path: &Path,
+    master_pw: &[u8],
+    passphrase: &[u8],
+    label: &str,
+    created_files: &mut Vec<PathBuf>,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<MergeReport> {
     let mut f = File::open(path)?;
     let (h, dk, base) = open_header(&mut f, master_pw, passphrase)?;
     let mut r = payload_reader(f, base, &dk)?;
     let mut report = MergeReport::default();
 
-    let existing_secret_hashes: HashSet<String> = session
+    let mut seen_secret_hashes: HashSet<String> = session
         .index
         .secrets
         .iter()
         .map(secret_content_hash)
         .collect();
-    let existing_media_hashes: HashSet<String> = session
+    let mut seen_media_hashes: HashSet<String> = session
         .index
         .media
         .iter()
         .map(|m| m.content_hash.clone())
         .collect();
+    let mut staged_secrets: Vec<SecretRecord> = Vec::new();
+    let mut staged_media: Vec<MediaRecord> = Vec::new();
+    let mut staged_archives: Vec<ArchiveRecord> = Vec::new();
     let mut id_map: HashMap<String, String> = HashMap::new();
     let blobs = session.blobs_dir();
     fs::create_dir_all(&blobs)?;
@@ -564,7 +633,7 @@ pub fn restore(
                     .map_err(|_| PassError::Tampered("manifest".into()))?;
             }
             REC_SECRETS => {
-                if len > 512 * 1024 * 1024 {
+                if len > MAX_SECRETS_RECORD_BYTES {
                     return Err(PassError::Tampered("secrets record length".into()));
                 }
                 let mut buf = Zeroizing::new(vec![0u8; len as usize]);
@@ -576,7 +645,8 @@ pub fn restore(
                     if crate::vault::session::validate_secret_value(&s.value).is_err() {
                         continue;
                     }
-                    if existing_secret_hashes.contains(&secret_content_hash(&s)) {
+                    let shash = secret_content_hash(&s);
+                    if !seen_secret_hashes.insert(shash) {
                         report.secrets_skipped_duplicate += 1;
                         continue;
                     }
@@ -585,6 +655,7 @@ pub fn restore(
                             .index
                             .secrets
                             .iter()
+                            .chain(staged_secrets.iter())
                             .any(|e| e.id == s.id || e.title == s.title);
                     if clash {
                         s.id = new_id()?;
@@ -593,18 +664,19 @@ pub fn restore(
                     } else {
                         report.secrets_added += 1;
                     }
-                    session.index.secrets.push(s);
+                    staged_secrets.push(s);
                 }
             }
             REC_MEDIA => {
                 let mut rec: MediaRecord = serde_json::from_slice(&meta)
                     .map_err(|_| PassError::Tampered("media json".into()))?;
                 let new_item = new_id()?;
-                let path = blobs.join(format!("{new_item}.vp26"));
+                let blob_path = blobs.join(format!("{new_item}.vp26"));
                 let file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&path)?;
+                    .open(&blob_path)?;
+                created_files.push(blob_path.clone());
                 let mut w = ContainerWriter::create(
                     file,
                     session.root_dek().as_slice(),
@@ -624,10 +696,9 @@ pub fn restore(
                 let (file, _) = w.finish()?;
                 file.sync_all()?;
                 let hash = hasher.finish();
-                if existing_media_hashes.contains(&hash)
-                    || session.index.media.iter().any(|m| m.content_hash == hash)
-                {
-                    let _ = fs::remove_file(&path);
+                if !seen_media_hashes.insert(hash.clone()) {
+                    let _ = fs::remove_file(&blob_path);
+                    created_files.pop();
                     report.media_skipped_duplicate += 1;
                     continue;
                 }
@@ -636,6 +707,7 @@ pub fn restore(
                     .index
                     .media
                     .iter()
+                    .chain(staged_media.iter())
                     .any(|m| m.id == rec.id || m.name == rec.name);
                 rec.id = new_item.clone();
                 rec.content_hash = hash;
@@ -648,7 +720,7 @@ pub fn restore(
                     report.media_added += 1;
                 }
                 id_map.insert(old_id, new_item);
-                session.index.media.push(rec);
+                staged_media.push(rec);
             }
             REC_THUMB => {
                 let old_id =
@@ -660,14 +732,16 @@ pub fn restore(
                 r.read_exact(&mut buf)
                     .map_err(|_| PassError::Tampered("thumb record".into()))?;
                 if let Some(new_id) = id_map.get(&old_id).cloned() {
+                    let tpath = session.thumb_path(&new_id)?;
                     session.write_thumb(&new_id, &buf)?;
-                    if let Some(m) = session.index.media.iter_mut().find(|m| m.id == new_id) {
+                    created_files.push(tpath);
+                    if let Some(m) = staged_media.iter_mut().find(|m| m.id == new_id) {
                         m.has_thumb = true;
                     }
                 }
             }
             REC_LOG => {
-                if len > 2 * 1024 * 1024 * 1024 {
+                if len > MAX_LOG_RECORD_BYTES {
                     return Err(PassError::Tampered("log record length".into()));
                 }
                 let mut buf = vec![0u8; len as usize];
@@ -676,14 +750,20 @@ pub fn restore(
                 if buf.len() < 8 {
                     return Err(PassError::Tampered("log record".into()));
                 }
-                let log_len = u64::from_be_bytes(buf[..8].try_into().unwrap()) as usize;
-                if 8 + log_len > buf.len() {
+                let log_len_u64 = u64::from_be_bytes(buf[..8].try_into().unwrap());
+                let log_len = usize::try_from(log_len_u64)
+                    .map_err(|_| PassError::Tampered("log record split".into()))?;
+                let split_end = log_len
+                    .checked_add(8)
+                    .ok_or_else(|| PassError::Tampered("log record split".into()))?;
+                if split_end > buf.len() {
                     return Err(PassError::Tampered("log record split".into()));
                 }
                 let archive_id = new_id()?;
                 let dir = session.dir.join(ARCHIVES_DIR).join(&archive_id);
+                created_dirs.push(dir.clone());
                 let store = LogStore::new(&dir);
-                store.write_archive(&buf[8..8 + log_len], &buf[8 + log_len..])?;
+                store.write_archive(&buf[8..split_end], &buf[split_end..])?;
                 let (verified, entries, summary) = match store.verify(true, 4) {
                     Ok(v) => (
                         v.ok,
@@ -704,7 +784,7 @@ pub fn restore(
                     verified,
                     summary,
                 };
-                session.index.archives.push(rec.clone());
+                staged_archives.push(rec.clone());
                 report.archive = Some(rec);
             }
             REC_END => {
@@ -721,7 +801,18 @@ pub fn restore(
     if !saw_end {
         return Err(PassError::Tampered("capsule end marker missing".into()));
     }
-    session.save_index()?;
+    let prev_secrets = session.index.secrets.len();
+    let prev_media = session.index.media.len();
+    let prev_archives = session.index.archives.len();
+    session.index.secrets.extend(staged_secrets);
+    session.index.media.extend(staged_media);
+    session.index.archives.extend(staged_archives);
+    if let Err(e) = session.save_index() {
+        session.index.secrets.truncate(prev_secrets);
+        session.index.media.truncate(prev_media);
+        session.index.archives.truncate(prev_archives);
+        return Err(e);
+    }
     Ok(report)
 }
 

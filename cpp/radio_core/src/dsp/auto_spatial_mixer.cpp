@@ -19,10 +19,13 @@ inline float sanitize(float x) noexcept {
 } // namespace
 
 void AutoSpatialMixer::Biquad::setHighPass(float sr, float freq_hz, float q) noexcept {
-    const float w0 = 2.0f * kPi * std::clamp(freq_hz, 20.0f, sr * 0.45f) / sr;
+    const float safe_sr = (std::isfinite(sr) && sr >= 8000.0f) ? sr : 48000.0f;
+    const float hi = std::max(20.0f, safe_sr * 0.45f);
+    const float safe_f = std::isfinite(freq_hz) ? std::clamp(freq_hz, 20.0f, hi) : 100.0f;
+    const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
-    const float alpha = s / (2.0f * std::max(0.2f, q));
+    const float alpha = s / (2.0f * std::max(0.2f, std::isfinite(q) ? q : 0.707f));
     const float a0 = 1.0f + alpha;
     b0 = ((1.0f + c) * 0.5f) / a0;
     b1 = (-(1.0f + c)) / a0;
@@ -32,11 +35,15 @@ void AutoSpatialMixer::Biquad::setHighPass(float sr, float freq_hz, float q) noe
 }
 
 void AutoSpatialMixer::Biquad::setPeakingEq(float sr, float freq_hz, float q, float gain_db) noexcept {
-    const float A = std::pow(10.0f, gain_db / 40.0f);
-    const float w0 = 2.0f * kPi * std::clamp(freq_hz, 40.0f, sr * 0.45f) / sr;
+    const float safe_sr = (std::isfinite(sr) && sr >= 8000.0f) ? sr : 48000.0f;
+    const float safe_gain = std::isfinite(gain_db) ? std::clamp(gain_db, -24.0f, 24.0f) : 0.0f;
+    const float A = std::pow(10.0f, safe_gain / 40.0f);
+    const float hi = std::max(40.0f, safe_sr * 0.45f);
+    const float safe_f = std::isfinite(freq_hz) ? std::clamp(freq_hz, 40.0f, hi) : 1000.0f;
+    const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
-    const float alpha = s / (2.0f * std::max(0.2f, q));
+    const float alpha = s / (2.0f * std::max(0.2f, std::isfinite(q) ? q : 1.0f));
     const float a0 = 1.0f + alpha / A;
     b0 = (1.0f + alpha * A) / a0;
     b1 = (-2.0f * c) / a0;
@@ -46,8 +53,12 @@ void AutoSpatialMixer::Biquad::setPeakingEq(float sr, float freq_hz, float q, fl
 }
 
 void AutoSpatialMixer::Biquad::setHighShelf(float sr, float freq_hz, float gain_db) noexcept {
-    const float A = std::pow(10.0f, gain_db / 40.0f);
-    const float w0 = 2.0f * kPi * std::clamp(freq_hz, 100.0f, sr * 0.45f) / sr;
+    const float safe_sr = (std::isfinite(sr) && sr >= 8000.0f) ? sr : 48000.0f;
+    const float safe_gain = std::isfinite(gain_db) ? std::clamp(gain_db, -24.0f, 24.0f) : 0.0f;
+    const float A = std::pow(10.0f, safe_gain / 40.0f);
+    const float hi = std::max(100.0f, safe_sr * 0.45f);
+    const float safe_f = std::isfinite(freq_hz) ? std::clamp(freq_hz, 100.0f, hi) : 1500.0f;
+    const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
     const float alpha = s * 0.5f * std::sqrt((A + 1.0f / A) * (1.0f / 0.707f - 1.0f) + 2.0f);
@@ -61,14 +72,16 @@ void AutoSpatialMixer::Biquad::setHighShelf(float sr, float freq_hz, float gain_
 }
 
 void AutoSpatialMixer::Biquad::processStereo(float& l, float& r) noexcept {
-    const float yl = b0 * l + z1_l;
-    z1_l = sanitize(b1 * l - a1 * yl + z2_l + kDenormal);
-    z2_l = sanitize(b2 * l - a2 * yl + kDenormal);
+    const float xl = sanitize(l);
+    const float yl = sanitize(b0 * xl + z1_l);
+    z1_l = sanitize(b1 * xl - a1 * yl + z2_l + kDenormal);
+    z2_l = sanitize(b2 * xl - a2 * yl + kDenormal);
     l = yl;
 
-    const float yr = b0 * r + z1_r;
-    z1_r = sanitize(b1 * r - a1 * yr + z2_r + kDenormal);
-    z2_r = sanitize(b2 * r - a2 * yr + kDenormal);
+    const float xr = sanitize(r);
+    const float yr = sanitize(b0 * xr + z1_r);
+    z1_r = sanitize(b1 * xr - a1 * yr + z2_r + kDenormal);
+    z2_r = sanitize(b2 * xr - a2 * yr + kDenormal);
     r = yr;
 }
 
@@ -78,7 +91,9 @@ AutoSpatialMixer::AutoSpatialMixer(uint32_t sample_rate_hz) noexcept {
 }
 
 void AutoSpatialMixer::setSampleRate(uint32_t sample_rate_hz) noexcept {
-    sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+    sample_rate_hz_ = (sample_rate_hz == 0)
+        ? 48000U
+        : std::clamp(sample_rate_hz, 8000U, 384000U);
     const float sr = static_cast<float>(sample_rate_hz_);
 
     // Prevent 200-400 Hz low-mid muddiness by clearing space below 150-190 Hz on non-bass buses.
@@ -157,6 +172,7 @@ void AutoSpatialMixer::setQualityTier(RadioQualityTier tier) noexcept {
 }
 
 void AutoSpatialMixer::setDuckingTarget(float gain_linear) noexcept {
+    if (!std::isfinite(gain_linear)) return;
     ducking_target_ = std::clamp(gain_linear, 0.0f, 1.0f);
 }
 
@@ -168,7 +184,7 @@ void AutoSpatialMixer::processDattorroReverbSample(float in_l, float in_r, float
         return;
     }
 
-    const float mono_in = 0.5f * (in_l + in_r);
+    const float mono_in = 0.5f * (sanitize(in_l) + sanitize(in_r));
     predelay_.push(mono_in);
     float x = predelay_.readTap(520); // ~10.8 ms predelay
 
@@ -217,11 +233,11 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
                                     float* interleaved_out) noexcept {
     if (interleaved_out == nullptr || num_frames == 0) return;
 
-    float* lead_bus = bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Lead)];
-    float* harm_bus = bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Harmony)];
-    float* bass_bus = bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Bass)];
-    float* perc_bus = bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Perc)];
-    float* pad_bus  = bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Pad)];
+    float* lead_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Lead)] : nullptr;
+    float* harm_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Harmony)] : nullptr;
+    float* bass_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Bass)] : nullptr;
+    float* perc_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Perc)] : nullptr;
+    float* pad_bus  = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Pad)] : nullptr;
 
     const float sr = static_cast<float>(sample_rate_hz_);
     const uint32_t lufs_step_frames = std::max<uint32_t>(480U, sample_rate_hz_ / 10U); // 100 ms window
@@ -234,16 +250,16 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         const uint32_t iL = n * 2U;
         const uint32_t iR = iL + 1U;
 
-        float ll = lead_bus ? lead_bus[iL] : 0.0f;
-        float lr = lead_bus ? lead_bus[iR] : 0.0f;
-        float hl = harm_bus ? harm_bus[iL] : 0.0f;
-        float hr = harm_bus ? harm_bus[iR] : 0.0f;
-        float bl = bass_bus ? bass_bus[iL] : 0.0f;
-        float br = bass_bus ? bass_bus[iR] : 0.0f;
-        float pl = perc_bus ? perc_bus[iL] : 0.0f;
-        float pr = perc_bus ? perc_bus[iR] : 0.0f;
-        float al = pad_bus  ? pad_bus[iL]  : 0.0f;
-        float ar = pad_bus  ? pad_bus[iR]  : 0.0f;
+        float ll = lead_bus ? sanitize(lead_bus[iL]) : 0.0f;
+        float lr = lead_bus ? sanitize(lead_bus[iR]) : 0.0f;
+        float hl = harm_bus ? sanitize(harm_bus[iL]) : 0.0f;
+        float hr = harm_bus ? sanitize(harm_bus[iR]) : 0.0f;
+        float bl = bass_bus ? sanitize(bass_bus[iL]) : 0.0f;
+        float br = bass_bus ? sanitize(bass_bus[iR]) : 0.0f;
+        float pl = perc_bus ? sanitize(perc_bus[iL]) : 0.0f;
+        float pr = perc_bus ? sanitize(perc_bus[iR]) : 0.0f;
+        float al = pad_bus  ? sanitize(pad_bus[iL])  : 0.0f;
+        float ar = pad_bus  ? sanitize(pad_bus[iR])  : 0.0f;
 
         // Per-role clarity EQ (Idea #3)
         hpf_lead_.processStereo(ll, lr);
@@ -261,8 +277,8 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
 
         // Real-time lead envelope ducks harmony/pad slightly (max -2.5 dB) so melody stays lucid
         const float lead_mag = std::max(std::fabs(ll), std::fabs(lr));
-        lead_env_ = (lead_mag > lead_env_) ? (0.985f * lead_env_ + 0.015f * lead_mag)
-                                           : (0.9994f * lead_env_);
+        lead_env_ = sanitize((lead_mag > lead_env_) ? (0.985f * lead_env_ + 0.015f * lead_mag)
+                                                    : (0.9994f * lead_env_));
         const float sc_duck = 1.0f / (1.0f + 1.25f * lead_env_);
 
         // Dattorro plate reverb
@@ -273,8 +289,8 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         }
 
         // Sum stereo mix
-        float mix_l = ll + (hl + al) * sc_duck + bl * 0.96f + pl * 0.85f + rev_l * reverb_wet_;
-        float mix_r = lr + (hr + ar) * sc_duck + br * 0.96f + pr * 0.85f + rev_r * reverb_wet_;
+        float mix_l = sanitize(ll + (hl + al) * sc_duck + bl * 0.96f + pl * 0.85f + rev_l * reverb_wet_);
+        float mix_r = sanitize(lr + (hr + ar) * sc_duck + br * 0.96f + pr * 0.85f + rev_r * reverb_wet_);
 
         // Slow broadcast AGC toward -16 LUFS
         mix_l *= agc_gain_;
@@ -286,8 +302,8 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         mix_r *= ducking_current_;
 
         // Gentle soft-knee bus saturation before lookahead limiter
-        mix_l = std::tanh(mix_l * 0.85f) / 0.85f;
-        mix_r = std::tanh(mix_r * 0.85f) / 0.85f;
+        mix_l = sanitize(std::tanh(mix_l * 0.85f) / 0.85f);
+        mix_r = sanitize(std::tanh(mix_r * 0.85f) / 0.85f);
 
         // 4x oversampled true-peak estimation via cubic midpoint interpolation between prev and cur
         const float mid_l = 0.5f * (prev_out_l_ + mix_l);

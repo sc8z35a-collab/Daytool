@@ -121,9 +121,9 @@ pub fn calibrate(
     lanes: u32,
 ) -> Result<Calibration> {
     let lanes = lanes.clamp(1, 8);
-    let target_min_ms = target_min_ms.max(100);
-    let target_max_ms = target_max_ms.max(target_min_ms + 100);
-    let target_mid = (target_min_ms + target_max_ms) / 2;
+    let target_min_ms = target_min_ms.clamp(100, 60_000);
+    let target_max_ms = target_max_ms.clamp(target_min_ms.saturating_add(100), 120_000);
+    let target_mid = target_min_ms + (target_max_ms - target_min_ms) / 2;
     let mut m_kib = max_m_kib.clamp(
         KdfParams::MIN_M_KIB.min(max_m_kib.max(8 * lanes)),
         KdfParams::RECOMMENDED.m_kib,
@@ -150,7 +150,7 @@ pub fn calibrate(
             }
             t = floor_t;
         }
-        let estimated = per_pass * t as u64;
+        let estimated = per_pass.saturating_mul(t as u64);
         return Ok(Calibration {
             params: KdfParams {
                 m_kib,
@@ -245,6 +245,12 @@ mod tests {
         // Tiny memory budget so the test stays fast on CI.
         let cal = calibrate(150, 400, 1024, 2).unwrap();
         assert!(cal.params.t_cost >= KdfParams::MIN_T);
+        assert!(cal.params.validate().is_ok());
+    }
+
+    #[test]
+    fn calibration_handles_u64_max_without_overflow() {
+        let cal = calibrate(u64::MAX, u64::MAX, 1024, 1).unwrap();
         assert!(cal.params.validate().is_ok());
     }
 }

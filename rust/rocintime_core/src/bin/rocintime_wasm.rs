@@ -18,6 +18,9 @@ use std::process::ExitCode;
 use rocintime_core::capsule::{hex_decode, UnlockSecret};
 use rocintime_core::params::LockDuration;
 use rocintime_core::streaming::{inspect_file_summary_streaming, unlock_files_streaming};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_RECOVERY_FILE_BYTES: u64 = 64 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -31,29 +34,40 @@ fn main() -> ExitCode {
 }
 
 fn read_recovery_file(path: &Path) -> Result<[String; 4], String> {
-    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let lines: Vec<String> = text
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_RECOVERY_FILE_BYTES {
+        return Err("recovery file exceeds 64 KiB safety limit".into());
+    }
+    let text = Zeroizing::new(fs::read_to_string(path).map_err(|e| e.to_string())?);
+    let mut lines: Vec<String> = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
     if lines.len() != 4 {
+        for l in &mut lines {
+            l.zeroize();
+        }
         return Err("recovery file must contain exactly 4 lines".into());
     }
-    Ok([
+    let arr = [
         lines[0].clone(),
         lines[1].clone(),
         lines[2].clone(),
         lines[3].clone(),
-    ])
+    ];
+    for l in &mut lines {
+        l.zeroize();
+    }
+    Ok(arr)
 }
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut sig_hex: Option<String> = None;
-    let mut passphrase: Option<String> = None;
+    let mut passphrase: Option<Zeroizing<String>> = None;
     let mut recovery_file: Option<PathBuf> = None;
     let mut pk_override: Option<[u8; 96]> = None;
     let mut health_only = false;
@@ -75,7 +89,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             "--passphrase" => {
                 i += 1;
-                passphrase = Some(args.get(i).ok_or("--passphrase requires value")?.clone());
+                passphrase = Some(Zeroizing::new(
+                    args.get(i).ok_or("--passphrase requires value")?.clone(),
+                ));
             }
             "--recovery-file" => {
                 i += 1;
@@ -100,9 +116,17 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 
     if health_only {
+        if sig_hex.is_some() || out_dir.is_some() || passphrase.is_some() || recovery_file.is_some()
+        {
+            return Err("--health cannot be combined with unlock flags".into());
+        }
         let h = inspect_file_summary_streaming(&inputs[0]).map_err(|e| e.to_string())?;
         println!("{}", serde_json::to_string(&h).map_err(|e| e.to_string())?);
         return Ok(());
+    }
+
+    if passphrase.is_some() && recovery_file.is_some() {
+        return Err("cannot specify both --passphrase and --recovery-file".into());
     }
 
     let sig: [u8; 48] = hex_decode(&sig_hex.ok_or("missing --sig-hex")?)
@@ -111,7 +135,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|_| "sig must be 48 bytes")?;
     let out_d = out_dir.ok_or("missing --out-dir")?;
 
-    let sheet_lines = match recovery_file {
+    let mut sheet_lines = match recovery_file {
         Some(ref p) => Some(read_recovery_file(p)?),
         None => None,
     };
@@ -124,7 +148,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
 
     let path_refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    let unlocked = unlock_files_streaming(
+    let unlock_res = unlock_files_streaming(
         &path_refs,
         &sig,
         secret,
@@ -132,8 +156,13 @@ fn run(args: &[String]) -> Result<(), String> {
         pk_override,
         &out_d,
         None,
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    if let Some(ref mut arr) = sheet_lines {
+        for s in arr.iter_mut() {
+            s.zeroize();
+        }
+    }
+    let unlocked = unlock_res.map_err(|e| e.to_string())?;
 
     println!(
         "{}",

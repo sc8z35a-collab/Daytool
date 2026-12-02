@@ -73,6 +73,9 @@ const PRIMARY_DOC_SUFFIXES: &[&str] = &[
     "owasp.org",
 ];
 
+pub const MAX_RERANK_RESULTS: usize = 2000;
+pub const MAX_UBLACKLIST_RULES: usize = 4096;
+
 /// Reranks raw multi-engine search results on-device using uBlacklist-compatible rules.
 pub fn rerank_results(
     raw: &[RawSearchResult],
@@ -85,7 +88,7 @@ pub fn rerank_results(
     let mut deduplicated_count = 0usize;
     let mut invalid_dropped_count = 0usize;
 
-    for (idx, item) in raw.iter().enumerate() {
+    for (idx, item) in raw.iter().take(MAX_RERANK_RESULTS).enumerate() {
         let Ok(verdict) = normalize_and_validate_url(&item.url, true) else {
             invalid_dropped_count += 1;
             continue;
@@ -116,21 +119,22 @@ pub fn rerank_results(
         } else {
             idx + 1
         };
-        let mut base_score = (1000i32 - (pos as i32 * 22)).max(100);
+        let penalty = i32::try_from(pos).unwrap_or(i32::MAX).saturating_mul(22);
+        let mut base_score = 1000i32.saturating_sub(penalty).max(100);
         let mut demoted = false;
 
         if boosted {
-            base_score += 240;
+            base_score = base_score.saturating_add(240);
         }
         if blocked {
-            base_score -= 400;
+            base_score = base_score.saturating_sub(400);
             demoted = true;
         }
         if is_primary_reference_host(&verdict.host) {
-            base_score += 90;
+            base_score = base_score.saturating_add(90);
         }
         if looks_like_seo_noise(&item.title, &verdict.normalized_url) {
-            base_score -= 120;
+            base_score = base_score.saturating_sub(120);
             demoted = true;
         }
 
@@ -142,13 +146,22 @@ pub fn rerank_results(
 
         if let Some(existing) = merged.get_mut(&verdict.normalized_url) {
             deduplicated_count += 1;
+            if base_score > existing.score {
+                existing.score = base_score;
+            }
             if !existing.sources.contains(&engine_label) {
                 existing.sources.push(engine_label);
                 // Multi-engine consensus bonus (independent indices agreeing).
-                existing.score += 75;
+                existing.score = existing.score.saturating_add(75);
             }
-            if existing.snippet.len() < item.snippet.len() {
-                existing.snippet = item.snippet.trim().chars().take(360).collect();
+            existing.boosted |= boosted;
+            existing.demoted = (existing.demoted || demoted) && !existing.boosted;
+            if existing.title.is_empty() && !item.title.trim().is_empty() {
+                existing.title = item.title.trim().chars().take(200).collect();
+            }
+            let candidate_snippet: String = item.snippet.trim().chars().take(360).collect();
+            if existing.snippet.chars().count() < candidate_snippet.chars().count() {
+                existing.snippet = candidate_snippet;
             }
         } else {
             merged.insert(
@@ -182,6 +195,9 @@ pub fn rerank_results(
 fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
     let mut rules = Vec::new();
     for line in raw.lines() {
+        if rules.len() >= MAX_UBLACKLIST_RULES {
+            break;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
             continue;
@@ -200,21 +216,34 @@ fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
             .or_else(|| body.strip_prefix("http://"))
             .unwrap_or(body);
 
-        let (host_part, path_part) = match without_scheme.find('/') {
+        let (host_raw, path_part) = match without_scheme.find('/') {
             Some(i) => (&without_scheme[..i], Some(&without_scheme[i..])),
             None => (without_scheme, None),
         };
 
-        let host_clean = host_part
-            .trim_start_matches("*.")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if host_clean.is_empty() || host_clean == "*" {
+        // Strip optional `:port`, `?query`, or `#fragment` attached to the host segment.
+        let host_no_qf = host_raw.split(['?', '#']).next().unwrap_or(host_raw).trim();
+        let host_no_port = if host_no_qf.starts_with('[') {
+            host_no_qf
+                .find(']')
+                .map(|i| &host_no_qf[..=i])
+                .unwrap_or(host_no_qf)
+        } else {
+            host_no_qf.split(':').next().unwrap_or(host_no_qf)
+        };
+
+        let mut stripped_host = host_no_port;
+        while let Some(rest) = stripped_host.strip_prefix("*.") {
+            stripped_host = rest;
+        }
+        let host_clean = stripped_host.trim_end_matches('.').to_ascii_lowercase();
+        if host_clean.is_empty() || host_clean == "*" || host_clean.contains('*') {
             continue;
         }
 
         let path_prefix = path_part.and_then(|p| {
-            let stripped = p.trim_end_matches('*');
+            let path_only = p.split(['?', '#']).next().unwrap_or(p);
+            let stripped = path_only.trim_end_matches('*');
             if stripped.is_empty() || stripped == "/" {
                 None
             } else {
@@ -246,18 +275,15 @@ fn rule_matches(rule: &ParsedRule, host: &str, path: &str) -> bool {
 }
 
 fn extract_path(url: &str) -> &str {
-    url::Url::parse(url)
-        .ok()
-        .map(|_| {
-            // Find start of path after scheme://host
-            if let Some(after_scheme) = url.find("://").map(|i| i + 3) {
-                if let Some(slash) = url[after_scheme..].find('/') {
-                    return &url[after_scheme + slash..];
-                }
-            }
-            "/"
-        })
-        .unwrap_or("/")
+    if let Some(after_scheme) = url.find("://").map(|i| i + 3) {
+        let rest = &url[after_scheme..];
+        let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+        let authority_and_path = &rest[..path_end];
+        if let Some(slash) = authority_and_path.find('/') {
+            return &authority_and_path[slash..];
+        }
+    }
+    "/"
 }
 
 fn is_primary_reference_host(host: &str) -> bool {
@@ -265,7 +291,10 @@ fn is_primary_reference_host(host: &str) -> bool {
         if let Some(dot_suf) = suffix.strip_prefix('.') {
             host == dot_suf || host.ends_with(suffix)
         } else {
-            host == *suffix || host.ends_with(&format!(".{suffix}"))
+            host == *suffix
+                || (host.len() > suffix.len()
+                    && host.ends_with(suffix)
+                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
         }
     })
 }

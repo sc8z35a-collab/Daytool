@@ -52,6 +52,17 @@ const BLOCKED_ACCESS_RISK_SIGNALS = new Set([
   'KNOWN_INSTALLED_CONTROLLING',
 ]);
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export async function verifyPlayIntegrityToken(options: {
   integrityToken: string;
   expectedPackageName: string;
@@ -61,19 +72,40 @@ export async function verifyPlayIntegrityToken(options: {
   fetcher?: typeof fetch;
   nowMs?: number;
 }): Promise<PlayIntegrityVerdict> {
+  if (
+    !options.expectedPackageName.trim() ||
+    /[\s\x00-\x1f\x7f]/.test(options.expectedPackageName) ||
+    !options.accessToken.trim() ||
+    /[\r\n\x00]/.test(options.accessToken)
+  ) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid Play Integrity verifier configuration.');
+  }
+  if (!options.integrityToken.trim() || !options.expectedRequestHash.trim()) {
+    throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing Play Integrity token or request hash.');
+  }
+
   const fetcher = options.fetcher ?? fetch;
   const endpoint = `https://playintegrity.googleapis.com/v1/${encodeURIComponent(
     options.expectedPackageName,
   )}:decodeIntegrityToken`;
 
-  const res = await fetcher(endpoint, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${options.accessToken}`,
-    },
-    body: JSON.stringify({ integrity_token: options.integrityToken }),
-  });
+  let res: Response;
+  try {
+    res = await fetcher(endpoint, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${options.accessToken}`,
+      },
+      body: JSON.stringify({ integrity_token: options.integrityToken }),
+    });
+  } catch {
+    throw new HttpError(
+      502,
+      'PLAY_INTEGRITY_UNAVAILABLE',
+      'Failed to contact Play Integrity API.',
+    );
+  }
 
   if (!res.ok) {
     throw new HttpError(
@@ -85,29 +117,45 @@ export async function verifyPlayIntegrityToken(options: {
 
   let parsed: DecodeResponse;
   try {
-    parsed = (await res.json()) as DecodeResponse;
+    const raw: unknown = await res.json();
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('Non-object JSON');
+    }
+    parsed = raw as DecodeResponse;
   } catch {
     throw new HttpError(502, 'PLAY_INTEGRITY_INVALID', 'Invalid Play Integrity API JSON.');
   }
 
   const payload = parsed.tokenPayloadExternal;
-  if (!payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing tokenPayloadExternal.');
   }
 
   const req = payload.requestDetails;
   if (
     !req ||
+    typeof req !== 'object' ||
+    typeof req.requestPackageName !== 'string' ||
+    typeof req.requestHash !== 'string' ||
     req.requestPackageName !== options.expectedPackageName ||
-    req.requestHash !== options.expectedRequestHash
+    !constantTimeEqual(req.requestHash, options.expectedRequestHash)
   ) {
     throw new HttpError(401, 'PLAY_INTEGRITY_BINDING_MISMATCH', 'Play Integrity request binding mismatch.');
   }
 
   const nowMs = options.nowMs ?? Date.now();
-  const ts = Number.parseInt(req.timestampMillis ?? '', 10);
-  if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > MAX_INTEGRITY_AGE_MS) {
+  const rawTs = typeof req.timestampMillis === 'string' ? req.timestampMillis.trim() : '';
+  const ts = /^\d+$/.test(rawTs) ? Number(rawTs) : Number.NaN;
+  if (!Number.isSafeInteger(ts) || Math.abs(nowMs - ts) > MAX_INTEGRITY_AGE_MS) {
     throw new HttpError(401, 'PLAY_INTEGRITY_EXPIRED', 'Play Integrity token timestamp expired.');
+  }
+
+  if (
+    payload.appIntegrity?.packageName !== undefined &&
+    (typeof payload.appIntegrity.packageName !== 'string' ||
+      payload.appIntegrity.packageName !== options.expectedPackageName)
+  ) {
+    throw new HttpError(401, 'PLAY_INTEGRITY_BINDING_MISMATCH', 'Play Integrity app package mismatch.');
   }
 
   const appRecognized = payload.appIntegrity?.appRecognitionVerdict === 'PLAY_RECOGNIZED';
@@ -115,14 +163,16 @@ export async function verifyPlayIntegrityToken(options: {
     throw new HttpError(401, 'PLAY_INTEGRITY_UNRECOGNIZED_APP', 'App is not PLAY_RECOGNIZED.');
   }
 
-  const verdicts = new Set(payload.deviceIntegrity?.deviceRecognitionVerdict ?? []);
+  const rawVerdicts = payload.deviceIntegrity?.deviceRecognitionVerdict;
+  const verdicts = new Set(Array.isArray(rawVerdicts) ? rawVerdicts : []);
   const strongIntegrity = verdicts.has('MEETS_STRONG_INTEGRITY');
   const deviceIntegrity = strongIntegrity || verdicts.has('MEETS_DEVICE_INTEGRITY');
   if (options.requireStrongIntegrity ? !strongIntegrity : !deviceIntegrity) {
     throw new HttpError(401, 'PLAY_INTEGRITY_DEVICE_FAILED', 'Device failed Play Integrity check.');
   }
 
-  const detectedRisks = payload.environmentDetails?.appAccessRiskVerdict?.appsDetected ?? [];
+  const rawRisks = payload.environmentDetails?.appAccessRiskVerdict?.appsDetected;
+  const detectedRisks = Array.isArray(rawRisks) ? rawRisks : [];
   const appAccessRiskBlocked = detectedRisks.some((s) => BLOCKED_ACCESS_RISK_SIGNALS.has(s));
   if (appAccessRiskBlocked) {
     throw new HttpError(

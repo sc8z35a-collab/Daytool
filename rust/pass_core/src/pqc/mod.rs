@@ -119,11 +119,19 @@ pub fn encapsulate(pk: &HybridPublic, context: &[u8]) -> Result<(HybridCiphertex
     let ek = <MlKem1024 as Kem>::EncapsulationKey::new_from_slice(&pk.mlkem_ek)
         .map_err(|_| PassError::Format("ml-kem encapsulation key".into()))?;
     let (ct, mut ss_mlkem) = ek.encapsulate();
-    let eph_bytes: [u8; 32] = random_array()?;
+    let mut eph_bytes: [u8; 32] = match random_array() {
+        Ok(b) => b,
+        Err(e) => {
+            ss_mlkem.as_mut_slice().zeroize();
+            return Err(e);
+        }
+    };
     let eph = StaticSecret::from(eph_bytes);
+    eph_bytes.zeroize();
     let eph_pub = XPublic::from(&eph).to_bytes();
     let shared = eph.diffie_hellman(&XPublic::from(pk.x25519_pk));
     if !shared.was_contributory() {
+        ss_mlkem.as_mut_slice().zeroize();
         return Err(PassError::Crypto("x25519 non-contributory"));
     }
     let hct = HybridCiphertext {
@@ -152,6 +160,7 @@ pub fn decapsulate(sk: &HybridSecret, ct: &HybridCiphertext, context: &[u8]) -> 
     let x = StaticSecret::from(sk.x25519_sk);
     let shared = x.diffie_hellman(&XPublic::from(ct.x25519_eph_pk));
     if !shared.was_contributory() {
+        ss_mlkem.as_mut_slice().zeroize();
         return Err(PassError::Tampered("x25519 non-contributory".into()));
     }
     let pk = HybridPublic {

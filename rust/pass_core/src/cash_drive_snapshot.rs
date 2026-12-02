@@ -75,9 +75,9 @@ pub fn seal_snapshot_with_params(
         ));
     }
     params.validate()?;
-    if params.m_kib > MAX_OPEN_M_KIB {
+    if params.m_kib > MAX_OPEN_M_KIB || params.t_cost > 32 {
         return Err(PassError::InvalidInput(
-            "snapshot argon2 memory exceeds cap".into(),
+            "snapshot argon2 params exceed safety cap".into(),
         ));
     }
 
@@ -98,7 +98,7 @@ pub fn seal_snapshot_with_params(
     let derived = argon2id(passphrase, &[], &salt, params, 32)?;
     let dual = DualKey::derive(derived.as_slice(), &salt, KDF_INFO);
 
-    let mut body = Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD);
+    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD));
     body.extend_from_slice(plaintext);
     dual.seal_in_place(0, &header, &mut body)
         .map_err(|_| PassError::Crypto("snapshot_seal"))?;
@@ -198,20 +198,23 @@ pub fn open_snapshot(
     if passphrase.is_empty() {
         return Err(PassError::InvalidInput("empty passphrase".into()));
     }
-    let hdr = parse_header(container)?;
+    let mut hdr = parse_header(container)?;
     if !expected_entry_id.is_empty() && hdr.entry_id != expected_entry_id {
+        hdr.salt.zeroize();
         return Err(PassError::InvalidInput("snapshot entry_id mismatch".into()));
     }
 
     let derived = argon2id(passphrase, &[], &hdr.salt, hdr.params, 32)?;
     let dual = DualKey::derive(derived.as_slice(), &hdr.salt, KDF_INFO);
+    hdr.salt.zeroize();
 
     let aad = &container[..hdr.header_len];
-    let mut body = container[hdr.header_len..].to_vec();
+    let mut body = zeroize::Zeroizing::new(container[hdr.header_len..].to_vec());
     dual.open_in_place(0, aad, &mut body)
         .map_err(|_| PassError::Tampered("snapshot authentication failed".into()))?;
 
-    Ok((hdr.entry_id, body))
+    let plaintext = std::mem::take(&mut *body);
+    Ok((hdr.entry_id, plaintext))
 }
 
 #[cfg(test)]

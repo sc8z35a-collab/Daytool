@@ -10,15 +10,16 @@ import { sha256Hex } from './jwt.js';
 
 const DPOP_MAX_SKEW_SECONDS = 60;
 const DPOP_REPLAY_TTL_MS = 5 * 60 * 1000;
+const MAX_DPOP_HEADER_LENGTH = 8192;
 
-let tablesEnsured = false;
+let ensuredDbs = new WeakSet<D1Database>();
 
 export function resetSecuaZ2TablesCacheForTesting(): void {
-  tablesEnsured = false;
+  ensuredDbs = new WeakSet<D1Database>();
 }
 
 export async function ensureSecuaZ2Tables(env: Env): Promise<void> {
-  if (tablesEnsured) return;
+  if (ensuredDbs.has(env.DB)) return;
   await env.DB.batch([
     env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS device_sessions (
@@ -39,8 +40,12 @@ export async function ensureSecuaZ2Tables(env: Env): Promise<void> {
          expires_at INTEGER NOT NULL
        )`,
     ),
+    env.DB.prepare(
+      `CREATE INDEX IF NOT EXISTS idx_dpop_jti_expires
+       ON dpop_jti_replay (expires_at)`,
+    ),
   ]);
-  tablesEnsured = true;
+  ensuredDbs.add(env.DB);
 }
 
 function uint8ArrayToBase64Url(bytes: Uint8Array): string {
@@ -52,15 +57,35 @@ function uint8ArrayToBase64Url(bytes: Uint8Array): string {
 }
 
 function base64UrlToUint8Array(input: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) {
+    throw new Error('Invalid base64url characters');
+  }
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4;
+  if (pad === 1) {
+    throw new Error('Invalid base64url length');
+  }
   const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
+  if (uint8ArrayToBase64Url(bytes) !== input) {
+    throw new Error('Non-canonical base64url encoding');
+  }
   return bytes;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 export async function sha256Base64Url(input: string): Promise<string> {
@@ -88,13 +113,21 @@ function validateEcP256PublicJwk(raw: unknown): EcP256PublicJwk {
     jwk.kty !== 'EC' ||
     jwk.crv !== 'P-256' ||
     typeof jwk.x !== 'string' ||
-    typeof jwk.y !== 'string' ||
-    jwk.x.length < 40 ||
-    jwk.x.length > 64 ||
-    jwk.y.length < 40 ||
-    jwk.y.length > 64
+    typeof jwk.y !== 'string'
   ) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK must be an EC P-256 public key.');
+  }
+  let xBytes: Uint8Array;
+  let yBytes: Uint8Array;
+  try {
+    xBytes = base64UrlToUint8Array(jwk.x);
+    yBytes = base64UrlToUint8Array(jwk.y);
+  } catch {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK coordinates must be canonical base64url.');
+  }
+  // RFC 7518 §6.2.1.2/3: P-256 coordinates MUST be exactly 32 octets (256 bits).
+  if (xBytes.byteLength !== 32 || yBytes.byteLength !== 32) {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK coordinates must be 32-byte P-256 values.');
   }
   return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
 }
@@ -114,7 +147,19 @@ export async function computeEcJwkThumbprint(jwk: EcP256PublicJwk): Promise<stri
 /** Computes the RFC 7638 `jkt` directly from a base64-encoded X.509 SPKI EC P-256 key. */
 export async function spkiBase64ToJkt(spkiBase64: string): Promise<string | null> {
   try {
-    const binary = atob(spkiBase64);
+    const trimmed = spkiBase64.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 512 ||
+      trimmed.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
+    ) {
+      return null;
+    }
+    const binary = atob(trimmed);
+    if (binary.length < 59 || binary.length > 128) {
+      return null;
+    }
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     const key = await crypto.subtle.importKey(
@@ -158,11 +203,14 @@ export async function consumeSingleUseToken(
   ttlMs: number = DPOP_REPLAY_TTL_MS,
   nowMs: number = Date.now(),
 ): Promise<boolean> {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Single-use token TTL must be positive.');
+  }
   await ensureSecuaZ2Tables(env);
   const hash = await sha256Hex(`${namespace}:${rawToken}`);
   const expiresAt = nowMs + ttlMs;
 
-  // Prune expired entry if colliding, then attempt atomic INSERT OR IGNORE.
+  // Prune colliding expired entry + bounded opportunistic GC of stale rows, then atomic INSERT OR IGNORE.
   const [, insertRes] = await env.DB.batch([
     env.DB.prepare('DELETE FROM dpop_jti_replay WHERE jti_hash = ?1 AND expires_at <= ?2').bind(
       hash,
@@ -171,6 +219,12 @@ export async function consumeSingleUseToken(
     env.DB.prepare(
       'INSERT OR IGNORE INTO dpop_jti_replay (jti_hash, expires_at) VALUES (?1, ?2)',
     ).bind(hash, expiresAt),
+    env.DB.prepare(
+      `DELETE FROM dpop_jti_replay
+       WHERE jti_hash IN (
+         SELECT jti_hash FROM dpop_jti_replay WHERE expires_at <= ?1 LIMIT 64
+       )`,
+    ).bind(nowMs),
   ]);
   return (insertRes?.meta.changes ?? 0) === 1;
 }
@@ -189,7 +243,11 @@ export async function verifyDpopProof(
     nowSeconds?: number;
   },
 ): Promise<VerifiedDpopProof> {
-  const parts = dpopHeader.trim().split('.');
+  const trimmed = dpopHeader.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_DPOP_HEADER_LENGTH) {
+    throw new HttpError(401, 'DPOP_INVALID', 'Malformed DPoP proof JWT.');
+  }
+  const parts = trimmed.split('.');
   if (parts.length !== 3) {
     throw new HttpError(401, 'DPOP_INVALID', 'Malformed DPoP proof JWT.');
   }
@@ -199,14 +257,24 @@ export async function verifyDpopProof(
   let payload: Record<string, unknown>;
   let signature: Uint8Array;
   try {
-    header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64))) as Record<
-      string,
-      unknown
-    >;
-    payload = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(payloadB64))) as Record<
-      string,
-      unknown
-    >;
+    const parsedHeader: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(base64UrlToUint8Array(headerB64)),
+    );
+    const parsedPayload: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(base64UrlToUint8Array(payloadB64)),
+    );
+    if (
+      typeof parsedHeader !== 'object' ||
+      parsedHeader === null ||
+      Array.isArray(parsedHeader) ||
+      typeof parsedPayload !== 'object' ||
+      parsedPayload === null ||
+      Array.isArray(parsedPayload)
+    ) {
+      throw new Error('Non-object DPoP JWT segment');
+    }
+    header = parsedHeader as Record<string, unknown>;
+    payload = parsedPayload as Record<string, unknown>;
     signature = base64UrlToUint8Array(sigB64);
   } catch {
     throw new HttpError(401, 'DPOP_INVALID', 'Unable to decode DPoP proof.');
@@ -218,7 +286,7 @@ export async function verifyDpopProof(
 
   const jwk = validateEcP256PublicJwk(header.jwk);
   const jkt = await computeEcJwkThumbprint(jwk);
-  if (options.expectedJkt && jkt !== options.expectedJkt) {
+  if (options.expectedJkt && !constantTimeStringEqual(jkt, options.expectedJkt)) {
     throw new HttpError(401, 'DPOP_KEY_MISMATCH', 'DPoP proof key does not match bound token key.');
   }
 
@@ -253,16 +321,22 @@ export async function verifyDpopProof(
   const htm = typeof payload.htm === 'string' ? payload.htm.toUpperCase() : '';
   const htu = typeof payload.htu === 'string' ? payload.htu : '';
   const jti = typeof payload.jti === 'string' ? payload.jti : '';
-  const iat = typeof payload.iat === 'number' ? payload.iat : 0;
+  const iat = typeof payload.iat === 'number' ? payload.iat : Number.NaN;
   const ath = typeof payload.ath === 'string' ? payload.ath : undefined;
 
   if (htm !== options.method.toUpperCase()) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP htm does not match HTTP method.');
   }
-  if (htu !== normalizeHtu(options.url)) {
+  let expectedHtu: string;
+  try {
+    expectedHtu = normalizeHtu(options.url);
+  } catch {
+    throw new HttpError(401, 'DPOP_INVALID', 'Invalid request URL for DPoP verification.');
+  }
+  if (htu !== expectedHtu) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP htu does not match request URL.');
   }
-  if (!jti || jti.length > 128) {
+  if (!jti.trim() || jti.length > 128 || /[\x00-\x1f\x7f]/.test(jti)) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP jti is missing or invalid.');
   }
 
@@ -273,7 +347,7 @@ export async function verifyDpopProof(
 
   if (options.expectedAccessToken !== undefined) {
     const expectedAth = await sha256Base64Url(options.expectedAccessToken);
-    if (!ath || ath !== expectedAth) {
+    if (!ath || !constantTimeStringEqual(ath, expectedAth)) {
       throw new HttpError(401, 'DPOP_ATH_MISMATCH', 'DPoP ath does not match access token hash.');
     }
   }
@@ -350,6 +424,47 @@ export async function bumpSessionEpoch(
   return row?.session_epoch ?? 2;
 }
 
+export function buildUpsertDeviceSessionStatement(
+  env: Env,
+  params: {
+    userId: string;
+    deviceId: string;
+    jkt: string | null;
+    trustTier: string;
+    attestationVerifiedAt?: number | null;
+    nowMs: number;
+    advanceEpoch: boolean;
+  },
+): D1PreparedStatement {
+  const sql = params.advanceEpoch
+    ? `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
+       VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+       ON CONFLICT(user_id, device_id) DO UPDATE SET
+         session_epoch = device_sessions.session_epoch + 1,
+         jkt = excluded.jkt,
+         trust_tier = excluded.trust_tier,
+         attestation_verified_at = excluded.attestation_verified_at,
+         updated_at = excluded.updated_at
+       RETURNING session_epoch`
+    : `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
+       VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
+       ON CONFLICT(user_id, device_id) DO UPDATE SET
+         jkt = COALESCE(excluded.jkt, device_sessions.jkt),
+         trust_tier = excluded.trust_tier,
+         attestation_verified_at = COALESCE(excluded.attestation_verified_at, device_sessions.attestation_verified_at),
+         updated_at = excluded.updated_at
+       RETURNING session_epoch`;
+
+  return env.DB.prepare(sql).bind(
+    params.userId,
+    params.deviceId,
+    params.jkt,
+    params.trustTier,
+    params.attestationVerifiedAt ?? null,
+    params.nowMs,
+  );
+}
+
 /**
  * Upserts a new session epoch (advancing on sign-in) and binds the DPoP `jkt` and trust tier.
  */
@@ -366,34 +481,8 @@ export async function upsertDeviceSession(
   },
 ): Promise<number> {
   await ensureSecuaZ2Tables(env);
-  const sql = params.advanceEpoch
-    ? `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
-       VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
-       ON CONFLICT(user_id, device_id) DO UPDATE SET
-         session_epoch = device_sessions.session_epoch + 1,
-         jkt = excluded.jkt,
-         trust_tier = excluded.trust_tier,
-         attestation_verified_at = COALESCE(excluded.attestation_verified_at, device_sessions.attestation_verified_at),
-         updated_at = excluded.updated_at
-       RETURNING session_epoch`
-    : `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
-       VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)
-       ON CONFLICT(user_id, device_id) DO UPDATE SET
-         jkt = COALESCE(excluded.jkt, device_sessions.jkt),
-         trust_tier = excluded.trust_tier,
-         attestation_verified_at = COALESCE(excluded.attestation_verified_at, device_sessions.attestation_verified_at),
-         updated_at = excluded.updated_at
-       RETURNING session_epoch`;
-
-  const row = await env.DB.prepare(sql)
-    .bind(
-      params.userId,
-      params.deviceId,
-      params.jkt,
-      params.trustTier,
-      params.attestationVerifiedAt ?? null,
-      params.nowMs,
-    )
-    .first<{ session_epoch: number }>();
+  const row = await buildUpsertDeviceSessionStatement(env, params).first<{
+    session_epoch: number;
+  }>();
   return row?.session_epoch ?? 1;
 }

@@ -14,13 +14,23 @@ import type { Env } from '../env.js';
 const SIGN_IN_PREFIX = 'daytool-bind-v1';
 const REFRESH_PREFIX = 'daytool-refresh-v1';
 
+function assertNoProofControlChars(label: string, value: string): void {
+  if (/[\r\n\x00]/.test(value)) {
+    throw new Error(`Invalid ${label}: control characters are not allowed in proof messages`);
+  }
+}
+
 /** Proof of possession at sign-in, over the SHA-256 (hex) of the Google ID token. */
 export function signInProofMessage(deviceId: string, idTokenSha256Hex: string): string {
+  assertNoProofControlChars('deviceId', deviceId);
+  assertNoProofControlChars('idTokenSha256Hex', idTokenSha256Hex);
   return `${SIGN_IN_PREFIX}\n${deviceId}\n${idTokenSha256Hex}`;
 }
 
 /** Proof at refresh, over the SHA-256 (hex) of the presented refresh token. */
 export function refreshProofMessage(deviceId: string, refreshTokenSha256Hex: string): string {
+  assertNoProofControlChars('deviceId', deviceId);
+  assertNoProofControlChars('refreshTokenSha256Hex', refreshTokenSha256Hex);
   return `${REFRESH_PREFIX}\n${deviceId}\n${refreshTokenSha256Hex}`;
 }
 
@@ -33,42 +43,46 @@ const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS device_keys (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 )`;
 
-let tableReady: Promise<void> | null = null;
+let readyDbs = new WeakSet<D1Database>();
 
 /**
  * Creates the table on first use as well (migrations/0002 has the same statement):
  * Workers Builds deploys the code, not the D1 migrations.
  */
-export function ensureDeviceKeysTable(env: Env): Promise<void> {
-  if (!tableReady) {
-    tableReady = env.DB.prepare(CREATE_TABLE_SQL)
-      .run()
-      .then(() => undefined)
-      .catch((err: unknown) => {
-        tableReady = null; // try again on the next request
-        throw err;
-      });
-  }
-  return tableReady;
+export async function ensureDeviceKeysTable(env: Env): Promise<void> {
+  if (readyDbs.has(env.DB)) return;
+  await env.DB.prepare(CREATE_TABLE_SQL).run();
+  readyDbs.add(env.DB);
 }
 
 export function resetDeviceKeysTableCacheForTesting(): void {
-  tableReady = null;
+  readyDbs = new WeakSet<D1Database>();
+}
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function decodeBase64(value: string, urlSafe: boolean): Uint8Array | null {
   let normalized = value;
   if (urlSafe) {
     if (!/^[A-Za-z0-9_-]+$/.test(normalized)) return null;
+    const pad = normalized.length % 4;
+    if (pad === 1) return null;
     normalized = normalized.replace(/-/g, '+').replace(/_/g, '/');
-    while (normalized.length % 4 !== 0) normalized += '=';
-  } else if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
+    if (pad !== 0) normalized += '='.repeat(4 - pad);
+  } else if (normalized.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
     return null;
   }
   try {
     const binary = atob(normalized);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (urlSafe && encodeBase64Url(bytes) !== value) {
+      return null;
+    }
     return bytes;
   } catch {
     return null;

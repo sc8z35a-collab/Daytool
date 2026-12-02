@@ -23,9 +23,20 @@ OUT_DIR="${CACHE_ROOT}/ort-${ORT_VERSION}"
 MARKER="${OUT_DIR}/.verified-${ORT_VERSION}"
 
 PRINT_ONLY=0
-if [[ "${1:-}" == "--print-dir" ]]; then
+if [[ $# -eq 1 && "$1" == "--print-dir" ]]; then
   PRINT_ONLY=1
+elif [[ $# -ne 0 ]]; then
+  echo "Usage: $0 [--print-dir]" >&2
+  exit 2
 fi
+
+ACTIVE_TMP_FILES=()
+cleanup_tmp() {
+  for f in "${ACTIVE_TMP_FILES[@]}"; do
+    rm -f "$f"
+  done
+}
+trap cleanup_tmp EXIT
 
 log() {
   if [[ "${PRINT_ONLY}" -eq 1 ]]; then
@@ -62,6 +73,7 @@ download_verified() {
     "https://repo1.maven.org/maven2/${rel_path}"
   )
   local tmp="${dest}.tmp.$$"
+  ACTIVE_TMP_FILES+=("${tmp}")
   local ok=0
   for u in "${urls[@]}"; do
     log "Fetching ${u} ..."
@@ -125,14 +137,33 @@ out = pathlib.Path(sys.argv[3])
 for sub in ["include", "lib/linux-x64", "lib/android/arm64-v8a", "lib/android/x86_64"]:
     (out / sub).mkdir(parents=True, exist_ok=True)
 
+extracted_headers = 0
+got_arm64 = False
+got_x86_64 = False
 with zipfile.ZipFile(aar) as z:
-    for name in z.namelist():
+    for info in z.infolist():
+        name = info.filename
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise SystemExit(f"Refusing symlink entry in AAR: {name}")
         if name.startswith("headers/") and name.endswith(".h"):
-            (out / "include" / pathlib.Path(name).name).write_bytes(z.read(name))
+            parts = pathlib.PurePosixPath(name).parts
+            if "\\" in name or any(p in ("..", ".", "") for p in parts):
+                raise SystemExit(f"Unsafe header path in AAR: {name}")
+            header_name = parts[-1]
+            (out / "include" / header_name).write_bytes(z.read(info))
+            extracted_headers += 1
         elif name == "jni/arm64-v8a/libonnxruntime.so":
-            (out / "lib/android/arm64-v8a/libonnxruntime.so").write_bytes(z.read(name))
+            (out / "lib/android/arm64-v8a/libonnxruntime.so").write_bytes(z.read(info))
+            got_arm64 = True
         elif name == "jni/x86_64/libonnxruntime.so":
-            (out / "lib/android/x86_64/libonnxruntime.so").write_bytes(z.read(name))
+            (out / "lib/android/x86_64/libonnxruntime.so").write_bytes(z.read(info))
+            got_x86_64 = True
+
+if extracted_headers == 0 or not (out / "include" / "onnxruntime_c_api.h").is_file():
+    raise SystemExit("AAR missing required onnxruntime_c_api.h header")
+if not (got_arm64 and got_x86_64):
+    raise SystemExit("AAR missing required Android arm64-v8a or x86_64 libonnxruntime.so")
 
 with zipfile.ZipFile(jar) as z:
     (out / "lib/linux-x64/libonnxruntime.so").write_bytes(

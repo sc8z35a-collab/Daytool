@@ -99,19 +99,20 @@ pub const DIRECT_SYSCALLS: bool = cfg!(all(
 
 fn raw_open(path: &str, flags: i32) -> Option<i32> {
     let c = CString::new(path).ok()?;
-    // SAFETY: valid NUL-terminated path; openat(AT_FDCWD, path, flags).
-    let fd = unsafe {
-        sys3(
-            libc::SYS_openat,
-            libc::AT_FDCWD as isize as usize,
-            c.as_ptr() as usize,
-            flags as usize,
-        )
-    };
-    if fd < 0 {
-        None
-    } else {
-        Some(fd as i32)
+    loop {
+        // SAFETY: valid NUL-terminated path; openat(AT_FDCWD, path, flags).
+        let fd = unsafe {
+            sys3(
+                libc::SYS_openat,
+                libc::AT_FDCWD as isize as usize,
+                c.as_ptr() as usize,
+                flags as usize,
+            )
+        };
+        if fd == -(libc::EINTR as isize) {
+            continue;
+        }
+        return if fd < 0 { None } else { Some(fd as i32) };
     }
 }
 
@@ -127,23 +128,17 @@ pub fn raw_read_file(path: &str, limit: usize) -> Option<Vec<u8>> {
     let fd = raw_open(path, libc::O_RDONLY | libc::O_CLOEXEC)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
-    loop {
-        // SAFETY: buf is valid for writes of its length.
-        let n = unsafe {
-            sys3(
-                libc::SYS_read,
-                fd as usize,
-                buf.as_mut_ptr() as usize,
-                buf.len(),
-            )
-        };
+    while out.len() < limit {
+        let want = (limit - out.len()).min(buf.len());
+        // SAFETY: buf is valid for writes of `want` bytes.
+        let n = unsafe { sys3(libc::SYS_read, fd as usize, buf.as_mut_ptr() as usize, want) };
+        if n == -(libc::EINTR as isize) {
+            continue;
+        }
         if n <= 0 {
             break;
         }
         out.extend_from_slice(&buf[..n as usize]);
-        if out.len() >= limit {
-            break;
-        }
     }
     raw_close(fd);
     Some(out)
@@ -166,13 +161,17 @@ pub fn raw_list_dir(path: &str) -> Vec<String> {
                 buf.len(),
             )
         };
+        if n == -(libc::EINTR as isize) {
+            continue;
+        }
         if n <= 0 {
             break;
         }
+        let n_usize = n as usize;
         let mut off = 0usize;
-        while off + 19 <= n as usize {
+        while off + 19 <= n_usize {
             let reclen = u16::from_ne_bytes([buf[off + 16], buf[off + 17]]) as usize;
-            if reclen == 0 || off + reclen > n as usize {
+            if reclen < 19 || off.checked_add(reclen).is_none_or(|end| end > n_usize) {
                 break;
             }
             let name_bytes = &buf[off + 19..off + reclen];
@@ -232,30 +231,42 @@ pub fn tracer_pid() -> Option<i64> {
         .and_then(|l| l["TracerPid:".len()..].trim().parse().ok())
 }
 
-pub fn scan_maps() -> (Vec<String>, Vec<String>) {
+fn parse_maps_hooks_and_roots(text: &str) -> (Vec<String>, Vec<String>) {
     let mut hooks = Vec::new();
     let mut roots = Vec::new();
-    if let Some(maps) = raw_read_file("/proc/self/maps", 32 * 1024 * 1024) {
-        for line in String::from_utf8_lossy(&maps).lines() {
-            let lower = line.to_lowercase();
-            // Our own library name contains "pass": only file paths matter.
-            let path = lower.split_whitespace().nth(5).unwrap_or("");
-            if path.is_empty() {
-                continue;
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        // Our own library name contains "pass": only full mapped file paths matter,
+        // preserving spaces in pathnames (6th column onward).
+        let mut parts = lower.split_whitespace();
+        for _ in 0..5 {
+            if parts.next().is_none() {
+                break;
             }
-            if let Some(sig) = HOOK_SIGNATURES.iter().find(|s| path.contains(**s)) {
-                if !hooks.iter().any(|h: &String| h == sig) {
-                    hooks.push(sig.to_string());
-                }
+        }
+        let path = parts.collect::<Vec<_>>().join(" ");
+        if path.is_empty() {
+            continue;
+        }
+        if let Some(sig) = HOOK_SIGNATURES.iter().find(|s| path.contains(**s)) {
+            if !hooks.iter().any(|h: &String| h == sig) {
+                hooks.push(sig.to_string());
             }
-            if let Some(sig) = ROOT_SIGNATURES.iter().find(|s| path.contains(**s)) {
-                if !roots.iter().any(|h: &String| h == sig) {
-                    roots.push(sig.to_string());
-                }
+        }
+        if let Some(sig) = ROOT_SIGNATURES.iter().find(|s| path.contains(**s)) {
+            if !roots.iter().any(|h: &String| h == sig) {
+                roots.push(sig.to_string());
             }
         }
     }
     (hooks, roots)
+}
+
+pub fn scan_maps() -> (Vec<String>, Vec<String>) {
+    match raw_read_file("/proc/self/maps", 32 * 1024 * 1024) {
+        Some(maps) => parse_maps_hooks_and_roots(&String::from_utf8_lossy(&maps)),
+        None => (Vec::new(), Vec::new()),
+    }
 }
 
 /// Pure parser for `/proc/self/mountinfo` detecting overlayfs / root-module bind mounts.
@@ -314,7 +325,26 @@ pub fn scan_mountinfo() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Pure parser for `/proc/self/maps` detecting anonymous `rwxp` shellcode mappings and executable `memfd:` regions.
+fn is_benign_art_jit_mapping(lower_path: &str) -> bool {
+    const ALLOWED_ANON_JIT: &[&str] = &[
+        "[anon:dalvik-jit-code-cache]",
+        "[anon:dalvik-jit-code-cache (deleted)]",
+        "[anon:jit-cache]",
+        "[anon:jit-cache (deleted)]",
+        "[anon:jit-zygote-cache]",
+        "[anon:jit-zygote-cache (deleted)]",
+    ];
+    if ALLOWED_ANON_JIT.contains(&lower_path) {
+        return true;
+    }
+    // Android ART can also name JIT cache mappings `/memfd:jit-cache` (caught above if memfd)
+    // or `[anon:dalvik-jit-code-cache...]` with numeric suffix; never allow file-backed or frida names.
+    lower_path.starts_with("[anon:dalvik-jit-code-cache")
+        && lower_path.ends_with(']')
+        && !lower_path.contains("frida")
+}
+
+/// Pure parser for `/proc/self/maps` detecting anonymous `rwxp`/`rwxs` shellcode mappings and executable `memfd:` regions.
 pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for line in text.lines() {
@@ -334,20 +364,22 @@ pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
             }
             continue;
         }
-        if perms == "rwxp" {
-            // Allowlist standard ART / Dalvik JIT cache mappings.
-            let is_benign_jit = lower_path.contains("jit-cache")
-                || lower_path.contains("dalvik-jit")
-                || lower_path.contains("zygote");
+        if perms == "rwxp" || perms == "rwxs" {
+            let is_benign_jit = is_benign_art_jit_mapping(&lower_path);
             if !is_benign_jit
                 && (lower_path.is_empty()
                     || lower_path.starts_with("[anon")
-                    || lower_path.contains("frida"))
+                    || lower_path.contains("frida")
+                    || lower_path.contains("/data/local/tmp/"))
             {
                 let tag = if lower_path.is_empty() {
-                    "anon_rwxp".to_string()
+                    if perms == "rwxp" {
+                        "anon_rwxp".to_string()
+                    } else {
+                        format!("anon_{perms}")
+                    }
                 } else {
-                    format!("rwxp:{lower_path}")
+                    format!("{perms}:{lower_path}")
                 };
                 if !hits.iter().any(|h| h == &tag) {
                     hits.push(tag);
@@ -372,7 +404,7 @@ pub fn scan_threads() -> Vec<String> {
             let lower = name.to_lowercase();
             if lower.contains("gum-js-loop")
                 || lower.contains("frida")
-                || lower.contains("gmain") && lower.contains("frida")
+                || lower.contains("linjector")
             {
                 hits.push(name);
             }
@@ -398,6 +430,9 @@ pub struct ApkFingerprint {
     pub manifest_sha256: Option<String>,
 }
 
+const MAX_CENTRAL_DIR_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SIGNING_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
+
 /// SHA-256 over every `classes*.dex`, `lib/*/lib*.so`, optional plugin `manifest.json`,
 /// and the APK Signing Block of `base.apk`.
 pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
@@ -407,20 +442,22 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     f.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = vec![0u8; tail_len as usize];
     f.read_exact(&mut tail)?;
-    let eocd = tail
-        .windows(4)
-        .rposition(|w| w == [0x50, 0x4b, 0x05, 0x06])
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no EOCD"))?;
-    let e = &tail[eocd..];
-    if e.len() < 22 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "short EOCD",
-        ));
+    let mut eocd_opt = None;
+    for pos in (0..=tail.len().saturating_sub(22)).rev() {
+        if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                eocd_opt = Some(pos);
+                break;
+            }
+        }
     }
+    let eocd = eocd_opt
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no valid EOCD"))?;
+    let e = &tail[eocd..];
     let cd_size = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
     let cd_off = u32::from_le_bytes([e[16], e[17], e[18], e[19]]) as u64;
-    if cd_off + cd_size > len {
+    if cd_size > MAX_CENTRAL_DIR_BYTES || cd_off.checked_add(cd_size).is_none_or(|end| end > len) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "central directory out of range",
@@ -430,30 +467,56 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     let mut cd = vec![0u8; cd_size as usize];
     f.read_exact(&mut cd)?;
     let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    let mut seen_names = std::collections::HashSet::<String>::new();
     let mut dex_files = 0usize;
     let mut native_libs = 0usize;
     let mut p = 0usize;
-    while p + 46 <= cd.len() && cd[p..p + 4] == [0x50, 0x4b, 0x01, 0x02] {
+    while p < cd.len() {
+        if p + 46 > cd.len() || cd[p..p + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed central directory entry",
+            ));
+        }
         let csize = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]) as u64;
         let nlen = u16::from_le_bytes([cd[p + 28], cd[p + 29]]) as usize;
         let xlen = u16::from_le_bytes([cd[p + 30], cd[p + 31]]) as usize;
         let clen = u16::from_le_bytes([cd[p + 32], cd[p + 33]]) as usize;
         let loff = u32::from_le_bytes([cd[p + 42], cd[p + 43], cd[p + 44], cd[p + 45]]) as u64;
-        let name = String::from_utf8_lossy(&cd[p + 46..(p + 46 + nlen).min(cd.len())]).into_owned();
+        let entry_end = p
+            .checked_add(46)
+            .and_then(|v| v.checked_add(nlen))
+            .and_then(|v| v.checked_add(xlen))
+            .and_then(|v| v.checked_add(clen))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "cd entry overflow")
+            })?;
+        if entry_end > cd.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated central directory entry",
+            ));
+        }
+        let name = String::from_utf8_lossy(&cd[p + 46..p + 46 + nlen]).into_owned();
         let is_dex = name.starts_with("classes") && name.ends_with(".dex") && !name.contains('/');
         let is_so = name.starts_with("lib/") && name.ends_with(".so");
         let is_plugin_manifest = name == "assets/flutter_assets/assets/plugins/manifest.json"
             || name == "assets/plugins/manifest.json";
-        if is_dex {
-            dex_files += 1;
-            entries.push((name, loff, csize));
-        } else if is_so {
-            native_libs += 1;
-            entries.push((name, loff, csize));
-        } else if is_plugin_manifest {
+        if is_dex || is_so || is_plugin_manifest {
+            if !seen_names.insert(name.clone()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "duplicate protected APK entry",
+                ));
+            }
+            if is_dex {
+                dex_files += 1;
+            } else if is_so {
+                native_libs += 1;
+            }
             entries.push((name, loff, csize));
         }
-        p += 46 + nlen + xlen + clen;
+        p = entry_end;
     }
     entries.sort();
     let mut fp = Sha256::new();
@@ -471,7 +534,20 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
         }
         let nlen = u16::from_le_bytes([lh[26], lh[27]]) as u64;
         let xlen = u16::from_le_bytes([lh[28], lh[29]]) as u64;
-        f.seek(SeekFrom::Start(loff + 30 + nlen + xlen))?;
+        let data_off = loff
+            .checked_add(30)
+            .and_then(|v| v.checked_add(nlen))
+            .and_then(|v| v.checked_add(xlen))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "local header overflow")
+            })?;
+        if data_off.checked_add(*csize).is_none_or(|end| end > cd_off) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local entry out of range",
+            ));
+        }
+        f.seek(SeekFrom::Start(data_off))?;
         let mut h = Sha256::new();
         let mut left = *csize;
         let mut buf = vec![0u8; 256 * 1024];
@@ -495,21 +571,38 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
         f.read_exact(&mut footer)?;
         if &footer[8..] == b"APK Sig Block 42" {
             let size = u64::from_le_bytes(footer[..8].try_into().unwrap());
-            if size + 8 <= cd_off {
-                let start = cd_off - size - 8;
-                f.seek(SeekFrom::Start(start))?;
-                let mut h = Sha256::new();
-                let mut left = size + 8;
-                let mut buf = vec![0u8; 64 * 1024];
-                while left > 0 {
-                    let n = left.min(buf.len() as u64) as usize;
-                    f.read_exact(&mut buf[..n])?;
-                    h.update(&buf[..n]);
-                    left -= n as u64;
-                }
-                fp.update(b"signing-block");
-                fp.update(h.finalize());
+            let total = size.checked_add(8).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "signing block overflow")
+            })?;
+            if size < 24 || total > cd_off || total > MAX_SIGNING_BLOCK_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid APK signing block size",
+                ));
             }
+            let start = cd_off - total;
+            f.seek(SeekFrom::Start(start))?;
+            let mut lead_size_bytes = [0u8; 8];
+            f.read_exact(&mut lead_size_bytes)?;
+            let lead_size = u64::from_le_bytes(lead_size_bytes);
+            if lead_size != size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "APK signing block size mismatch",
+                ));
+            }
+            let mut h = Sha256::new();
+            h.update(lead_size_bytes);
+            let mut left = size;
+            let mut buf = vec![0u8; 64 * 1024];
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                f.read_exact(&mut buf[..n])?;
+                h.update(&buf[..n]);
+                left -= n as u64;
+            }
+            fp.update(b"signing-block");
+            fp.update(h.finalize());
         }
     }
     Ok(ApkFingerprint {
@@ -537,11 +630,20 @@ pub fn run(apk: Option<&Path>, harden: bool) -> AntiTamperReport {
         Some(t) => r.tracer_pid = t,
         None => r.errors.push("status unreadable".into()),
     }
-    let (hooks, roots) = scan_maps();
-    r.hook_hits = hooks;
-    r.root_hits = roots;
-    r.mount_hits = scan_mountinfo();
-    r.memory_anomalies = scan_memory_anomalies();
+    match raw_read_file("/proc/self/maps", 32 * 1024 * 1024) {
+        Some(maps) => {
+            let text = String::from_utf8_lossy(&maps);
+            let (hooks, roots) = parse_maps_hooks_and_roots(&text);
+            r.hook_hits = hooks;
+            r.root_hits = roots;
+            r.memory_anomalies = parse_memory_anomalies(&text);
+        }
+        None => r.errors.push("maps unreadable".into()),
+    }
+    match raw_read_file("/proc/self/mountinfo", 4 * 1024 * 1024) {
+        Some(mi) => r.mount_hits = parse_mountinfo_anomalies(&String::from_utf8_lossy(&mi)),
+        None => r.errors.push("mountinfo unreadable".into()),
+    }
     r.suspicious_threads = scan_threads();
     if harden {
         r.dumpable_disabled = set_non_dumpable();
@@ -770,5 +872,50 @@ mod tests {
         for p in [a, b, c, d, e, a2] {
             std::fs::remove_file(p).ok();
         }
+    }
+
+    #[test]
+    fn memory_anomaly_parser_catches_rwxs_and_spoofed_jit_path() {
+        let sample = "\
+70000000-70010000 rwxs 00000000 00:00 0
+70020000-70030000 rwxp 00000000 00:00 0 /data/local/tmp/dalvik-jit-evil.so
+70040000-70050000 rwxp 00000000 00:00 0 [anon:jit-zygote-cache]
+";
+        let hits = parse_memory_anomalies(sample);
+        assert!(hits.contains(&"anon_rwxs".to_string()), "{hits:?}");
+        assert!(
+            hits.iter().any(|h| h.contains("dalvik-jit-evil.so")),
+            "{hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.contains("jit-zygote-cache")),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn apk_fingerprint_rejects_duplicate_dex_and_mismatched_sig_block_sizes() {
+        let dir = std::env::temp_dir();
+        let dup_path = dir.join(format!("dup_{}.apk", crate::util::new_id().unwrap()));
+        std::fs::write(
+            &dup_path,
+            zip_with(
+                &[("classes.dex", b"real-dex"), ("classes.dex", b"shadow-dex")],
+                Some(b"signer-A"),
+            ),
+        )
+        .unwrap();
+        assert!(apk_fingerprint_detailed(&dup_path).is_err());
+        let _ = std::fs::remove_file(&dup_path);
+
+        let mut bad_sig = zip_with(&[("classes.dex", b"dex")], Some(b"signer-A"));
+        // Corrupt leading 8-byte size of APK Signing Block (located right before b"signer-A").
+        if let Some(pos) = bad_sig.windows(8).position(|w| w == b"signer-A") {
+            bad_sig[pos - 8] ^= 0x01;
+        }
+        let bad_sig_path = dir.join(format!("badsig_{}.apk", crate::util::new_id().unwrap()));
+        std::fs::write(&bad_sig_path, bad_sig).unwrap();
+        assert!(apk_fingerprint_detailed(&bad_sig_path).is_err());
+        let _ = std::fs::remove_file(&bad_sig_path);
     }
 }

@@ -41,10 +41,23 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
     out
 }
 
+const MAX_JNI_PAYLOAD_BYTES: usize = crate::adblock_engine::MAX_FILTER_LIST_BYTES;
+const WIPE_CHUNK_BYTES: usize = 4096;
+
+fn clear_jni_exception(env: &mut JNIEnv) {
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
+    clear_jni_exception(env);
     match env.byte_array_from_slice(bytes) {
         Ok(a) => a.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            clear_jni_exception(env);
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -52,19 +65,63 @@ fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     if s.is_null() {
         return String::new();
     }
-    env.get_string(s).map(|j| j.into()).unwrap_or_default()
+    let out = match env.get_string(s) {
+        Ok(j) => j.into(),
+        Err(_) => {
+            clear_jni_exception(env);
+            String::new()
+        }
+    };
+    clear_jni_exception(env);
+    out
 }
 
-fn take_and_wipe_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Zeroizing<Vec<u8>> {
+fn wipe_java_byte_array(env: &mut JNIEnv, arr: &JByteArray, len: usize) {
+    let zeros = [0i8; WIPE_CHUNK_BYTES];
+    let mut offset = 0usize;
+    while offset < len {
+        let chunk = (len - offset).min(WIPE_CHUNK_BYTES);
+        let Ok(start) = jni::sys::jsize::try_from(offset) else {
+            break;
+        };
+        if env
+            .set_byte_array_region(arr, start, &zeros[..chunk])
+            .is_err()
+        {
+            clear_jni_exception(env);
+            break;
+        }
+        offset += chunk;
+    }
+}
+
+fn take_and_wipe_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Result<Zeroizing<Vec<u8>>> {
     if arr.is_null() {
-        return Zeroizing::new(Vec::new());
+        return Ok(Zeroizing::new(Vec::new()));
     }
-    let v = Zeroizing::new(env.convert_byte_array(arr).unwrap_or_default());
+    let raw_len = match env.get_array_length(arr) {
+        Ok(n) if n >= 0 => n as usize,
+        _ => {
+            clear_jni_exception(env);
+            return Err(ManganError::InvalidInput("jni_payload_len_failed"));
+        }
+    };
+    if raw_len > MAX_JNI_PAYLOAD_BYTES {
+        wipe_java_byte_array(env, arr, raw_len);
+        return Err(ManganError::PayloadTooLarge("jni_payload_exceeds_16mib"));
+    }
+    let v = match env.convert_byte_array(arr) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            clear_jni_exception(env);
+            wipe_java_byte_array(env, arr, raw_len);
+            return Err(ManganError::InvalidInput("jni_payload_read_failed"));
+        }
+    };
     if !v.is_empty() {
-        let zeros = vec![0i8; v.len()];
-        let _ = env.set_byte_array_region(arr, 0, &zeros);
+        wipe_java_byte_array(env, arr, v.len());
     }
-    v
+    Ok(v)
 }
 
 #[derive(Deserialize)]
@@ -174,11 +231,16 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 })
                 .map_err(|_| ManganError::Internal("json_encode_failed"));
             }
-            let src = if req.source_url.is_empty() {
-                verdict.normalized_url.as_str()
+            let validated_src = if req.source_url.is_empty() {
+                None
             } else {
-                req.source_url.as_str()
+                normalize_and_validate_url(&req.source_url, true)
+                    .ok()
+                    .map(|v| v.normalized_url)
             };
+            let src = validated_src
+                .as_deref()
+                .unwrap_or(verdict.normalized_url.as_str());
             let filter = rt
                 .adblock
                 .read()
@@ -210,6 +272,12 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
         "rerankResults" => {
             let req: RerankReq =
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            if req.results.len() > 2000 {
+                return Err(ManganError::PayloadTooLarge("rerank_too_many_results"));
+            }
+            if req.ublacklist_rules.len() > 256 * 1024 {
+                return Err(ManganError::PayloadTooLarge("ublacklist_rules_too_large"));
+            }
             let summary = rerank_results(&req.results, &req.ublacklist_rules, req.hide_blocked);
             serde_json::to_vec(&summary).map_err(|_| ManganError::Internal("json_encode_failed"))
         }
@@ -228,6 +296,9 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 .map_err(|_| ManganError::Internal("json_encode_failed"))
         }
         "loadThreatFeed" => {
+            if payload.len() > MAX_JNI_PAYLOAD_BYTES {
+                return Err(ManganError::PayloadTooLarge("threat_feed_exceeds_16mib"));
+            }
             let feed = std::str::from_utf8(payload)
                 .map_err(|_| ManganError::InvalidInput("threat_feed_invalid_utf8"))?;
             let rt = crate::runtime()?;
@@ -244,19 +315,30 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
             let mode = match req.mode.as_str() {
                 "vpn" => UpstreamMode::VerifiedVpnOnly,
-                "http_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                "fail_closed" => UpstreamMode::FailClosed,
+                "http_proxy" => {
+                    if !crate::local_proxy::is_valid_proxy_host(&req.proxy_host)
+                        || req.proxy_port == 0
+                    {
+                        return Err(ManganError::InvalidInput("invalid_upstream_proxy"));
+                    }
                     UpstreamMode::HttpConnectProxy {
                         host: req.proxy_host,
                         port: req.proxy_port,
                     }
                 }
-                "socks5_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                "socks5_proxy" => {
+                    if !crate::local_proxy::is_valid_proxy_host(&req.proxy_host)
+                        || req.proxy_port == 0
+                    {
+                        return Err(ManganError::InvalidInput("invalid_upstream_proxy"));
+                    }
                     UpstreamMode::Socks5Proxy {
                         host: req.proxy_host,
                         port: req.proxy_port,
                     }
                 }
-                _ => UpstreamMode::FailClosed,
+                _ => return Err(ManganError::InvalidInput("unknown_proxy_mode")),
             };
             let rt = crate::runtime()?;
             let port = rt.start_proxy(mode)?;
@@ -309,6 +391,9 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
         "putDohIps" => {
             let req: PutDohIpsReq =
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            if req.ips.is_empty() || req.ips.len() > 16 {
+                return Err(ManganError::InvalidInput("invalid_doh_ip_count"));
+            }
             let parsed: std::result::Result<Vec<_>, _> =
                 req.ips.iter().map(|s| s.parse()).collect();
             let ips = parsed.map_err(|_| ManganError::InvalidInput("invalid_ip_string"))?;
@@ -317,9 +402,10 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 .proxy
                 .lock()
                 .map_err(|_| ManganError::Internal("proxy_lock_poisoned"))?;
-            if let Some(proxy) = guard.as_ref() {
-                proxy.put_doh_resolution(&req.host, ips)?;
-            }
+            let Some(proxy) = guard.as_ref() else {
+                return Err(ManganError::ProxyError("proxy_not_running"));
+            };
+            proxy.put_doh_resolution(&req.host, ips)?;
             serde_json::to_vec(&serde_json::json!({ "ok": true }))
                 .map_err(|_| ManganError::Internal("json_encode_failed"))
         }
@@ -346,7 +432,9 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_mangan_SsManganNativeBridg
 ) -> jbyteArray {
     let m = jstr(&mut env, &method);
     let j = Zeroizing::new(jstr(&mut env, &json));
-    let p = take_and_wipe_bytes(&mut env, &payload);
-    let framed = frame(std::panic::catch_unwind(|| dispatch(&m, &j, &p)));
+    let framed = match take_and_wipe_bytes(&mut env, &payload) {
+        Ok(p) => frame(std::panic::catch_unwind(|| dispatch(&m, &j, &p))),
+        Err(e) => frame(Ok(Err(e))),
+    };
     to_java(&mut env, &framed)
 }

@@ -22,6 +22,10 @@ const HPKE_NN: usize = 12; // AES-128-GCM nonce bytes
 const HPKE_NH: usize = 32; // SHA-256 digest bytes
 const HPKE_NSECRET: usize = 32; // X25519 DHKEM shared secret bytes
 const HPKE_MAX_NK_NN: usize = 16;
+const AES_GCM_TAG_LEN: usize = 16;
+const MAX_HPKE_EXPORT_LEN: usize = 255 * HPKE_NH;
+const MAX_BHTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MIN_DNS_WIRE_BYTES: usize = 12;
 
 fn kem_suite_id() -> [u8; 5] {
     [
@@ -107,27 +111,36 @@ pub struct HpkeContext {
 
 impl HpkeContext {
     fn from_key_schedule(shared_secret: &[u8; 32], info: &[u8]) -> Result<Self> {
+        if shared_secret.iter().all(|&b| b == 0) {
+            return Err(ManganError::CryptoFailed("hpke_zero_shared_secret"));
+        }
         let suite = hpke_suite_id();
-        let (psk_id_hash, _) = {
-            let mut l = Vec::with_capacity(7 + suite.len() + 11);
+        let psk_id_hash = Zeroizing::new({
+            let mut l = Zeroizing::new(Vec::with_capacity(7 + suite.len() + 11));
             l.extend_from_slice(b"HPKE-v1");
             l.extend_from_slice(&suite);
             l.extend_from_slice(b"psk_id_hash");
-            Hkdf::<Sha256>::extract(Some(b""), &l)
-        };
-        let (info_hash, _) = {
-            let mut l = Vec::with_capacity(7 + suite.len() + 9 + info.len());
+            let (prk, _) = Hkdf::<Sha256>::extract(Some(b""), &l);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&prk);
+            out
+        });
+        let info_hash = Zeroizing::new({
+            let mut l = Zeroizing::new(Vec::with_capacity(7 + suite.len() + 9 + info.len()));
             l.extend_from_slice(b"HPKE-v1");
             l.extend_from_slice(&suite);
             l.extend_from_slice(b"info_hash");
             l.extend_from_slice(info);
-            Hkdf::<Sha256>::extract(Some(b""), &l)
-        };
+            let (prk, _) = Hkdf::<Sha256>::extract(Some(b""), &l);
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&prk);
+            out
+        });
 
-        let mut ks_ctx = Vec::with_capacity(1 + 32 + 32);
+        let mut ks_ctx = Zeroizing::new(Vec::with_capacity(1 + 32 + 32));
         ks_ctx.push(0x00); // mode_base
-        ks_ctx.extend_from_slice(&psk_id_hash);
-        ks_ctx.extend_from_slice(&info_hash);
+        ks_ctx.extend_from_slice(&*psk_id_hash);
+        ks_ctx.extend_from_slice(&*info_hash);
 
         let secret = labeled_extract(&suite, shared_secret, b"secret", b"");
         let key_v = labeled_expand(&suite, &secret, b"key", &ks_ctx, HPKE_NK)?;
@@ -149,7 +162,7 @@ impl HpkeContext {
         })
     }
 
-    fn compute_nonce(&mut self) -> Result<[u8; HPKE_NN]> {
+    fn peek_nonce(&self) -> Result<[u8; HPKE_NN]> {
         if self.seq == u64::MAX {
             return Err(ManganError::CryptoFailed("hpke_seq_overflow"));
         }
@@ -158,15 +171,14 @@ impl HpkeContext {
         for i in 0..8 {
             n[HPKE_NN - 8 + i] ^= seq_be[i];
         }
-        self.seq += 1;
         Ok(n)
     }
 
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let nonce_bytes = self.compute_nonce()?;
+        let nonce_bytes = self.peek_nonce()?;
         let cipher = Aes128Gcm::new_from_slice(self.key.as_slice())
             .map_err(|_| ManganError::CryptoFailed("aes_key_init_failed"))?;
-        cipher
+        let ct = cipher
             .encrypt(
                 &Nonce::from(nonce_bytes),
                 Payload {
@@ -174,14 +186,19 @@ impl HpkeContext {
                     aad,
                 },
             )
-            .map_err(|_| ManganError::CryptoFailed("hpke_seal_failed"))
+            .map_err(|_| ManganError::CryptoFailed("hpke_seal_failed"))?;
+        self.seq += 1;
+        Ok(ct)
     }
 
     pub fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
-        let nonce_bytes = self.compute_nonce()?;
+        if ciphertext.len() < AES_GCM_TAG_LEN {
+            return Err(ManganError::CryptoFailed("hpke_ciphertext_too_short"));
+        }
+        let nonce_bytes = self.peek_nonce()?;
         let cipher = Aes128Gcm::new_from_slice(self.key.as_slice())
             .map_err(|_| ManganError::CryptoFailed("aes_key_init_failed"))?;
-        cipher
+        let pt = cipher
             .decrypt(
                 &Nonce::from(nonce_bytes),
                 Payload {
@@ -189,10 +206,16 @@ impl HpkeContext {
                     aad,
                 },
             )
-            .map_err(|_| ManganError::CryptoFailed("hpke_open_failed"))
+            .map_err(|_| ManganError::CryptoFailed("hpke_open_failed"))?;
+        // RFC 9180 §5.2: IncrementSeq only after decryption succeeds.
+        self.seq += 1;
+        Ok(pt)
     }
 
     pub fn export(&self, exporter_context: &[u8], len: usize) -> Result<Zeroizing<Vec<u8>>> {
+        if len > MAX_HPKE_EXPORT_LEN {
+            return Err(ManganError::CryptoFailed("hpke_export_len_too_large"));
+        }
         let suite = hpke_suite_id();
         let prk = Hkdf::<Sha256>::from_prk(self.exporter_secret.as_slice())
             .map_err(|_| ManganError::CryptoFailed("hpke_exporter_prk_invalid"))?;
@@ -298,7 +321,7 @@ fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
     }
     let first = buf[*pos];
     let len = 1usize << (first >> 6);
-    if *pos + len > buf.len() {
+    if pos.checked_add(len).is_none_or(|e| e > buf.len()) {
         return Err(ManganError::InvalidInput("bhttp_truncated_varint"));
     }
     let mut v = (first & 0x3f) as u64;
@@ -310,8 +333,17 @@ fn read_quic_varint(buf: &[u8], pos: &mut usize) -> Result<u64> {
 }
 
 fn write_field_section(buf: &mut Vec<u8>, headers: &[(String, String)]) -> Result<()> {
+    if headers.len() > MAX_BHTTP_HEADERS {
+        return Err(ManganError::PayloadTooLarge("bhttp_too_many_headers"));
+    }
     let mut section = Vec::new();
     for (k, v) in headers {
+        if k.is_empty()
+            || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':')
+            || v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(ManganError::InvalidInput("bhttp_invalid_header"));
+        }
         let kl = k.to_ascii_lowercase();
         write_quic_varint(&mut section, kl.len() as u64)?;
         section.extend_from_slice(kl.as_bytes());
@@ -323,29 +355,39 @@ fn write_field_section(buf: &mut Vec<u8>, headers: &[(String, String)]) -> Resul
     Ok(())
 }
 
+const MAX_BHTTP_HEADERS: usize = 256;
+
 fn read_field_section(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, String)>> {
-    let section_len = read_quic_varint(buf, pos)? as usize;
-    if *pos + section_len > buf.len() {
-        return Err(ManganError::InvalidInput("bhttp_header_section_overflow"));
-    }
-    let end = *pos + section_len;
+    let section_len = usize::try_from(read_quic_varint(buf, pos)?)
+        .map_err(|_| ManganError::InvalidInput("bhttp_header_section_overflow"))?;
+    let end = pos
+        .checked_add(section_len)
+        .filter(|&e| e <= buf.len())
+        .ok_or(ManganError::InvalidInput("bhttp_header_section_overflow"))?;
     let mut headers = Vec::new();
     while *pos < end {
-        let klen = read_quic_varint(buf, pos)? as usize;
-        if *pos + klen > end {
-            return Err(ManganError::InvalidInput("bhttp_header_name_overflow"));
+        if headers.len() >= MAX_BHTTP_HEADERS {
+            return Err(ManganError::PayloadTooLarge("bhttp_too_many_headers"));
         }
-        let k = String::from_utf8(buf[*pos..*pos + klen].to_vec())
+        let klen = usize::try_from(read_quic_varint(buf, pos)?)
+            .map_err(|_| ManganError::InvalidInput("bhttp_header_name_overflow"))?;
+        let kend = pos
+            .checked_add(klen)
+            .filter(|&e| e <= end)
+            .ok_or(ManganError::InvalidInput("bhttp_header_name_overflow"))?;
+        let k = String::from_utf8(buf[*pos..kend].to_vec())
             .map_err(|_| ManganError::InvalidInput("bhttp_header_utf8"))?;
-        *pos += klen;
+        *pos = kend;
 
-        let vlen = read_quic_varint(buf, pos)? as usize;
-        if *pos + vlen > end {
-            return Err(ManganError::InvalidInput("bhttp_header_val_overflow"));
-        }
-        let v = String::from_utf8(buf[*pos..*pos + vlen].to_vec())
+        let vlen = usize::try_from(read_quic_varint(buf, pos)?)
+            .map_err(|_| ManganError::InvalidInput("bhttp_header_val_overflow"))?;
+        let vend = pos
+            .checked_add(vlen)
+            .filter(|&e| e <= end)
+            .ok_or(ManganError::InvalidInput("bhttp_header_val_overflow"))?;
+        let v = String::from_utf8(buf[*pos..vend].to_vec())
             .map_err(|_| ManganError::InvalidInput("bhttp_header_utf8"))?;
-        *pos += vlen;
+        *pos = vend;
         headers.push((k, v));
     }
     Ok(headers)
@@ -353,6 +395,21 @@ fn read_field_section(buf: &[u8], pos: &mut usize) -> Result<Vec<(String, String
 
 /// Encodes a Known-Length Request Message (RFC 9292 §3.2, framing indicator = 0).
 pub fn encode_bhttp_request(req: &BhttpRequest) -> Result<Vec<u8>> {
+    if req.method.is_empty()
+        || req.scheme.is_empty()
+        || req.authority.is_empty()
+        || req.path.is_empty()
+    {
+        return Err(ManganError::InvalidInput("bhttp_missing_request_control"));
+    }
+    if req.body.len() > MAX_BHTTP_BODY_BYTES {
+        return Err(ManganError::PayloadTooLarge("bhttp_body_too_large"));
+    }
+    for field in [&req.method, &req.scheme, &req.authority, &req.path] {
+        if field.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(ManganError::InvalidInput("bhttp_invalid_control_chars"));
+        }
+    }
     let mut out = Vec::new();
     write_quic_varint(&mut out, 0)?; // known-length request
     for field in [&req.method, &req.scheme, &req.authority, &req.path] {
@@ -378,11 +435,23 @@ pub fn decode_bhttp_response(bytes: &[u8]) -> Result<BhttpResponse> {
         return Err(ManganError::InvalidInput("bhttp_invalid_status"));
     }
     let headers = read_field_section(bytes, &mut pos)?;
-    let body_len = read_quic_varint(bytes, &mut pos)? as usize;
-    if pos + body_len > bytes.len() {
-        return Err(ManganError::InvalidInput("bhttp_body_overflow"));
+    let body_len = usize::try_from(read_quic_varint(bytes, &mut pos)?)
+        .map_err(|_| ManganError::InvalidInput("bhttp_body_overflow"))?;
+    if body_len > MAX_BHTTP_BODY_BYTES {
+        return Err(ManganError::PayloadTooLarge("bhttp_body_too_large"));
     }
-    let body = bytes[pos..pos + body_len].to_vec();
+    let body_end = pos
+        .checked_add(body_len)
+        .filter(|&e| e <= bytes.len())
+        .ok_or(ManganError::InvalidInput("bhttp_body_overflow"))?;
+    let body = bytes[pos..body_end].to_vec();
+    pos = body_end;
+    if pos < bytes.len() {
+        let _trailers = read_field_section(bytes, &mut pos)?;
+        if bytes[pos..].iter().any(|&b| b != 0) {
+            return Err(ManganError::InvalidInput("bhttp_nonzero_padding"));
+        }
+    }
     Ok(BhttpResponse {
         status: status as u16,
         headers,
@@ -446,7 +515,7 @@ pub fn ohttp_decapsulate_response(
     state: &OhttpClientState,
     enc_response: &[u8],
 ) -> Result<Vec<u8>> {
-    if enc_response.len() <= HPKE_MAX_NK_NN {
+    if enc_response.len() < HPKE_MAX_NK_NN + AES_GCM_TAG_LEN {
         return Err(ManganError::CryptoFailed("ohttp_response_too_short"));
     }
     let response_nonce = &enc_response[..HPKE_MAX_NK_NN];
@@ -455,7 +524,7 @@ pub fn ohttp_decapsulate_response(
     let secret = state
         .ctx
         .export(b"message/bhttp response", HPKE_MAX_NK_NN)?;
-    let mut salt = Vec::with_capacity(32 + HPKE_MAX_NK_NN);
+    let mut salt = Zeroizing::new(Vec::with_capacity(32 + HPKE_MAX_NK_NN));
     salt.extend_from_slice(&state.enc);
     salt.extend_from_slice(response_nonce);
 
@@ -481,12 +550,24 @@ pub fn ohttp_gateway_roundtrip(
     enc_request: &[u8],
     bhttp_response: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    if enc_request.len() <= 7 + 32 {
+    if enc_request.len() < 7 + 32 + AES_GCM_TAG_LEN {
         return Err(ManganError::CryptoFailed("ohttp_req_too_short"));
     }
     let hdr = &enc_request[..7];
+    let expected_hdr: [u8; 7] = [
+        expected_key_id,
+        (HPKE_KEM_X25519_SHA256 >> 8) as u8,
+        (HPKE_KEM_X25519_SHA256 & 0xff) as u8,
+        (HPKE_KDF_HKDF_SHA256 >> 8) as u8,
+        (HPKE_KDF_HKDF_SHA256 & 0xff) as u8,
+        (HPKE_AEAD_AES_128_GCM >> 8) as u8,
+        (HPKE_AEAD_AES_128_GCM & 0xff) as u8,
+    ];
     if hdr[0] != expected_key_id {
         return Err(ManganError::CryptoFailed("ohttp_key_id_mismatch"));
+    }
+    if hdr[1..7] != expected_hdr[1..7] {
+        return Err(ManganError::CryptoFailed("ohttp_unsupported_ciphersuite"));
     }
     let mut enc = [0u8; 32];
     enc.copy_from_slice(&enc_request[7..39]);
@@ -504,7 +585,7 @@ pub fn ohttp_gateway_roundtrip(
         .map_err(|_| ManganError::CryptoFailed("csprng_unavailable"))?;
 
     let secret = ctx.export(b"message/bhttp response", HPKE_MAX_NK_NN)?;
-    let mut salt = Vec::with_capacity(32 + HPKE_MAX_NK_NN);
+    let mut salt = Zeroizing::new(Vec::with_capacity(32 + HPKE_MAX_NK_NN));
     salt.extend_from_slice(&enc);
     salt.extend_from_slice(&response_nonce);
 
@@ -546,13 +627,40 @@ pub struct OdohClientState {
     ctx: HpkeContext,
 }
 
+fn parse_odoh_plaintext(pt: &[u8]) -> Result<Vec<u8>> {
+    if pt.len() < 4 + MIN_DNS_WIRE_BYTES {
+        return Err(ManganError::CryptoFailed("odoh_plaintext_too_short"));
+    }
+    let dns_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
+    if dns_len < MIN_DNS_WIRE_BYTES {
+        return Err(ManganError::CryptoFailed("odoh_dns_payload_too_short"));
+    }
+    let pad_len_pos = 2usize
+        .checked_add(dns_len)
+        .filter(|&p| p + 2 <= pt.len())
+        .ok_or(ManganError::CryptoFailed("odoh_dns_len_overflow"))?;
+    let pad_len = u16::from_be_bytes([pt[pad_len_pos], pt[pad_len_pos + 1]]) as usize;
+    let pad_start = pad_len_pos + 2;
+    if pad_start.checked_add(pad_len) != Some(pt.len()) {
+        return Err(ManganError::CryptoFailed("odoh_invalid_padding_len"));
+    }
+    if pt[pad_start..].iter().any(|&b| b != 0) {
+        return Err(ManganError::CryptoFailed("odoh_nonzero_padding"));
+    }
+    Ok(pt[2..pad_len_pos].to_vec())
+}
+
 /// Encapsulates a raw DNS wire query into an RFC 9230 `application/oblivious-dns-message` query.
 pub fn odoh_encapsulate_query(
     key_id: &[u8],
     target_pk: &[u8; 32],
     dns_query: &[u8],
 ) -> Result<(Vec<u8>, OdohClientState)> {
-    if key_id.is_empty() || key_id.len() > 64 || dns_query.len() > 1024 {
+    if key_id.is_empty()
+        || key_id.len() > 64
+        || dns_query.len() < MIN_DNS_WIRE_BYTES
+        || dns_query.len() > 1024
+    {
         return Err(ManganError::InvalidInput("odoh_invalid_query_params"));
     }
     // RFC 9230 §4.1: ObliviousDoHMessagePlaintext = u16(dns_len) || dns_message || u16(pad_len=0)
@@ -572,10 +680,12 @@ pub fn odoh_encapsulate_query(
     let mut enc_msg = Vec::with_capacity(enc.len() + ct.len());
     enc_msg.extend_from_slice(&enc);
     enc_msg.extend_from_slice(&ct);
+    let enc_msg_len = u16::try_from(enc_msg.len())
+        .map_err(|_| ManganError::CryptoFailed("odoh_enc_msg_too_large"))?;
 
     let mut wire = Vec::with_capacity(aad.len() + 2 + enc_msg.len());
     wire.extend_from_slice(&aad);
-    wire.extend_from_slice(&(enc_msg.len() as u16).to_be_bytes());
+    wire.extend_from_slice(&enc_msg_len.to_be_bytes());
     wire.extend_from_slice(&enc_msg);
 
     Ok((
@@ -600,14 +710,16 @@ pub fn odoh_decapsulate_response(state: &OdohClientState, wire_resp: &[u8]) -> R
     let msg_len_pos = 3 + nonce_len;
     let enc_len = u16::from_be_bytes([wire_resp[msg_len_pos], wire_resp[msg_len_pos + 1]]) as usize;
     let ct_start = msg_len_pos + 2;
-    if ct_start + enc_len > wire_resp.len() {
+    if enc_len < AES_GCM_TAG_LEN || ct_start.checked_add(enc_len) != Some(wire_resp.len()) {
         return Err(ManganError::CryptoFailed("odoh_truncated_response"));
     }
     let ct = &wire_resp[ct_start..ct_start + enc_len];
     let aad = &wire_resp[..msg_len_pos];
 
     let odoh_secret = state.ctx.export(b"odoh response", HPKE_NK)?;
-    let mut salt = Vec::with_capacity(state.query_plaintext.len() + response_nonce.len());
+    let mut salt = Zeroizing::new(Vec::with_capacity(
+        state.query_plaintext.len() + response_nonce.len(),
+    ));
     salt.extend_from_slice(&state.query_plaintext);
     salt.extend_from_slice(response_nonce);
 
@@ -621,18 +733,13 @@ pub fn odoh_decapsulate_response(state: &OdohClientState, wire_resp: &[u8]) -> R
 
     let cipher = Aes128Gcm::new_from_slice(aead_key.as_slice())
         .map_err(|_| ManganError::CryptoFailed("odoh_cipher_init_failed"))?;
-    let pt = cipher
-        .decrypt(&Nonce::from(*aead_nonce), Payload { msg: ct, aad })
-        .map_err(|_| ManganError::CryptoFailed("odoh_decrypt_failed"))?;
+    let pt = Zeroizing::new(
+        cipher
+            .decrypt(&Nonce::from(*aead_nonce), Payload { msg: ct, aad })
+            .map_err(|_| ManganError::CryptoFailed("odoh_decrypt_failed"))?,
+    );
 
-    if pt.len() < 4 {
-        return Err(ManganError::CryptoFailed("odoh_plaintext_too_short"));
-    }
-    let dns_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
-    if 2 + dns_len > pt.len() {
-        return Err(ManganError::CryptoFailed("odoh_dns_len_overflow"));
-    }
-    Ok(pt[2..2 + dns_len].to_vec())
+    parse_odoh_plaintext(&pt)
 }
 
 /// Target resolver helper (used for local integration tests).
@@ -641,19 +748,25 @@ pub fn odoh_target_roundtrip(
     wire_query: &[u8],
     dns_response: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>)> {
+    if dns_response.len() < MIN_DNS_WIRE_BYTES || dns_response.len() > (u16::MAX as usize) - 20 {
+        return Err(ManganError::InvalidInput("odoh_dns_response_invalid_len"));
+    }
     if wire_query.len() < 5 || wire_query[0] != ODOH_MSG_TYPE_QUERY {
         return Err(ManganError::CryptoFailed("odoh_bad_query_header"));
     }
     let key_id_len = u16::from_be_bytes([wire_query[1], wire_query[2]]) as usize;
-    let msg_len_pos = 3 + key_id_len;
-    if msg_len_pos + 2 > wire_query.len() {
-        return Err(ManganError::CryptoFailed("odoh_truncated_query"));
+    if key_id_len == 0 || key_id_len > 64 {
+        return Err(ManganError::CryptoFailed("odoh_bad_key_id_len"));
     }
+    let msg_len_pos = 3usize
+        .checked_add(key_id_len)
+        .filter(|&p| p + 2 <= wire_query.len())
+        .ok_or(ManganError::CryptoFailed("odoh_truncated_query"))?;
     let aad = &wire_query[..msg_len_pos];
     let enc_len =
         u16::from_be_bytes([wire_query[msg_len_pos], wire_query[msg_len_pos + 1]]) as usize;
     let body_start = msg_len_pos + 2;
-    if body_start + enc_len > wire_query.len() || enc_len <= 32 {
+    if enc_len < 32 + AES_GCM_TAG_LEN || body_start.checked_add(enc_len) != Some(wire_query.len()) {
         return Err(ManganError::CryptoFailed("odoh_bad_enc_len"));
     }
     let mut enc = [0u8; 32];
@@ -661,17 +774,10 @@ pub fn odoh_target_roundtrip(
     let ct = &wire_query[body_start + 32..body_start + enc_len];
 
     let mut ctx = hpke_setup_base_recipient(&enc, target_sk, b"odoh query")?;
-    let query_pt = ctx.open(aad, ct)?;
-    if query_pt.len() < 4 {
-        return Err(ManganError::CryptoFailed("odoh_query_pt_too_short"));
-    }
-    let dns_len = u16::from_be_bytes([query_pt[0], query_pt[1]]) as usize;
-    if 2 + dns_len > query_pt.len() {
-        return Err(ManganError::CryptoFailed("odoh_query_dns_overflow"));
-    }
-    let dns_q = query_pt[2..2 + dns_len].to_vec();
+    let query_pt = Zeroizing::new(ctx.open(aad, ct)?);
+    let dns_q = parse_odoh_plaintext(&query_pt)?;
 
-    let mut resp_pt = Vec::with_capacity(2 + dns_response.len() + 2);
+    let mut resp_pt = Zeroizing::new(Vec::with_capacity(2 + dns_response.len() + 2));
     resp_pt.extend_from_slice(&(dns_response.len() as u16).to_be_bytes());
     resp_pt.extend_from_slice(dns_response);
     resp_pt.extend_from_slice(&0u16.to_be_bytes());
@@ -686,7 +792,7 @@ pub fn odoh_target_roundtrip(
     resp_aad.extend_from_slice(&response_nonce);
 
     let odoh_secret = ctx.export(b"odoh response", HPKE_NK)?;
-    let mut salt = Vec::with_capacity(query_pt.len() + response_nonce.len());
+    let mut salt = Zeroizing::new(Vec::with_capacity(query_pt.len() + response_nonce.len()));
     salt.extend_from_slice(&query_pt);
     salt.extend_from_slice(&response_nonce);
 
@@ -709,10 +815,12 @@ pub fn odoh_target_roundtrip(
             },
         )
         .map_err(|_| ManganError::CryptoFailed("odoh_encrypt_failed"))?;
+    let resp_ct_len = u16::try_from(resp_ct.len())
+        .map_err(|_| ManganError::CryptoFailed("odoh_resp_ct_too_large"))?;
 
     let mut wire_resp = Vec::with_capacity(resp_aad.len() + 2 + resp_ct.len());
     wire_resp.extend_from_slice(&resp_aad);
-    wire_resp.extend_from_slice(&(resp_ct.len() as u16).to_be_bytes());
+    wire_resp.extend_from_slice(&resp_ct_len.to_be_bytes());
     wire_resp.extend_from_slice(&resp_ct);
     Ok((dns_q, wire_resp))
 }

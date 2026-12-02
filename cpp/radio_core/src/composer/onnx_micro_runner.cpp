@@ -51,22 +51,27 @@ OnnxMicroRunner::OnnxMicroRunner()
 }
 
 OnnxMicroRunner::~OnnxMicroRunner() {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
+    onnx_active_.store(false, std::memory_order_release);
     delete impl_;
     impl_ = nullptr;
 }
 
 void OnnxMicroRunner::resetContext() noexcept {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
     recent_lead_pcs_.fill(0);
     recent_cursor_ = 0;
     hidden_contour_ = 0.0f;
 }
 
 bool OnnxMicroRunner::isOnnxSessionActive() const noexcept {
-    return impl_ != nullptr && impl_->onnx_loaded;
+    return onnx_active_.load(std::memory_order_acquire);
 }
 
 bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool ultra_tier) {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
     ultra_tier_ = ultra_tier;
+    onnx_active_.store(false, std::memory_order_release);
     if (impl_ == nullptr) return false;
     impl_->release();
 
@@ -159,6 +164,7 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
 
     impl_->onnx_loaded = true;
     impl_->loaded_path = chosen.string();
+    onnx_active_.store(true, std::memory_order_release);
     return true;
 #else
     (void)chosen;
@@ -171,6 +177,7 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
                                       TrackRole role,
                                       uint8_t prev_midi_note,
                                       SymbolicStepLogits& out_logits) {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
     out_logits.pitch_class_logits.fill(-4.0f);
     out_logits.octave_logits = {-1.8f, -0.3f, 1.2f, -0.2f, -1.6f};
     out_logits.duration_logits = {-0.6f, 0.5f, 0.8f, 0.2f};
@@ -297,35 +304,61 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
             const size_t n_outs = impl_->has_multi_heads ? 3U : 1U;
             OrtValue* out_tensors[3] = {nullptr, nullptr, nullptr};
 
+            auto extractFloatTensor = [&](OrtValue* val, size_t min_elems) -> const float* {
+                if (val == nullptr) return nullptr;
+                int is_tensor = 0;
+                OrtStatus* st_chk = impl_->api->IsTensor(val, &is_tensor);
+                if (st_chk != nullptr) {
+                    impl_->api->ReleaseStatus(st_chk);
+                    return nullptr;
+                }
+                if (!is_tensor) return nullptr;
+                OrtTensorTypeAndShapeInfo* info = nullptr;
+                OrtStatus* st_info = impl_->api->GetTensorTypeAndShape(val, &info);
+                if (st_info != nullptr || info == nullptr) {
+                    if (st_info != nullptr) impl_->api->ReleaseStatus(st_info);
+                    return nullptr;
+                }
+                ONNXTensorElementDataType elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+                OrtStatus* st_type = impl_->api->GetTensorElementType(info, &elem_type);
+                size_t elem_count = 0;
+                OrtStatus* st_cnt = impl_->api->GetTensorShapeElementCount(info, &elem_count);
+                impl_->api->ReleaseTensorTypeAndShapeInfo(info);
+                if (st_type != nullptr || st_cnt != nullptr ||
+                    elem_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+                    elem_count < min_elems) {
+                    if (st_type != nullptr) impl_->api->ReleaseStatus(st_type);
+                    if (st_cnt != nullptr) impl_->api->ReleaseStatus(st_cnt);
+                    return nullptr;
+                }
+                float* data = nullptr;
+                OrtStatus* st_data = impl_->api->GetTensorMutableData(val, reinterpret_cast<void**>(&data));
+                if (st_data != nullptr) {
+                    impl_->api->ReleaseStatus(st_data);
+                    return nullptr;
+                }
+                return data;
+            };
+
             OrtStatus* st_run = impl_->api->Run(
                 impl_->session, nullptr, in_names, &in_tensor, 1, out_names_3, n_outs, out_tensors);
             if (st_run == nullptr) {
-                if (out_tensors[0] != nullptr) {
-                    float* p_data = nullptr;
-                    if (impl_->api->GetTensorMutableData(out_tensors[0], reinterpret_cast<void**>(&p_data)) == nullptr &&
-                        p_data != nullptr) {
-                        for (int pc = 0; pc < 12; ++pc) {
-                            if (std::isfinite(p_data[pc])) {
-                                out_logits.pitch_class_logits[pc] += 0.65f * std::clamp(p_data[pc], -2.5f, 2.5f);
-                            }
+                if (const float* p_data = extractFloatTensor(out_tensors[0], 12U)) {
+                    for (int pc = 0; pc < 12; ++pc) {
+                        if (std::isfinite(p_data[pc])) {
+                            out_logits.pitch_class_logits[pc] += 0.65f * std::clamp(p_data[pc], -2.5f, 2.5f);
                         }
                     }
                 }
-                if (n_outs >= 3U && out_tensors[1] != nullptr) {
-                    float* d_data = nullptr;
-                    if (impl_->api->GetTensorMutableData(out_tensors[1], reinterpret_cast<void**>(&d_data)) == nullptr &&
-                        d_data != nullptr) {
+                if (n_outs >= 3U) {
+                    if (const float* d_data = extractFloatTensor(out_tensors[1], 4U)) {
                         for (int k = 0; k < 4; ++k) {
                             if (std::isfinite(d_data[k])) {
                                 out_logits.duration_logits[k] += 0.50f * std::clamp(d_data[k], -2.0f, 2.0f);
                             }
                         }
                     }
-                }
-                if (n_outs >= 3U && out_tensors[2] != nullptr) {
-                    float* v_data = nullptr;
-                    if (impl_->api->GetTensorMutableData(out_tensors[2], reinterpret_cast<void**>(&v_data)) == nullptr &&
-                        v_data != nullptr) {
+                    if (const float* v_data = extractFloatTensor(out_tensors[2], 4U)) {
                         for (int k = 0; k < 4; ++k) {
                             if (std::isfinite(v_data[k])) {
                                 out_logits.velocity_logits[k] += 0.50f * std::clamp(v_data[k], -2.0f, 2.0f);

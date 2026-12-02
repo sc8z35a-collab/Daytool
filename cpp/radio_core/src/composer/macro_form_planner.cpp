@@ -80,10 +80,13 @@ ChordSpec MacroFormPlanner::buildChord(uint8_t tonic_pc, ScaleMode mode, uint8_t
 
     const int third = (static_cast<int>(c.tones[1]) - static_cast<int>(c.root_pc) + 12) % 12;
     const int fifth = (static_cast<int>(c.tones[2]) - static_cast<int>(c.root_pc) + 12) % 12;
+    const int seventh = (static_cast<int>(c.tones[3]) - static_cast<int>(c.root_pc) + 12) % 12;
     if (third == 3 && fifth == 6) {
         c.quality = 2; // dim
     } else if (third == 3) {
         c.quality = jazz_extensions ? 5 : 1; // min7 / min
+    } else if (jazz_extensions && third == 4 && seventh == 10) {
+        c.quality = 3; // dom7 (e.g., Major V7, Dorian IV7, Lydian II7)
     } else {
         c.quality = jazz_extensions ? 4 : 0; // maj7 / maj
     }
@@ -154,9 +157,13 @@ BarPlan MacroFormPlanner::advanceBar(DualEntropySource& rng) noexcept {
             const int8_t offset = kModulationOffsets[rng.nextRange(0, 5)];
             tonic_pc_ = static_cast<uint8_t>((tonic_pc_ + offset) % 12U);
             if (section_ == FormSection::BridgeB && (rng.nextU32() & 1U)) {
+                const ScaleMode prev_mode = mode_;
                 mode_ = (mode_ == ScaleMode::Minor) ? ScaleMode::Major
                       : (mode_ == ScaleMode::Major) ? ScaleMode::Minor
                       : mode_;
+                if (mode_ != prev_mode) {
+                    pickProgressionForSection(rng);
+                }
             }
             modulated = true;
         }

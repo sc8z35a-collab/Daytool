@@ -26,7 +26,15 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --local-pack-dir)
-      LOCAL_PACK_DIR="${2:-}"
+      if [[ $# -lt 2 || -z "${2}" ]]; then
+        echo "Usage: $0 [--verify-only] [--with-studio-packs] [--local-pack-dir DIR]" >&2
+        exit 2
+      fi
+      LOCAL_PACK_DIR="$2"
+      if [[ ! -d "${LOCAL_PACK_DIR}" ]]; then
+        echo "::error::--local-pack-dir is not a directory: ${LOCAL_PACK_DIR}" >&2
+        exit 2
+      fi
       WITH_STUDIO_PACKS=1
       shift 2
       ;;
@@ -58,8 +66,12 @@ echo "=== [2/4] Building Rocin'Time v1.0 native core (librocintime_core.so + dec
 "${ROOT}/scripts/build_rocintime_core.sh"
 "${ROOT}/scripts/build_rocintime_core.sh" --wasm
 mkdir -p "${ROOT}/app/android/app/src/main/assets/rocintime"
-cp -f "${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm" \
-  "${ROOT}/app/android/app/src/main/assets/rocintime/decryptor.wasm"
+WASM_DST="${ROOT}/app/android/app/src/main/assets/rocintime/decryptor.wasm"
+WASM_TMP="${WASM_DST}.tmp.$$"
+trap 'rm -f "${WASM_TMP}"' EXIT
+cp -f "${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm" "${WASM_TMP}"
+mv -f "${WASM_TMP}" "${WASM_DST}"
+trap - EXIT
 
 echo "=== [3/4] Building DAYTOOL Radio native core (libradio_core.so + libonnxruntime.so 1.32.0) ==="
 "${ROOT}/scripts/build_radio_core.sh"

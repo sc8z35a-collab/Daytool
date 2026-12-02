@@ -258,9 +258,11 @@ const RuntimeRegion* RdpkBank::findRegion(uint16_t instrument_id,
     const RuntimeInstrument& inst = instruments_[instrument_id];
     if (!inst.ready || inst.region_count == 0) return nullptr;
 
+    const uint64_t begin64 = inst.first_region;
+    const uint64_t end64 = begin64 + static_cast<uint64_t>(inst.region_count);
+    if (end64 > static_cast<uint64_t>(regions_.size())) return nullptr;
     const uint32_t begin = inst.first_region;
-    const uint32_t end = begin + inst.region_count;
-    if (end > regions_.size()) return nullptr;
+    const uint32_t end = static_cast<uint32_t>(end64);
 
     // 1st pass: exact key + velocity + articulation match with round-robin selection.
     const RuntimeRegion* best = nullptr;
@@ -309,25 +311,32 @@ void RdpkBank::readStereoFrame(const RuntimeRegion& region,
     }
 
     const uint32_t bpf = bytesPerStereoFrame(region.format);
+    if (bpf == 0) {
+        out_left = 0.0f;
+        out_right = 0.0f;
+        return;
+    }
     const uint8_t* ptr = nullptr;
 
     if (frame_index < region.desc.hot_head_frames) {
-        const std::size_t off = static_cast<std::size_t>(frame_index) * bpf;
-        if (region.hot_head_ptr == nullptr || off + bpf > region.hot_head_byte_len) {
+        const uint64_t off64 = static_cast<uint64_t>(frame_index) * static_cast<uint64_t>(bpf);
+        if (region.hot_head_ptr == nullptr ||
+            off64 + bpf > static_cast<uint64_t>(region.hot_head_byte_len)) {
             out_left = 0.0f;
             out_right = 0.0f;
             return;
         }
-        ptr = region.hot_head_ptr + off;
+        ptr = region.hot_head_ptr + static_cast<std::size_t>(off64);
     } else {
         const uint32_t body_frame = frame_index - region.desc.hot_head_frames;
-        const std::size_t off = static_cast<std::size_t>(body_frame) * bpf;
-        if (region.body_ptr == nullptr || off + bpf > region.body_byte_len) {
+        const uint64_t off64 = static_cast<uint64_t>(body_frame) * static_cast<uint64_t>(bpf);
+        if (region.body_ptr == nullptr ||
+            off64 + bpf > static_cast<uint64_t>(region.body_byte_len)) {
             out_left = 0.0f;
             out_right = 0.0f;
             return;
         }
-        ptr = region.body_ptr + off;
+        ptr = region.body_ptr + static_cast<std::size_t>(off64);
     }
 
     switch (region.format) {
@@ -348,8 +357,12 @@ void RdpkBank::readStereoFrame(const RuntimeRegion& region,
             return;
         }
         case RdpkSampleFormat::Pcm32FloatStereo: {
-            std::memcpy(&out_left, ptr, 4);
-            std::memcpy(&out_right, ptr + 4, 4);
+            float l = 0.0f;
+            float r = 0.0f;
+            std::memcpy(&l, ptr, 4);
+            std::memcpy(&r, ptr + 4, 4);
+            out_left  = std::isfinite(l) ? std::clamp(l, -4.0f, 4.0f) : 0.0f;
+            out_right = std::isfinite(r) ? std::clamp(r, -4.0f, 4.0f) : 0.0f;
             return;
         }
     }
@@ -363,10 +376,13 @@ void RdpkBank::advisePrefetchInstrument(uint16_t instrument_id) const noexcept {
     const RuntimeInstrument& inst = instruments_[instrument_id];
     if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
 
-    const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
-    if (page_size == 0) return;
+    const long page_size_l = ::sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return;
+    const uintptr_t page_size = static_cast<uintptr_t>(page_size_l);
+    if ((page_size & (page_size - 1U)) != 0U) return;
     const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
     const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
+    if (inst.body_byte_span > std::numeric_limits<std::size_t>::max() - delta) return;
     const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
     ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_WILLNEED);
 #else
@@ -380,10 +396,13 @@ void RdpkBank::adviseEvictInstrument(uint16_t instrument_id) const noexcept {
     const RuntimeInstrument& inst = instruments_[instrument_id];
     if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
 
-    const uintptr_t page_size = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
-    if (page_size == 0) return;
+    const long page_size_l = ::sysconf(_SC_PAGESIZE);
+    if (page_size_l <= 0) return;
+    const uintptr_t page_size = static_cast<uintptr_t>(page_size_l);
+    if ((page_size & (page_size - 1U)) != 0U) return;
     const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
     const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
+    if (inst.body_byte_span > std::numeric_limits<std::size_t>::max() - delta) return;
     const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
     ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_DONTNEED);
 #else
@@ -436,6 +455,10 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
     }
     if (hdr.version != kRdpkFormatVersion) {
         res.error = "unsupported_version";
+        return res;
+    }
+    if (hdr.flags != 0U) {
+        res.error = "unsupported_flags";
         return res;
     }
     if (hdr.sample_rate_hz != 48000U) {
@@ -501,6 +524,7 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
         return res;
     }
 
+    std::array<bool, kRdpkMaxInstruments> seen_inst{};
     for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
         RdpkInstrumentDesc inst{};
         std::memcpy(&inst, data + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(inst), sizeof(inst));
@@ -508,8 +532,17 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
             res.error = "instrument_id_out_of_range";
             return res;
         }
+        if (seen_inst[inst.instrument_id]) {
+            res.error = "duplicate_instrument_id";
+            return res;
+        }
+        seen_inst[inst.instrument_id] = true;
         if (inst.min_note > inst.max_note || inst.max_note > 127) {
             res.error = "instrument_note_range_invalid";
+            return res;
+        }
+        if (!std::isfinite(inst.gain_db) || inst.gain_db < -60.0f || inst.gain_db > 24.0f) {
+            res.error = "instrument_gain_invalid";
             return res;
         }
         uint64_t r_end = 0;
@@ -517,6 +550,18 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
             r_end > hdr.region_count) {
             res.error = "instrument_region_slice_out_of_bounds";
             return res;
+        }
+        for (uint32_t r = 0; r < inst.region_count; ++r) {
+            RdpkRegionDesc reg{};
+            std::memcpy(
+                &reg,
+                data + hdr.regions_offset +
+                    static_cast<std::size_t>(inst.first_region_index + r) * sizeof(reg),
+                sizeof(reg));
+            if (reg.instrument_id != inst.instrument_id) {
+                res.error = "region_instrument_id_mismatch";
+                return res;
+            }
         }
     }
 
@@ -527,7 +572,8 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
             reg.lokey > reg.hikey || reg.hikey > 127 ||
             reg.lovel > reg.hivel || reg.hivel > 127 ||
             reg.pitch_keycenter > 127 ||
-            reg.rr_count == 0 || reg.rr_index >= reg.rr_count) {
+            reg.rr_count == 0 || reg.rr_index >= reg.rr_count ||
+            reg.loop_mode > 1U) {
             res.error = "region_midi_or_rr_invalid";
             return res;
         }
@@ -543,6 +589,7 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
         uint64_t hh_bytes = 0;
         uint64_t hh_end = 0;
         if (mulOverflowU64(reg.hot_head_frames, bpf, hh_bytes) ||
+            hh_bytes > std::numeric_limits<uint32_t>::max() ||
             addOverflowU64(reg.hot_head_byte_offset, hh_bytes, hh_end) ||
             hh_end > hdr.hot_head_size) {
             res.error = "region_hot_head_slice_out_of_bounds";
@@ -552,12 +599,15 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
         uint64_t b_bytes = 0;
         uint64_t b_end = 0;
         if (mulOverflowU64(body_frames, bpf, b_bytes) ||
+            b_bytes > std::numeric_limits<uint32_t>::max() ||
             addOverflowU64(reg.body_byte_offset, b_bytes, b_end) ||
             b_end > hdr.body_size) {
             res.error = "region_body_slice_out_of_bounds";
             return res;
         }
         if (!std::isfinite(reg.attack_sec) || reg.attack_sec < 0.0f || reg.attack_sec > 30.0f ||
+            !std::isfinite(reg.hold_sec) || reg.hold_sec < 0.0f || reg.hold_sec > 30.0f ||
+            !std::isfinite(reg.decay_sec) || reg.decay_sec < 0.0f || reg.decay_sec > 60.0f ||
             !std::isfinite(reg.release_sec) || reg.release_sec < 0.001f || reg.release_sec > 30.0f ||
             !std::isfinite(reg.sustain_level) || reg.sustain_level < 0.0f || reg.sustain_level > 1.0f ||
             !std::isfinite(reg.filter_cutoff_hz) || reg.filter_cutoff_hz < 80.0f || reg.filter_cutoff_hz > 24000.0f ||
@@ -578,7 +628,9 @@ RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t
 std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
                                                        bool high_quality_24bit) {
     auto bank = std::make_unique<RdpkBank>();
-    bank->sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+    bank->sample_rate_hz_ = (sample_rate_hz == 0)
+        ? 48000U
+        : std::clamp(sample_rate_hz, 8000U, 384000U);
     bank->from_disk_pack_ = false;
 
     const RdpkSampleFormat fmt = high_quality_24bit
@@ -589,8 +641,11 @@ std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
     // Compact, rich multi-zone layout (3 pitch zones per instrument across 40 instruments = 120 regions)
     // Total memory footprint ~11-16 MB Anon so startup is <40 ms even on host CI and low RAM.
     const uint32_t hot_head_frames = std::min<uint32_t>(
-        (bank->sample_rate_hz_ * 40U) / 1000U, 2048U); // 40 ms Hot-Head
-    const uint32_t body_frames = (bank->sample_rate_hz_ * 280U) / 1000U; // 280 ms loopable Body
+        static_cast<uint32_t>((static_cast<uint64_t>(bank->sample_rate_hz_) * 40ULL) / 1000ULL),
+        2048U); // 40 ms Hot-Head
+    const uint32_t body_frames = std::max<uint32_t>(
+        256U,
+        static_cast<uint32_t>((static_cast<uint64_t>(bank->sample_rate_hz_) * 280ULL) / 1000ULL)); // 280 ms loopable Body
     const uint32_t total_frames = hot_head_frames + body_frames;
 
     constexpr uint32_t kZonesPerInst = 3;
@@ -618,6 +673,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
         rinst.desc.region_count = kZonesPerInst;
         rinst.desc.gain_db = spec.gain_db;
         std::strncpy(rinst.desc.name, spec.name, sizeof(rinst.desc.name) - 1);
+        rinst.desc.name[sizeof(rinst.desc.name) - 1] = '\0';
 
         rinst.first_region = rinst.desc.first_region_index;
         rinst.region_count = kZonesPerInst;
@@ -669,14 +725,24 @@ std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
             rr.desc.hot_head_frames = hot_head_frames;
             // Align loop length to an integer number of root cycles for clickless looping.
             const double root_hz = 440.0 * std::pow(2.0, (static_cast<double>(root) - 69.0) / 12.0);
-            const uint32_t period = std::max<uint32_t>(32U, static_cast<uint32_t>(
-                std::lrint(static_cast<double>(bank->sample_rate_hz_) / root_hz)));
-            const uint32_t loop_start = hot_head_frames + period;
-            uint32_t loop_cycles = std::max<uint32_t>(1U, (total_frames - loop_start - period) / period);
-            uint32_t loop_end = loop_start + loop_cycles * period;
-            if (loop_end >= total_frames) loop_end = total_frames - 1;
+            const uint32_t max_period = std::max<uint32_t>(32U, body_frames / 3U);
+            const uint32_t period = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::lrint(static_cast<double>(bank->sample_rate_hz_) / root_hz)),
+                32U,
+                max_period);
+            const uint32_t loop_start = std::min<uint32_t>(hot_head_frames + period, total_frames - 32U);
+            const uint32_t avail = (total_frames > loop_start + period)
+                ? (total_frames - loop_start - period)
+                : 0U;
+            const uint32_t loop_cycles = std::max<uint32_t>(1U, avail / period);
+            uint32_t loop_end = loop_start + std::min<uint32_t>(
+                loop_cycles * period,
+                total_frames - 1U - loop_start);
+            if (loop_end <= loop_start + 16U) {
+                loop_end = std::min<uint32_t>(total_frames - 1U, loop_start + 16U);
+            }
             rr.desc.loop_start_frame = loop_start;
-            rr.desc.loop_end_frame = std::max(loop_start + 16U, loop_end);
+            rr.desc.loop_end_frame = loop_end;
             rr.desc.hot_head_byte_offset = hot_cursor;
             rr.desc.body_byte_offset = body_cursor;
             rr.desc.attack_sec = spec.attack_sec;
@@ -775,7 +841,9 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         struct stat st{};
-        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(RdpkHeader))) {
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size < static_cast<off_t>(sizeof(RdpkHeader)) ||
+            static_cast<uint64_t>(st.st_size) > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max())) {
             ::close(fd);
             continue;
         }
@@ -812,7 +880,9 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
             ::close(fd);
             continue;
         }
-        if (total_hot_bytes + val.hot_head_bytes > max_hot_head_bytes) {
+        uint64_t next_hot_bytes = 0;
+        if (addOverflowU64(total_hot_bytes, val.hot_head_bytes, next_hot_bytes) ||
+            next_hot_bytes > max_hot_head_bytes) {
             ::munmap(mapped, file_size);
             ::close(fd);
             continue;
@@ -827,7 +897,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
         mf.station_id = hdr.station_id;
         mf.format = static_cast<RdpkSampleFormat>(hdr.sample_format);
 
-        total_hot_bytes += hdr.hot_head_size;
+        total_hot_bytes = next_hot_bytes;
         total_body_bytes += hdr.body_size;
         planned_mask |= pack_mask;
         valid_packs.push_back(PendingPack{std::move(mf), hdr});
@@ -864,6 +934,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
 
             RuntimeInstrument& rinst = bank->instruments_[idesc.instrument_id];
             rinst.desc = idesc;
+            rinst.desc.name[sizeof(rinst.desc.name) - 1] = '\0';
             rinst.first_region = static_cast<uint32_t>(bank->regions_.size());
             rinst.region_count = idesc.region_count;
 
@@ -881,10 +952,12 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
                 rr.desc = rdesc;
                 rr.format = fmt;
                 rr.hot_head_ptr = pack_hot_base + rdesc.hot_head_byte_offset;
-                rr.hot_head_byte_len = rdesc.hot_head_frames * bpf;
+                rr.hot_head_byte_len = static_cast<uint32_t>(
+                    static_cast<uint64_t>(rdesc.hot_head_frames) * static_cast<uint64_t>(bpf));
                 const uint32_t b_frames = rdesc.total_frames - rdesc.hot_head_frames;
                 rr.body_ptr = pack_body_base + rdesc.body_byte_offset;
-                rr.body_byte_len = b_frames * bpf;
+                rr.body_byte_len = static_cast<uint32_t>(
+                    static_cast<uint64_t>(b_frames) * static_cast<uint64_t>(bpf));
 
                 if (rr.body_byte_len > 0) {
                     const uintptr_t s = reinterpret_cast<uintptr_t>(rr.body_ptr);

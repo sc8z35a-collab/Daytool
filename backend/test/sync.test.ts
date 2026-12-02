@@ -274,4 +274,77 @@ describe('DAYTOOL Delta Sync (POST /v1/sync on Miniflare D1)', () => {
     expect(stored!.updatedAt).toBeLessThanOrEqual(afterMs + 60_000);
     expect(body.serverTimeMs).toBeLessThanOrEqual(afterMs + 60_000);
   });
+
+  it('rejects cross-device deviceProfile spoofing and terminates pagination when >500 rows share updated_at', async () => {
+    const auth = await makeBearer('user-sync-2', 'device-real', 'sync2@example.com');
+    const spoofRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: auth },
+        body: JSON.stringify({
+          lastSyncedAt: 0,
+          deviceProfile: {
+            deviceId: 'device-other',
+            manufacturer: 'Evil',
+            model: 'Spoof',
+            socModel: 'X',
+            androidVersion: '15',
+            sdkInt: 35,
+            totalRamBytes: 1024,
+            codecCapabilitiesJson: '{}',
+            specHash: 'spoof-hash',
+            updatedAt: Date.now(),
+          },
+          settings: [],
+          exportLogs: [],
+        }),
+      }),
+      env,
+    );
+    expect(spoofRes.status).toBe(403);
+
+    // Seed 505 settings sharing the exact same updated_at timestamp
+    const sameTs = Date.now() + 10_000;
+    const batchStmts: D1PreparedStatement[] = [];
+    for (let i = 0; i < 505; i++) {
+      batchStmts.push(
+        env.DB.prepare(
+          `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
+           VALUES ('user-sync-2', ?1, 'v', ?2, NULL)`,
+        ).bind(`same_ts_${String(i).padStart(4, '0')}`, sameTs),
+      );
+    }
+    await env.DB.batch(batchStmts);
+
+    const p1Res = await routeRequest(
+      new Request('https://api.daytool.test/v1/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: auth },
+        body: JSON.stringify({ lastSyncedAt: sameTs - 1, settings: [], exportLogs: [] }),
+      }),
+      env,
+    );
+    expect(p1Res.status).toBe(200);
+    const p1 = (await p1Res.json()) as {
+      serverTimeMs: number;
+      hasMore: boolean;
+      settings: Array<{ settingKey: string }>;
+    };
+    // Must advance cursor strictly past sameTs - 1 and drain all 505 rows at sameTs
+    expect(p1.serverTimeMs).toBe(sameTs);
+    expect(p1.settings.length).toBeGreaterThanOrEqual(505);
+
+    // Next pull from sameTs must terminate with hasMore=false
+    const p2Res = await routeRequest(
+      new Request('https://api.daytool.test/v1/sync', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: auth },
+        body: JSON.stringify({ lastSyncedAt: p1.serverTimeMs, settings: [], exportLogs: [] }),
+      }),
+      env,
+    );
+    expect(p2Res.status).toBe(200);
+    const p2 = (await p2Res.json()) as { hasMore: boolean };
+    expect(p2.hasMore).toBe(false);
+  });
 });

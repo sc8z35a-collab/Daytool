@@ -77,23 +77,134 @@ impl std::fmt::Debug for SecureBuf {
 }
 
 #[cfg(unix)]
-fn lock_memory(data: &[u8]) -> bool {
-    if data.is_empty() {
-        return false;
+mod page_lock {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static PAGE_REFS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+
+    fn page_size() -> usize {
+        static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+        *PAGE_SIZE.get_or_init(|| {
+            // SAFETY: sysconf(_SC_PAGESIZE) has no pointer arguments and is thread-safe.
+            let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if sz > 0 {
+                let ps = sz as usize;
+                if ps.is_power_of_two() {
+                    return ps;
+                }
+            }
+            4096
+        })
     }
-    // SAFETY: the pointer and length describe a live allocation owned by the caller.
-    unsafe { libc::mlock(data.as_ptr() as *const libc::c_void, data.len()) == 0 }
+
+    fn page_range(data: &[u8]) -> Option<(usize, usize, usize)> {
+        if data.is_empty() {
+            return None;
+        }
+        let ps = page_size();
+        let start = data.as_ptr() as usize;
+        let end = start.checked_add(data.len())?.checked_sub(1)?;
+        let first_page = start & !(ps - 1);
+        let last_page = end & !(ps - 1);
+        Some((first_page, last_page, ps))
+    }
+
+    pub fn lock(data: &[u8]) -> bool {
+        let Some((first_page, last_page, ps)) = page_range(data) else {
+            return false;
+        };
+        let table = PAGE_REFS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut newly_locked: Vec<usize> = Vec::new();
+        let mut page = first_page;
+        loop {
+            let count = guard.get(&page).copied().unwrap_or(0);
+            if count == usize::MAX {
+                for p in newly_locked {
+                    // SAFETY: page was locked by this call and had refcount 0.
+                    unsafe {
+                        libc::munlock(p as *const libc::c_void, ps);
+                    }
+                }
+                return false;
+            }
+            if count == 0 {
+                // SAFETY: `page` is page-aligned and overlaps the live allocation `data`.
+                let rc = unsafe { libc::mlock(page as *const libc::c_void, ps) };
+                if rc != 0 {
+                    for p in newly_locked {
+                        // SAFETY: page was locked by this call and had refcount 0.
+                        unsafe {
+                            libc::munlock(p as *const libc::c_void, ps);
+                        }
+                    }
+                    return false;
+                }
+                newly_locked.push(page);
+            }
+            if page == last_page {
+                break;
+            }
+            page = match page.checked_add(ps) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+
+        let mut page = first_page;
+        loop {
+            let entry = guard.entry(page).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if page == last_page {
+                break;
+            }
+            page = match page.checked_add(ps) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        true
+    }
+
+    pub fn unlock(data: &[u8]) {
+        let Some((first_page, last_page, ps)) = page_range(data) else {
+            return;
+        };
+        let table = PAGE_REFS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut page = first_page;
+        loop {
+            if let Some(count) = guard.get_mut(&page) {
+                if *count <= 1 {
+                    guard.remove(&page);
+                    // SAFETY: refcount reached zero for this page locked by `lock`.
+                    unsafe {
+                        libc::munlock(page as *const libc::c_void, ps);
+                    }
+                } else {
+                    *count -= 1;
+                }
+            }
+            if page == last_page {
+                break;
+            }
+            page = match page.checked_add(ps) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_memory(data: &[u8]) -> bool {
+    page_lock::lock(data)
 }
 
 #[cfg(unix)]
 fn unlock_memory(data: &[u8]) {
-    if data.is_empty() {
-        return;
-    }
-    // SAFETY: same allocation that was locked in `lock_memory`.
-    unsafe {
-        libc::munlock(data.as_ptr() as *const libc::c_void, data.len());
-    }
+    page_lock::unlock(data);
 }
 
 #[cfg(not(unix))]
