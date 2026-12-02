@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../core/theme/daytool_theme.dart';
@@ -57,6 +58,7 @@ class PassSecureImage extends StatefulWidget {
 
 class _PassSecureImageState extends State<PassSecureImage> {
   ui.Image? _image;
+  final Set<ui.Image> _pendingDispose = {};
   bool _failed = false;
   int _generation = 0;
 
@@ -67,6 +69,20 @@ class _PassSecureImageState extends State<PassSecureImage> {
     unawaited(_decode());
   }
 
+  void _disposeImage(ui.Image? img) {
+    if (img == null) return;
+    if (!mounted) {
+      img.dispose();
+      return;
+    }
+    _pendingDispose.add(img);
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (_pendingDispose.remove(img)) {
+        img.dispose();
+      }
+    });
+  }
+
   @override
   void didUpdateWidget(covariant PassSecureImage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -74,7 +90,7 @@ class _PassSecureImageState extends State<PassSecureImage> {
       final oldImg = _image;
       _image = null;
       _failed = false;
-      oldImg?.dispose();
+      _disposeImage(oldImg);
       unawaited(_decode());
     }
   }
@@ -82,41 +98,61 @@ class _PassSecureImageState extends State<PassSecureImage> {
   Future<void> _decode() async {
     final gen = ++_generation;
     Uint8List? bytes;
+    ui.Image? decoded;
     try {
       bytes = await widget.load();
-      if (!mounted || gen != _generation || bytes.isEmpty) return;
-      final codec = await ui.instantiateImageCodec(bytes, targetWidth: widget.targetWidth);
+      if (!mounted || gen != _generation) return;
+      if (bytes.isEmpty) {
+        setState(() => _failed = true);
+        return;
+      }
+      final tw = (widget.targetWidth != null && widget.targetWidth! > 0) ? widget.targetWidth : null;
+      final codec = await ui.instantiateImageCodec(bytes, targetWidth: tw);
+      bytes.fillRange(0, bytes.length, 0);
+      bytes = null;
       final ui.FrameInfo frame;
       try {
         frame = await codec.getNextFrame();
       } finally {
         codec.dispose();
       }
+      decoded = frame.image;
       if (!mounted || gen != _generation) {
-        frame.image.dispose();
         return;
       }
       final prev = _image;
+      final next = decoded;
+      decoded = null;
       setState(() {
         _failed = false;
-        _image = frame.image;
+        _image = next;
       });
-      prev?.dispose();
+      _disposeImage(prev);
     } catch (_) {
       if (mounted && gen == _generation) setState(() => _failed = true);
     } finally {
+      decoded?.dispose();
       bytes?.fillRange(0, bytes.length, 0);
     }
   }
 
   /// Lock: drop the reference first (marks the element dirty, so the next frame paints
-  /// nothing), then release the image immediately.
+  /// nothing), then release the image safely after the frame.
   void _revoke() {
     _generation++;
     final img = _image;
     _image = null;
-    if (mounted) setState(() {});
-    img?.dispose();
+    if (mounted) {
+      final phase = SchedulerBinding.instance.schedulerPhase;
+      if (phase == SchedulerPhase.idle || phase == SchedulerPhase.postFrameCallbacks) {
+        setState(() {});
+      } else {
+        SchedulerBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() {});
+        });
+      }
+    }
+    _disposeImage(img);
   }
 
   @override
@@ -125,6 +161,10 @@ class _PassSecureImageState extends State<PassSecureImage> {
     _generation++;
     _image?.dispose();
     _image = null;
+    for (final img in _pendingDispose) {
+      img.dispose();
+    }
+    _pendingDispose.clear();
     super.dispose();
   }
 

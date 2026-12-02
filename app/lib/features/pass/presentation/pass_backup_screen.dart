@@ -60,20 +60,25 @@ Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {Str
     return true;
   }
 
-  final ok = await ask('マスターパスワード', subtitle: 'この金庫のマスターパスワード') &&
-      await ask(
-        passphraseLabel,
-        subtitle: 'マスターパスワードとは別の、12〜24文字・青「OK」以上のパスフレーズ。カプセルを開くには両方が必要です。',
-        passphrase: true,
-        judge: true,
-      ) &&
-      await ask('確認: マスターパスワードをもう一度', subtitle: '入力ミスがないか確認します') &&
-      await ask('確認: $passphraseLabelをもう一度', subtitle: '入力ミスがないか確認します', passphrase: true);
-  if (!ok || !context.mounted) {
+  try {
+    final ok = await ask('マスターパスワード', subtitle: 'この金庫のマスターパスワード') &&
+        await ask(
+          passphraseLabel,
+          subtitle: 'マスターパスワードとは別の、12〜24文字・青「OK」以上のパスフレーズ。カプセルを開くには両方が必要です。',
+          passphrase: true,
+          judge: true,
+        ) &&
+        await ask('確認: マスターパスワードをもう一度', subtitle: '入力ミスがないか確認します') &&
+        await ask('確認: $passphraseLabelをもう一度', subtitle: '入力ミスがないか確認します', passphrase: true);
+    if (!ok || !context.mounted) {
+      wipeAll();
+      return null;
+    }
+    return PassCapsuleSecrets(got[0], got[1], got[2], got[3]);
+  } catch (_) {
     wipeAll();
-    return null;
+    rethrow;
   }
-  return PassCapsuleSecrets(got[0], got[1], got[2], got[3]);
 }
 
 /// Backup / restore of the whole vault as one `.bpass26` capsule: every password entry,
@@ -93,6 +98,10 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
   PassMergeReport? _restored;
   final List<bool> _checks = List.filled(4, false);
   bool _busy = false;
+  bool _disposing = false;
+  late final PassController _ctrl = ref.read(passControllerProvider.notifier);
+
+  static int _safeInt(Object? v) => v is num && v.isFinite ? v.toInt() : 0;
 
   static const _checklist = [
     'この端末の外（USB メモリ・SD カード・パソコンなど）にコピーした',
@@ -101,28 +110,47 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
     'マスターパスワードとパスフレーズの両方がないと、誰にも（開発者にも）復元できないことを理解した',
   ];
 
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.registerWiper(_wipe);
+  }
+
+  void _wipe() {
+    _created = null;
+    _restored = null;
+    _checks.fillRange(0, _checks.length, false);
+    if (!_disposing && mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    _ctrl.unregisterWiper(_wipe);
+    super.dispose();
+  }
+
   Future<void> _create() async {
-    final dir = await Navigator.of(context).push<String>(
-      DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFolder, title: 'バックアップの保存先')),
-    );
-    if (dir == null || !mounted) return;
-    final secrets = await collectPassCapsuleSecrets(context);
-    if (secrets == null) return;
-    if (!mounted) {
-      secrets.wipe();
-      return;
-    }
+    if (_busy) return;
     setState(() => _busy = true);
+    PassCapsuleSecrets? secrets;
     try {
+      final dir = await Navigator.of(context).push<String>(
+        DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFolder, title: 'バックアップの保存先')),
+      );
+      if (dir == null || !mounted) return;
+      secrets = await collectPassCapsuleSecrets(context);
+      if (secrets == null || !mounted) return;
+      final s = secrets;
       final r = await runWithPassProgress(
         context,
         'バックアップを暗号化中…（大きい金庫は数分かかります）',
         () => ref.read(passChannelProvider).backupCreate(
               destDir: dir,
-              masterPassword: secrets.master,
-              passphrase: secrets.passphrase,
-              masterPasswordConfirm: secrets.masterConfirm,
-              passphraseConfirm: secrets.passphraseConfirm,
+              masterPassword: s.master,
+              passphrase: s.passphrase,
+              masterPasswordConfirm: s.masterConfirm,
+              passphraseConfirm: s.passphraseConfirm,
             ),
       );
       if (mounted) {
@@ -134,22 +162,23 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
-      secrets.wipe();
+      secrets?.wipe();
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _restore() async {
-    final path = await Navigator.of(context).push<String>(
-      DaytoolPageRoute(
-        builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'capsule'}, title: 'カプセル（.bpass26）を選択'),
-      ),
-    );
-    if (path == null || !mounted) return;
+    if (_busy) return;
+    setState(() => _busy = true);
     Uint8List? master;
     Uint8List? pass;
-    var busySet = false;
     try {
+      final path = await Navigator.of(context).push<String>(
+        DaytoolPageRoute(
+          builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'capsule'}, title: 'カプセル（.bpass26）を選択'),
+        ),
+      );
+      if (path == null || !mounted) return;
       master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
       if (master == null || !mounted) return;
       pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars);
@@ -157,8 +186,6 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
       final ch = ref.read(passChannelProvider);
       final masterBytes = master;
       final passBytes = pass;
-      setState(() => _busy = true);
-      busySet = true;
       // The channel wipes what it sends: verify with copies, restore with the originals.
       final verifyMaster = Uint8List.fromList(masterBytes);
       final verifyPass = Uint8List.fromList(passBytes);
@@ -178,8 +205,8 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
       final ok = await showPassConfirm(
         context,
         title: '$kindを復元',
-        body: '作成日時: ${passFormatTime((manifest['createdAtMs'] as num?)?.toInt() ?? 0)}\n'
-            'パスワード ${manifest['secrets'] ?? 0} 件・メディア ${manifest['media'] ?? 0} 件'
+        body: '作成日時: ${passFormatTime(_safeInt(manifest['createdAtMs']))}\n'
+            'パスワード ${_safeInt(manifest['secrets'])} 件・メディア ${_safeInt(manifest['media'])} 件'
             '${manifest['hasLog'] == true ? '・刻印ログ' : ''}\n\n'
             'この金庫に追加します（上書き・削除はしません）。まったく同じ内容はスキップし、名前が重なるものは「（復元 日付）」を付けて追加します。'
             '刻印ログはこの金庫の連鎖に混ぜず、アーカイブとして別に保管します。',
@@ -193,7 +220,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
     } finally {
       master?.fillRange(0, master.length, 0);
       pass?.fillRange(0, pass.length, 0);
-      if (busySet && mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -239,7 +266,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
                 icon: Icons.check_circle_outline,
                 color: DaytoolColors.success,
                 text: '作成しました: ${created['path'] ?? ''}\n'
-                    '${formatBytes((created['bytes'] as num?)?.toInt() ?? 0)}・パスワード ${created['secrets'] ?? 0} 件・メディア ${created['media'] ?? 0} 件'
+                    '${formatBytes(_safeInt(created['bytes']))}・パスワード ${_safeInt(created['secrets'])} 件・メディア ${_safeInt(created['media'])} 件'
                     '${created['hasLog'] == true ? '・刻印ログ' : ''}',
               ),
               const SizedBox(height: 10),

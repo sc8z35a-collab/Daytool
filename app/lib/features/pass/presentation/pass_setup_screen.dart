@@ -30,6 +30,9 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   _SetupStep _step = _SetupStep.intro;
   PassKdfCalibration? _kdf;
   bool _calibrating = false;
+  bool _addingWord = false;
+  bool _generating = false;
+  bool _creating = false;
   final _password = PassSecureBuffer();
   final _confirm = PassSecureBuffer();
   PassJudgeWatcher? _watcher;
@@ -47,27 +50,45 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   void initState() {
     super.initState();
     _ctrl = ref.read(passControllerProvider.notifier);
+    _ctrl.registerWiper(_wipe);
     _watcher = PassJudgeWatcher(ref: ref, buffer: _password, onResult: (r) {
       if (mounted) setState(() => _judge = r);
     });
     _confirm.addListener(_rebuild);
   }
 
-  void _rebuild() => setState(() {});
+  void _wipe() {
+    _practiceTimer?.cancel();
+    _password.clear();
+    _confirm.clear();
+    _wordController.clear();
+    _recoveryCode = null;
+    if (mounted) setState(() => _judge = null);
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
+
+  void _blockRecoveryBack() {}
 
   @override
   void dispose() {
+    _ctrl.unregisterWiper(_wipe);
     _watcher?.dispose();
     _confirm.removeListener(_rebuild);
     _password.dispose();
     _confirm.dispose();
     _wordController.dispose();
     _practiceTimer?.cancel();
-    if (_ctrl.backOverride == _practiceBack) _ctrl.backOverride = null;
+    if (_ctrl.backOverride == _practiceBack || _ctrl.backOverride == _blockRecoveryBack) {
+      _ctrl.backOverride = null;
+    }
     super.dispose();
   }
 
   Future<void> _calibrate() async {
+    if (_calibrating) return;
     setState(() {
       _calibrating = true;
       _error = null;
@@ -83,68 +104,91 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   }
 
   Future<void> _addWord() async {
+    if (_addingWord) return;
     final w = _wordController.text.trim();
-    _wordController.clear();
-    if (w.length < 3) {
+    if (w.runes.length < 3) {
       setState(() => _error = '禁止語は3文字以上にしてください');
       return;
     }
+    setState(() {
+      _addingWord = true;
+      _error = null;
+    });
     try {
       final n = await ref.read(passChannelProvider).setBlockWords([w]);
       if (!mounted) return;
+      _wordController.clear();
       setState(() {
         _blockHashes = n;
         _error = null;
       });
     } catch (e) {
       if (mounted) setState(() => _error = passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _addingWord = false);
     }
   }
 
   Future<void> _create() async {
+    if (_creating || _password.isEmpty || !_confirm.sameAs(_password)) return;
+    _creating = true;
     setState(() {
       _step = _SetupStep.creating;
       _error = null;
     });
     final pw = _password.takeCopy();
     try {
-      final code = await ref.read(passControllerProvider.notifier).createVault(pw, _kdf);
+      final code = (await ref.read(passControllerProvider.notifier).createVault(pw, _kdf)).trim();
       if (!mounted) return;
+      if (code.isEmpty) {
+        _confirm.clear();
+        setState(() {
+          _error = 'リカバリーコードを取得できませんでした';
+          _step = _SetupStep.password;
+        });
+        return;
+      }
       _password.clear();
       _confirm.clear();
+      _ctrl.backOverride = _blockRecoveryBack;
       setState(() {
         _recoveryCode = code;
         _step = _SetupStep.recoveryCode;
       });
     } catch (e) {
       if (!mounted) return;
+      _confirm.clear();
       setState(() {
         _error = passErrorMessage(e);
         _step = _SetupStep.password;
       });
     } finally {
+      _creating = false;
       pw.fillRange(0, pw.length, 0);
     }
   }
 
   void _startPractice() {
+    _practiceTimer?.cancel();
     setState(() {
       _recoveryCode = null;
       _step = _SetupStep.practice;
       _practiceStage = 0;
     });
-    ref.read(passControllerProvider.notifier).backOverride = _practiceBack;
+    _ctrl.backOverride = _practiceBack;
   }
 
   /// Same rule as the PASS shell: a second press while the 1.0 s window is open.
   void _practiceBack() {
+    if (!mounted) return;
     if (_practiceTimer?.isActive ?? false) {
       _practiceTimer?.cancel();
       setState(() => _practiceStage = 2);
-      ref.read(passControllerProvider.notifier).backOverride = null;
+      _ctrl.backOverride = null;
       return;
     }
     setState(() => _practiceStage = 1);
+    _practiceTimer?.cancel();
     _practiceTimer = Timer(const Duration(milliseconds: 1000), () {
       if (mounted && _practiceStage == 1) setState(() => _practiceStage = 0);
     });
@@ -161,7 +205,8 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         onConfirmed: _startPractice,
       );
     }
-    final status = ref.watch(passControllerProvider).status;
+    final passState = ref.watch(passControllerProvider);
+    final status = passState.status;
     return PassScaffold(
       title: 'PASS の初期設定',
       body: ListView(
@@ -181,7 +226,7 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
             _SetupStep.confirm => _confirmStep(),
             _SetupStep.creating => _creatingStep(),
             _SetupStep.recoveryCode => const <Widget>[],
-            _SetupStep.practice => _practiceStep(),
+            _SetupStep.practice => _practiceStep(passState.busy),
           },
         ],
       ),
@@ -265,14 +310,17 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
           label: '禁止語',
           fieldKey: const ValueKey('pass_block_word_field'),
           textInputAction: TextInputAction.done,
-          onSubmitted: (_) => _addWord(),
+          onSubmitted: (_) => unawaited(_addWord()),
         ),
         const SizedBox(height: 8),
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
             Text('登録済み: $_blockHashes ハッシュ', style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted)),
-            const Spacer(),
-            OutlinedButton(onPressed: _addWord, child: const Text('追加')),
+            OutlinedButton(onPressed: _addingWord ? null : _addWord, child: const Text('追加')),
           ],
         ),
         const SizedBox(height: 16),
@@ -292,12 +340,20 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         const SizedBox(height: 8),
         PassStrengthMeter(
           result: _judge,
+          generating: _generating,
           onGenerate: () async {
+            if (_generating) return;
+            setState(() {
+              _generating = true;
+              _error = null;
+            });
             try {
               final pw = await ref.read(passChannelProvider).generatePassword();
-              if (mounted) _password.setText(pw);
+              if (mounted && pw.isNotEmpty) _password.setText(pw);
             } catch (e) {
               if (mounted) setState(() => _error = passErrorMessage(e));
+            } finally {
+              if (mounted) setState(() => _generating = false);
             }
           },
         ),
@@ -309,7 +365,11 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
             buffer: _password,
             submitLabel: '次へ（確認入力）',
             submitEnabled: _judge?.canRegister ?? false,
-            onSubmit: () => setState(() => _step = _SetupStep.confirm),
+            onSubmit: () {
+              if (!(_judge?.canRegister ?? false)) return;
+              _confirm.clear();
+              setState(() => _step = _SetupStep.confirm);
+            },
           ),
         ),
       ];
@@ -330,7 +390,7 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         key: const ValueKey('pass_confirm_keypad'),
         buffer: _confirm,
         submitLabel: '金庫を作成',
-        submitEnabled: same,
+        submitEnabled: same && !_creating,
         onSubmit: _create,
       ),
       TextButton(
@@ -354,7 +414,7 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         ),
       ];
 
-  List<Widget> _practiceStep() => [
+  List<Widget> _practiceStep(bool busy) => [
         const Text('戻る操作の練習', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
         const SizedBox(height: 8),
         const Text(
@@ -369,34 +429,47 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
             duration: const Duration(milliseconds: 200),
             width: 120,
             height: 120,
+            padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: _practiceStage == 2 ? DaytoolColors.success : DaytoolColors.surface,
               border: Border.all(color: _practiceStage == 1 ? DaytoolColors.ink : DaytoolColors.border, width: 2),
             ),
             alignment: Alignment.center,
-            child: Text(
-              switch (_practiceStage) {
-                0 => '戻る ×2',
-                1 => 'もう1回！',
-                _ => 'OK',
-              },
-              key: const ValueKey('pass_practice_state'),
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _practiceStage == 2 ? DaytoolColors.background : DaytoolColors.ink),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                switch (_practiceStage) {
+                  0 => '戻る ×2',
+                  1 => 'もう1回！',
+                  _ => 'OK',
+                },
+                key: const ValueKey('pass_practice_state'),
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _practiceStage == 2 ? DaytoolColors.background : DaytoolColors.ink),
+              ),
             ),
           ),
         ),
         const SizedBox(height: 20),
         FilledButton(
           key: const ValueKey('pass_practice_done'),
-          onPressed: _practiceStage == 2 ? () => ref.read(passControllerProvider.notifier).finishSetup() : null,
+          onPressed: !busy && _practiceStage == 2
+              ? () {
+                  _practiceTimer?.cancel();
+                  _ctrl.backOverride = null;
+                  unawaited(_ctrl.finishSetup());
+                }
+              : null,
           child: const Text('PASS をはじめる'),
         ),
         TextButton(
-          onPressed: () {
-            ref.read(passControllerProvider.notifier).backOverride = null;
-            unawaited(ref.read(passControllerProvider.notifier).finishSetup());
-          },
+          onPressed: busy
+              ? null
+              : () {
+                  _practiceTimer?.cancel();
+                  _ctrl.backOverride = null;
+                  unawaited(_ctrl.finishSetup());
+                },
           child: const Text('練習をスキップ'),
         ),
       ];
