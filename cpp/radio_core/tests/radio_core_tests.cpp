@@ -561,6 +561,38 @@ void testBag500Cycle02Regressions() {
     }
 }
 
+void testBag500Cycle04Regressions() {
+    // [A-214] Dominant 7th chords (Major V7, Dorian IV7, Lydian II7) must be classified as dom7 (3), not maj7 (4).
+    {
+        const ChordSpec maj_i7 = MacroFormPlanner::buildChord(0, ScaleMode::Major, 0, true);
+        CHECK(maj_i7.quality == 4); // Cmaj7
+        const ChordSpec maj_v7 = MacroFormPlanner::buildChord(0, ScaleMode::Major, 4, true);
+        CHECK(maj_v7.quality == 3); // G7 (dom7)
+        const ChordSpec dor_iv7 = MacroFormPlanner::buildChord(0, ScaleMode::Dorian, 3, true);
+        CHECK(dor_iv7.quality == 3); // F7 (dom7)
+        const ChordSpec lyd_ii7 = MacroFormPlanner::buildChord(0, ScaleMode::Lydian, 1, true);
+        CHECK(lyd_ii7.quality == 3); // D7 (dom7)
+        const ChordSpec min_v7 = MacroFormPlanner::buildChord(0, ScaleMode::Minor, 4, true);
+        CHECK(min_v7.quality == 3); // G7 (raised leading tone dom7)
+    }
+
+    // [A-215] LockFreeSpscRing::resetAndZero zeroes storage and resets ring indices cleanly.
+    {
+        LockFreeSpscRing<uint32_t, 16> ring;
+        for (uint32_t i = 1; i <= 8; ++i) {
+            CHECK(ring.tryPush(0xA5A50000U | i));
+        }
+        CHECK(ring.sizeApprox() == 8U);
+        ring.resetAndZero();
+        CHECK(ring.sizeApprox() == 0U);
+        uint32_t out = 0xDEADBEEFU;
+        CHECK(!ring.tryPop(out));
+        CHECK(ring.tryPush(42U));
+        CHECK(ring.tryPop(out));
+        CHECK(out == 42U);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -573,11 +605,12 @@ int main() {
     testRdpkMutationFuzz();
     testOnnxRuntimeRealInference();
     testBag500Cycle02Regressions();
+    testBag500Cycle04Regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "radio_core_tests FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT + Cycle02 regressions)\n");
+    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT + Cycle02/Cycle04 regressions)\n");
     return 0;
 }

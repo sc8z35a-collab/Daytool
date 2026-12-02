@@ -231,11 +231,16 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 })
                 .map_err(|_| ManganError::Internal("json_encode_failed"));
             }
-            let src = if req.source_url.is_empty() {
-                verdict.normalized_url.as_str()
+            let validated_src = if req.source_url.is_empty() {
+                None
             } else {
-                req.source_url.as_str()
+                normalize_and_validate_url(&req.source_url, true)
+                    .ok()
+                    .map(|v| v.normalized_url)
             };
+            let src = validated_src
+                .as_deref()
+                .unwrap_or(verdict.normalized_url.as_str());
             let filter = rt
                 .adblock
                 .read()
@@ -267,6 +272,12 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
         "rerankResults" => {
             let req: RerankReq =
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            if req.results.len() > 2000 {
+                return Err(ManganError::PayloadTooLarge("rerank_too_many_results"));
+            }
+            if req.ublacklist_rules.len() > 256 * 1024 {
+                return Err(ManganError::PayloadTooLarge("ublacklist_rules_too_large"));
+            }
             let summary = rerank_results(&req.results, &req.ublacklist_rules, req.hide_blocked);
             serde_json::to_vec(&summary).map_err(|_| ManganError::Internal("json_encode_failed"))
         }
@@ -304,19 +315,30 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
             let mode = match req.mode.as_str() {
                 "vpn" => UpstreamMode::VerifiedVpnOnly,
-                "http_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                "fail_closed" => UpstreamMode::FailClosed,
+                "http_proxy" => {
+                    if !crate::local_proxy::is_valid_proxy_host(&req.proxy_host)
+                        || req.proxy_port == 0
+                    {
+                        return Err(ManganError::InvalidInput("invalid_upstream_proxy"));
+                    }
                     UpstreamMode::HttpConnectProxy {
                         host: req.proxy_host,
                         port: req.proxy_port,
                     }
                 }
-                "socks5_proxy" if !req.proxy_host.is_empty() && req.proxy_port > 0 => {
+                "socks5_proxy" => {
+                    if !crate::local_proxy::is_valid_proxy_host(&req.proxy_host)
+                        || req.proxy_port == 0
+                    {
+                        return Err(ManganError::InvalidInput("invalid_upstream_proxy"));
+                    }
                     UpstreamMode::Socks5Proxy {
                         host: req.proxy_host,
                         port: req.proxy_port,
                     }
                 }
-                _ => UpstreamMode::FailClosed,
+                _ => return Err(ManganError::InvalidInput("unknown_proxy_mode")),
             };
             let rt = crate::runtime()?;
             let port = rt.start_proxy(mode)?;
@@ -369,6 +391,9 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
         "putDohIps" => {
             let req: PutDohIpsReq =
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            if req.ips.is_empty() || req.ips.len() > 16 {
+                return Err(ManganError::InvalidInput("invalid_doh_ip_count"));
+            }
             let parsed: std::result::Result<Vec<_>, _> =
                 req.ips.iter().map(|s| s.parse()).collect();
             let ips = parsed.map_err(|_| ManganError::InvalidInput("invalid_ip_string"))?;
@@ -377,9 +402,10 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                 .proxy
                 .lock()
                 .map_err(|_| ManganError::Internal("proxy_lock_poisoned"))?;
-            if let Some(proxy) = guard.as_ref() {
-                proxy.put_doh_resolution(&req.host, ips)?;
-            }
+            let Some(proxy) = guard.as_ref() else {
+                return Err(ManganError::ProxyError("proxy_not_running"));
+            };
+            proxy.put_doh_resolution(&req.host, ips)?;
             serde_json::to_vec(&serde_json::json!({ "ok": true }))
                 .map_err(|_| ManganError::Internal("json_encode_failed"))
         }

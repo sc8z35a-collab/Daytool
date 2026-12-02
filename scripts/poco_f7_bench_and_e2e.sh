@@ -26,6 +26,10 @@ case "${cmd}" in
     echo "Page Size  : ${PAGESIZE} bytes (Android 15/16+ target: 16384)"
     echo "Thermal    :"
     adb shell dumpsys thermalservice 2>/dev/null | grep -E "Current Status|mStatus" | head -n 5 || true
+    if [[ ! "${SDK}" =~ ^[0-9]+$ ]]; then
+      echo "FAIL: non-numeric Android SDK API returned by adb: '${SDK}'" >&2
+      exit 1
+    fi
     if [[ "${SDK}" -lt 36 ]]; then
       echo "FAIL: API ${SDK} < 36 (Rocin'Time runtime gate will block)" >&2
       exit 1
@@ -39,8 +43,12 @@ case "${cmd}" in
 
   host-bench)
     SIZE_MIB="${2:-1024}"
+    if [[ ! "${SIZE_MIB}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: size_mib must be a positive integer >= 1 (got '${SIZE_MIB}')" >&2
+      exit 2
+    fi
     if [[ ! -x "${CLI}" ]]; then
-      cargo build --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" --bin rocintime-cli --release
+      cargo build --locked --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" --bin rocintime-cli --release
     fi
     TMPDIR_B="$(mktemp -d "${TMPDIR:-/tmp}/rocintime_bench_XXXXXX")"
     trap 'rm -rf "${TMPDIR_B}"' EXIT
@@ -92,7 +100,7 @@ PY
 
   testnet-e2e)
     echo "Running isolated debug-only test-short-lock domain separation & drand quicknet-t test..."
-    cargo test --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" \
+    cargo test --locked --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" \
       --release --features test-short-lock test_short_lock_domain_is_strictly_separated_from_production
     echo "Fetching live drand quicknet-t latest round to verify network reachability..."
     LATEST_JSON="$(curl -fsSL https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/latest)"

@@ -187,6 +187,9 @@ interface Tlv {
   next: number;
 }
 
+const MAX_DER_CHILDREN = 256;
+const MAX_REVOCATION_CACHE_ENTRIES = 16;
+
 function readTlv(der: Uint8Array, offset: number, limit: number = der.length): Tlv {
   if (offset >= limit) throw new Error('DER EOF');
   let pos = offset;
@@ -200,10 +203,12 @@ function readTlv(der: Uint8Array, offset: number, limit: number = der.length): T
     while (true) {
       if (pos >= limit || count >= 4) throw new Error('DER bad high tag');
       const b = der[pos++]!;
+      if (count === 0 && b === 0x80) throw new Error('DER non-minimal high tag');
       tagNumber = (tagNumber << 7) | (b & 0x7f);
       count++;
       if ((b & 0x80) === 0) break;
     }
+    if (tagNumber < 31) throw new Error('DER non-minimal high tag value');
   }
   if (pos >= limit) throw new Error('DER missing length');
   let length = der[pos++]!;
@@ -213,8 +218,11 @@ function readTlv(der: Uint8Array, offset: number, limit: number = der.length): T
     length = 0;
     for (let i = 0; i < n; i++) {
       if (pos >= limit) throw new Error('DER truncated length');
-      length = (length << 8) | der[pos++]!;
+      const byte = der[pos++]!;
+      if (i === 0 && byte === 0) throw new Error('DER non-minimal length');
+      length = (length << 8) | byte;
     }
+    if (length < 128) throw new Error('DER non-minimal long-form length');
   }
   const valueEnd = pos + length;
   if (valueEnd > limit) throw new Error('DER truncated value');
@@ -225,6 +233,9 @@ function children(der: Uint8Array, parent: Tlv): Tlv[] {
   const out: Tlv[] = [];
   let pos = parent.valueStart;
   while (pos < parent.valueEnd) {
+    if (out.length >= MAX_DER_CHILDREN) {
+      throw new Error('DER too many child elements');
+    }
     const c = readTlv(der, pos, parent.valueEnd);
     out.push(c);
     pos = c.next;
@@ -294,12 +305,20 @@ function parseAsn1Time(der: Uint8Array, tlv: Tlv): Date {
   } else {
     throw new Error('DER unexpected time tag');
   }
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
     throw new Error('DER out-of-range ASN.1 time');
   }
   const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  if (Number.isNaN(date.getTime())) {
-    throw new Error('DER invalid ASN.1 time');
+  if (
+    Number.isNaN(date.getTime()) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
+  ) {
+    throw new Error('DER invalid calendar ASN.1 time');
   }
   return date;
 }
@@ -309,12 +328,15 @@ interface ParsedX509 {
   sigAlgOid: string;
   signatureBytes: Uint8Array;
   serialHex: string;
+  issuerBytes: Uint8Array;
+  subjectBytes: Uint8Array;
   notBefore: Date;
   notAfter: Date;
   spkiBytes: Uint8Array;
   spkiAlgOid: string;
   spkiCurveOid?: string;
   isCa: boolean;
+  pathLenConstraint?: number;
   keyCertSignAllowed: boolean;
   attestationExtension?: Uint8Array;
 }
@@ -348,10 +370,13 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
   if (tbsSigAlgParts.length === 0 || decodeOid(der, tbsSigAlgParts[0]!) !== sigAlgOid) {
     throw new Error('X509 signatureAlgorithm mismatch');
   }
-  idx++; // issuer
+  const issuerTlv = tbsChildren[idx++]!;
   const validityTlv = tbsChildren[idx++]!;
-  idx++; // subject
+  const subjectTlv = tbsChildren[idx++]!;
   const spkiTlv = tbsChildren[idx++]!;
+
+  const issuerBytes = der.subarray(issuerTlv.start, issuerTlv.valueEnd);
+  const subjectBytes = der.subarray(subjectTlv.start, subjectTlv.valueEnd);
 
   const serialBytes = der.subarray(serialTlv.valueStart, serialTlv.valueEnd);
   const serialHex = Array.from(serialBytes)
@@ -363,6 +388,9 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
   if (valParts.length < 2) throw new Error('Incomplete validity');
   const notBefore = parseAsn1Time(der, valParts[0]!);
   const notAfter = parseAsn1Time(der, valParts[1]!);
+  if (notBefore > notAfter) {
+    throw new Error('DER inverted validity window');
+  }
 
   const spkiBytes = der.subarray(spkiTlv.start, spkiTlv.valueEnd);
   const spkiParts = children(der, spkiTlv);
@@ -376,8 +404,10 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
       : undefined;
 
   let isCa = false;
+  let pathLenConstraint: number | undefined;
   let keyCertSignAllowed = true;
   let attestationExtension: Uint8Array | undefined;
+  const seenExtensionOids = new Set<string>();
 
   for (let i = idx; i < tbsChildren.length; i++) {
     const extWrap = tbsChildren[i]!;
@@ -387,6 +417,10 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
         const parts = children(der, ext);
         if (parts.length < 2) throw new Error('Malformed X509 extension');
         const oid = decodeOid(der, parts[0]!);
+        if (seenExtensionOids.has(oid)) {
+          throw new Error('Duplicate X509 extension OID');
+        }
+        seenExtensionOids.add(oid);
         const valTlv = parts[parts.length - 1]!; // OCTET STRING
         if (oid === BASIC_CONSTRAINTS_OID) {
           const bcSeq = readTlv(der, valTlv.valueStart, valTlv.valueEnd);
@@ -398,6 +432,11 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
             der[bcParts[0]!.valueStart] !== 0
           ) {
             isCa = true;
+            if (bcParts.length > 1 && bcParts[1]!.tagNumber === 2) {
+              const pathLen = readSmallInt(der, bcParts[1]!);
+              if (pathLen < 0) throw new Error('Negative BasicConstraints pathLenConstraint');
+              pathLenConstraint = pathLen;
+            }
           }
         } else if (oid === KEY_USAGE_OID) {
           const kuBits = readTlv(der, valTlv.valueStart, valTlv.valueEnd);
@@ -424,12 +463,15 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
     sigAlgOid,
     signatureBytes,
     serialHex,
+    issuerBytes,
+    subjectBytes,
     notBefore,
     notAfter,
     spkiBytes,
     spkiAlgOid,
     spkiCurveOid,
     isCa,
+    pathLenConstraint,
     keyCertSignAllowed,
     attestationExtension,
   };
@@ -445,13 +487,24 @@ function derEcdsaToP1363(der: Uint8Array, componentSize: number): Uint8Array {
   const out = new Uint8Array(componentSize * 2);
   for (let i = 0; i < 2; i++) {
     const p = parts[i]!;
-    if (p.tagNumber !== 2 || p.valueStart >= p.valueEnd || (der[p.valueStart]! & 0x80) !== 0) {
+    const rawLen = p.valueEnd - p.valueStart;
+    if (p.tagNumber !== 2 || rawLen < 1 || (der[p.valueStart]! & 0x80) !== 0) {
       throw new Error('Bad ECDSA INTEGER component');
     }
-    let start = p.valueStart;
-    while (start < p.valueEnd - 1 && der[start] === 0) start++;
+    if (rawLen > 1 && der[p.valueStart] === 0 && (der[p.valueStart + 1]! & 0x80) === 0) {
+      throw new Error('Non-minimal ECDSA DER INTEGER');
+    }
+    const start = rawLen > 1 && der[p.valueStart] === 0 ? p.valueStart + 1 : p.valueStart;
     const len = p.valueEnd - start;
     if (len > componentSize) throw new Error('ECDSA component too large');
+    let anyNonZero = false;
+    for (let j = start; j < p.valueEnd; j++) {
+      if (der[j] !== 0) {
+        anyNonZero = true;
+        break;
+      }
+    }
+    if (!anyNonZero) throw new Error('Zero ECDSA component');
     out.set(der.subarray(start, p.valueEnd), (i + 1) * componentSize - len);
   }
   return out;
@@ -550,7 +603,9 @@ function parseKeyDescription(extBytes: Uint8Array): {
   applicationSignatureDigests: string[];
 } {
   const desc = readTlv(extBytes, 0);
-  if (!desc.constructed || desc.tagNumber !== 16) throw new Error('Not KeyDescription SEQUENCE');
+  if (!desc.constructed || desc.tagNumber !== 16 || desc.next !== extBytes.length) {
+    throw new Error('Not KeyDescription SEQUENCE');
+  }
   const fields = children(extBytes, desc);
   if (fields.length < 8) throw new Error('Short KeyDescription');
 
@@ -656,8 +711,20 @@ async function fetchRevokedSerials(fetcher: typeof fetch, url: string): Promise<
     throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Missing entries map in revocation status.');
   }
   const serials = new Set<string>();
-  for (const k of Object.keys(json.entries)) {
-    serials.add(k.trim().toLowerCase().replace(/^0+/, '') || '0');
+  for (const [k, entry] of Object.entries(json.entries)) {
+    let status: unknown;
+    if (typeof entry === 'object' && entry !== null && !Array.isArray(entry)) {
+      status = (entry as Record<string, unknown>).status;
+    }
+    if (status === undefined || status === 'REVOKED' || status === 'SUSPENDED') {
+      serials.add(k.trim().toLowerCase().replace(/^0+/, '') || '0');
+    }
+  }
+  if (!cachedRevocations.has(url) && cachedRevocations.size >= MAX_REVOCATION_CACHE_ENTRIES) {
+    const oldest = cachedRevocations.keys().next();
+    if (!oldest.done) {
+      cachedRevocations.delete(oldest.value);
+    }
   }
   cachedRevocations.set(url, { serials, expiresAtMs: now + REVOCATION_CACHE_TTL_MS });
   return serials;
@@ -712,17 +779,29 @@ export async function verifyAndroidKeyAttestation(
     }
   }
 
-  // Verify every CA constraint and signature up to the self-signed root.
+  // Verify every CA constraint, DN chaining, pathLenConstraint, and signature up to the self-signed root.
   for (let i = 0; i < certs.length - 1; i++) {
+    const subject = certs[i]!;
     const issuer = certs[i + 1]!;
     if (!issuer.isCa || !issuer.keyCertSignAllowed) {
       throw new HttpError(401, 'ATTESTATION_INVALID', 'Non-CA certificate in attestation chain.');
     }
-    if (!(await verifyCertSignature(certs[i]!, issuer))) {
+    if (issuer.pathLenConstraint !== undefined && i > issuer.pathLenConstraint) {
+      throw new HttpError(401, 'ATTESTATION_INVALID', 'Attestation chain exceeds BasicConstraints pathLenConstraint.');
+    }
+    if (!bytesEqual(subject.issuerBytes, issuer.subjectBytes)) {
+      throw new HttpError(401, 'ATTESTATION_INVALID', 'Attestation chain issuer/subject DN mismatch.');
+    }
+    if (!(await verifyCertSignature(subject, issuer))) {
       throw new HttpError(401, 'ATTESTATION_INVALID', 'Attestation chain signature verification failed.');
     }
   }
-  if (!root.isCa || !root.keyCertSignAllowed || !(await verifyCertSignature(root, root))) {
+  if (
+    !root.isCa ||
+    !root.keyCertSignAllowed ||
+    !bytesEqual(root.issuerBytes, root.subjectBytes) ||
+    !(await verifyCertSignature(root, root))
+  ) {
     throw new HttpError(401, 'ATTESTATION_INVALID', 'Attestation root self-signature invalid.');
   }
 

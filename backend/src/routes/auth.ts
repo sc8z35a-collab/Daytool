@@ -40,7 +40,9 @@ import {
 } from '../validation/schemas.js';
 
 const DEFAULT_ACCESS_TTL_SECONDS = 900; // 15 minutes (Secua Z2 L17)
+const MAX_ACCESS_TTL_SECONDS = 24 * 60 * 60; // 24 hours
 const DEFAULT_REFRESH_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+const MAX_REFRESH_TTL_SECONDS = 365 * 24 * 60 * 60; // 365 days
 const PLAY_INTEGRITY_REPLAY_TTL_MS = 5 * 60 * 1000;
 
 function parseAllowedList(raw: string | undefined): string[] {
@@ -51,10 +53,13 @@ function parseAllowedList(raw: string | undefined): string[] {
     .filter((s) => s.length > 0);
 }
 
-function parseTtl(raw: string | undefined, fallback: number): number {
+function parseTtl(raw: string | undefined, fallback: number, maxSeconds: number): number {
   if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, maxSeconds);
 }
 
 interface UserRow {
@@ -225,8 +230,16 @@ export async function handleGoogleAuth(
   }
   const userId = upserted.id;
 
-  const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
-  const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
+  const accessTtl = parseTtl(
+    env.ACCESS_TOKEN_TTL_SECONDS,
+    DEFAULT_ACCESS_TTL_SECONDS,
+    MAX_ACCESS_TTL_SECONDS,
+  );
+  const refreshTtl = parseTtl(
+    env.REFRESH_TOKEN_TTL_SECONDS,
+    DEFAULT_REFRESH_TTL_SECONDS,
+    MAX_REFRESH_TTL_SECONDS,
+  );
 
   const refreshToken = generateOpaqueRefreshToken();
   const refreshHash = await sha256Hex(refreshToken);
@@ -408,8 +421,16 @@ export async function handleRefreshAuth(
     throw new HttpError(401, 'USER_NOT_FOUND', 'User associated with token no longer exists.');
   }
 
-  const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
-  const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
+  const accessTtl = parseTtl(
+    env.ACCESS_TOKEN_TTL_SECONDS,
+    DEFAULT_ACCESS_TTL_SECONDS,
+    MAX_ACCESS_TTL_SECONDS,
+  );
+  const refreshTtl = parseTtl(
+    env.REFRESH_TOKEN_TTL_SECONDS,
+    DEFAULT_REFRESH_TTL_SECONDS,
+    MAX_REFRESH_TTL_SECONDS,
+  );
 
   // Rotate refresh token atomically
   const nextRefreshToken = generateOpaqueRefreshToken();
@@ -513,6 +534,13 @@ export async function handleLogout(
       .bind(nowMs, tokenHash, body.deviceId ?? null)
       .first<{ user_id: string; device_id: string }>();
     if (revoked) {
+      await env.DB.prepare(
+        `UPDATE refresh_tokens
+         SET revoked_at = ?1
+         WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+      )
+        .bind(nowMs, revoked.user_id, revoked.device_id)
+        .run();
       await bumpSessionEpoch(env, revoked.user_id, revoked.device_id, nowMs);
     }
     return jsonResponse({ ok: true });

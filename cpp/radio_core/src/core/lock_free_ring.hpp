@@ -66,13 +66,14 @@ public:
 
     // Must only be called when both producer and consumer are quiescent (e.g., during stopAndPurge).
     void resetAndZero() noexcept {
-        head_.store(0, std::memory_order_relaxed);
-        tail_.store(0, std::memory_order_relaxed);
         volatile unsigned char* p = reinterpret_cast<volatile unsigned char*>(storage_.data());
         const std::size_t bytes = sizeof(storage_);
         for (std::size_t i = 0; i < bytes; ++i) {
             p[i] = 0;
         }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        head_.store(0, std::memory_order_release);
+        tail_.store(0, std::memory_order_release);
     }
 
 private:

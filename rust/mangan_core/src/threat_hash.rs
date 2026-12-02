@@ -7,12 +7,14 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use crate::error::{ManganError, Result};
 
 /// Prefix length (16 bytes = 128 bits) provides collision safety with compact memory footprint.
 pub const PREFIX_BYTES: usize = 16;
 pub const MAX_THREAT_ENTRIES: usize = 500_000;
+pub const MAX_THREAT_FEED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ThreatCheckVerdict {
@@ -88,6 +90,12 @@ impl LocalThreatHashStore {
     /// Loads a newline-delimited list of malicious domains, URLs, or pre-hashed 32-hex-char prefixes
     /// (format: `host:<domain>`, `url:<https://...>`, or `sha256p:<32 hex chars>`).
     pub fn load_feed_lines(&mut self, raw: &str) -> Result<usize> {
+        if raw.len() > MAX_THREAT_FEED_BYTES {
+            return Err(ManganError::PayloadTooLarge("threat_feed_exceeds_16mib"));
+        }
+        if raw.as_bytes().contains(&0) {
+            return Err(ManganError::InvalidInput("threat_feed_contains_nul"));
+        }
         let mut staged_hosts: HashSet<[u8; PREFIX_BYTES]> = HashSet::new();
         let mut staged_urls: HashSet<[u8; PREFIX_BYTES]> = HashSet::new();
         let base_len = self.len();
@@ -111,6 +119,9 @@ impl LocalThreatHashStore {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
                 continue;
+            }
+            if trimmed.chars().any(|c| c.is_control()) {
+                return Err(ManganError::InvalidInput("threat_feed_control_chars"));
             }
             if let Some(hex) = trimmed.strip_prefix("sha256p:") {
                 let prefix = parse_hex_prefix(hex.trim())?;
@@ -191,6 +202,23 @@ impl LocalThreatHashStore {
             };
         }
 
+        // For IP literals, check exact IP only (never walk dot-separated IPv4 octets as domains).
+        if canon_host.parse::<IpAddr>().is_ok() {
+            if self
+                .host_prefixes
+                .contains(&hash_prefix(canon_host.as_bytes()))
+            {
+                return ThreatCheckVerdict {
+                    blocked: true,
+                    match_kind: "host_hash",
+                };
+            }
+            return ThreatCheckVerdict {
+                blocked: false,
+                match_kind: "none",
+            };
+        }
+
         // Check exact host and parent domains (e.g. sub.evil.example -> evil.example)
         let mut cursor: &str = &canon_host;
         loop {
@@ -219,26 +247,50 @@ impl LocalThreatHashStore {
 }
 
 fn canonicalize_host(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with("..")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return String::new();
+    }
+    let unbracketed = if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return ip.to_string();
+    }
+    unbracketed
+        .strip_suffix('.')
+        .unwrap_or(unbracketed)
+        .to_ascii_lowercase()
 }
 
 fn canonicalize_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return String::new();
     }
     if let Ok(mut parsed) = url::Url::parse(trimmed) {
         parsed.set_fragment(None);
         if let Some(url::Host::Domain(d)) = parsed.host() {
-            let clean = d.trim_end_matches('.').to_ascii_lowercase();
+            if d.ends_with("..") {
+                return String::new();
+            }
+            let clean = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
             if !clean.is_empty() && clean != d {
                 let _ = parsed.set_host(Some(&clean));
             }
         }
-        return parsed.as_str().to_ascii_lowercase();
+        // RFC 3986: scheme and host are already lowercased by `Url`, while path/query remain case-sensitive.
+        return parsed.into();
     }
     let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    without_frag.to_ascii_lowercase()
+    without_frag.to_string()
 }
 
 pub fn hash_prefix(input: &[u8]) -> [u8; PREFIX_BYTES] {

@@ -39,10 +39,22 @@ const DEFAULT_JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
 const CLOCK_SKEW_SECONDS = 60;
 const FORCED_REFRESH_COOLDOWN_MS = 30 * 1000;
+const MAX_JWKS_CACHE_ENTRIES = 32;
+const MAX_ID_TOKEN_LENGTH = 16_384;
 
 // Per-isolate memory cache keyed by JWKS URL
 const memoryJwksCache = new Map<string, CachedJwks>();
 const lastForcedRefreshMs = new Map<string, number>();
+
+function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldest = map.keys().next();
+    if (!oldest.done) {
+      map.delete(oldest.value);
+    }
+  }
+  map.set(key, value);
+}
 
 export async function clearJwksCacheForTesting(
   jwksUrl: string = DEFAULT_JWKS_URL,
@@ -61,14 +73,31 @@ export async function clearJwksCacheForTesting(
   }
 }
 
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 function base64UrlToUint8Array(input: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) {
+    throw new Error('Invalid base64url characters');
+  }
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4;
+  if (pad === 1) {
+    throw new Error('Invalid base64url length');
+  }
   const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
+  }
+  if (uint8ArrayToBase64Url(bytes) !== input) {
+    throw new Error('Non-canonical base64url encoding');
   }
   return bytes;
 }
@@ -76,7 +105,7 @@ function base64UrlToUint8Array(input: string): Uint8Array {
 function decodeJwtPart<T>(segment: string, label: string): T {
   try {
     const bytes = base64UrlToUint8Array(segment);
-    const json = new TextDecoder().decode(bytes);
+    const json = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
     const parsed: unknown = JSON.parse(json);
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       throw new Error('Non-object JWT segment');
@@ -84,6 +113,20 @@ function decodeJwtPart<T>(segment: string, label: string): T {
     return parsed as T;
   } catch {
     throw new HttpError(401, 'INVALID_ID_TOKEN', `Malformed Google ID token ${label}.`);
+  }
+}
+
+function sanitizePictureUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    return null;
+  }
+  try {
+    const u = new URL(trimmed);
+    return u.protocol === 'https:' ? trimmed : null;
+  } catch {
+    return null;
   }
 }
 
@@ -170,15 +213,31 @@ async function fetchJwks(
 
   const keyMap = new Map<string, GoogleJwksKey>();
   for (const key of parsed.keys) {
-    if (key && typeof key.kid === 'string' && key.kty === 'RSA') {
+    if (
+      key &&
+      typeof key.kid === 'string' &&
+      key.kid.length > 0 &&
+      key.kty === 'RSA' &&
+      typeof key.n === 'string' &&
+      key.n.length > 0 &&
+      typeof key.e === 'string' &&
+      key.e.length > 0 &&
+      (key.use === undefined || key.use === 'sig') &&
+      (key.alg === undefined || key.alg === 'RS256')
+    ) {
       keyMap.set(key.kid, key);
     }
   }
 
-  memoryJwksCache.set(jwksUrl, {
-    keys: keyMap,
-    expiresAtMs: now + maxAgeMs,
-  });
+  setBoundedMap(
+    memoryJwksCache,
+    jwksUrl,
+    {
+      keys: keyMap,
+      expiresAtMs: now + maxAgeMs,
+    },
+    MAX_JWKS_CACHE_ENTRIES,
+  );
 
   return keyMap;
 }
@@ -202,6 +261,10 @@ export async function verifyGoogleIdToken(
     );
   }
 
+  if (idToken.length === 0 || idToken.length > MAX_ID_TOKEN_LENGTH) {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Malformed Google ID token length.');
+  }
+
   const parts = idToken.split('.');
   if (parts.length !== 3) {
     throw new HttpError(401, 'INVALID_ID_TOKEN', 'Google ID token must have 3 segments.');
@@ -216,6 +279,9 @@ export async function verifyGoogleIdToken(
 
   if (header.alg !== 'RS256') {
     throw new HttpError(401, 'UNSUPPORTED_ALG', `Unsupported Google ID token alg: ${header.alg ?? 'none'}`);
+  }
+  if (header.typ !== undefined && header.typ !== 'JWT') {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Unsupported Google ID token typ.');
   }
   if (!header.kid || typeof header.kid !== 'string') {
     throw new HttpError(401, 'MISSING_KID', 'Google ID token header missing kid.');
@@ -233,7 +299,7 @@ export async function verifyGoogleIdToken(
     const lastForced = lastForcedRefreshMs.get(jwksUrl) ?? 0;
     if (nowMs - lastForced >= FORCED_REFRESH_COOLDOWN_MS) {
       keys = await fetchJwks(jwksUrl, true, fetcher);
-      lastForcedRefreshMs.set(jwksUrl, nowMs);
+      setBoundedMap(lastForcedRefreshMs, jwksUrl, nowMs, MAX_JWKS_CACHE_ENTRIES);
       jwk = keys.get(header.kid);
     }
   }
@@ -279,8 +345,11 @@ export async function verifyGoogleIdToken(
   const email = typeof payload.email === 'string' ? payload.email : '';
   const emailVerified =
     payload.email_verified === true || payload.email_verified === 'true';
-  const exp = typeof payload.exp === 'number' ? payload.exp : 0;
-  const iat = typeof payload.iat === 'number' ? payload.iat : 0;
+  const exp = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : Number.NaN;
+  const iat = typeof payload.iat === 'number' && Number.isFinite(payload.iat) ? payload.iat : Number.NaN;
+  if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf))) {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Invalid Google ID token nbf claim.');
+  }
   const nbf = typeof payload.nbf === 'number' ? payload.nbf : undefined;
 
   if (!VALID_ISSUERS.has(iss)) {
@@ -289,31 +358,34 @@ export async function verifyGoogleIdToken(
   if (!options.allowedClientIds.includes(aud)) {
     throw new HttpError(401, 'INVALID_AUDIENCE', 'Google ID token audience does not match allowed client IDs.');
   }
-  if (!sub) {
-    throw new HttpError(401, 'MISSING_SUB', 'Google ID token missing sub claim.');
+  if (!sub.trim() || sub.length > 255 || /[\x00-\x1f\x7f]/.test(sub)) {
+    throw new HttpError(401, 'MISSING_SUB', 'Google ID token missing or invalid sub claim.');
   }
-  if (!email) {
-    throw new HttpError(401, 'MISSING_EMAIL', 'Google ID token missing email claim.');
+  if (!email.trim() || email.length > 320 || /[\x00-\x1f\x7f]/.test(email) || !email.includes('@')) {
+    throw new HttpError(401, 'MISSING_EMAIL', 'Google ID token missing or invalid email claim.');
   }
   if (!emailVerified) {
     throw new HttpError(401, 'EMAIL_NOT_VERIFIED', 'Google account email address is not verified.');
   }
-  if (exp <= nowSeconds - CLOCK_SKEW_SECONDS) {
+  if (!Number.isFinite(exp) || exp <= nowSeconds - CLOCK_SKEW_SECONDS) {
     throw new HttpError(401, 'TOKEN_EXPIRED', 'Google ID token has expired.');
   }
   if (nbf !== undefined && nbf > nowSeconds + CLOCK_SKEW_SECONDS) {
     throw new HttpError(401, 'TOKEN_NOT_YET_VALID', 'Google ID token is not yet valid.');
   }
-  if (iat > nowSeconds + CLOCK_SKEW_SECONDS) {
-    throw new HttpError(401, 'INVALID_IAT', 'Google ID token iat is in the future.');
+  if (!Number.isFinite(iat) || iat <= 0 || iat > nowSeconds + CLOCK_SKEW_SECONDS || exp <= iat) {
+    throw new HttpError(401, 'INVALID_IAT', 'Google ID token iat is invalid or in the future.');
   }
+
+  const rawName = typeof payload.name === 'string' ? payload.name.replace(/[\x00-\x1f\x7f]/g, '').trim() : '';
+  const name = rawName.length > 0 ? rawName.slice(0, 256) : null;
 
   return {
     sub,
     email,
     emailVerified,
-    name: typeof payload.name === 'string' ? payload.name : null,
-    picture: typeof payload.picture === 'string' ? payload.picture : null,
+    name,
+    picture: sanitizePictureUrl(payload.picture),
     aud,
     iss,
     exp,

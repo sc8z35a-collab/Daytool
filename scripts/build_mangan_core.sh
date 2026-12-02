@@ -12,17 +12,54 @@ CRATE="${ROOT}/rust/mangan_core"
 OUT="${ROOT}/app/android/app/src/main/jniLibs"
 ABIS="${MANGAN_CORE_ABIS:-arm64-v8a x86_64}"
 MIN_API="${MANGAN_CORE_MIN_API:-24}"
+if [[ ! "${MIN_API}" =~ ^[0-9]+$ ]]; then
+  echo "::error::MANGAN_CORE_MIN_API must be numeric (got '${MIN_API}')" >&2
+  exit 2
+fi
 VERIFY_ONLY=false
-[[ "${1:-}" == "--verify-only" ]] && VERIFY_ONLY=true
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--verify-only]" >&2
+  exit 2
+elif [[ $# -eq 1 ]]; then
+  if [[ "$1" == "--verify-only" ]]; then
+    VERIFY_ONLY=true
+  else
+    echo "Usage: $0 [--verify-only]" >&2
+    exit 2
+  fi
+fi
 
 find_ndk() {
   if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then echo "${ANDROID_NDK_HOME}"; return; fi
   if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then echo "${ANDROID_NDK_LATEST_HOME}"; return; fi
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" && -d "${sdk}/ndk" ]]; then
-    ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -1
-    return
+    local -a dirs=()
+    local d
+    shopt -s nullglob
+    for d in "${sdk}"/ndk/*; do
+      [[ -d "${d}" ]] && dirs+=("${d}")
+    done
+    shopt -u nullglob
+    if (( ${#dirs[@]} > 0 )); then
+      printf '%s\n' "${dirs[@]}" | sort -V | tail -n 1
+      return
+    fi
   fi
+  echo ""
+}
+
+find_objdump() {
+  local p
+  shopt -s nullglob
+  for p in "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump; do
+    if [[ -x "${p}" ]]; then
+      shopt -u nullglob
+      echo "${p}"
+      return
+    fi
+  done
+  shopt -u nullglob
   echo ""
 }
 
@@ -32,7 +69,7 @@ if [[ -z "${NDK}" ]]; then
   exit 1
 fi
 export ANDROID_NDK_HOME="${NDK}"
-OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump 2>/dev/null | head -1)"
+OBJDUMP="$(find_objdump)"
 if [[ -z "${OBJDUMP}" ]]; then
   echo "::error::llvm-objdump not found in ${NDK}" >&2
   exit 1

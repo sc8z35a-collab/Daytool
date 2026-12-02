@@ -69,22 +69,38 @@ ORT_DIR="$("${ROOT}/scripts/fetch_onnxruntime.sh" --print-dir)"
 
 # 4. Pinned SHA-256 verified Wasmtime v51.0.0 CLI (Rocin'Time 2036 WASI gate)
 mkdir -p "${HOME}/.local/bin" "${HOME}/.cache/daytool_radio_sdk"
+SETUP_TMP_FILES=()
+cleanup_setup_tmps() {
+  local p
+  for p in "${SETUP_TMP_FILES[@]:-}"; do
+    [[ -n "${p}" ]] && rm -rf "${p}"
+  done
+}
+trap cleanup_setup_tmps EXIT
+
 if [[ ! -x "${WASMTIME_DIR}/wasmtime" ]]; then
   echo "Installing pinned Wasmtime v${WASMTIME_VERSION}..."
   WT_CACHE="${HOME}/.cache/daytool_radio_sdk/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
   if [[ ! -f "${WT_CACHE}" ]] || [[ "$(sha256_file "${WT_CACHE}")" != "${WASMTIME_SHA256}" ]]; then
-    curl -fsSL --retry 3 --retry-delay 2 -o "${WT_CACHE}.tmp" \
+    WT_TMP="${WT_CACHE}.tmp.$$"
+    SETUP_TMP_FILES+=("${WT_TMP}")
+    curl -fsSL --retry 3 --retry-delay 2 -o "${WT_TMP}" \
       "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
-    ACTUAL_WT="$(sha256_file "${WT_CACHE}.tmp")"
+    ACTUAL_WT="$(sha256_file "${WT_TMP}")"
     if [[ "${ACTUAL_WT}" != "${WASMTIME_SHA256}" ]]; then
-      rm -f "${WT_CACHE}.tmp"
+      rm -f "${WT_TMP}"
       echo "::error::Wasmtime SHA-256 mismatch: expected ${WASMTIME_SHA256}, got ${ACTUAL_WT}" >&2
       exit 1
     fi
-    mv -f "${WT_CACHE}.tmp" "${WT_CACHE}"
+    mv -f "${WT_TMP}" "${WT_CACHE}"
   fi
-  rm -rf "${WASMTIME_DIR}" && mkdir -p "${WASMTIME_DIR}"
-  tar -xJf "${WT_CACHE}" --strip-components=1 -C "${WASMTIME_DIR}"
+  WT_STAGE="${WASMTIME_DIR}.stage.$$"
+  SETUP_TMP_FILES+=("${WT_STAGE}")
+  rm -rf "${WT_STAGE}" && mkdir -p "${WT_STAGE}"
+  tar -xJf "${WT_CACHE}" --strip-components=1 -C "${WT_STAGE}"
+  test -x "${WT_STAGE}/wasmtime"
+  rm -rf "${WASMTIME_DIR}"
+  mv "${WT_STAGE}" "${WASMTIME_DIR}"
 fi
 ln -sfn "${WASMTIME_DIR}/wasmtime" "${HOME}/.local/bin/wasmtime"
 
@@ -93,19 +109,26 @@ if [[ ! -x "${PMTILES_DIR}/pmtiles" ]]; then
   echo "Installing pinned go-pmtiles v${PMTILES_VERSION}..."
   PM_CACHE="${HOME}/.cache/daytool_radio_sdk/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"
   if [[ ! -f "${PM_CACHE}" ]] || [[ "$(sha256_file "${PM_CACHE}")" != "${PMTILES_SHA256}" ]]; then
-    curl -fsSL --retry 3 --retry-delay 2 -o "${PM_CACHE}.tmp" \
+    PM_TMP="${PM_CACHE}.tmp.$$"
+    SETUP_TMP_FILES+=("${PM_TMP}")
+    curl -fsSL --retry 3 --retry-delay 2 -o "${PM_TMP}" \
       "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VERSION}/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"
-    ACTUAL_PM="$(sha256_file "${PM_CACHE}.tmp")"
+    ACTUAL_PM="$(sha256_file "${PM_TMP}")"
     if [[ "${ACTUAL_PM}" != "${PMTILES_SHA256}" ]]; then
-      rm -f "${PM_CACHE}.tmp"
+      rm -f "${PM_TMP}"
       echo "::error::go-pmtiles SHA-256 mismatch: expected ${PMTILES_SHA256}, got ${ACTUAL_PM}" >&2
       exit 1
     fi
-    mv -f "${PM_CACHE}.tmp" "${PM_CACHE}"
+    mv -f "${PM_TMP}" "${PM_CACHE}"
   fi
-  rm -rf "${PMTILES_DIR}" && mkdir -p "${PMTILES_DIR}"
-  tar -xzf "${PM_CACHE}" -C "${PMTILES_DIR}"
-  chmod +x "${PMTILES_DIR}/pmtiles"
+  PM_STAGE="${PMTILES_DIR}.stage.$$"
+  SETUP_TMP_FILES+=("${PM_STAGE}")
+  rm -rf "${PM_STAGE}" && mkdir -p "${PM_STAGE}"
+  tar -xzf "${PM_CACHE}" -C "${PM_STAGE}"
+  chmod +x "${PM_STAGE}/pmtiles"
+  test -x "${PM_STAGE}/pmtiles"
+  rm -rf "${PMTILES_DIR}"
+  mv "${PM_STAGE}" "${PMTILES_DIR}"
 fi
 ln -sfn "${PMTILES_DIR}/pmtiles" "${HOME}/.local/bin/pmtiles"
 
@@ -155,10 +178,7 @@ if command -v flutter >/dev/null 2>&1 && [[ -f "${ROOT}/app/pubspec.yaml" ]]; th
   fi
 fi
 
-# 9. Persist PATH and RADIO_ONNXRUNTIME_DIR idempotently in ~/.bashrc for non-interactive shells
-if [[ -f "${HOME}/.bashrc" ]]; then
-  sed -i '/case \$- in/,/esac/d' "${HOME}/.bashrc" 2>/dev/null || true
-fi
+# 9. Persist PATH and RADIO_ONNXRUNTIME_DIR idempotently in ~/.bashrc without altering existing guards
 touch "${HOME}/.bashrc"
 grep -qxF 'export PATH="${HOME}/.local/bin:${PATH}"' "${HOME}/.bashrc" || \
   echo 'export PATH="${HOME}/.local/bin:${PATH}"' >> "${HOME}/.bashrc"

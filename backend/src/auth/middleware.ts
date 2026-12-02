@@ -28,9 +28,12 @@ export async function verifyRequestFreshnessHeaders(
     );
   }
   if (rawTs) {
+    if (!/^\d+$/.test(rawTs)) {
+      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive integer.');
+    }
     const parsed = Number(rawTs);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive number.');
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new HttpError(400, 'INVALID_TIMESTAMP', 'x-daytool-timestamp must be a positive integer.');
     }
     const tsMs = parsed > 1_000_000_000_000 ? parsed : parsed * 1000;
     if (Math.abs(nowMs - tsMs) > REQUEST_TIMESTAMP_MAX_SKEW_MS) {
@@ -41,8 +44,8 @@ export async function verifyRequestFreshnessHeaders(
       );
     }
     if (nonce) {
-      if (nonce.length > 128) {
-        throw new HttpError(400, 'INVALID_NONCE', 'x-daytool-nonce exceeds max length.');
+      if (nonce.length > 128 || /[\x00-\x1f\x7f]/.test(nonce)) {
+        throw new HttpError(400, 'INVALID_NONCE', 'x-daytool-nonce is invalid or exceeds max length.');
       }
       const fresh = await consumeSingleUseToken(env, 'hdr_nonce', nonce, REQUEST_NONCE_TTL_MS, nowMs);
       if (!fresh) {
@@ -86,10 +89,11 @@ export async function authenticateRequest(
 
   // L17 RFC 9449 DPoP sender-constrained token enforcement
   const boundJkt = payload.cnf?.jkt;
+  const requiredJkt = boundJkt ?? session?.jkt ?? undefined;
   const dpopHeader = request.headers.get('dpop');
   let dpopVerified = false;
 
-  if (boundJkt) {
+  if (requiredJkt) {
     if (scheme !== 'dpop' || !dpopHeader) {
       throw new HttpError(
         401,
@@ -102,7 +106,7 @@ export async function authenticateRequest(
       url: request.url,
       env,
       expectedAccessToken: rawToken,
-      expectedJkt: boundJkt,
+      expectedJkt: requiredJkt,
     });
     dpopVerified = true;
   } else if (env.REQUIRE_DPOP === 'true') {
@@ -120,15 +124,16 @@ export async function authenticateRequest(
       url: request.url,
       env,
       expectedAccessToken: rawToken,
-      expectedJkt: session?.jkt ?? undefined,
+      expectedJkt: undefined,
     });
+    dpopVerified = true;
   }
 
   return {
     userId: payload.sub,
     deviceId: payload.deviceId,
     email: payload.email,
-    jkt: boundJkt,
+    jkt: requiredJkt,
     epoch: payload.epoch,
     dpopVerified,
   };

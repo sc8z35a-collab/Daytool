@@ -15,16 +15,54 @@ OUT="${ROOT}/app/android/app/src/main/jniLibs"
 BUILD_ROOT="${ROOT}/cpp/radio_core/build_android"
 ABIS="${RADIO_ABIS:-arm64-v8a x86_64}"
 MIN_API="${RADIO_MIN_API:-35}"
+if [[ ! "${MIN_API}" =~ ^[0-9]+$ ]]; then
+  echo "::error::RADIO_MIN_API must be numeric (got '${MIN_API}')" >&2
+  exit 2
+fi
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--verify-only]" >&2
+  exit 2
+fi
 MODE="${1:-build}"
+case "${MODE}" in
+  build|--verify-only) ;;
+  *)
+    echo "Usage: $0 [--verify-only]" >&2
+    exit 2
+    ;;
+esac
 
 find_ndk() {
   if [[ -n "${ANDROID_NDK_HOME:-}" && -d "${ANDROID_NDK_HOME}" ]]; then echo "${ANDROID_NDK_HOME}"; return; fi
   if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then echo "${ANDROID_NDK_LATEST_HOME}"; return; fi
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" && -d "${sdk}/ndk" ]]; then
-    ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -1
-    return
+    local -a dirs=()
+    local d
+    shopt -s nullglob
+    for d in "${sdk}"/ndk/*; do
+      [[ -d "${d}" ]] && dirs+=("${d}")
+    done
+    shopt -u nullglob
+    if (( ${#dirs[@]} > 0 )); then
+      printf '%s\n' "${dirs[@]}" | sort -V | tail -n 1
+      return
+    fi
   fi
+  echo ""
+}
+
+find_objdump() {
+  local p
+  shopt -s nullglob
+  for p in "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump; do
+    if [[ -x "${p}" ]]; then
+      shopt -u nullglob
+      echo "${p}"
+      return
+    fi
+  done
+  shopt -u nullglob
   echo ""
 }
 
@@ -38,7 +76,7 @@ if [[ ! -f "${TOOLCHAIN}" ]]; then
   echo "::error::CMake Android toolchain missing: ${TOOLCHAIN}" >&2
   exit 1
 fi
-OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump 2>/dev/null | head -1)"
+OBJDUMP="$(find_objdump)"
 if [[ -z "${OBJDUMP}" ]]; then
   echo "::error::llvm-objdump not found in ${NDK}" >&2
   exit 1
@@ -60,6 +98,13 @@ if [[ "${RADIO_DISABLE_ONNXRUNTIME:-0}" != "1" ]]; then
   ORT_ARGS=("-DRADIO_ONNXRUNTIME_DIR=${ORT_DIR}")
 fi
 
+atomic_copy() {
+  local src="$1" dst="$2"
+  local tmp="${dst}.tmp.$$"
+  cp -f "${src}" "${tmp}"
+  mv -f "${tmp}" "${dst}"
+}
+
 if [[ "${MODE}" != "--verify-only" ]]; then
   for abi in ${ABIS}; do
     echo "Building libradio_core.so for ${abi} (API ${MIN_API}, Release, 16 KB pages, ORT=${ORT_DIR:-disabled})..."
@@ -76,9 +121,14 @@ if [[ "${MODE}" != "--verify-only" ]]; then
       "${ORT_ARGS[@]}"
     cmake --build "${bdir}" --target radio_core --parallel
     mkdir -p "${OUT}/${abi}"
-    cp -f "${bdir}/libradio_core.so" "${OUT}/${abi}/libradio_core.so"
-    if [[ -n "${ORT_DIR}" && -f "${ORT_DIR}/lib/android/${abi}/libonnxruntime.so" ]]; then
-      cp -f "${ORT_DIR}/lib/android/${abi}/libonnxruntime.so" "${OUT}/${abi}/libonnxruntime.so"
+    atomic_copy "${bdir}/libradio_core.so" "${OUT}/${abi}/libradio_core.so"
+    if [[ -n "${ORT_DIR}" ]]; then
+      ort_so="${ORT_DIR}/lib/android/${abi}/libonnxruntime.so"
+      if [[ ! -f "${ort_so}" ]]; then
+        echo "::error::missing ONNX Runtime library for ${abi}: ${ort_so}" >&2
+        exit 1
+      fi
+      atomic_copy "${ort_so}" "${OUT}/${abi}/libonnxruntime.so"
     fi
   done
 fi

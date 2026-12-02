@@ -9,6 +9,10 @@ use crate::error::{ManganError, Result};
 
 /// Maximum filter list update size accepted (16 MiB, aligned with Idea #4 quarantine cap).
 pub const MAX_FILTER_LIST_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of non-comment filter rules accepted in one update.
+pub const MAX_FILTER_RULE_LINES: usize = 300_000;
+const MAX_CHECK_URL_LEN: usize = 8192;
+const MAX_REQUEST_TYPE_LEN: usize = 64;
 
 /// Baseline built-in EasyList/EasyPrivacy-compatible rules (high-signal trackers & telemetry).
 /// Additional full community lists (EasyList / EasyPrivacy / HaGeZi) can be loaded dynamically
@@ -88,6 +92,19 @@ pub struct ManganAdblockEngine {
     rule_lines: usize,
 }
 
+fn is_comment_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with('!') {
+        return true;
+    }
+    // Single '#' (e.g. hosts-style comment) is a comment, whereas ABP/uBO cosmetic
+    // rules ('##', '#@#', '#?#', '#$#') are active filter lines.
+    trimmed.starts_with('#')
+        && !trimmed.starts_with("##")
+        && !trimmed.starts_with("#@#")
+        && !trimmed.starts_with("#?#")
+        && !trimmed.starts_with("#$#")
+}
+
 impl ManganAdblockEngine {
     /// Builds the engine using built-in baseline rules plus optional extra filter rules.
     pub fn new(extra_rules: Option<&str>) -> Result<Self> {
@@ -95,7 +112,7 @@ impl ManganAdblockEngine {
         let mut count = BUILTIN_PRIVACY_RULES
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('!'))
+            .filter(|l| !is_comment_line(l))
             .count();
         filter_set.add_filter_list(BUILTIN_PRIVACY_RULES.to_string(), ParseOptions::default());
 
@@ -103,11 +120,17 @@ impl ManganAdblockEngine {
             if extra.len() > MAX_FILTER_LIST_BYTES {
                 return Err(ManganError::PayloadTooLarge("filter_list_exceeds_16mib"));
             }
+            if extra.as_bytes().contains(&0) {
+                return Err(ManganError::InvalidInput("filter_list_contains_nul"));
+            }
             let extra_count = extra
                 .lines()
                 .map(str::trim)
-                .filter(|l| !l.is_empty() && !l.starts_with('!') && !l.starts_with('#'))
+                .filter(|l| !is_comment_line(l))
                 .count();
+            if extra_count > MAX_FILTER_RULE_LINES {
+                return Err(ManganError::PayloadTooLarge("filter_list_too_many_rules"));
+            }
             count = count.saturating_add(extra_count);
             filter_set.add_filter_list(extra.to_string(), ParseOptions::default());
         }
@@ -130,12 +153,20 @@ impl ManganAdblockEngine {
         source_url: &str,
         request_type: &str,
     ) -> Result<FilterDecision> {
-        let req = Request::new(url, source_url, request_type, "GET")
+        if url.is_empty()
+            || url.len() > MAX_CHECK_URL_LEN
+            || source_url.len() > MAX_CHECK_URL_LEN
+            || request_type.len() > MAX_REQUEST_TYPE_LEN
+        {
+            return Err(ManganError::InvalidInput("adblock_request_too_long"));
+        }
+        let norm_type = request_type.trim().to_ascii_lowercase();
+        let req = Request::new(url, source_url, &norm_type, "GET")
             .map_err(|_| ManganError::InvalidInput("adblock_invalid_request"))?;
         let res = self.engine.check_network_request(&req);
         let blocked = res.should_block();
         let category = if blocked {
-            classify_request_type(request_type).to_string()
+            classify_request_type(&norm_type).to_string()
         } else {
             "allow".to_string()
         };
@@ -148,7 +179,27 @@ impl ManganAdblockEngine {
 
     /// Evaluates a host-only connection (used by the HTTPS CONNECT loopback proxy).
     pub fn check_host(&self, host: &str) -> Result<FilterDecision> {
-        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.bytes().any(|b| b.is_ascii_control()) {
+            return Err(ManganError::InvalidInput("adblock_invalid_host"));
+        }
+        let trimmed = host.trim();
+        if trimmed.ends_with("..") {
+            return Err(ManganError::InvalidInput("adblock_invalid_host"));
+        }
+        let clean = trimmed
+            .strip_suffix('.')
+            .unwrap_or(trimmed)
+            .to_ascii_lowercase();
+        if clean.is_empty()
+            || clean.len() > 253
+            || clean.bytes().any(|b| {
+                b.is_ascii_control()
+                    || b.is_ascii_whitespace()
+                    || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@')
+            })
+        {
+            return Err(ManganError::InvalidInput("adblock_invalid_host"));
+        }
         let formatted = if clean.contains(':') && !clean.starts_with('[') {
             format!("[{clean}]")
         } else {
