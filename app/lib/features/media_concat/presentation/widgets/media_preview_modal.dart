@@ -29,11 +29,15 @@ Future<void> showMediaPreviewModal(
     pageBuilder: (dialogCtx, _, _) => MediaPreviewModal(
       clip: clip,
       onOpenDurationEdit: () {
-        Navigator.of(dialogCtx).pop();
+        if (dialogCtx.mounted && (ModalRoute.of(dialogCtx)?.isCurrent ?? false)) {
+          Navigator.of(dialogCtx).pop();
+        }
         onOpenDurationEdit();
       },
       onOpenFileInfo: () {
-        Navigator.of(dialogCtx).pop();
+        if (dialogCtx.mounted && (ModalRoute.of(dialogCtx)?.isCurrent ?? false)) {
+          Navigator.of(dialogCtx).pop();
+        }
         onOpenFileInfo();
       },
     ),
@@ -86,21 +90,28 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   }
 
   bool _polling = false;
+  bool _seeking = false;
 
   /// Native session opened for this modal; released in [dispose] even when the
   /// modal closes while playback is still being set up.
   NativeVideoSession? _openedSession;
   late final VideoPlayerChannel _player = ref.read(videoPlayerChannelProvider);
 
-  int get _trimStartMs => widget.clip.trimStartTicks * kTickDurationMs;
-  int get _trimEndMs => widget.clip.trimEndTicks * kTickDurationMs;
+  int get _trimStartMs =>
+      (widget.clip.trimStartTicks < 0 ? 0 : widget.clip.trimStartTicks) *
+      kTickDurationMs;
+  int get _trimEndMs =>
+      (widget.clip.trimEndTicks < 0 ? 0 : widget.clip.trimEndTicks) *
+      kTickDurationMs;
 
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _pollTimer = null;
     final session = _openedSession;
+    _openedSession = null;
     if (session != null) {
-      unawaited(_player.dispose(session.textureId));
+      unawaited(_player.dispose(session.textureId).catchError((_) {}));
     }
     super.dispose();
   }
@@ -118,13 +129,18 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
       final player = _player;
       final session = await player.open(widget.clip.uri);
       if (!mounted) {
-        await player.dispose(session.textureId);
+        try {
+          await player.dispose(session.textureId);
+        } catch (_) {}
         return;
       }
       _openedSession = session;
       await player.setLooping(session.textureId, true);
+      final effectiveDur = session.durationMs > 0
+          ? session.durationMs
+          : widget.clip.sourceDurationMs;
       final trimStartMs = _trimStartMs;
-      if (trimStartMs > 0 && trimStartMs < session.durationMs) {
+      if (trimStartMs > 0 && effectiveDur > 0 && trimStartMs < effectiveDur) {
         await player.seekTo(session.textureId, trimStartMs);
       }
       if (!mounted) return;
@@ -133,9 +149,7 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
 
       setState(() {
         _videoSession = session;
-        _durationMs = session.durationMs > 0
-            ? session.durationMs
-            : widget.clip.sourceDurationMs;
+        _durationMs = effectiveDur;
         _positionMs = trimStartMs;
         _isPlaying = true;
         _loading = false;
@@ -143,6 +157,13 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
 
       _pollTimer = Timer.periodic(const Duration(milliseconds: 120), (_) => _poll());
     } catch (e) {
+      final leaked = _openedSession;
+      _openedSession = null;
+      if (leaked != null) {
+        try {
+          await _player.dispose(leaked.textureId);
+        } catch (_) {}
+      }
       if (mounted) {
         setState(() {
           _loading = false;
@@ -156,11 +177,11 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   /// preview shows exactly what will be exported.
   Future<void> _poll() async {
     final s = _videoSession;
-    if (s == null || !mounted || _polling) return;
+    if (s == null || !mounted || _polling || _seeking) return;
     _polling = true;
     try {
       final st = await _player.getStatus(s.textureId);
-      if (!mounted) return;
+      if (!mounted || _seeking) return;
       final trimEnd = _trimEndMs;
       final trimmed = trimEnd > 0 && (_durationMs <= 0 || trimEnd < _durationMs - 60);
       if (st.isPlaying && trimmed && st.positionMs >= trimEnd) {
@@ -239,12 +260,16 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   Future<void> _seekTo(int ms) async {
     final s = _videoSession;
     if (s == null) return;
+    final clampedMs = _durationMs > 0 ? ms.clamp(0, _durationMs) : (ms < 0 ? 0 : ms);
+    _seeking = true;
     try {
-      await _player.seekTo(s.textureId, ms);
+      await _player.seekTo(s.textureId, clampedMs);
     } catch (_) {
       return;
+    } finally {
+      _seeking = false;
     }
-    if (mounted) setState(() => _positionMs = ms);
+    if (mounted) setState(() => _positionMs = clampedMs);
   }
 
   String _fmtMs(int ms) {
@@ -307,7 +332,11 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                     IconButton(
                       tooltip: '閉じる',
                       icon: const Icon(Icons.close_rounded, size: 20),
-                      onPressed: () => Navigator.of(context).pop(),
+                      onPressed: () {
+                        if (ModalRoute.of(context)?.isCurrent ?? false) {
+                          Navigator.of(context).pop();
+                        }
+                      },
                     ),
                   ],
                 ),
@@ -344,8 +373,9 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                                     alignment: Alignment.center,
                                     children: [
                                       AspectRatio(
-                                        aspectRatio: _videoSession!.aspectRatio
-                                            .clamp(0.25, 4.0),
+                                        aspectRatio: _videoSession!.aspectRatio.isFinite
+                                            ? _videoSession!.aspectRatio.clamp(0.25, 4.0)
+                                            : 16.0 / 9.0,
                                         child: Texture(
                                           textureId: _videoSession!.textureId,
                                         ),
@@ -378,6 +408,13 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                                       child: Image.memory(
                                         _imageBytes!,
                                         fit: BoxFit.contain,
+                                        errorBuilder: (_, _, _) => const Text(
+                                          '画像を読み込めませんでした',
+                                          style: TextStyle(
+                                            color: DaytoolColors.background,
+                                            fontSize: 12,
+                                          ),
+                                        ),
                                       ),
                                     )
                                   : const SizedBox.shrink(),

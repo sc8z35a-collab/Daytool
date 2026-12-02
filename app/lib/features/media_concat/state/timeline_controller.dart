@@ -94,6 +94,8 @@ class TimelineController extends Notifier<TimelineState> {
 
   Timer? _draftSaveTimer;
   bool _disposed = false;
+  bool _defaultImageTicksTouched = false;
+  bool _restoringDraft = false;
   final Map<String, Future<MediaClip?>> _probingFutures = <String, Future<MediaClip?>>{};
   final List<List<MediaClip>> _undoStack = [];
   final List<List<MediaClip>> _redoStack = [];
@@ -102,14 +104,24 @@ class TimelineController extends Notifier<TimelineState> {
   // step per change event, which used to flush the 80-step history in one drag.
   bool _gestureOpen = false;
   bool _gestureSnapshotTaken = false;
-  String _activeSessionDraftId = '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
+  late String _activeSessionDraftId;
 
   @override
   TimelineState build() {
     _disposed = false;
+    _defaultImageTicksTouched = false;
+    _restoringDraft = false;
+    _undoStack.clear();
+    _redoStack.clear();
+    _probingFutures.clear();
+    _gestureOpen = false;
+    _gestureSnapshotTaken = false;
+    _activeSessionDraftId = '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
     ref.onDispose(() {
       _disposed = true;
       _draftSaveTimer?.cancel();
+      _draftSaveTimer = null;
+      _probingFutures.clear();
     });
     Future.microtask(_loadInitialMetadata);
     return const TimelineState();
@@ -133,7 +145,9 @@ class TimelineController extends Notifier<TimelineState> {
       final summaries = await _queryAutoSaveSummaries();
       if (_disposed) return;
       state = state.copyWith(
-        defaultImageTicks: loadedTicks,
+        defaultImageTicks: _defaultImageTicksTouched
+            ? state.defaultImageTicks
+            : loadedTicks,
         availableAutoSaves: summaries,
         draftLoaded: true,
       );
@@ -209,7 +223,8 @@ class TimelineController extends Notifier<TimelineState> {
 
   /// Restores a previously auto-saved session (clips + export settings) so work resumes seamlessly.
   Future<bool> restoreAutoSave(String draftId) async {
-    if (_disposed) return false;
+    if (_disposed || _restoringDraft) return false;
+    _restoringDraft = true;
     try {
       final db = ref.read(appDatabaseProvider);
       final settingsNotifier = ref.read(exportSettingsControllerProvider.notifier);
@@ -219,19 +234,22 @@ class TimelineController extends Notifier<TimelineState> {
       final restoredClips = <MediaClip>[];
       for (final row in loaded.items) {
         try {
-          restoredClips.add(
-            MediaClip.fromJson(jsonDecode(row.clipJson) as Map<String, dynamic>),
-          );
+          final decoded = jsonDecode(row.clipJson);
+          if (decoded is Map<String, dynamic>) {
+            restoredClips.add(MediaClip.fromJson(decoded));
+          }
         } catch (_) {}
       }
       if (restoredClips.isEmpty) return false;
 
       // Restore associated ExportSettings when present in settingsJson
       try {
-        final meta = jsonDecode(loaded.draft!.settingsJson) as Map<String, dynamic>;
-        final rawSettings = meta['exportSettings'];
-        if (rawSettings is Map<String, dynamic>) {
-          settingsNotifier.applyRestoredSettings(ExportSettings.fromJson(rawSettings));
+        final meta = jsonDecode(loaded.draft!.settingsJson);
+        if (meta is Map<String, dynamic>) {
+          final rawSettings = meta['exportSettings'];
+          if (rawSettings is Map<String, dynamic>) {
+            settingsNotifier.applyRestoredSettings(ExportSettings.fromJson(rawSettings));
+          }
         }
       } catch (_) {}
 
@@ -251,6 +269,8 @@ class TimelineController extends Notifier<TimelineState> {
       return true;
     } catch (_) {
       return false;
+    } finally {
+      _restoringDraft = false;
     }
   }
 
@@ -298,6 +318,9 @@ class TimelineController extends Notifier<TimelineState> {
     endEditGesture();
     if (_undoStack.isEmpty) return false;
     _redoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    if (_redoStack.length > _maxHistorySteps) {
+      _redoStack.removeAt(0);
+    }
     final previous = _undoStack.removeLast();
     final validIds = previous.map((c) => c.id).toSet();
     final nextSel = state.selectedIds.where(validIds.contains).toSet();
@@ -315,6 +338,9 @@ class TimelineController extends Notifier<TimelineState> {
     endEditGesture();
     if (_redoStack.isEmpty) return false;
     _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    if (_undoStack.length > _maxHistorySteps) {
+      _undoStack.removeAt(0);
+    }
     final next = _redoStack.removeLast();
     final validIds = next.map((c) => c.id).toSet();
     final nextSel = state.selectedIds.where(validIds.contains).toSet();
@@ -334,6 +360,7 @@ class TimelineController extends Notifier<TimelineState> {
     bool recordHistory = true,
     int? nextDefaultImageTicks,
   }) {
+    if (_disposed) return;
     if (recordHistory) {
       _pushUndoSnapshot();
     }
@@ -354,7 +381,7 @@ class TimelineController extends Notifier<TimelineState> {
     state = state.copyWith(importing: true, importMessage: 'ファイルを選択中...');
     try {
       final session = await picker.pickDocuments();
-      if (session == null || session.totalCount == 0) {
+      if (session == null || session.totalCount == 0 || _disposed) {
         if (session != null) {
           try {
             await picker.closeImportSession(session.sessionId);
@@ -362,11 +389,9 @@ class TimelineController extends Notifier<TimelineState> {
         }
         return 0;
       }
-      if (!_disposed) {
-        state = state.copyWith(
-          importMessage: '${session.totalCount}件を取り込み中...',
-        );
-      }
+      state = state.copyWith(
+        importMessage: '${session.totalCount}件を取り込み中...',
+      );
       final nativeItems = await picker.drainImportSession(session);
       if (_disposed) return 0;
       appendNativeItems(nativeItems);
@@ -385,7 +410,7 @@ class TimelineController extends Notifier<TimelineState> {
     state = state.copyWith(importing: true, importMessage: 'フォルダを走査中...');
     try {
       final session = await picker.pickFolderTree();
-      if (session == null || session.totalCount == 0) {
+      if (session == null || session.totalCount == 0 || _disposed) {
         if (session != null) {
           try {
             await picker.closeImportSession(session.sessionId);
@@ -393,11 +418,9 @@ class TimelineController extends Notifier<TimelineState> {
         }
         return 0;
       }
-      if (!_disposed) {
-        state = state.copyWith(
-          importMessage: '${session.totalCount}件を読み込み中...',
-        );
-      }
+      state = state.copyWith(
+        importMessage: '${session.totalCount}件を読み込み中...',
+      );
       final nativeItems = await picker.drainImportSession(session);
       if (_disposed) return 0;
       appendNativeItems(nativeItems);
@@ -411,7 +434,7 @@ class TimelineController extends Notifier<TimelineState> {
 
   /// Pathway 3 (or programmatic): Append MediaStore / native media items.
   void appendNativeItems(List<NativeMediaItem> items) {
-    if (items.isEmpty) return;
+    if (_disposed || items.isEmpty) return;
     final defaultTicks = state.defaultImageTicks;
     final added = items
         .map((e) => MediaClip.fromNative(e, defaultImageTicks: defaultTicks))
@@ -582,12 +605,21 @@ class TimelineController extends Notifier<TimelineState> {
   /// Applies 0.05s-precision duration ticks to ALL image clips & saves as default preference.
   Future<void> applyDurationTicksToAllImages(int ticks) async {
     if (_disposed) return;
+    _defaultImageTicksTouched = true;
     final clamped = ticks.clamp(kMinClipTicks, kMaxImageTicks);
+    var anyClipChanged = false;
     final next = state.clips.map((c) {
-      if (c.isVideo) return c;
+      if (c.isVideo || c.durationTicks == clamped) return c;
+      anyClipChanged = true;
       return c.copyWith(durationTicks: clamped);
     }).toList();
-    _commitClips(next, nextDefaultImageTicks: clamped);
+    if (anyClipChanged || state.defaultImageTicks != clamped) {
+      _commitClips(
+        next,
+        recordHistory: anyClipChanged,
+        nextDefaultImageTicks: clamped,
+      );
+    }
 
     try {
       final db = ref.read(appDatabaseProvider);
@@ -597,7 +629,7 @@ class TimelineController extends Notifier<TimelineState> {
         clamped.toString(),
       );
       await sync.refreshPendingCount();
-      unawaited(sync.syncIfPossible(force: false));
+      unawaited(sync.syncIfPossible(force: false).catchError((_) => false));
     } catch (_) {}
   }
 
@@ -605,9 +637,12 @@ class TimelineController extends Notifier<TimelineState> {
   void applyDurationTicksToSelected(int ticks) {
     if (state.selectedIds.isEmpty) return;
     final clamped = ticks.clamp(kMinClipTicks, kMaxImageTicks);
+    var changed = false;
     final next = state.clips.map((c) {
       if (!state.selectedIds.contains(c.id)) return c;
       if (!c.isVideo) {
+        if (c.durationTicks == clamped) return c;
+        changed = true;
         return c.copyWith(durationTicks: clamped);
       }
       final maxT = c.sourceTotalTicks < kMinClipTicks
@@ -618,14 +653,20 @@ class TimelineController extends Notifier<TimelineState> {
         safeStart + kMinClipTicks,
         maxT,
       );
+      if (c.trimStartTicks == safeStart && c.trimEndTicks == targetEnd) {
+        return c;
+      }
+      changed = true;
       return c.copyWith(trimStartTicks: safeStart, trimEndTicks: targetEnd);
     }).toList();
+    if (!changed) return;
     _commitClips(next);
   }
 
   void toggleSelect(String clipId) {
     final next = {...state.selectedIds};
     if (!next.remove(clipId)) {
+      if (!state.clips.any((c) => c.id == clipId)) return;
       next.add(clipId);
     }
     state = state.copyWith(selectedIds: next);
@@ -642,6 +683,7 @@ class TimelineController extends Notifier<TimelineState> {
 
   void removeClip(String clipId) {
     final nextClips = state.clips.where((c) => c.id != clipId).toList();
+    if (nextClips.length == state.clips.length) return;
     final nextSel = {...state.selectedIds}..remove(clipId);
     _commitClips(nextClips, nextSelectedIds: nextSel);
   }
@@ -650,6 +692,10 @@ class TimelineController extends Notifier<TimelineState> {
     if (state.selectedIds.isEmpty) return;
     final nextClips =
         state.clips.where((c) => !state.selectedIds.contains(c.id)).toList();
+    if (nextClips.length == state.clips.length) {
+      state = state.copyWith(selectedIds: const {});
+      return;
+    }
     _commitClips(nextClips, nextSelectedIds: const {});
   }
 
@@ -662,12 +708,14 @@ class TimelineController extends Notifier<TimelineState> {
     _draftSaveTimer?.cancel();
     if (_disposed || state.clips.isEmpty) return;
     _draftSaveTimer = Timer(const Duration(milliseconds: 500), () async {
-      if (_disposed) return;
-      await _persistAutoSaveSnapshot(state.clips);
-      if (_disposed) return;
-      final summaries = await _queryAutoSaveSummaries();
-      if (_disposed) return;
-      state = state.copyWith(availableAutoSaves: summaries);
+      if (_disposed || !ref.mounted) return;
+      try {
+        await _persistAutoSaveSnapshot(state.clips);
+        if (_disposed || !ref.mounted) return;
+        final summaries = await _queryAutoSaveSummaries();
+        if (_disposed || !ref.mounted) return;
+        state = state.copyWith(availableAutoSaves: summaries);
+      } catch (_) {}
     });
   }
 
@@ -716,10 +764,25 @@ class TimelineController extends Notifier<TimelineState> {
         int totalMs = 0;
         String firstName = d.title;
         try {
-          final map = jsonDecode(d.settingsJson) as Map<String, dynamic>;
-          clipCount = (map['clipCount'] as num?)?.toInt() ?? 0;
-          totalMs = (map['totalDurationMs'] as num?)?.toInt() ?? 0;
-          firstName = (map['firstClipName'] as String?) ?? firstName;
+          final decoded = jsonDecode(d.settingsJson);
+          if (decoded is Map<String, dynamic>) {
+            final rawCount = decoded['clipCount'];
+            final rawMs = decoded['totalDurationMs'];
+            final rawName = decoded['firstClipName'];
+            if (rawCount is int) {
+              clipCount = rawCount;
+            } else if (rawCount is double && rawCount.isFinite) {
+              clipCount = rawCount.toInt();
+            }
+            if (rawMs is int) {
+              totalMs = rawMs > 0 ? rawMs : 0;
+            } else if (rawMs is double && rawMs.isFinite) {
+              totalMs = rawMs > 0 ? rawMs.toInt() : 0;
+            }
+            if (rawName is String && rawName.isNotEmpty) {
+              firstName = rawName;
+            }
+          }
         } catch (_) {}
 
         if (clipCount <= 0) {
@@ -727,12 +790,22 @@ class TimelineController extends Notifier<TimelineState> {
           final loaded = await db.loadTimelineDraft(d.id);
           clipCount = loaded.items.length;
           if (clipCount <= 0) continue;
-          try {
-            final firstClip = MediaClip.fromJson(
-              jsonDecode(loaded.items.first.clipJson) as Map<String, dynamic>,
-            );
-            firstName = firstClip.displayName;
-          } catch (_) {}
+          var legacyTotalMs = 0;
+          var setFirst = false;
+          for (final item in loaded.items) {
+            try {
+              final decodedClip = jsonDecode(item.clipJson);
+              if (decodedClip is Map<String, dynamic>) {
+                final parsedClip = MediaClip.fromJson(decodedClip);
+                legacyTotalMs += parsedClip.effectiveDurationMs;
+                if (!setFirst) {
+                  firstName = parsedClip.displayName;
+                  setFirst = true;
+                }
+              }
+            } catch (_) {}
+          }
+          if (totalMs <= 0) totalMs = legacyTotalMs;
         }
 
         out.add(

@@ -45,6 +45,9 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   PassVaultSettings? _s;
   String? _error;
   bool _saving = false;
+  bool _confirmingStrip = false;
+  bool _addingBlockWord = false;
+  bool _authActionBusy = false;
   int? _blockHashes;
   final _blockWord = TextEditingController();
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
@@ -69,6 +72,7 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   }
 
   Future<void> _load() async {
+    setState(() => _error = null);
     try {
       final s = await ref.read(passChannelProvider).settingsGet();
       if (mounted) setState(() => _s = s);
@@ -91,23 +95,35 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   }
 
   Future<void> _setStrip(String key, bool value, String what) async {
+    if (_saving || _confirmingStrip) return;
     if (!value) {
-      final ok = await showPassConfirm(
-        context,
-        title: '$whatを残しますか？',
-        body: 'オフにすると、これから取り込むファイルの$whatが暗号化された状態でそのまま保存されます。'
-            'カプセルで共有・バックアップした場合も含まれます。',
-        confirm: 'オフにする',
-        danger: true,
-      );
+      _confirmingStrip = true;
+      bool ok = false;
+      try {
+        ok = await showPassConfirm(
+          context,
+          title: '$whatを残しますか？',
+          body: 'オフにすると、これから取り込むファイルの$whatが暗号化された状態でそのまま保存されます。'
+              'カプセルで共有・バックアップした場合も含まれます。',
+          confirm: 'オフにする',
+          danger: true,
+        );
+      } finally {
+        _confirmingStrip = false;
+      }
       if (!ok || !mounted) return;
     }
     await _set({key: value});
   }
 
   Future<void> _addBlockWord() async {
+    if (_addingBlockWord) return;
     final w = _blockWord.text.trim();
-    if (w.isEmpty) return;
+    if (w.runes.length < 3) {
+      showPassSnack(context, '禁止語は3文字以上にしてください');
+      return;
+    }
+    setState(() => _addingBlockWord = true);
     try {
       final n = await ref.read(passChannelProvider).setBlockWords([w]);
       if (!mounted) return;
@@ -116,6 +132,8 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
       showPassSnack(context, '禁止語を追加しました（ハッシュだけを保存します）');
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _addingBlockWord = false);
     }
   }
 
@@ -125,6 +143,8 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   }
 
   Future<void> _changePassword() async {
+    if (_authActionBusy) return;
+    setState(() => _authActionBusy = true);
     Uint8List? current;
     Uint8List? next;
     Uint8List? again;
@@ -166,28 +186,36 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
       _wipe([current, next, again]);
+      if (mounted) setState(() => _authActionBusy = false);
     }
   }
 
   Future<void> _rotateRecovery() async {
-    final ok = await showPassConfirm(
-      context,
-      title: 'リカバリーコードを再発行',
-      body: '新しいリカバリーコードを発行します。今のコードはすぐに使えなくなります。新しいコードは一度だけ表示されるので、紙とペンを用意してください。',
-      confirm: '次へ',
-    );
-    if (!ok || !mounted) return;
+    if (_authActionBusy) return;
+    setState(() => _authActionBusy = true);
     Uint8List? current;
     try {
+      final ok = await showPassConfirm(
+        context,
+        title: 'リカバリーコードを再発行',
+        body: '新しいリカバリーコードを発行します。今のコードはすぐに使えなくなります。新しいコードは一度だけ表示されるので、紙とペンを用意してください。',
+        confirm: '次へ',
+      );
+      if (!ok || !mounted) return;
       current = await _askCurrent();
       if (current == null || !mounted) return;
       final currentBytes = current;
-      final code = await runWithPassProgress(
+      final code = (await runWithPassProgress(
         context,
         '新しいリカバリーコードを作成中…',
         () => ref.read(passChannelProvider).rotateRecovery(current: currentBytes.isEmpty ? null : currentBytes),
-      );
+      ))
+          .trim();
       if (!mounted) return;
+      if (code.isEmpty) {
+        showPassSnack(context, 'リカバリーコードを取得できませんでした');
+        return;
+      }
       await Navigator.of(context).push<void>(
         DaytoolPageRoute(
           builder: (routeContext) => PopScope(
@@ -208,6 +236,7 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
       _wipe([current]);
+      if (mounted) setState(() => _authActionBusy = false);
     }
   }
 
@@ -230,14 +259,20 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
     final st = ref.watch(passControllerProvider);
     final status = st.status;
     final s = _s;
+    final safeResumeTtl = s != null && const {'24h', '7d', 'manual'}.contains(s.resumeTtl) ? s.resumeTtl : '7d';
     return PassScaffold(
       title: '設定',
       body: s == null
-          ? Center(
-              child: _error != null
-                  ? Padding(padding: const EdgeInsets.all(16), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger))
-                  : const CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink),
-            )
+          ? _error != null
+              ? ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger),
+                    const SizedBox(height: 12),
+                    OutlinedButton(onPressed: _load, child: const Text('再試行')),
+                  ],
+                )
+              : const Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink))
           : ListView(
               padding: const EdgeInsets.only(bottom: 32),
               children: [
@@ -261,13 +296,19 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                   child: SegmentedButton<String>(
                     key: const ValueKey('pass_setting_resumeTtl'),
+                    showSelectedIcon: false,
                     segments: const [
-                      ButtonSegment(value: '24h', label: Text('24時間')),
-                      ButtonSegment(value: '7d', label: Text('7日（推奨）')),
-                      ButtonSegment(value: 'manual', label: Text('手動')),
+                      ButtonSegment(value: '24h', label: FittedBox(fit: BoxFit.scaleDown, child: Text('24時間', maxLines: 1))),
+                      ButtonSegment(value: '7d', label: FittedBox(fit: BoxFit.scaleDown, child: Text('7日（推奨）', maxLines: 1))),
+                      ButtonSegment(value: 'manual', label: FittedBox(fit: BoxFit.scaleDown, child: Text('手動', maxLines: 1))),
                     ],
-                    selected: {s.resumeTtl},
-                    onSelectionChanged: _saving ? null : (v) => unawaited(_set({'resumeTtl': v.first})),
+                    selected: {safeResumeTtl},
+                    onSelectionChanged: _saving
+                        ? null
+                        : (v) {
+                            if (v.isEmpty) return;
+                            unawaited(_set({'resumeTtl': v.first}));
+                          },
                   ),
                 ),
                 _header('動画の音声保護'),
@@ -295,28 +336,32 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
                         style: TextStyle(fontSize: 11.5, height: 1.5, color: DaytoolColors.inkSecondary),
                       ),
                       const SizedBox(height: 6),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.end,
+                      PassSecureTextField(
+                        controller: _blockWord,
+                        hint: '例: 名前のローマ字',
+                        fieldKey: const ValueKey('pass_block_word'),
+                        maxLength: 40,
+                        textInputAction: TextInputAction.done,
+                        onSubmitted: (_) => unawaited(_addBlockWord()),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        alignment: WrapAlignment.spaceBetween,
                         children: [
-                          Expanded(
-                            child: PassSecureTextField(
-                              controller: _blockWord,
-                              hint: '例: 名前のローマ字',
-                              fieldKey: const ValueKey('pass_block_word'),
-                              maxLength: 40,
-                              textInputAction: TextInputAction.done,
-                              onSubmitted: (_) => unawaited(_addBlockWord()),
-                            ),
+                          if (_blockHashes != null)
+                            Text('登録済み: $_blockHashes 件', style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted))
+                          else
+                            const SizedBox.shrink(),
+                          FilledButton(
+                            key: const ValueKey('pass_block_word_add'),
+                            onPressed: _addingBlockWord ? null : _addBlockWord,
+                            child: const Text('追加'),
                           ),
-                          const SizedBox(width: 8),
-                          FilledButton(key: const ValueKey('pass_block_word_add'), onPressed: _addBlockWord, child: const Text('追加')),
                         ],
                       ),
-                      if (_blockHashes != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text('登録済み: $_blockHashes 件', style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted)),
-                        ),
                     ],
                   ),
                 ),
@@ -326,14 +371,16 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
                   leading: const Icon(Icons.password_rounded),
                   title: const Text('マスターパスワードを変更', style: TextStyle(fontSize: 13.5)),
                   subtitle: const Text('現在のパスワードで本人確認してから変更します（3回間違えるとロック）', style: TextStyle(fontSize: 11.5)),
-                  onTap: _changePassword,
+                  enabled: !_authActionBusy,
+                  onTap: _authActionBusy ? null : _changePassword,
                 ),
                 ListTile(
                   key: const ValueKey('pass_rotate_recovery'),
                   leading: const Icon(Icons.key_rounded),
                   title: const Text('リカバリーコードを再発行', style: TextStyle(fontSize: 13.5)),
                   subtitle: const Text('紛失・盗み見の心配があるときに。今のコードは無効になります', style: TextStyle(fontSize: 11.5)),
-                  onTap: _rotateRecovery,
+                  enabled: !_authActionBusy,
+                  onTap: _authActionBusy ? null : _rotateRecovery,
                 ),
                 const Padding(
                   padding: EdgeInsets.fromLTRB(16, 10, 16, 0),

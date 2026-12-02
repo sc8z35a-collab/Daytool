@@ -3,16 +3,32 @@ library;
 
 T _as<T>(Object? v, T fallback) => v is T ? v : fallback;
 
+String? _optString(Object? v) => v is String ? v : null;
+
 int _int(Object? v, [int fallback = 0]) =>
     v is num && v.isFinite ? v.toInt() : fallback;
+
+int _nonNegInt(Object? v, [int fallback = 0]) {
+  final n = _int(v, fallback);
+  return n < 0 ? fallback : n;
+}
+
+int _posInt(Object? v, int fallback) {
+  final n = _int(v, fallback);
+  return n > 0 ? n : fallback;
+}
 
 double _double(Object? v, [double fallback = 0]) =>
     v is num && v.isFinite ? v.toDouble() : fallback;
 
 List<String> _strings(Object? v) =>
-    v is List ? v.whereType<Object?>().map((e) => '$e').toList(growable: false) : const [];
+    v is List ? v.where((e) => e != null).map((e) => '$e').toList(growable: false) : const [];
+
+List<Object?> _list(Object? v) => v is List ? v : const [];
 
 Map<Object?, Object?> _map(Object? v) => v is Map ? v : const {};
+
+const Set<String> _validResumeTtls = {'24h', '7d', 'manual'};
 
 /// Status of the vault on this device (no secrets).
 class PassStatus {
@@ -48,13 +64,13 @@ class PassStatus {
 
   factory PassStatus.fromMap(Map<Object?, Object?> m) => PassStatus(
         nativeAvailable: _as(m['nativeAvailable'], false),
-        nativeError: m['nativeError'] as String?,
+        nativeError: _optString(m['nativeError']),
         nativeVersion: _as(m['nativeVersion'], ''),
         vaultExists: _as(m['vaultExists'], false),
         unlocked: _as(m['unlocked'], false),
         viaRecovery: _as(m['viaRecovery'], false),
-        lockoutRemainingMs: _int(m['lockoutRemainingMs']),
-        failCount: _int(m['failCount']),
+        lockoutRemainingMs: _nonNegInt(m['lockoutRemainingMs']),
+        failCount: _nonNegInt(m['failCount']),
         tamperHalted: _as(m['tamperHalted'], false),
         tamperReason: _as(m['tamperReason'], ''),
         protectionLevel: _as(m['protectionLevel'], 'AndroidKeyStore'),
@@ -124,14 +140,14 @@ class PassJudgeResult {
   factory PassJudgeResult.fromMap(Map<Object?, Object?> m) => PassJudgeResult(
         level: PassJudgeLevel.fromId(m['level']),
         log10Guesses: _double(m['log10Guesses']),
-        length: _int(m['length']),
+        length: _nonNegInt(m['length']),
         reasons: _strings(m['reasonsJa']),
         hints: _strings(m['hintsJa']),
         hasUpper: _as(m['hasUpper'], false),
         hasLower: _as(m['hasLower'], false),
         hasDigit: _as(m['hasDigit'], false),
         hasSymbol: _as(m['hasSymbol'], false),
-        uniqueRatio: _double(m['uniqueRatio']),
+        uniqueRatio: _double(m['uniqueRatio']).clamp(0.0, 1.0),
       );
 }
 
@@ -153,10 +169,10 @@ class PassKdfCalibration {
   Map<String, Object> toMap() => {'mKib': mKib, 'tCost': tCost, 'pLanes': pLanes};
 
   factory PassKdfCalibration.fromMap(Map<Object?, Object?> m) => PassKdfCalibration(
-        mKib: _int(m['mKib'], 256 * 1024),
-        tCost: _int(m['tCost'], 6),
-        pLanes: _int(m['pLanes'], 4),
-        estimatedMs: _int(m['estimatedMs']),
+        mKib: _posInt(m['mKib'], 256 * 1024),
+        tCost: _posInt(m['tCost'], 6),
+        pLanes: _posInt(m['pLanes'], 4),
+        estimatedMs: _nonNegInt(m['estimatedMs']),
         slowDevice: _as(m['slowDevice'], false),
       );
 }
@@ -184,13 +200,13 @@ class PassUnlockResult {
 
   factory PassUnlockResult.fromMap(Map<Object?, Object?> m) => PassUnlockResult(
         ok: _as(m['ok'], false),
-        error: m['error'] as String?,
-        failCount: _int(m['failCount']),
-        lockoutMs: _int(m['lockoutMs']),
-        remainingMs: _int(m['remainingMs']),
-        newRecoveryCode: m['newRecoveryCode'] as String?,
+        error: _optString(m['error']),
+        failCount: _nonNegInt(m['failCount']),
+        lockoutMs: _nonNegInt(m['lockoutMs']),
+        remainingMs: _nonNegInt(m['remainingMs']),
+        newRecoveryCode: _optString(m['newRecoveryCode']),
         viaRecovery: _as(m['viaRecovery'], false),
-        message: (m['message'] ?? m['reason']) as String?,
+        message: _optString(m['message']) ?? _optString(m['reason']),
       );
 }
 
@@ -224,9 +240,9 @@ class PassSecretSummary {
         url: _as(m['url'], ''),
         notes: _as(m['notes'], ''),
         tags: _strings(m['tags']),
-        valueLength: _int(m['valueLength']),
-        createdAtMs: _int(m['createdAtMs']),
-        updatedAtMs: _int(m['updatedAtMs']),
+        valueLength: _nonNegInt(m['valueLength']),
+        createdAtMs: _nonNegInt(m['createdAtMs']),
+        updatedAtMs: _nonNegInt(m['updatedAtMs']),
       );
 
   /// Lowercased text used by the in-memory search (never the protected value).
@@ -309,13 +325,13 @@ class PassMediaItem {
         kind: _as(m['kind'], ''),
         category: _as(m['category'], ''),
         mime: _as(m['mime'], ''),
-        size: _int(m['size']),
+        size: _nonNegInt(m['size']),
         hasThumb: _as(m['hasThumb'], false),
-        width: _int(m['width']),
-        height: _int(m['height']),
-        durationMs: _int(m['durationMs']),
-        createdAtMs: _int(m['createdAtMs']),
-        updatedAtMs: _int(m['updatedAtMs']),
+        width: _nonNegInt(m['width']),
+        height: _nonNegInt(m['height']),
+        durationMs: _nonNegInt(m['durationMs']),
+        createdAtMs: _nonNegInt(m['createdAtMs']),
+        updatedAtMs: _nonNegInt(m['updatedAtMs']),
         stripped: _as(m['stripped'], false),
         removed: _strings(m['removed']),
       );
@@ -337,10 +353,10 @@ class PassImportEstimate {
   final bool enoughSpace;
 
   factory PassImportEstimate.fromMap(Map<Object?, Object?> m) => PassImportEstimate(
-        totalBytes: _int(m['totalBytes']),
-        etaMs: _int(m['etaMs']),
-        freeBytes: _int(m['freeBytes']),
-        requiredBytes: _int(m['requiredBytes']),
+        totalBytes: _nonNegInt(m['totalBytes']),
+        etaMs: _nonNegInt(m['etaMs']),
+        freeBytes: _nonNegInt(m['freeBytes']),
+        requiredBytes: _nonNegInt(m['requiredBytes']),
         enoughSpace: _as(m['enoughSpace'], false),
       );
 }
@@ -378,10 +394,10 @@ class PassResumeJob {
         name: _as(m['name'], ''),
         sourcePath: _as(m['sourcePath'], ''),
         kind: _as(m['kind'], ''),
-        sourceSize: _int(m['sourceSize']),
-        doneBytes: _int(m['doneBytes']),
-        partialBytes: _int(m['partialBytes']),
-        createdAtMs: _int(m['createdAtMs']),
+        sourceSize: _nonNegInt(m['sourceSize']),
+        doneBytes: _nonNegInt(m['doneBytes']),
+        partialBytes: _nonNegInt(m['partialBytes']),
+        createdAtMs: _nonNegInt(m['createdAtMs']),
         expiresAtMs: _int(m['expiresAtMs'], -1),
       );
 }
@@ -393,8 +409,8 @@ class PassResumeListing {
   final List<PassResumeJob> pruned;
 
   factory PassResumeListing.fromMap(Map<Object?, Object?> m) => PassResumeListing(
-        jobs: (m['jobs'] as List? ?? const []).whereType<Map<Object?, Object?>>().map(PassResumeJob.fromMap).toList(),
-        pruned: (m['pruned'] as List? ?? const []).whereType<Map<Object?, Object?>>().map(PassResumeJob.fromMap).toList(),
+        jobs: _list(m['jobs']).whereType<Map<Object?, Object?>>().map(PassResumeJob.fromMap).toList(),
+        pruned: _list(m['pruned']).whereType<Map<Object?, Object?>>().map(PassResumeJob.fromMap).toList(),
       );
 }
 
@@ -415,7 +431,7 @@ class PassVolumes {
 
   factory PassVolumes.fromMap(Map<Object?, Object?> m) => PassVolumes(
         allFilesAccess: _as(m['allFilesAccess'], false),
-        volumes: (m['volumes'] as List? ?? const [])
+        volumes: _list(m['volumes'])
             .whereType<Map<Object?, Object?>>()
             .map((v) => PassVolume(
                   path: _as(v['path'], ''),
@@ -448,8 +464,8 @@ class PassDirEntry {
         name: _as(m['name'], ''),
         path: _as(m['path'], ''),
         isDir: _as(m['dir'], false),
-        size: _int(m['size']),
-        modifiedMs: _int(m['modifiedMs']),
+        size: _nonNegInt(m['size']),
+        modifiedMs: _nonNegInt(m['modifiedMs']),
         kind: _as(m['kind'], ''),
       );
 }
@@ -464,7 +480,7 @@ class PassDirListing {
   factory PassDirListing.fromMap(Map<Object?, Object?> m) => PassDirListing(
         path: _as(m['path'], ''),
         parent: _as(m['parent'], ''),
-        entries: (m['entries'] as List? ?? const []).whereType<Map<Object?, Object?>>().map(PassDirEntry.fromMap).toList(),
+        entries: _list(m['entries']).whereType<Map<Object?, Object?>>().map(PassDirEntry.fromMap).toList(),
       );
 }
 
@@ -531,10 +547,10 @@ class PassLogEntry {
   final String itemId;
 
   factory PassLogEntry.fromMap(Map<Object?, Object?> m) => PassLogEntry(
-        seqNo: _int(m['seqNo']),
-        wallTimeMs: _int(m['wallTimeMs']),
-        monotonicMs: _int(m['monotonicMs']),
-        bootCount: _int(m['bootCount']),
+        seqNo: _nonNegInt(m['seqNo']),
+        wallTimeMs: _nonNegInt(m['wallTimeMs']),
+        monotonicMs: _nonNegInt(m['monotonicMs']),
+        bootCount: _nonNegInt(m['bootCount']),
         type: PassLogType.fromId(m['eventType']),
         result: _as(m['result'], ''),
         vaultName: _as(m['vaultName'], ''),
@@ -549,8 +565,8 @@ class PassLogPage {
   final int total;
 
   factory PassLogPage.fromMap(Map<Object?, Object?> m) => PassLogPage(
-        entries: (m['entries'] as List? ?? const []).whereType<Map<Object?, Object?>>().map(PassLogEntry.fromMap).toList(),
-        total: _int(m['total']),
+        entries: _list(m['entries']).whereType<Map<Object?, Object?>>().map(PassLogEntry.fromMap).toList(),
+        total: _nonNegInt(m['total']),
       );
 }
 
@@ -573,14 +589,15 @@ class PassLogVerify {
 
   factory PassLogVerify.fromMap(Map<Object?, Object?> m) => PassLogVerify(
         ok: _as(m['ok'], false),
-        entries: _int(m['entries']),
-        checkpoints: _int(m['checkpoints']),
-        signaturesChecked: _int(m['signaturesChecked']),
+        entries: _nonNegInt(m['entries']),
+        checkpoints: _nonNegInt(m['checkpoints']),
+        signaturesChecked: _nonNegInt(m['signaturesChecked']),
         full: _as(m['full'], false),
-        breaks: (m['breaks'] as List? ?? const [])
-            .whereType<Map<Object?, Object?>>()
-            .map((b) => '#${b['seqNo']}: ${b['reason']}')
-            .toList(),
+        breaks: _list(m['breaks']).whereType<Map<Object?, Object?>>().map((b) {
+          final seq = _nonNegInt(b['seqNo']);
+          final reason = _as(b['reason'], '').trim();
+          return '#$seq: ${reason.isEmpty ? '整合性エラー' : reason}';
+        }).toList(),
       );
 }
 
@@ -604,10 +621,10 @@ class PassArchive {
   factory PassArchive.fromMap(Map<Object?, Object?> m) => PassArchive(
         id: _as(m['id'], ''),
         label: _as(m['label'], ''),
-        entries: _int(m['entries']),
+        entries: _nonNegInt(m['entries']),
         verified: _as(m['verified'], false),
         summary: _as(m['summary'], ''),
-        importedAtMs: _int(m['importedAtMs']),
+        importedAtMs: _nonNegInt(m['importedAtMs']),
       );
 }
 
@@ -632,16 +649,19 @@ class PassVaultSettings {
   final bool keepOrientation;
   final bool clipboardWarned;
 
-  factory PassVaultSettings.fromMap(Map<Object?, Object?> m) => PassVaultSettings(
-        resumeTtl: _as(m['resumeTtl'], '7d'),
-        autoMute: _as(m['autoMute'], true),
-        softwareDecode: _as(m['softwareDecode'], false),
-        stripJpeg: _as(m['stripJpeg'], true),
-        stripPng: _as(m['stripPng'], true),
-        stripVideo: _as(m['stripVideo'], true),
-        keepOrientation: _as(m['keepOrientation'], true),
-        clipboardWarned: _as(m['clipboardWarned'], false),
-      );
+  factory PassVaultSettings.fromMap(Map<Object?, Object?> m) {
+    final rawTtl = _as(m['resumeTtl'], '7d');
+    return PassVaultSettings(
+      resumeTtl: _validResumeTtls.contains(rawTtl) ? rawTtl : '7d',
+      autoMute: _as(m['autoMute'], true),
+      softwareDecode: _as(m['softwareDecode'], false),
+      stripJpeg: _as(m['stripJpeg'], true),
+      stripPng: _as(m['stripPng'], true),
+      stripVideo: _as(m['stripVideo'], true),
+      keepOrientation: _as(m['keepOrientation'], true),
+      clipboardWarned: _as(m['clipboardWarned'], false),
+    );
+  }
 }
 
 class PassMergeReport {
@@ -649,12 +669,12 @@ class PassMergeReport {
 
   final Map<Object?, Object?> raw;
 
-  int get secretsAdded => _int(raw['secretsAdded']);
-  int get secretsRenamed => _int(raw['secretsRenamed']);
-  int get secretsSkipped => _int(raw['secretsSkippedDuplicate']);
-  int get mediaAdded => _int(raw['mediaAdded']);
-  int get mediaRenamed => _int(raw['mediaRenamed']);
-  int get mediaSkipped => _int(raw['mediaSkippedDuplicate']);
+  int get secretsAdded => _nonNegInt(raw['secretsAdded']);
+  int get secretsRenamed => _nonNegInt(raw['secretsRenamed']);
+  int get secretsSkipped => _nonNegInt(raw['secretsSkippedDuplicate']);
+  int get mediaAdded => _nonNegInt(raw['mediaAdded']);
+  int get mediaRenamed => _nonNegInt(raw['mediaRenamed']);
+  int get mediaSkipped => _nonNegInt(raw['mediaSkippedDuplicate']);
   Map<Object?, Object?> get archive => _map(raw['archive']);
 }
 

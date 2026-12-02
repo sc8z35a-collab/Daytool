@@ -33,17 +33,27 @@ Widget passContextMenu(
   final items = <ContextMenuButtonItem>[
     ContextMenuButtonItem(
       label: '全選択',
-      onPressed: () => state.selectAll(SelectionChangedCause.toolbar),
+      onPressed: () {
+        if (!state.mounted) return;
+        state.selectAll(SelectionChangedCause.toolbar);
+      },
     ),
     if (selected.isNotEmpty && !readOnly)
       ContextMenuButtonItem(
         label: '切り取り',
         onPressed: () {
-          unawaited(copySensitive(selected).catchError((_) {}));
+          if (!state.mounted || state.widget.readOnly) return;
+          final v = state.textEditingValue;
+          final s = v.selection;
+          if (!s.isValid || s.isCollapsed) return;
+          final cut = s.textInside(v.text);
+          if (cut.isEmpty) return;
+          unawaited(copySensitive(cut).catchError((_) {}));
           state.userUpdateTextEditingValue(
-            value.copyWith(
-              text: sel.textBefore(value.text) + sel.textAfter(value.text),
-              selection: TextSelection.collapsed(offset: sel.start),
+            v.copyWith(
+              text: s.textBefore(v.text) + s.textAfter(v.text),
+              selection: TextSelection.collapsed(offset: s.start),
+              composing: TextRange.empty,
             ),
             SelectionChangedCause.toolbar,
           );
@@ -54,7 +64,11 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: 'コピー（30秒で消去）',
         onPressed: () {
-          unawaited(copySensitive(selected).catchError((_) {}));
+          if (!state.mounted) return;
+          final v = state.textEditingValue;
+          final s = v.selection;
+          final copied = s.isValid && !s.isCollapsed ? s.textInside(v.text) : selected;
+          if (copied.isNotEmpty) unawaited(copySensitive(copied).catchError((_) {}));
           state.hideToolbar();
         },
       ),
@@ -62,13 +76,14 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: '貼り付け',
         onPressed: () async {
+          if (!state.mounted || state.widget.readOnly) return;
           ClipboardData? data;
           try {
             data = await Clipboard.getData(Clipboard.kTextPlain);
           } catch (_) {
             return;
           }
-          if (!state.mounted) return;
+          if (!state.mounted || state.widget.readOnly) return;
           final paste = data?.text ?? '';
           if (paste.isEmpty) return;
           final v = state.textEditingValue;
@@ -77,6 +92,7 @@ Widget passContextMenu(
             v.copyWith(
               text: s.textBefore(v.text) + paste + s.textAfter(v.text),
               selection: TextSelection.collapsed(offset: s.start + paste.length),
+              composing: TextRange.empty,
             ),
             SelectionChangedCause.toolbar,
           );
@@ -87,6 +103,7 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: 'PASS内で検索',
         onPressed: () {
+          if (!state.mounted) return;
           onSearchInPass(selected);
           state.hideToolbar();
         },
@@ -101,7 +118,7 @@ Widget passContextMenu(
 /// - only a pre-installed (system-signed) keyboard may type: the header shows its name and
 ///   verification, and a third-party keyboard makes the field read-only;
 /// - the selection menu is PASS-only ([passContextMenu]).
-class PassSecureTextField extends ConsumerWidget {
+class PassSecureTextField extends ConsumerStatefulWidget {
   const PassSecureTextField({
     super.key,
     required this.controller,
@@ -140,43 +157,86 @@ class PassSecureTextField extends ConsumerWidget {
   final Widget? prefixIcon;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<PassSecureTextField> createState() => _PassSecureTextFieldState();
+}
+
+class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      ref.invalidate(passActiveImeProvider);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final ime = ref.watch(passActiveImeProvider);
     final status = ime.asData?.value;
-    final blocked = status != null && status.packageName.isNotEmpty && !status.allowed;
+    final blocked = status == null || !status.allowed;
+    final showSwitch = status != null && !status.allowed;
     final channel = ref.read(passChannelProvider);
+    final verification = status?.verification ?? '';
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (showImeHeader)
+        if (widget.showImeHeader)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
-            child: Row(
+            child: Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 4,
+              runSpacing: 2,
               children: [
-                Icon(
-                  blocked ? Icons.gpp_bad_outlined : Icons.verified_user_outlined,
-                  size: 13,
-                  color: blocked ? DaytoolColors.danger : DaytoolColors.inkMuted,
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      showSwitch ? Icons.gpp_bad_outlined : Icons.verified_user_outlined,
+                      size: 13,
+                      color: showSwitch ? DaytoolColors.danger : DaytoolColors.inkMuted,
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        status == null
+                            ? 'キーボードを確認中…'
+                            : showSwitch
+                                ? (verification.isEmpty ? '${status.label}: 安全確認できないため入力できません' : '${status.label}: $verification')
+                                : 'キーボード: ${status.label}（$verification・学習オフ）',
+                        key: const ValueKey('pass_ime_header'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 10.5, color: showSwitch ? DaytoolColors.danger : DaytoolColors.inkMuted),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 4),
-                Expanded(
-                  child: Text(
-                    status == null
-                        ? 'キーボードを確認中…'
-                        : blocked
-                            ? '${status.label}: ${status.verification}'
-                            : 'キーボード: ${status.label}（${status.verification}・学習オフ）',
-                    key: const ValueKey('pass_ime_header'),
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(fontSize: 10.5, color: blocked ? DaytoolColors.danger : DaytoolColors.inkMuted),
-                  ),
-                ),
-                if (blocked)
+                if (showSwitch)
                   TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
                     onPressed: () async {
-                      await channel.showImePicker();
+                      try {
+                        await channel.showImePicker();
+                      } catch (_) {}
+                      if (mounted) ref.invalidate(passActiveImeProvider);
                     },
                     child: const Text('切り替える', style: TextStyle(fontSize: 11)),
                   ),
@@ -184,17 +244,18 @@ class PassSecureTextField extends ConsumerWidget {
             ),
           ),
         TextField(
-          key: fieldKey,
-          controller: controller,
-          focusNode: focusNode,
-          readOnly: readOnly || blocked,
-          autofocus: autofocus,
-          minLines: minLines,
-          maxLines: maxLines,
-          maxLength: maxLength,
-          onChanged: onChanged,
-          onSubmitted: onSubmitted,
-          textInputAction: textInputAction,
+          key: widget.fieldKey,
+          controller: widget.controller,
+          focusNode: widget.focusNode,
+          readOnly: widget.readOnly || blocked,
+          autofocus: widget.autofocus,
+          minLines: widget.minLines,
+          maxLines: widget.maxLines,
+          maxLength: widget.maxLength,
+          onChanged: widget.onChanged,
+          onSubmitted: widget.onSubmitted,
+          onTap: blocked ? () => ref.invalidate(passActiveImeProvider) : null,
+          textInputAction: widget.textInputAction,
           // Hard rules for every PASS text field
           enableIMEPersonalizedLearning: false,
           enableSuggestions: false,
@@ -208,9 +269,14 @@ class PassSecureTextField extends ConsumerWidget {
             context,
             state,
             copySensitive: channel.copySensitiveText,
-            onSearchInPass: onSearchInPass,
+            onSearchInPass: widget.onSearchInPass,
           ),
-          decoration: InputDecoration(labelText: label, hintText: hint, prefixIcon: prefixIcon, counterText: maxLength == null ? null : ''),
+          decoration: InputDecoration(
+            labelText: widget.label,
+            hintText: widget.hint,
+            prefixIcon: widget.prefixIcon,
+            counterText: widget.maxLength == null ? null : '',
+          ),
         ),
       ],
     );

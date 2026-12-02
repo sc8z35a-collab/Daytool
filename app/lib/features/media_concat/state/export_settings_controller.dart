@@ -102,6 +102,9 @@ class ExportSettingsController extends Notifier<ExportSettings> {
     final next = state.copyWith(
       format: format,
       videoBitrateBps: nextBitrate,
+      autoDynamicAspectSwitch: format.supportsDynamicAspectSwitch
+          ? state.autoDynamicAspectSwitch
+          : false,
       // Keep the chosen audio codec only when the new container can carry it.
       clearAudioCodecPreference:
           audioPref != null && !format.supportedAudioCodecs.contains(audioPref),
@@ -182,7 +185,7 @@ class ExportSettingsController extends Notifier<ExportSettings> {
       final encoded = jsonEncode(state.toJson());
       await db.upsertLocalSetting(_settingKey, encoded);
       await sync.refreshPendingCount();
-      unawaited(sync.syncIfPossible(force: false));
+      unawaited(sync.syncIfPossible(force: false).catchError((_) => false));
     } catch (_) {}
   }
 }
@@ -205,9 +208,15 @@ final resolvedOutputDimensionsProvider = Provider<OutputDimensions>((ref) {
   final clips = ref.watch(timelineControllerProvider.select((s) => s.clips));
   final spec = ref.watch(deviceSpecProvider).asData?.value;
   final codecCap = spec?.capabilityFor(settings.format.videoCodec);
-  final align = (codecCap != null && codecCap.widthAlignment >= 2)
-      ? (codecCap.widthAlignment <= 16 ? codecCap.widthAlignment : 2)
-      : 2;
+  final wAlign =
+      (codecCap != null && codecCap.widthAlignment >= 2 && codecCap.widthAlignment <= 16)
+          ? codecCap.widthAlignment
+          : 2;
+  final hAlign =
+      (codecCap != null && codecCap.heightAlignment >= 2 && codecCap.heightAlignment <= 16)
+          ? codecCap.heightAlignment
+          : 2;
+  final align = wAlign >= hAlign ? wAlign : hAlign;
 
   return settings.resolveDimensionsForClips(clips, alignment: align);
 });

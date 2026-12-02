@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -61,14 +62,14 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
-      unawaited(_timelineCtrl?.flushAutoSaveNow());
+      unawaited(_timelineCtrl?.flushAutoSaveNow().catchError((_) {}));
     }
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    unawaited(_timelineCtrl?.flushAutoSaveNow());
+    unawaited(_timelineCtrl?.flushAutoSaveNow().catchError((_) {}));
     super.dispose();
   }
 
@@ -145,7 +146,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
       await run();
     } catch (_) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(content: Text('ファイルを読み込めませんでした。もう一度お試しください')),
       );
     }
@@ -196,14 +197,21 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                 children: [
                   const Icon(Icons.info_outline_rounded, size: 18),
                   const SizedBox(width: 8),
-                  const Text(
-                    'ファイル情報',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  const Expanded(
+                    child: Text(
+                      'ファイル情報',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                    ),
                   ),
-                  const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, size: 19),
-                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                    onPressed: () {
+                      if (ModalRoute.of(sheetCtx)?.isCurrent ?? false) {
+                        Navigator.of(sheetCtx).pop();
+                      }
+                    },
                   ),
                 ],
               ),
@@ -292,7 +300,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
   void _openAutoSaveHistorySheet() {
     final saves = ref.read(timelineControllerProvider).availableAutoSaves;
     if (saves.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(content: Text('読み込める自動保存データはありません')),
       );
       return;
@@ -330,8 +338,9 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                   separatorBuilder: (_, _) => const Divider(height: 1),
                   itemBuilder: (_, idx) {
                     final s = saves[idx];
+                    final safeEpoch = s.updatedAtMs.clamp(0, 8640000000000000);
                     final ts = DateFormat('yyyy/MM/dd HH:mm').format(
-                      DateTime.fromMillisecondsSinceEpoch(s.updatedAtMs),
+                      DateTime.fromMillisecondsSinceEpoch(safeEpoch),
                     );
                     return ListTile(
                       contentPadding: const EdgeInsets.symmetric(horizontal: 4),
@@ -361,21 +370,29 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                         onPressed: () async {
                           if (sheetClosing) return;
                           sheetClosing = true;
-                          await timelineCtrl.deleteAutoSave(s.draftId);
-                          if (sheetCtx.mounted &&
-                              (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
-                            Navigator.of(sheetCtx).pop();
+                          try {
+                            await timelineCtrl.deleteAutoSave(s.draftId);
+                            if (sheetCtx.mounted &&
+                                (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
+                              Navigator.of(sheetCtx).pop();
+                            }
+                          } finally {
+                            sheetClosing = false;
                           }
                         },
                       ),
                       onTap: () async {
                         if (sheetClosing) return;
                         sheetClosing = true;
-                        if (sheetCtx.mounted &&
-                            (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
-                          Navigator.of(sheetCtx).pop();
+                        try {
+                          if (sheetCtx.mounted &&
+                              (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
+                            Navigator.of(sheetCtx).pop();
+                          }
+                          await _restoreAutoSave(s.draftId);
+                        } finally {
+                          sheetClosing = false;
                         }
-                        await _restoreAutoSave(s.draftId);
                       },
                     );
                   },
@@ -413,11 +430,14 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
               padding: const EdgeInsets.fromLTRB(16, 12, 8, 6),
               child: Row(
                 children: [
-                  const Text(
-                    '書き出し設定',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                  const Expanded(
+                    child: Text(
+                      '書き出し設定',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                    ),
                   ),
-                  const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, size: 20),
                     onPressed: () {
@@ -512,14 +532,18 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
               onPressed: () async {
                 if (applying) return;
                 applying = true;
-                if (hasSelection) {
-                  timelineCtrl.applyDurationTicksToSelected(ticks);
-                } else {
-                  await timelineCtrl.applyDurationTicksToAllImages(ticks);
-                }
-                if (dlgCtx.mounted &&
-                    (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
-                  Navigator.of(dlgCtx).pop();
+                try {
+                  if (hasSelection) {
+                    timelineCtrl.applyDurationTicksToSelected(ticks);
+                  } else {
+                    await timelineCtrl.applyDurationTicksToAllImages(ticks);
+                  }
+                  if (dlgCtx.mounted &&
+                      (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
+                    Navigator.of(dlgCtx).pop();
+                  }
+                } finally {
+                  applying = false;
                 }
               },
               child: const Text('適用'),
@@ -545,7 +569,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
           ? formatBytesCompact(result.actualSizeBytes!)
           : '—';
       final predStr = formatBytesCompact(result.predictedSizeBytes);
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           duration: const Duration(seconds: 5),
           content: Text(
@@ -554,11 +578,11 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
         ),
       );
     } else if (result.status == 'cancelled') {
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(content: Text('書き出しをキャンセルし、一時ファイルを削除しました')),
       );
     } else {
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           content: Text('書き出し失敗: ${result.errorMessage ?? '不明なエラー'}'),
         ),
@@ -573,6 +597,9 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
     final isLandscape = MediaQuery.of(context).orientation == Orientation.landscape;
     final hasSelection = timeline.selectedIds.isNotEmpty;
     final showBlockingOverlay = job.running && !job.minimizedToBackground;
+    final hasOverflowItems =
+        timeline.clips.isNotEmpty || timeline.availableAutoSaves.isNotEmpty;
+    final reducedMotion = DaytoolMotion.reduceMotion(context);
 
     return PopScope(
       canPop: !hasSelection && !showBlockingOverlay,
@@ -600,7 +627,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
               backgroundColor: DaytoolColors.background,
               appBar: AppBar(
                 title: AnimatedSwitcher(
-                  duration: DaytoolMotion.fast,
+                  duration: reducedMotion ? Duration.zero : DaytoolMotion.fast,
                   child: Text(
                     hasSelection
                         ? '${timeline.selectedIds.length}件を選択中'
@@ -670,6 +697,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                       onPressed: timeline.importing ? null : _openImportMenu,
                     ),
                     PopupMenuButton<String>(
+                      enabled: hasOverflowItems,
                       icon: const Icon(Icons.more_horiz_rounded, size: 20),
                       onSelected: (v) {
                         final ctrl = ref.read(timelineControllerProvider.notifier);
@@ -710,7 +738,8 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                   children: [
                     // Minimized background export live banner
                     AnimatedSize(
-                      duration: DaytoolMotion.standard,
+                      duration:
+                          reducedMotion ? Duration.zero : DaytoolMotion.standard,
                       curve: DaytoolMotion.snappy,
                       child: (job.running && job.minimizedToBackground)
                           ? InkWell(
@@ -784,9 +813,13 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                               child: CircularProgressIndicator(strokeWidth: 1.5),
                             ),
                             const SizedBox(width: 8),
-                            Text(
-                              timeline.importMessage!,
-                              style: const TextStyle(fontSize: 12),
+                            Expanded(
+                              child: Text(
+                                timeline.importMessage!,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12),
+                              ),
                             ),
                           ],
                         ),
@@ -901,8 +934,10 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                     ),
                   ],
                   selected: {_landscapeRightTab},
-                  onSelectionChanged: (sel) =>
-                      setState(() => _landscapeRightTab = sel.first),
+                  onSelectionChanged: (sel) {
+                    if (sel.isEmpty) return;
+                    setState(() => _landscapeRightTab = sel.first);
+                  },
                 ),
               ),
               const Divider(),
@@ -973,8 +1008,10 @@ class _HeightBoundedBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final h = MediaQuery.sizeOf(context).height;
+    final safeH = h.isFinite && h > 0 ? h : 640.0;
     return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.6),
+      constraints: BoxConstraints(maxHeight: math.max(80.0, safeH * 0.6)),
       child: SingleChildScrollView(child: child),
     );
   }
@@ -1040,21 +1077,21 @@ class _CompactSummaryBar extends ConsumerWidget {
               OutlinedButton.icon(
                 onPressed: isRunning ? null : onOpenImport,
                 icon: const Icon(Icons.add_rounded, size: 17),
-                label: const Text('追加'),
+                label: const Text('追加', maxLines: 1, overflow: TextOverflow.ellipsis),
               ),
               const SizedBox(width: 8),
               if (!isLandscape) ...[
                 OutlinedButton.icon(
                   onPressed: isRunning ? null : onOpenSettings,
                   icon: const Icon(Icons.tune_rounded, size: 16),
-                  label: const Text('設定'),
+                  label: const Text('設定', maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
                 const SizedBox(width: 8),
               ],
               Expanded(
                 child: FilledButton(
                   onPressed: (clipCount == 0 || isRunning) ? null : onExport,
-                  child: const Text('書き出し'),
+                  child: const Text('書き出し', maxLines: 1, overflow: TextOverflow.ellipsis),
                 ),
               ),
             ],

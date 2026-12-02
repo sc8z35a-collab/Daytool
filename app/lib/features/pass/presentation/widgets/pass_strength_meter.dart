@@ -36,8 +36,8 @@ class PassJudgeWatcher {
   Future<void> evaluate() async {
     if (_disposed) return;
     final seq = ++_seq;
+    onResult(null);
     if (buffer.isEmpty) {
-      onResult(null);
       return;
     }
     final copy = buffer.takeCopy();
@@ -79,6 +79,7 @@ class PassStrengthMeter extends StatelessWidget {
       PassJudgeLevel.perfect => 4,
     };
     final color = level == null ? DaytoolColors.borderStrong : passLevelColor(level);
+    final safeLog10 = r != null && r.log10Guesses.isFinite ? r.log10Guesses : 0.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -100,22 +101,29 @@ class PassStrengthMeter extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 6),
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
-            Text(
-              level == null ? '判定待ち' : '「${level.labelJa}」',
-              key: const ValueKey('pass_strength_label'),
-              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: color),
-            ),
-            const SizedBox(width: 8),
-            if (r != null)
-              Flexible(
-                child: Text(
-                  '推測回数 約10^${r.log10Guesses.toStringAsFixed(1)} ・ ${r.length}文字',
-                  style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: DaytoolColors.inkSecondary),
+            Wrap(
+              spacing: 8,
+              runSpacing: 2,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  level == null ? '判定待ち' : '「${level.labelJa}」',
+                  key: const ValueKey('pass_strength_label'),
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: color),
                 ),
-              ),
-            const Spacer(),
+                if (r != null)
+                  Text(
+                    '推測回数 約10^${safeLog10.toStringAsFixed(1)} ・ ${r.length}文字',
+                    style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: DaytoolColors.inkSecondary),
+                  ),
+              ],
+            ),
             if (onGenerate != null)
               TextButton.icon(
                 key: const ValueKey('pass_generate_green'),

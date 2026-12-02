@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../../core/theme/daytool_theme.dart';
 import '../../data/pass_models.dart';
+import '../../state/pass_controller.dart';
 import '../../state/pass_secure_buffer.dart';
 import 'pass_secure_keypad.dart';
 import 'pass_strength_meter.dart';
@@ -164,6 +165,7 @@ class _PassKeypadPromptSheet extends ConsumerStatefulWidget {
 
 class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> {
   final _buffer = PassSecureBuffer();
+  late final PassController _passController;
   PassJudgeWatcher? _watcher;
   PassJudgeResult? _judge;
   bool _submitted = false;
@@ -171,6 +173,8 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
   @override
   void initState() {
     super.initState();
+    _passController = ref.read(passControllerProvider.notifier);
+    _passController.registerWiper(_wipe);
     _buffer.addListener(_rebuild);
     if (widget.judge) {
       _watcher = PassJudgeWatcher(ref: ref, buffer: _buffer, onResult: (r) {
@@ -179,12 +183,18 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
     }
   }
 
+  void _wipe() {
+    _buffer.clear();
+    if (mounted) setState(() => _judge = null);
+  }
+
   void _rebuild() {
     if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _passController.unregisterWiper(_wipe);
     _watcher?.dispose();
     _buffer.removeListener(_rebuild);
     _buffer.dispose();
@@ -199,40 +209,48 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(widget.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-          if (widget.subtitle != null) ...[
-            const SizedBox(height: 4),
-            Text(widget.subtitle!, style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary, height: 1.4)),
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(16, 14, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(widget.title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+            if (widget.subtitle != null) ...[
+              const SizedBox(height: 4),
+              Text(widget.subtitle!, style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary, height: 1.4)),
+            ],
+            const SizedBox(height: 10),
+            PassSecretDisplay(buffer: _buffer, hint: 'PASS キーパッドで入力', maxChars: widget.maxChars),
+            if (widget.judge) ...[
+              const SizedBox(height: 8),
+              PassStrengthMeter(result: _judge),
+            ],
+            const SizedBox(height: 10),
+            PassSecureKeypad(
+              buffer: _buffer,
+              maxChars: widget.maxChars,
+              allowSpace: widget.allowSpace,
+              initialMode: widget.initialMode,
+              submitLabel: widget.submitLabel,
+              submitEnabled: _canSubmit,
+              onSubmit: () {
+                if (!_canSubmit) return;
+                _submitted = true;
+                final copy = _buffer.takeCopy();
+                _buffer.clear();
+                final nav = Navigator.of(context);
+                if (nav.canPop()) {
+                  nav.pop(copy);
+                } else {
+                  copy.fillRange(0, copy.length, 0);
+                }
+              },
+            ),
           ],
-          const SizedBox(height: 10),
-          PassSecretDisplay(buffer: _buffer, hint: 'PASS キーパッドで入力', maxChars: widget.maxChars),
-          if (widget.judge) ...[
-            const SizedBox(height: 8),
-            PassStrengthMeter(result: _judge),
-          ],
-          const SizedBox(height: 10),
-          PassSecureKeypad(
-            buffer: _buffer,
-            maxChars: widget.maxChars,
-            allowSpace: widget.allowSpace,
-            initialMode: widget.initialMode,
-            submitLabel: widget.submitLabel,
-            submitEnabled: _canSubmit,
-            onSubmit: () {
-              if (_submitted) return;
-              _submitted = true;
-              final copy = _buffer.takeCopy();
-              _buffer.clear();
-              Navigator.of(context).pop(copy);
-            },
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -241,37 +259,31 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
 /// Small progress overlay for slow native work (Argon2id, backups).
 Future<T> runWithPassProgress<T>(BuildContext context, String label, Future<T> Function() work) async {
   final nav = Navigator.of(context, rootNavigator: true);
-  Route<dynamic>? dialogRoute;
-  var shown = true;
-  unawaited(showDialog<void>(
-    context: context,
+  final themes = InheritedTheme.capture(from: context, to: nav.context);
+  final route = DialogRoute<void>(
+    context: nav.context,
     barrierDismissible: false,
-    builder: (dlgCtx) {
-      dialogRoute = ModalRoute.of(dlgCtx);
-      return PopScope(
-        canPop: false,
-        child: AlertDialog(
-          content: Row(
-            children: [
-              const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)),
-              const SizedBox(width: 14),
-              Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
-            ],
-          ),
+    themes: themes,
+    builder: (_) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        scrollable: true,
+        content: Row(
+          children: [
+            const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)),
+            const SizedBox(width: 14),
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13))),
+          ],
         ),
-      );
-    },
-  ).whenComplete(() => shown = false));
+      ),
+    ),
+  );
+  unawaited(nav.push(route));
   try {
     return await work();
   } finally {
-    if (shown && nav.mounted) {
-      final r = dialogRoute;
-      if (r != null) {
-        if (r.isActive) nav.removeRoute(r);
-      } else if (nav.canPop()) {
-        nav.pop();
-      }
+    if (nav.mounted && route.isActive) {
+      nav.removeRoute(route);
     }
   }
 }

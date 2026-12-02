@@ -75,10 +75,17 @@ class CodecFpsRange {
   final int maxFps;
   final String sourceLabel;
 
-  List<int> get availableMarks =>
-      kStandardFpsMarks.where((f) => f >= minFps && f <= maxFps).toList();
+  List<int> get availableMarks {
+    final lo = math.min(minFps, maxFps);
+    final hi = math.max(minFps, maxFps);
+    return kStandardFpsMarks.where((f) => f >= lo && f <= hi).toList();
+  }
 
-  int clampFps(int fps) => fps.clamp(minFps, maxFps);
+  int clampFps(int fps) {
+    final lo = math.min(minFps, maxFps);
+    final hi = math.max(minFps, maxFps);
+    return fps.clamp(lo, hi);
+  }
 }
 
 /// Stage 2 target audio codec.
@@ -270,7 +277,10 @@ enum ProResProfile {
     required int fps,
   }) {
     const refPixelsPerSec = 1920.0 * 1080.0 * 30.0;
-    final actualPixelsPerSec = width * height * fps.toDouble();
+    final safeW = math.max(1, width).toDouble();
+    final safeH = math.max(1, height).toDouble();
+    final safeFps = math.max(1, fps).toDouble();
+    final actualPixelsPerSec = safeW * safeH * safeFps;
     final scaled =
         (reference1080p30Bps * (actualPixelsPerSec / refPixelsPerSec)).round();
     return scaled.clamp(5000000, 1800000000);
@@ -452,7 +462,7 @@ class OutputDimensions {
   final int width;
   final int height;
 
-  double get aspectRatio => height > 0 ? width / height : 16.0 / 9.0;
+  double get aspectRatio => (width > 0 && height > 0) ? width / height : 16.0 / 9.0;
 
   @override
   String toString() => '$width×$height';
@@ -510,6 +520,13 @@ class ExportSettings {
   static const int minAudioBitrateKbps = 8;
   static const int maxAudioBitrateKbps = 512;
 
+  static const int _maxOutputDimension = 16384;
+  static const double _maxAspectRatio = 8.0;
+  static final RegExp _reservedDosNames = RegExp(
+    r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$',
+    caseSensitive: false,
+  );
+
   final AspectRatioPreset aspectRatioPreset;
   final int customAspectW;
   final int customAspectH;
@@ -544,7 +561,8 @@ class ExportSettings {
       return 'custom:$customAspectW:$customAspectH';
     }
     if (aspectRatioPreset == AspectRatioPreset.auto &&
-        autoDynamicAspectSwitch) {
+        autoDynamicAspectSwitch &&
+        format.supportsDynamicAspectSwitch) {
       return 'auto:dynamic';
     }
     return aspectRatioPreset.id;
@@ -556,9 +574,10 @@ class ExportSettings {
     if (preferHardwareEncoder &&
         !format.isProRes &&
         cap != null &&
+        cap.available &&
         cap.hardwareAccelerated) {
       final probed = cap.fpsRangeForResolutionId(resolutionPreset.id);
-      if (probed != null) {
+      if (probed != null && probed.minFps > 0 && probed.maxFps >= probed.minFps) {
         return CodecFpsRange(
           minFps: probed.minFps,
           maxFps: probed.maxFps,
@@ -599,11 +618,13 @@ class ExportSettings {
     int w;
     int h;
     if (arW >= arH) {
+      final ratio = (arW / arH).clamp(1.0, _maxAspectRatio);
       h = _align(shortSide.round(), safeAlign);
-      w = _align((shortSide * (arW / arH)).round(), safeAlign);
+      w = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     } else {
+      final ratio = (arH / arW).clamp(1.0, _maxAspectRatio);
       w = _align(shortSide.round(), safeAlign);
-      h = _align((shortSide * (arH / arW)).round(), safeAlign);
+      h = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     }
     return OutputDimensions(math.max(16, w), math.max(16, h));
   }
@@ -641,11 +662,13 @@ class ExportSettings {
     int w;
     int h;
     if (arW >= arH) {
+      final ratio = (arW / arH).clamp(1.0, _maxAspectRatio);
       h = _align(shortSide.round(), safeAlign);
-      w = _align((shortSide * (arW / arH)).round(), safeAlign);
+      w = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     } else {
+      final ratio = (arH / arW).clamp(1.0, _maxAspectRatio);
       w = _align(shortSide.round(), safeAlign);
-      h = _align((shortSide * (arH / arW)).round(), safeAlign);
+      h = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     }
     return OutputDimensions(math.max(16, w), math.max(16, h));
   }
@@ -712,6 +735,7 @@ class ExportSettings {
     String? overridePattern,
   }) {
     final ts = now ?? DateTime.now();
+    final safeCount = math.max(0, clipCount);
     final dateStr = DateFormat('yyyyMMdd').format(ts);
     final timeStr = DateFormat('HHmmss').format(ts);
     final resStr = resolvedDims != null
@@ -730,7 +754,7 @@ class ExportSettings {
         .replaceAll('{res}', resStr)
         .replaceAll('{fps}', '${fps}fps')
         .replaceAll('{codec}', format.videoCodec.toUpperCase())
-        .replaceAll('{count}', '${clipCount}clips')
+        .replaceAll('{count}', '${safeCount}clips')
         .replaceAll('{first}', firstBase);
 
     // Strip any duplicate trailing container extension before re-appending canonical extension
@@ -743,16 +767,27 @@ class ExportSettings {
     return '$sanitized.${format.container}';
   }
 
+  static String _safeTruncateUtf16(String input, int maxCodeUnits) {
+    if (input.length <= maxCodeUnits) return input;
+    var end = maxCodeUnits;
+    if (end > 0) {
+      final last = input.codeUnitAt(end - 1);
+      if (last >= 0xD800 && last <= 0xDBFF) {
+        end -= 1;
+      }
+    }
+    return input.substring(0, end);
+  }
+
   /// Trims an over-long raw pattern to [maxFilenamePatternLength] characters.
   static String clampFilenamePattern(String pattern) =>
-      pattern.length <= maxFilenamePatternLength
-      ? pattern
-      : pattern.substring(0, maxFilenamePatternLength);
+      _safeTruncateUtf16(pattern, maxFilenamePatternLength);
 
   /// Security-hardened filename sanitizer removing path traversal (`..`, `/`, `\`)
   /// and OS-forbidden filesystem characters.
   static String sanitizeFilenameBase(String input, {DateTime? fallbackNow}) {
     var s = input
+        .replaceAll(RegExp(r'[\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]'), '')
         .replaceAll('..', '_')
         .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F\x7F]'), '_')
         .replaceAll(RegExp(r'\s+'), '_')
@@ -764,11 +799,14 @@ class ExportSettings {
     while (s.endsWith('.') || s.endsWith('_')) {
       s = s.substring(0, s.length - 1);
     }
-    if (s.isEmpty) {
-      return 'DAYTOOL_${DateFormat('yyyyMMdd_HHmmss').format(fallbackNow ?? DateTime.now())}';
-    }
     if (s.length > 96) {
-      s = s.substring(0, 96);
+      s = _safeTruncateUtf16(s, 96);
+      while (s.endsWith('.') || s.endsWith('_')) {
+        s = s.substring(0, s.length - 1);
+      }
+    }
+    if (s.isEmpty || _reservedDosNames.hasMatch(s)) {
+      return 'DAYTOOL_${DateFormat('yyyyMMdd_HHmmss').format(fallbackNow ?? DateTime.now())}';
     }
     return s;
   }
@@ -776,10 +814,10 @@ class ExportSettings {
   static String _stripExtension(String name) {
     final dot = name.lastIndexOf('.');
     final base = dot > 0 ? name.substring(0, dot) : name;
-    final clean = base.replaceAll(RegExp(r'[/\\:*?"<>|\s]+'), '_');
-    return clean.isEmpty
-        ? 'clip'
-        : (clean.length > 32 ? clean.substring(0, 32) : clean);
+    final clean = base
+        .replaceAll(RegExp(r'[\u2028\u2029\u202A-\u202E\u2066-\u2069\uFEFF]'), '')
+        .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1F\x7F\s]+'), '_');
+    return clean.isEmpty ? 'clip' : _safeTruncateUtf16(clean, 32);
   }
 
   int effectiveVideoBitrateBps(OutputDimensions dims) {
@@ -807,6 +845,7 @@ class ExportSettings {
   }
 
   static int _align(int value, int alignment) {
+    if (alignment <= 1) return value;
     final rem = value % alignment;
     if (rem == 0) return value;
     final up = value + (alignment - rem);
@@ -874,35 +913,52 @@ class ExportSettings {
     'audioBitrateKbps': audioBitrateKbps,
   };
 
+  static int? _tryInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is double && raw.isFinite) return raw.toInt();
+    return null;
+  }
+
+  static String _safeString(Object? raw, String fallback) =>
+      raw is String ? raw : fallback;
+
   factory ExportSettings.fromJson(Map<String, dynamic> json) {
-    final profileId = (json['proResProfile'] as num?)?.toInt() ?? 2;
+    final format = ExportFormat.fromId(_safeString(json['format'], 'h264_mp4'));
+    final profileId = _tryInt(json['proResProfile']) ?? 2;
+    final rawAudioBps = _tryInt(json['audioBitrateKbps']);
+    final rawPreferHw = json['preferHardwareEncoder'];
+    final rawDynamic = json['autoDynamicAspectSwitch'];
+    final rawAudioCodec = json['audioCodec'];
     return ExportSettings(
       aspectRatioPreset: AspectRatioPreset.fromId(
-        (json['aspectRatioPreset'] as String?) ?? 'auto',
+        _safeString(json['aspectRatioPreset'], 'auto'),
       ),
-      customAspectW: (json['customAspectW'] as num?)?.toInt() ?? 16,
-      customAspectH: (json['customAspectH'] as num?)?.toInt() ?? 9,
+      customAspectW: (_tryInt(json['customAspectW']) ?? 16).clamp(1, 99),
+      customAspectH: (_tryInt(json['customAspectH']) ?? 9).clamp(1, 99),
       resolutionPreset: ResolutionPreset.fromId(
-        (json['resolutionPreset'] as String?) ?? '1080p',
+        _safeString(json['resolutionPreset'], '1080p'),
       ),
-      fps: ((json['fps'] as num?)?.toInt() ?? 30).clamp(1, 480),
-      fitMode: FitMode.fromId((json['fitMode'] as String?) ?? 'fit'),
-      format: ExportFormat.fromId((json['format'] as String?) ?? 'h264_mp4'),
-      videoBitrateBps: (json['videoBitrateBps'] as num?)?.toInt() ?? 8000000,
+      fps: (_tryInt(json['fps']) ?? 30).clamp(1, 480),
+      fitMode: FitMode.fromId(_safeString(json['fitMode'], 'fit')),
+      format: format,
+      videoBitrateBps: (_tryInt(json['videoBitrateBps']) ?? 8000000).clamp(
+        minBitrateBps,
+        format.maxSwBitrateBps,
+      ),
       proResProfile: ProResProfile.values.firstWhere(
         (p) => p.profileId == profileId,
         orElse: () => ProResProfile.standard,
       ),
-      preferHardwareEncoder: (json['preferHardwareEncoder'] as bool?) ?? true,
+      preferHardwareEncoder: rawPreferHw is bool ? rawPreferHw : true,
       outputFilenamePattern: clampFilenamePattern(
-        (json['outputFilenamePattern'] as String?) ?? defaultFilenamePattern,
+        _safeString(json['outputFilenamePattern'], defaultFilenamePattern),
       ),
       autoDynamicAspectSwitch:
-          (json['autoDynamicAspectSwitch'] as bool?) ?? false,
+          rawDynamic == true && format.supportsDynamicAspectSwitch,
       audioCodecPreference: TargetAudioCodec.fromId(
-        json['audioCodec'] as String?,
+        rawAudioCodec is String ? rawAudioCodec : null,
       ),
-      audioBitrateKbps: (json['audioBitrateKbps'] as num?)?.toInt().clamp(
+      audioBitrateKbps: rawAudioBps?.clamp(
         minAudioBitrateKbps,
         maxAudioBitrateKbps,
       ),
