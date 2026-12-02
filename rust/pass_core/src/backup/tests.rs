@@ -242,3 +242,16 @@ fn share_capsule_contains_only_selected_media() {
     assert_eq!(m.kind, Some(CapsuleKind::Share));
     fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn create_does_not_delete_preexisting_destination_file() {
+    let dir = tmpdir("existing");
+    let mut s = new_session(&dir);
+    populate(&mut s);
+    let cap = dir.join("existing.bpass26");
+    fs::write(&cap, b"important-existing-backup").unwrap();
+    let err = create(&s, &request(&cap, None, b"Backup#Phrase-77xQ")).unwrap_err();
+    assert!(matches!(err, PassError::Io(_)), "{err:?}");
+    assert_eq!(fs::read(&cap).unwrap(), b"important-existing-backup");
+    fs::remove_dir_all(&dir).ok();
+}

@@ -9,7 +9,7 @@ namespace daytool::radio {
 
 RadioOrchestrator::RadioOrchestrator(const RadioEngineConfig& cfg)
     : pack_root_dir_(cfg.pack_root_dir ? cfg.pack_root_dir : ""),
-      sample_rate_hz_(cfg.sample_rate_hz == 0 ? 48000U : cfg.sample_rate_hz),
+      sample_rate_hz_(cfg.sample_rate_hz == 0 ? 48000U : std::clamp(cfg.sample_rate_hz, 8000U, 384000U)),
       max_anon_mb_(cfg.max_anon_mb == 0 ? 320U : cfg.max_anon_mb),
       max_mmap_ws_mb_(cfg.max_mmap_ws_mb == 0 ? 2048U : cfg.max_mmap_ws_mb),
       deterministic_seed_(cfg.deterministic_seed),
@@ -38,6 +38,7 @@ RadioOrchestrator::~RadioOrchestrator() {
     stopAndPurge();
     std::lock_guard<std::mutex> lock(bank_mutex_);
     active_bank_.store(nullptr, std::memory_order_release);
+    rt_active_bank_ = nullptr;
     retired_banks_.clear();
     owned_active_bank_.reset();
 }
@@ -46,7 +47,9 @@ void RadioOrchestrator::publishBankOffRt(std::unique_ptr<RdpkBank> next_bank) {
     std::lock_guard<std::mutex> lock(bank_mutex_);
     const uint64_t current_epoch = rt_epoch_.load(std::memory_order_acquire);
     if (owned_active_bank_) {
-        retired_banks_.push_back(RetiredBank{std::move(owned_active_bank_), current_epoch + 2ULL});
+        // Wait at least 4 epoch transitions (2 complete renderAudioRt calls: entry+exit each)
+        // so any in-flight RT callback has switched to the new bank and cleared old voice pointers.
+        retired_banks_.push_back(RetiredBank{std::move(owned_active_bank_), current_epoch + 4ULL});
     }
     owned_active_bank_ = std::move(next_bank);
     active_bank_.store(owned_active_bank_.get(), std::memory_order_release);
@@ -83,7 +86,9 @@ int32_t RadioOrchestrator::setQuality(RadioQualityTier tier) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const auto prev = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
     quality_tier_.store(static_cast<uint8_t>(tier), std::memory_order_release);
-    applyEffectiveVoiceBudget();
+    if (!running_.load(std::memory_order_acquire)) {
+        applyEffectiveVoiceBudget();
+    }
 
     if (prev != tier) {
         const bool ultra = (tier == RADIO_QUALITY_ULTRA);
@@ -99,10 +104,12 @@ int32_t RadioOrchestrator::setQuality(RadioQualityTier tier) {
 }
 
 int32_t RadioOrchestrator::selectStation(uint32_t station_id) {
-    station_id_.store(station_id % kStationCount, std::memory_order_release);
+    const uint32_t clamped = station_id % kStationCount;
+    station_id_.store(clamped, std::memory_order_release);
     station_change_seq_.fetch_add(1U, std::memory_order_release);
-    if (const RdpkBank* b = active_bank_.load(std::memory_order_acquire)) {
-        RdpkLoader::runMarkovPrefetch(*b, station_id % kStationCount, max_mmap_ws_mb_);
+    std::lock_guard<std::mutex> block(bank_mutex_);
+    if (owned_active_bank_) {
+        RdpkLoader::runMarkovPrefetch(*owned_active_bank_, clamped, max_mmap_ws_mb_);
     }
     return 0;
 }
@@ -123,7 +130,9 @@ int32_t RadioOrchestrator::start() {
     has_pending_cue_ = false;
     has_pending_chapter_ = false;
     synth_.resetAllVoices();
+    rt_active_bank_ = nullptr;
     mixer_.reset();
+    applyEffectiveVoiceBudget();
     hold_gain_ = 1.0f;
 
     rendered_frames_.store(0ULL, std::memory_order_release);
@@ -132,8 +141,11 @@ int32_t RadioOrchestrator::start() {
     applied_station_seq_ = station_change_seq_.load(std::memory_order_acquire);
     pit_controller_.reset(st, 0ULL, rng_);
 
-    if (const RdpkBank* b = active_bank_.load(std::memory_order_acquire)) {
-        RdpkLoader::runMarkovPrefetch(*b, st, max_mmap_ws_mb_);
+    {
+        std::lock_guard<std::mutex> block(bank_mutex_);
+        if (owned_active_bank_) {
+            RdpkLoader::runMarkovPrefetch(*owned_active_bank_, st, max_mmap_ws_mb_);
+        }
     }
 
     // Prime initial 8 seconds of lookahead bars synchronously before audio stream starts.
@@ -182,6 +194,7 @@ int32_t RadioOrchestrator::stopAndPurge() {
     has_pending_cue_ = false;
     has_pending_chapter_ = false;
     synth_.resetAllVoices();
+    rt_active_bank_ = nullptr;
     mixer_.reset();
     rng_.wipeState();
     onnx_runner_.resetContext();
@@ -197,6 +210,7 @@ int32_t RadioOrchestrator::stopAndPurge() {
 }
 
 int32_t RadioOrchestrator::startAircheckFd(int32_t media_store_fd, const char* station_label) {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const uint64_t origin = rendered_frames_.load(std::memory_order_acquire);
     const std::string label = (station_label && station_label[0] != '\0')
         ? std::string(station_label)
@@ -213,6 +227,7 @@ int32_t RadioOrchestrator::startAircheckFd(int32_t media_store_fd, const char* s
 
 int32_t RadioOrchestrator::startAircheckPath(const char* output_flac_path, const char* station_label) {
     if (output_flac_path == nullptr || output_flac_path[0] == '\0') return -1;
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const uint64_t origin = rendered_frames_.load(std::memory_order_acquire);
     const std::string label = (station_label && station_label[0] != '\0')
         ? std::string(station_label)
@@ -228,6 +243,7 @@ int32_t RadioOrchestrator::startAircheckPath(const char* output_flac_path, const
 }
 
 int32_t RadioOrchestrator::stopAircheck() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const bool ok = recorder_.stopAndFinalize();
     if (!headless_mode_ && running_.load(std::memory_order_acquire)) {
         const auto q = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
@@ -244,18 +260,22 @@ int32_t RadioOrchestrator::notifyPacksChanged() {
         pack_root_dir_, sample_rate_hz_, ultra ? std::max(max_anon_mb_, 850U) : max_anon_mb_, ultra);
     publishBankOffRt(std::move(next_bank));
     onnx_runner_.loadModelIfPresent(pack_root_dir_, ultra);
-    if (const RdpkBank* b = active_bank_.load(std::memory_order_acquire)) {
-        RdpkLoader::runMarkovPrefetch(*b, station_id_.load(std::memory_order_acquire), max_mmap_ws_mb_);
+    {
+        std::lock_guard<std::mutex> block(bank_mutex_);
+        if (owned_active_bank_) {
+            RdpkLoader::runMarkovPrefetch(
+                *owned_active_bank_, station_id_.load(std::memory_order_acquire), max_mmap_ws_mb_);
+        }
     }
     return 0;
 }
 
 void RadioOrchestrator::setThermalTier(RadioThermalTier tier) noexcept {
     thermal_tier_.store(static_cast<uint8_t>(tier), std::memory_order_release);
-    applyEffectiveVoiceBudget();
 }
 
 void RadioOrchestrator::setDucking(float gain_linear) noexcept {
+    if (!std::isfinite(gain_linear)) return;
     ducking_gain_.store(std::clamp(gain_linear, 0.0f, 1.0f), std::memory_order_release);
 }
 
@@ -265,8 +285,12 @@ void RadioOrchestrator::setTransientHold(bool hold_active) noexcept {
 
 void RadioOrchestrator::pumpComposerOffRt(double min_lookahead_seconds) {
     const uint64_t now_frame = rendered_frames_.load(std::memory_order_acquire);
-    const uint64_t target_frame = now_frame +
-        static_cast<uint64_t>(std::llround(min_lookahead_seconds * static_cast<double>(sample_rate_hz_)));
+    const double clamped_lookahead = std::isfinite(min_lookahead_seconds)
+        ? std::clamp(min_lookahead_seconds, 0.0, 300.0)
+        : 8.0;
+    const uint64_t ahead = static_cast<uint64_t>(
+        std::llround(clamped_lookahead * static_cast<double>(sample_rate_hz_)));
+    const uint64_t target_frame = (now_frame > UINT64_MAX - ahead) ? UINT64_MAX : (now_frame + ahead);
 
     const uint32_t seq = station_change_seq_.load(std::memory_order_acquire);
     if (seq != applied_station_seq_) {
@@ -274,8 +298,13 @@ void RadioOrchestrator::pumpComposerOffRt(double min_lookahead_seconds) {
         pit_controller_.switchStation(station_id_.load(std::memory_order_acquire), rng_);
     }
 
-    const RdpkBank* bank = active_bank_.load(std::memory_order_acquire);
-    const uint64_t ready_mask = bank ? bank->readyInstrumentMask() : 1ULL;
+    uint64_t ready_mask = 1ULL;
+    {
+        std::lock_guard<std::mutex> block(bank_mutex_);
+        if (owned_active_bank_) {
+            ready_mask = owned_active_bank_->readyInstrumentMask();
+        }
+    }
     const auto q = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
     const auto t = static_cast<RadioThermalTier>(thermal_tier_.load(std::memory_order_acquire));
 
@@ -310,8 +339,10 @@ void RadioOrchestrator::composerThreadMain() {
     while (!composer_stop_.load(std::memory_order_acquire)) {
         pumpComposerOffRt(16.0);
         if ((++prefetch_ticks % 20ULL) == 0ULL) {
-            if (const RdpkBank* b = active_bank_.load(std::memory_order_acquire)) {
-                RdpkLoader::runMarkovPrefetch(*b, station_id_.load(std::memory_order_acquire), max_mmap_ws_mb_);
+            std::lock_guard<std::mutex> block(bank_mutex_);
+            if (owned_active_bank_) {
+                RdpkLoader::runMarkovPrefetch(
+                    *owned_active_bank_, station_id_.load(std::memory_order_acquire), max_mmap_ws_mb_);
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -333,6 +364,15 @@ void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t nu
     rt_epoch_.fetch_add(1ULL, std::memory_order_acq_rel);
     const RdpkBank* bank = active_bank_.load(std::memory_order_acquire);
 
+    // If the active bank was hot-swapped off-RT (e.g., setQuality / notifyPacksChanged),
+    // immediately clear all voices BEFORE reading any RuntimeRegion* from the retired bank.
+    if (bank != rt_active_bank_) {
+        synth_.resetAllVoices();
+        rt_active_bank_ = bank;
+    }
+
+    // Apply quality/thermal budget strictly on the RT thread (lock-free, zero-alloc, race-free).
+    applyEffectiveVoiceBudget();
     mixer_.setDuckingTarget(ducking_gain_.load(std::memory_order_relaxed));
 
     float* bus_ptrs[RadioSynthCore::kBusCount] = {
@@ -459,13 +499,20 @@ int32_t RadioOrchestrator::pollTelemetry(RadioTelemetrySnapshot& out) const noex
     out.xrun_count = audio_output_.xrunCount();
     out.total_frames_rendered = rendered;
     out.active_voices = tel_active_voices_.load(std::memory_order_relaxed);
-    out.buffered_score_ms = static_cast<uint32_t>((ahead_frames * 1000ULL) / std::max<uint32_t>(1U, sample_rate_hz_));
+    const uint64_t sr = std::max<uint64_t>(1ULL, static_cast<uint64_t>(sample_rate_hz_));
+    const uint64_t ms = (ahead_frames > UINT64_MAX / 1000ULL)
+        ? (ahead_frames / sr) * 1000ULL
+        : (ahead_frames * 1000ULL) / sr;
+    out.buffered_score_ms = static_cast<uint32_t>(std::min<uint64_t>(ms, UINT32_MAX));
     out.last_infer_ms = last_infer_ms_.load(std::memory_order_relaxed);
 
-    if (const RdpkBank* b = active_bank_.load(std::memory_order_acquire)) {
-        out.anon_pool_kb = b->anonPoolKb();
-        out.mmap_active_kb = b->bodyMappedKb();
-        out.pit_ready_instrument_count = b->readyInstrumentCount();
+    {
+        std::lock_guard<std::mutex> block(bank_mutex_);
+        if (owned_active_bank_) {
+            out.anon_pool_kb = owned_active_bank_->anonPoolKb();
+            out.mmap_active_kb = owned_active_bank_->bodyMappedKb();
+            out.pit_ready_instrument_count = owned_active_bank_->readyInstrumentCount();
+        }
     }
 
     out.recorded_seconds = recorder_.recordedSeconds();

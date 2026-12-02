@@ -3,13 +3,25 @@
 #include "../../include/radio_engine_c_api.h"
 
 #include <jni.h>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
 namespace {
 
 RadioEngineHandle* fromHandle(jlong ptr) noexcept {
+    if (ptr <= 0) return nullptr;
     return reinterpret_cast<RadioEngineHandle*>(ptr);
+}
+
+void clearJniException(JNIEnv* env) noexcept {
+    if (env != nullptr && env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
+double finiteOrDefault(float v, double fallback) noexcept {
+    return std::isfinite(v) ? static_cast<double>(v) : fallback;
 }
 
 } // namespace
@@ -26,7 +38,15 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeCreate(
     jint max_mmap_ws_mb,
     jint initial_quality,
     jboolean prefer_pcm_offload) {
-    const char* root_utf = j_pack_root_dir ? env->GetStringUTFChars(j_pack_root_dir, nullptr) : nullptr;
+    if (env == nullptr) return 0;
+    const char* root_utf = nullptr;
+    if (j_pack_root_dir != nullptr) {
+        root_utf = env->GetStringUTFChars(j_pack_root_dir, nullptr);
+        if (root_utf == nullptr || env->ExceptionCheck()) {
+            clearJniException(env);
+            return 0;
+        }
+    }
 
     RadioEngineConfig cfg{};
     cfg.pack_root_dir = root_utf;
@@ -39,7 +59,7 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeCreate(
     cfg.headless_mode = 0;
 
     RadioEngineHandle* h = radio_engine_create(&cfg);
-    if (j_pack_root_dir && root_utf) {
+    if (j_pack_root_dir != nullptr && root_utf != nullptr) {
         env->ReleaseStringUTFChars(j_pack_root_dir, root_utf);
     }
     return reinterpret_cast<jlong>(h);
@@ -56,6 +76,7 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSetQuality(
 JNIEXPORT jint JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSelectStation(
     JNIEnv*, jobject, jlong handle, jint station_id) {
+    if (station_id < 0) return -1;
     return radio_engine_select_station(fromHandle(handle), static_cast<uint32_t>(station_id));
 }
 
@@ -74,9 +95,17 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeStopAndPurge(
 JNIEXPORT jint JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeStartAircheckFd(
     JNIEnv* env, jobject, jlong handle, jint fd, jstring j_station_label) {
-    const char* label = j_station_label ? env->GetStringUTFChars(j_station_label, nullptr) : nullptr;
+    if (env == nullptr || fd < 0) return -1;
+    const char* label = nullptr;
+    if (j_station_label != nullptr) {
+        label = env->GetStringUTFChars(j_station_label, nullptr);
+        if (label == nullptr || env->ExceptionCheck()) {
+            clearJniException(env);
+            return -1;
+        }
+    }
     const jint rc = radio_engine_start_aircheck_fd(fromHandle(handle), fd, label);
-    if (j_station_label && label) {
+    if (j_station_label != nullptr && label != nullptr) {
         env->ReleaseStringUTFChars(j_station_label, label);
     }
     return rc;
@@ -107,6 +136,7 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSetThermalTier(
 JNIEXPORT void JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSetDucking(
     JNIEnv*, jobject, jlong handle, jfloat gain_linear) {
+    if (!std::isfinite(gain_linear)) return;
     radio_engine_set_ducking(fromHandle(handle), gain_linear);
 }
 
@@ -119,25 +149,35 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSetTransientHol
 JNIEXPORT jstring JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativePollTelemetryJson(
     JNIEnv* env, jobject, jlong handle) {
+    if (env == nullptr) return nullptr;
     RadioTelemetrySnapshot s{};
     if (radio_engine_poll_telemetry(fromHandle(handle), &s) != 0) {
-        return env->NewStringUTF("{}");
+        jstring empty = env->NewStringUTF("{}");
+        clearJniException(env);
+        return empty;
     }
     char inst_buf[96];
-    int pos = 0;
+    std::size_t pos = 0;
     inst_buf[pos++] = '[';
     bool first = true;
     for (int i = 0; i < 12; ++i) {
         if (s.active_instrument_ids[i] == 0xFFU) continue;
-        pos += std::snprintf(inst_buf + pos, sizeof(inst_buf) - static_cast<std::size_t>(pos),
-                             "%s%u", first ? "" : ",", static_cast<unsigned>(s.active_instrument_ids[i]));
+        // Reserve 2 bytes for closing ']' and NUL terminator.
+        const std::size_t avail = (sizeof(inst_buf) > pos + 2U) ? (sizeof(inst_buf) - pos - 1U) : 0U;
+        if (avail == 0U) break;
+        const int n = std::snprintf(inst_buf + pos, avail,
+                                    "%s%u", first ? "" : ",", static_cast<unsigned>(s.active_instrument_ids[i]));
+        if (n < 0 || static_cast<std::size_t>(n) >= avail) {
+            break;
+        }
+        pos += static_cast<std::size_t>(n);
         first = false;
     }
     inst_buf[pos++] = ']';
     inst_buf[pos] = '\0';
 
     char json[768];
-    std::snprintf(
+    const int n = std::snprintf(
         json,
         sizeof(json),
         "{\"xrunCount\":%llu,\"totalFrames\":%llu,\"activeVoices\":%u,"
@@ -158,8 +198,8 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativePollTelemetryJs
         s.pit_ready_instrument_count,
         s.recorded_seconds,
         s.recorded_chapters,
-        static_cast<double>(s.peak_dbfs),
-        static_cast<double>(s.short_term_lufs),
+        finiteOrDefault(s.peak_dbfs, -96.0),
+        finiteOrDefault(s.short_term_lufs, -24.0),
         static_cast<unsigned>(s.output_mode),
         s.recording_active ? "true" : "false",
         s.fallback_active ? "true" : "false",
@@ -171,7 +211,14 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativePollTelemetryJs
         static_cast<unsigned>(s.current_key_pc),
         static_cast<unsigned>(s.current_form_section),
         inst_buf);
-    return env->NewStringUTF(json);
+    if (n < 0 || static_cast<std::size_t>(n) >= sizeof(json)) {
+        jstring fallback = env->NewStringUTF("{}");
+        clearJniException(env);
+        return fallback;
+    }
+    jstring out = env->NewStringUTF(json);
+    clearJniException(env);
+    return out;
 }
 
 JNIEXPORT void JNICALL

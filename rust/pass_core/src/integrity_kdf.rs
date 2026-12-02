@@ -87,6 +87,24 @@ impl RuntimeIntegrityContext {
     }
 }
 
+fn validate_context_field(val: &str, name: &str, max_len: usize) -> Result<()> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(PassError::InvalidInput(format!(
+            "invalid integrity context field: {name}"
+        )));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c == '|' || c == '=' || c.is_control() || c.is_whitespace())
+    {
+        return Err(PassError::InvalidInput(format!(
+            "forbidden delimiter in integrity context field: {name}"
+        )));
+    }
+    Ok(())
+}
+
 /// Derives a 32-byte persistent subkey coupled to update-invariant integrity facts.
 pub fn derive_persistent_key(
     ikm: &[u8],
@@ -99,6 +117,8 @@ pub fn derive_persistent_key(
     if domain.is_empty() || domain.len() > 128 {
         return Err(PassError::InvalidInput("invalid domain".into()));
     }
+    validate_context_field(&ctx.signing_pin_hex, "signing_pin_hex", 256)?;
+    validate_context_field(&ctx.boot_state, "boot_state", 64)?;
     let salt = ctx.digest();
     let hk = Hkdf::<Sha256>::new(Some(&salt), ikm);
     let mut out = SecureBuf::zeroed(32);
@@ -116,6 +136,9 @@ pub fn compute_runtime_verdict_mac(
     if ikm.len() < 16 {
         return Err(PassError::InvalidInput("ikm too short".into()));
     }
+    validate_context_field(&ctx.apk_binary_hash_hex, "apk_binary_hash_hex", 256)?;
+    validate_context_field(&ctx.verified_boot_hash_hex, "verified_boot_hash_hex", 256)?;
+    validate_context_field(&ctx.session_nonce_hex, "session_nonce_hex", 256)?;
     let salt = ctx.digest();
     let hk = Hkdf::<Sha256>::new(Some(&salt), ikm);
     let mut mac_key = SecureBuf::zeroed(32);
@@ -221,5 +244,23 @@ mod tests {
             b"level=critical|gate=allowed|ts=1764500000",
             &mac
         ));
+    }
+
+    #[test]
+    fn integrity_kdf_rejects_delimiter_injection_and_empty_fields() {
+        let ikm = [0x55u8; 32];
+        let injected = PersistentIntegrityContext {
+            signing_pin_hex: "aa|locked=false".into(),
+            device_locked: true,
+            boot_state: "VERIFIED".into(),
+        };
+        assert!(derive_persistent_key(&ikm, &injected, "daytool-db-v1").is_err());
+
+        let rt_injected = RuntimeIntegrityContext {
+            apk_binary_hash_hex: "11".repeat(32),
+            verified_boot_hash_hex: "22|nonce=33".into(),
+            session_nonce_hex: "44".into(),
+        };
+        assert!(compute_runtime_verdict_mac(&ikm, &rt_injected, b"ok").is_err());
     }
 }

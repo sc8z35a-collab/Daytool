@@ -300,6 +300,11 @@ fn tail_cache() -> &'static Mutex<HashMap<PathBuf, TailState>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn commit_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 /// Keys, entries, checkpoints and structural breaks of a parsed chain.
 pub type LoadedChain = (LogKeys, Vec<StoredEntry>, Vec<Checkpoint>, Vec<Break>);
 
@@ -362,10 +367,12 @@ impl LogStore {
         if r.raw(8)? != LOG_MAGIC || r.u16()? != 1 {
             return Err(PassError::Tampered("log header".into()));
         }
-        let keys = LogKeys {
-            mldsa_pk: r.bytes32(MLDSA65_PK_LEN)?.to_vec(),
-            ecdsa_pk: r.bytes32(65)?.to_vec(),
-        };
+        let mldsa_pk = r.bytes32(MLDSA65_PK_LEN)?.to_vec();
+        let ecdsa_pk = r.bytes32(65)?.to_vec();
+        if mldsa_pk.len() != MLDSA65_PK_LEN || ecdsa_pk.len() != 65 {
+            return Err(PassError::Tampered("log header key length".into()));
+        }
+        let keys = LogKeys { mldsa_pk, ecdsa_pk };
         let mut entries = Vec::new();
         while !r.is_empty() {
             let at = r.position();
@@ -390,7 +397,7 @@ impl LogStore {
                     breaks.push(Break {
                         seq_no: entries
                             .last()
-                            .map(|e: &StoredEntry| e.event.seq_no + 1)
+                            .map(|e: &StoredEntry| e.event.seq_no.saturating_add(1))
                             .unwrap_or(1),
                         reason: format!("unreadable record at byte {at}"),
                     });
@@ -515,7 +522,13 @@ impl LogStore {
             None
         };
         let prev_hash = tail.as_ref().map(|t| t.last_hash).unwrap_or([0u8; 64]);
-        event.seq_no = tail.as_ref().map(|t| t.last_seq + 1).unwrap_or(1);
+        event.seq_no = match tail.as_ref() {
+            Some(t) => t
+                .last_seq
+                .checked_add(1)
+                .ok_or_else(|| PassError::Format("log sequence overflow".into()))?,
+            None => 1,
+        };
         let canonical = event.canonical(&prev_hash);
         let eh = entry_hash(&canonical);
         let entry = StoredEntry {
@@ -586,14 +599,37 @@ impl LogStore {
                 "ecdsa signature does not verify".into(),
             ));
         }
+        // Validate and sign any completed checkpoint BEFORE writing the entry to disk so an
+        // invalid or missing checkpoint signature cannot leave a half-committed boundary.
+        let prepared_ckp = match prepared.checkpoint {
+            Some(mut ckp) => {
+                let sig = sig_ecdsa_checkpoint.ok_or_else(|| {
+                    PassError::InvalidInput("checkpoint signature missing".into())
+                })?;
+                ckp.sig_ecdsa = to64(sig)?;
+                if !ecdsa_verify(&keys.ecdsa_pk, &ckp.checkpoint_hash, &ckp.sig_ecdsa) {
+                    return Err(PassError::InvalidInput(
+                        "checkpoint ecdsa signature does not verify".into(),
+                    ));
+                }
+                ckp.sig_mldsa = mldsa.sign(&ckp.checkpoint_hash, CKP_CTX)?;
+                Some(ckp)
+            }
+            None => None,
+        };
         entry.sig_mldsa = mldsa.sign(&entry.entry_hash, ENTRY_CTX)?;
 
+        let _commit_guard = commit_lock().lock().unwrap_or_else(|p| p.into_inner());
         if !self.exists() {
+            if entry.event.seq_no != 1 || entry.prev_hash != [0u8; 64] {
+                return Err(PassError::Busy);
+            }
             self.write_headers(keys)?;
         } else {
             // Refuse a stale prepare (another entry was appended in between).
             let head = self.head()?;
-            if head.seq_no + 1 != entry.event.seq_no || head.last_hash_hex != hex(&entry.prev_hash)
+            if head.seq_no.checked_add(1) != Some(entry.event.seq_no)
+                || head.last_hash_hex != hex(&entry.prev_hash)
             {
                 return Err(PassError::Busy);
             }
@@ -608,16 +644,7 @@ impl LogStore {
         f.write_all(&rec.buf)?;
         f.sync_all()?;
 
-        if let Some(mut ckp) = prepared.checkpoint {
-            let sig = sig_ecdsa_checkpoint
-                .ok_or_else(|| PassError::InvalidInput("checkpoint signature missing".into()))?;
-            ckp.sig_ecdsa = to64(sig)?;
-            if !ecdsa_verify(&keys.ecdsa_pk, &ckp.checkpoint_hash, &ckp.sig_ecdsa) {
-                return Err(PassError::InvalidInput(
-                    "checkpoint ecdsa signature does not verify".into(),
-                ));
-            }
-            ckp.sig_mldsa = mldsa.sign(&ckp.checkpoint_hash, CKP_CTX)?;
+        if let Some(ckp) = prepared_ckp {
             let mut w = ByteWriter::with_capacity(3700);
             w.u64(ckp.id)
                 .u64(ckp.first_seq)
@@ -644,7 +671,7 @@ impl LogStore {
         let Some(t) = cache.get_mut(&self.dir) else {
             return;
         };
-        if t.last_seq + 1 != entry.event.seq_no {
+        if t.last_seq.checked_add(1) != Some(entry.event.seq_no) {
             cache.remove(&self.dir);
             return;
         }
@@ -729,14 +756,23 @@ impl LogStore {
     /// Moves an unreadable chain aside so a new chain can start; the archive keeps the
     /// evidence. Returns the archive file name.
     pub fn quarantine(&self, tag: &str) -> Result<String> {
-        let name = format!("log_chain.broken.{tag}.db");
+        let safe_tag: String = tag
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        if safe_tag.is_empty() {
+            return Err(PassError::InvalidInput("invalid quarantine tag".into()));
+        }
+        let name = format!("log_chain.broken.{safe_tag}.db");
         if self.log_path().exists() {
             fs::rename(self.log_path(), self.dir.join(&name))?;
         }
         if self.ckp_path().exists() {
             fs::rename(
                 self.ckp_path(),
-                self.dir.join(format!("log_checkpoints.broken.{tag}.db")),
+                self.dir
+                    .join(format!("log_checkpoints.broken.{safe_tag}.db")),
             )?;
         }
         self.forget_tail();
@@ -858,21 +894,28 @@ fn verify_loaded(
                 reason: format!("checkpoint {} hash mismatch", c.id),
             });
         }
-        let start = (c.first_seq - 1) as usize;
-        let end = c.last_seq as usize;
-        if end <= entries.len() {
-            let leaves: Vec<[u8; 64]> = entries[start..end].iter().map(|e| e.entry_hash).collect();
-            if merkle_root(&leaves) != c.merkle_root {
+        let start_opt = c
+            .first_seq
+            .checked_sub(1)
+            .and_then(|v| usize::try_from(v).ok());
+        let end_opt = usize::try_from(c.last_seq).ok();
+        match (start_opt, end_opt) {
+            (Some(start), Some(end)) if start <= end && end <= entries.len() => {
+                let leaves: Vec<[u8; 64]> =
+                    entries[start..end].iter().map(|e| e.entry_hash).collect();
+                if merkle_root(&leaves) != c.merkle_root {
+                    breaks.push(Break {
+                        seq_no: c.last_seq,
+                        reason: format!("checkpoint {} Merkle root mismatch", c.id),
+                    });
+                }
+            }
+            _ => {
                 breaks.push(Break {
                     seq_no: c.last_seq,
-                    reason: format!("checkpoint {} Merkle root mismatch", c.id),
+                    reason: format!("checkpoint {} covers missing entries (truncated)", c.id),
                 });
             }
-        } else {
-            breaks.push(Break {
-                seq_no: c.last_seq,
-                reason: format!("checkpoint {} covers missing entries (truncated)", c.id),
-            });
         }
         if !ecdsa_verify(&keys.ecdsa_pk, &c.checkpoint_hash, &c.sig_ecdsa)
             || !mldsa_verify(&keys.mldsa_pk, &c.checkpoint_hash, CKP_CTX, &c.sig_mldsa)
@@ -896,7 +939,7 @@ fn verify_loaded(
     let first_sig_idx = if full {
         0
     } else {
-        ckps.len() * CHECKPOINT_INTERVAL as usize
+        ckps.len().saturating_mul(CHECKPOINT_INTERVAL as usize)
     };
     let to_check = &entries[first_sig_idx.min(entries.len())..];
     let threads = threads.clamp(1, 8);

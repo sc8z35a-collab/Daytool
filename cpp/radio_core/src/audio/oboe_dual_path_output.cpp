@@ -108,6 +108,8 @@ public:
             owner_->output_mode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
             return true;
         }
+        owner_->output_mode_.store(static_cast<uint8_t>(RADIO_OUTPUT_IDLE), std::memory_order_release);
+        owner_->running_.store(false, std::memory_order_release);
         return false;
     }
 
@@ -153,10 +155,26 @@ public:
     }
 
     void onErrorAfterClose(oboe::AudioStream*, oboe::Result) override {
-        // Auto-recover seamlessly on Bluetooth / USB-DAC route changes.
-        if (owner_->running_.load(std::memory_order_acquire)) {
-            openAndStart(sample_rate_hz_, prefer_offload_, recording_active_, quality_, render_cb_, user_data_);
+        // Auto-recover seamlessly on Bluetooth / USB-DAC route changes under stream_mutex_.
+        uint32_t sr = 48000U;
+        bool prefer_offload = true;
+        bool rec = false;
+        RadioQualityTier quality = RADIO_QUALITY_STANDARD;
+        RenderCallbackFn cb = nullptr;
+        void* user_data = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(stream_mutex_);
+            if (!owner_->running_.load(std::memory_order_acquire)) {
+                return;
+            }
+            sr = sample_rate_hz_;
+            prefer_offload = prefer_offload_;
+            rec = recording_active_;
+            quality = quality_;
+            cb = render_cb_;
+            user_data = user_data_;
         }
+        (void)openAndStart(sr, prefer_offload, rec, quality, cb, user_data);
     }
 
 private:
@@ -186,21 +204,28 @@ private:
             return false;
         }
 
+        const int32_t capacity = candidate->getBufferCapacityInFrames();
         if (!offload) {
             // ADPF CPU performance hint on Android 16/17+ (Oboe 1.11.2 AudioStream API)
             candidate->setPerformanceHintEnabled(true);
             // Direct path: target ~30 ms buffer (1440 frames @ 48 kHz) for zero-glitch stability
-            const int32_t target_frames = std::max<int32_t>(
-                candidate->getFramesPerBurst() * 4,
-                static_cast<int32_t>((sample_rate_hz_ * 30U) / 1000U));
-            (void)candidate->setBufferSizeInFrames(
-                std::min(target_frames, candidate->getBufferCapacityInFrames()));
+            const int64_t burst = std::max<int64_t>(0, candidate->getFramesPerBurst());
+            const int64_t ms30 = (static_cast<int64_t>(sample_rate_hz_) * 30LL) / 1000LL;
+            const int64_t target_frames = std::max<int64_t>(burst * 4LL, ms30);
+            if (capacity > 0 && target_frames > 0) {
+                const int32_t clamped = static_cast<int32_t>(
+                    std::min<int64_t>(target_frames, static_cast<int64_t>(capacity)));
+                (void)candidate->setBufferSizeInFrames(clamped);
+            }
         } else {
             // Offload path: burst 4s (Ultra) or 6s (Standard) into DSP offload buffer
-            const int32_t secs = (quality_ == RADIO_QUALITY_ULTRA) ? 4 : 6;
-            const int32_t desired = static_cast<int32_t>(sample_rate_hz_) * secs;
-            (void)candidate->setBufferSizeInFrames(
-                std::min(desired, candidate->getBufferCapacityInFrames()));
+            const int64_t secs = (quality_ == RADIO_QUALITY_ULTRA) ? 4LL : 6LL;
+            const int64_t desired = static_cast<int64_t>(sample_rate_hz_) * secs;
+            if (capacity > 0 && desired > 0) {
+                const int32_t clamped = static_cast<int32_t>(
+                    std::min<int64_t>(desired, static_cast<int64_t>(capacity)));
+                (void)candidate->setBufferSizeInFrames(clamped);
+            }
         }
 
         const oboe::Result start_res = candidate->requestStart();
@@ -245,30 +270,36 @@ public:
                       RadioQualityTier,
                       RenderCallbackFn,
                       void*) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        prefer_offload_ = prefer_offload;
         const RadioOutputMode mode = recording_active
             ? RADIO_OUTPUT_DIRECT_RECORDING
-            : (prefer_offload ? RADIO_OUTPUT_OFFLOAD : RADIO_OUTPUT_DIRECT_FALLBACK);
+            : (prefer_offload_ ? RADIO_OUTPUT_OFFLOAD : RADIO_OUTPUT_DIRECT_FALLBACK);
         owner_->output_mode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
         owner_->running_.store(true, std::memory_order_release);
         return true;
     }
 
     bool reconfigureForRecording(bool recording_active, RadioQualityTier) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         if (!owner_->running_.load(std::memory_order_acquire)) return true;
         const RadioOutputMode mode = recording_active
             ? RADIO_OUTPUT_DIRECT_RECORDING
-            : RADIO_OUTPUT_OFFLOAD;
+            : (prefer_offload_ ? RADIO_OUTPUT_OFFLOAD : RADIO_OUTPUT_DIRECT_FALLBACK);
         owner_->output_mode_.store(static_cast<uint8_t>(mode), std::memory_order_release);
         return true;
     }
 
     void closeStream() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         owner_->output_mode_.store(static_cast<uint8_t>(RADIO_OUTPUT_IDLE), std::memory_order_release);
         owner_->running_.store(false, std::memory_order_release);
     }
 
 private:
     OboeDualPathOutput* owner_{nullptr};
+    std::mutex state_mutex_;
+    bool prefer_offload_{true};
 };
 
 #endif

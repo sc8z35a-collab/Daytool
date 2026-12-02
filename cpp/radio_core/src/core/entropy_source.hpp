@@ -6,6 +6,7 @@
 #include <cstring>
 
 #if defined(__linux__) || defined(__ANDROID__)
+#include <cerrno>
 #include <sys/random.h>
 #endif
 
@@ -80,8 +81,11 @@ public:
 
     int32_t nextRange(int32_t min_inclusive, int32_t max_inclusive) noexcept {
         if (max_inclusive <= min_inclusive) return min_inclusive;
-        const uint64_t span = static_cast<uint64_t>(max_inclusive - min_inclusive) + 1ULL;
-        return min_inclusive + static_cast<int32_t>(nextU64() % span);
+        const int64_t min64 = static_cast<int64_t>(min_inclusive);
+        const int64_t max64 = static_cast<int64_t>(max_inclusive);
+        const uint64_t span = static_cast<uint64_t>(max64 - min64) + 1ULL;
+        const uint64_t offset = (span == 0ULL) ? nextU64() : (nextU64() % span);
+        return static_cast<int32_t>(min64 + static_cast<int64_t>(offset));
     }
 
 private:
@@ -99,8 +103,20 @@ private:
     static void fillOsRandom(void* dst, std::size_t len) noexcept {
         bool ok = false;
 #if defined(__linux__) || defined(__ANDROID__)
-        const ssize_t n = ::getrandom(dst, len, 0);
-        ok = (n == static_cast<ssize_t>(len));
+        auto* out = static_cast<uint8_t*>(dst);
+        std::size_t got = 0;
+        while (got < len) {
+            const ssize_t n = ::getrandom(out + got, len - got, 0);
+            if (n > 0) {
+                got += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        ok = (got == len);
 #endif
         if (!ok) {
             const uint64_t now = static_cast<uint64_t>(
