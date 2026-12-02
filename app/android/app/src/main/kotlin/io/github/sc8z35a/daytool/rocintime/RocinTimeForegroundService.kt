@@ -140,8 +140,11 @@ class RocinTimeForegroundService : Service() {
                     putExtra(EXTRA_SUBTITLE, subtitle)
                     putExtra(EXTRA_PROGRESS, 0)
                 }
-                context.startService(intent)
-                true
+                val started = context.startService(intent) != null
+                if (!started) {
+                    isForegroundActive = false
+                }
+                started
             } catch (t: Throwable) {
                 isForegroundActive = false
                 CrashRecorder.recordNonFatal(context, "rocintime_fgs_start_fallback", t)
@@ -168,6 +171,7 @@ class RocinTimeForegroundService : Service() {
         }
     }
 
+    private val wakeLockLock = Any()
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -209,14 +213,17 @@ class RocinTimeForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15/16/17 mandatory mediaProcessing timeout handler: cooperatively cancel native
         // work and terminate foreground service within the OS grace window.
-        if (RocinTimeNativeBridge.isAvailable) {
-            runCatching { RocinTimeNativeBridge.nativeRequestCancel() }
+        try {
+            if (RocinTimeNativeBridge.isAvailable) {
+                runCatching { RocinTimeNativeBridge.nativeRequestCancel() }
+            }
+            runCatching { onTimeoutCallback?.invoke(fgsType) }
+        } finally {
+            isForegroundActive = false
+            releaseWakeLock()
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
         }
-        onTimeoutCallback?.invoke(fgsType)
-        isForegroundActive = false
-        releaseWakeLock()
-        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-        runCatching { stopSelf() }
     }
 
     override fun onDestroy() {
@@ -226,10 +233,14 @@ class RocinTimeForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun acquireWakeLock() {
+    private fun acquireWakeLock() = synchronized(wakeLockLock) {
         runCatching {
-            if (wakeLock?.isHeld == true) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val existing = wakeLock
+            if (existing != null) {
+                existing.acquire(6L * 60L * 60L * 1000L)
+                return@synchronized
+            }
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@synchronized
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:RocinTimeWakeLock").apply {
                 setReferenceCounted(false)
                 acquire(6L * 60L * 60L * 1000L)
@@ -237,9 +248,10 @@ class RocinTimeForegroundService : Service() {
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun releaseWakeLock() = synchronized(wakeLockLock) {
         runCatching {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
+            val existing = wakeLock
+            if (existing != null && existing.isHeld) existing.release()
         }
         wakeLock = null
     }

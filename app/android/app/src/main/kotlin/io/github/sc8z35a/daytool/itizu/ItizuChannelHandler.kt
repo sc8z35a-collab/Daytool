@@ -2,6 +2,7 @@ package io.github.sc8z35a.daytool.itizu
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -24,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Flutter MethodChannel (`io.github.sc8z35a.daytool/itizu`) and EventChannel
@@ -42,6 +44,20 @@ class ItizuChannelHandler(
         const val REQ_LOCATION_PERMS = 46101
         const val REQ_IMPORT_PACK_SAF = 46102
         const val REQ_CREATE_EXPORT_DOC = 46103
+
+        private const val MAX_HORIZON_TABLE_BYTES = 32L * 1024L * 1024L
+        private const val MAX_MANIFEST_BYTES = 4L * 1024L * 1024L
+
+        internal fun sanitizeExportFileName(raw: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+            if (base.isEmpty() || base == "." || base == "..") return "country_itizu_export.json"
+            val cleaned = base
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .replace("..", "_")
+                .trimStart('.')
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "country_itizu_export.json"
+            return cleaned.take(120)
+        }
     }
 
     private val context: Context = activity.applicationContext
@@ -55,6 +71,7 @@ class ItizuChannelHandler(
     private val stagingPackDir = File(packRootDir, "staging")
     private val anchorStore = ItizuAnchorFileStore(anchorDir, keys)
 
+    @Volatile
     private var eventSink: EventChannel.EventSink? = null
     private var pendingPermResult: MethodChannel.Result? = null
     private var pendingPackImportResult: MethodChannel.Result? = null
@@ -76,16 +93,33 @@ class ItizuChannelHandler(
                 eventSink = null
             }
         })
-        worker.execute {
-            runCatching { keys.ensureKeys() }
-            loadHorizonTableIfPresent()
+        runCatching {
+            worker.execute {
+                runCatching { keys.ensureKeys() }
+                loadHorizonTableIfPresent()
+            }
         }
     }
 
     private fun loadHorizonTableIfPresent() {
         val f = File(activePackDir, "aichi_horizon_v1.bin")
-        if (f.isFile) {
+        if (f.isFile && f.length() in 12L..MAX_HORIZON_TABLE_BYTES) {
             runCatching { gnssController.loadDemHorizonTable(f.readBytes()) }
+        }
+    }
+
+    private fun runWorker(result: MethodChannel.Result, errorCode: String, block: () -> Any?) {
+        try {
+            worker.execute {
+                try {
+                    val value = block()
+                    main.post { result.success(value) }
+                } catch (e: Throwable) {
+                    main.post { result.error(errorCode, e.message ?: e.javaClass.simpleName, null) }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            main.post { result.error("DISPOSED", "Itizu handler disposed", null) }
         }
     }
 
@@ -99,6 +133,18 @@ class ItizuChannelHandler(
     }
 
     fun dispose() {
+        eventSink = null
+        val permCb = pendingPermResult
+        pendingPermResult = null
+        permCb?.let { main.post { runCatching { it.success(false) } } }
+        val packCb = pendingPackImportResult
+        pendingPackImportResult = null
+        pendingPackPubKeyHex = ""
+        packCb?.let { main.post { runCatching { it.error("DISPOSED", "Itizu handler disposed", null) } } }
+        val expCb = pendingExportResult
+        pendingExportResult = null
+        pendingExportContent = ""
+        expCb?.let { main.post { runCatching { it.error("DISPOSED", "Itizu handler disposed", null) } } }
         gnssController.dispose()
         worker.shutdownNow()
     }
@@ -106,7 +152,7 @@ class ItizuChannelHandler(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "checkEnvironment" -> {
-                worker.execute {
+                runWorker(result, "ENV_CHECK_FAILED") {
                     val protection = runCatching { keys.ensureKeys() }.getOrDefault("AndroidKeyStore")
                     val caps = gnssController.probeCapabilities().toMutableMap()
                     caps["apiLevel"] = Build.VERSION.SDK_INT
@@ -119,7 +165,7 @@ class ItizuChannelHandler(
                     caps["keystoreProtection"] = protection
                     caps["publicKeySpkiBase64"] = runCatching { keys.publicKeySpkiBase64() }.getOrDefault("")
                     caps["installedPack"] = inspectInstalledPack()
-                    main.post { result.success(caps) }
+                    caps
                 }
             }
             "requestLocationPermissions" -> handleLocationPermissions(result)
@@ -131,56 +177,48 @@ class ItizuChannelHandler(
             "reconcileDualAnchor" -> {
                 val dbStatusStr = call.argument<String>("dbStatus") ?: "MISSING"
                 val dbMap = call.argument<Map<String, Any?>>("dbSnapshot")
-                worker.execute {
-                    try {
-                        keys.ensureKeys()
-                        val dbStatus = ItizuAnchorReadStatus.valueOf(dbStatusStr)
-                        val dbSnap = dbMap?.let { snapshotFromMap(it) }
-                        val (sealStatus, sealSnap) = anchorStore.read()
-                        val nowClock = clock.now()
-                        val res = ItizuDualAnchorPolicy.reconcile(
-                            dbStatus = dbStatus,
-                            dbState = dbSnap,
-                            sealStatus = sealStatus,
-                            sealState = sealSnap,
-                            now = nowClock,
-                        )
-                        var sealMac = ""
-                        var sealSig = ""
-                        if (res.action == ItizuReconcileAction.HEAL_SEAL_FROM_DB ||
-                            res.action == ItizuReconcileAction.TAMPER_HALT
-                        ) {
-                            val pair = anchorStore.write(res.authoritative)
-                            sealMac = pair.first
-                            sealSig = pair.second
-                        }
-                        if (res.auditCode != null) {
-                            runCatching {
-                                securityEngine.appendSecuaAuditEvent(
-                                    eventCode = res.auditCode,
-                                    severity = if (res.action == ItizuReconcileAction.TAMPER_HALT) "critical" else "warning",
-                                    layer = "L22",
-                                    detail = "country_itizu:${res.detail}",
-                                )
-                            }
-                        }
-                        main.post {
-                            result.success(
-                                mapOf(
-                                    "action" to res.action.name,
-                                    "auditCode" to res.auditCode,
-                                    "detail" to res.detail,
-                                    "snapshot" to snapshotToMap(res.authoritative),
-                                    "sealMacHex" to sealMac,
-                                    "sealEcdsaSigBase64" to sealSig,
-                                    "clockElapsedMs" to nowClock.elapsedMs,
-                                    "clockBootCount" to (nowClock.bootCount ?: -1),
-                                ),
+                runWorker(result, "RECONCILE_FAILED") {
+                    keys.ensureKeys()
+                    val dbStatus = ItizuAnchorReadStatus.valueOf(dbStatusStr)
+                    val dbSnap = dbMap?.let { snapshotFromMap(it) }
+                    val (sealStatus, sealSnap) = anchorStore.read()
+                    val nowClock = clock.now()
+                    val res = ItizuDualAnchorPolicy.reconcile(
+                        dbStatus = dbStatus,
+                        dbState = dbSnap,
+                        sealStatus = sealStatus,
+                        sealState = sealSnap,
+                        now = nowClock,
+                    )
+                    var sealMac = ""
+                    var sealSig = ""
+                    if (res.action == ItizuReconcileAction.HEAL_SEAL_FROM_DB ||
+                        res.action == ItizuReconcileAction.TAMPER_HALT
+                    ) {
+                        val pair = anchorStore.write(res.authoritative)
+                        sealMac = pair.first
+                        sealSig = pair.second
+                    }
+                    if (res.auditCode != null) {
+                        runCatching {
+                            securityEngine.appendSecuaAuditEvent(
+                                eventCode = res.auditCode,
+                                severity = if (res.action == ItizuReconcileAction.TAMPER_HALT) "critical" else "warning",
+                                layer = "L22",
+                                detail = "country_itizu:${res.detail}",
                             )
                         }
-                    } catch (e: Throwable) {
-                        main.post { result.error("RECONCILE_FAILED", e.message, null) }
                     }
+                    mapOf(
+                        "action" to res.action.name,
+                        "auditCode" to res.auditCode,
+                        "detail" to res.detail,
+                        "snapshot" to snapshotToMap(res.authoritative),
+                        "sealMacHex" to sealMac,
+                        "sealEcdsaSigBase64" to sealSig,
+                        "clockElapsedMs" to nowClock.elapsedMs,
+                        "clockBootCount" to (nowClock.bootCount ?: -1),
+                    )
                 }
             }
             "commitAnchorState" -> {
@@ -189,72 +227,54 @@ class ItizuChannelHandler(
                     result.error("INVALID_ARG", "snapshot missing", null)
                     return
                 }
-                worker.execute {
-                    try {
-                        val res = ItizuLocationForegroundService.withBoundedCommitWakeLock(context) {
-                            keys.ensureKeys()
-                            val nowClock = clock.now()
-                            val snap = snapshotFromMap(snapMap).copy(
-                                lastElapsedMs = nowClock.elapsedMs,
-                                lastBootCount = nowClock.bootCount ?: -1,
-                            )
-                            val (macHex, ecdsaSig) = anchorStore.write(snap)
-                            mapOf(
-                                "sealMacHex" to macHex,
-                                "sealEcdsaSigBase64" to ecdsaSig,
-                                "clockElapsedMs" to nowClock.elapsedMs,
-                                "clockBootCount" to (nowClock.bootCount ?: -1),
-                            )
-                        }
-                        main.post { result.success(res) }
-                    } catch (e: Throwable) {
-                        main.post { result.error("ANCHOR_COMMIT_FAILED", e.message, null) }
+                runWorker(result, "ANCHOR_COMMIT_FAILED") {
+                    ItizuLocationForegroundService.withBoundedCommitWakeLock(context) {
+                        keys.ensureKeys()
+                        val nowClock = clock.now()
+                        val snap = snapshotFromMap(snapMap).copy(
+                            lastElapsedMs = nowClock.elapsedMs,
+                            lastBootCount = nowClock.bootCount ?: -1,
+                        )
+                        val (macHex, ecdsaSig) = anchorStore.write(snap)
+                        mapOf(
+                            "sealMacHex" to macHex,
+                            "sealEcdsaSigBase64" to ecdsaSig,
+                            "clockElapsedMs" to nowClock.elapsedMs,
+                            "clockBootCount" to (nowClock.bootCount ?: -1),
+                        )
                     }
                 }
             }
             "generateSeasonCommitment" -> {
                 val season = call.argument<Int>("season") ?: 1
                 val spotIds = call.argument<List<String>>("spotIds") ?: emptyList()
-                worker.execute {
-                    try {
-                        val commit = ItizuCommitRevealEngine.generateSeasonCommitment(season, spotIds)
-                        val itemsList = commit.items.map {
-                            mapOf("index" to it.index, "spotId" to it.spotId, "saltHex" to it.saltHex)
-                        }
-                        main.post {
-                            result.success(
-                                mapOf(
-                                    "season" to commit.season,
-                                    "merkleRootHex" to commit.merkleRootHex,
-                                    "items" to itemsList,
-                                ),
-                            )
-                        }
-                    } catch (e: Throwable) {
-                        main.post { result.error("COMMIT_GEN_FAILED", e.message, null) }
+                runWorker(result, "COMMIT_GEN_FAILED") {
+                    val commit = ItizuCommitRevealEngine.generateSeasonCommitment(season, spotIds)
+                    val itemsList = commit.items.map {
+                        mapOf("index" to it.index, "spotId" to it.spotId, "saltHex" to it.saltHex)
                     }
+                    mapOf(
+                        "season" to commit.season,
+                        "merkleRootHex" to commit.merkleRootHex,
+                        "items" to itemsList,
+                    )
                 }
             }
             "generateMerkleProof" -> {
                 val season = call.argument<Int>("season") ?: 1
                 val targetIndex = call.argument<Int>("targetIndex") ?: 0
                 val rawItems = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
-                worker.execute {
-                    try {
-                        val items = rawItems.map {
-                            ItizuCommitRevealEngine.SeasonCommitmentItem(
-                                index = (it["index"] as Number).toInt(),
-                                spotId = it["spotId"] as String,
-                                saltHex = it["saltHex"] as String,
-                            )
-                        }
-                        val proof = ItizuCommitRevealEngine.generateMerkleProof(season, items, targetIndex)
-                        val list = proof.map {
-                            mapOf("siblingHashHex" to it.siblingHashHex, "isRightSibling" to it.isRightSibling)
-                        }
-                        main.post { result.success(list) }
-                    } catch (e: Throwable) {
-                        main.post { result.error("MERKLE_PROOF_FAILED", e.message, null) }
+                runWorker(result, "MERKLE_PROOF_FAILED") {
+                    val items = rawItems.map {
+                        ItizuCommitRevealEngine.SeasonCommitmentItem(
+                            index = (it["index"] as Number).toInt(),
+                            spotId = it["spotId"] as String,
+                            saltHex = it["saltHex"] as String,
+                        )
+                    }
+                    val proof = ItizuCommitRevealEngine.generateMerkleProof(season, items, targetIndex)
+                    proof.map {
+                        mapOf("siblingHashHex" to it.siblingHashHex, "isRightSibling" to it.isRightSibling)
                     }
                 }
             }
@@ -262,24 +282,16 @@ class ItizuChannelHandler(
                 val prevHash = call.argument<String>("prevEntrySha512")
                     ?: ItizuHashChainAndProof.GENESIS_HASH_SHA512
                 val canonicalPayload = call.argument<String>("canonicalPayloadJson") ?: "{}"
-                worker.execute {
-                    try {
-                        keys.ensureKeys()
-                        val entrySha512 = ItizuHashChainAndProof.computeEntrySha512(prevHash, canonicalPayload)
-                        val sigBase64 = keys.signEcdsaP256Base64(entrySha512.toByteArray(Charsets.UTF_8))
-                        val spkiBase64 = keys.publicKeySpkiBase64()
-                        main.post {
-                            result.success(
-                                mapOf(
-                                    "entrySha512" to entrySha512,
-                                    "signatureBase64" to sigBase64,
-                                    "publicKeySpkiBase64" to spkiBase64,
-                                ),
-                            )
-                        }
-                    } catch (e: Throwable) {
-                        main.post { result.error("SIGN_ARRIVAL_FAILED", e.message, null) }
-                    }
+                runWorker(result, "SIGN_ARRIVAL_FAILED") {
+                    keys.ensureKeys()
+                    val entrySha512 = ItizuHashChainAndProof.computeEntrySha512(prevHash, canonicalPayload)
+                    val sigBase64 = keys.signEcdsaP256Base64(entrySha512.toByteArray(Charsets.UTF_8))
+                    val spkiBase64 = keys.publicKeySpkiBase64()
+                    mapOf(
+                        "entrySha512" to entrySha512,
+                        "signatureBase64" to sigBase64,
+                        "publicKeySpkiBase64" to spkiBase64,
+                    )
                 }
             }
             "computeGeodesicInverse" -> {
@@ -297,7 +309,7 @@ class ItizuChannelHandler(
                 val targetLon = call.argument<Number>("targetLon")?.toDouble() ?: 137.5582
                 val targetElev = call.argument<Number>("targetElevationM")?.toDouble() ?: 200.0
                 val profile = ItizuBicycleProfile.fromId(call.argument<String>("profile"))
-                worker.execute {
+                runWorker(result, "ROUTE_FAILED") {
                     val graphFile = File(activePackDir, "aichi_graph_v1.json")
                     val loaded = ItizuOfflineBicycleRouter.loadGraphFromFile(graphFile)
                     val route = if (loaded != null) {
@@ -319,18 +331,14 @@ class ItizuChannelHandler(
                         targetElevationM = targetElev,
                         profile = profile,
                     )
-                    main.post {
-                        result.success(
-                            mapOf(
-                                "points" to finalRoute.points.map { listOf(it.lat, it.lon) },
-                                "totalDistanceM" to finalRoute.totalDistanceM,
-                                "elevationGainM" to finalRoute.elevationGainM,
-                                "elevationLossM" to finalRoute.elevationLossM,
-                                "profile" to finalRoute.profile.id,
-                                "engineMode" to finalRoute.engineMode,
-                            ),
-                        )
-                    }
+                    mapOf(
+                        "points" to finalRoute.points.map { listOf(it.lat, it.lon) },
+                        "totalDistanceM" to finalRoute.totalDistanceM,
+                        "elevationGainM" to finalRoute.elevationGainM,
+                        "elevationLossM" to finalRoute.elevationLossM,
+                        "profile" to finalRoute.profile.id,
+                        "engineMode" to finalRoute.engineMode,
+                    )
                 }
             }
             "startTrackingMission" -> {
@@ -364,6 +372,10 @@ class ItizuChannelHandler(
                 result.success(gnssController.triggerAgnssPrewarm())
             }
             "importOfflinePackFromSaf" -> {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    result.error("ACTIVITY_DESTROYED", "画面が終了しています", null)
+                    return
+                }
                 val pubKeyHex = call.argument<String>("pinnedPubKeyHex") ?: ""
                 if (pendingPackImportResult != null) {
                     result.error("BUSY", "パック読込処理が進行中です", null)
@@ -375,11 +387,21 @@ class ItizuChannelHandler(
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "application/zip"
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_IMPORT_PACK_SAF)
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(intent, REQ_IMPORT_PACK_SAF)
+                } catch (t: Throwable) {
+                    pendingPackImportResult = null
+                    pendingPackPubKeyHex = ""
+                    result.error("PACK_PICKER_FAILED", t.message ?: t.javaClass.simpleName, null)
+                }
             }
             "exportTextToSaf" -> {
-                val fileName = call.argument<String>("fileName") ?: "country_itizu_export.json"
+                if (activity.isFinishing || activity.isDestroyed) {
+                    result.error("ACTIVITY_DESTROYED", "画面が終了しています", null)
+                    return
+                }
+                val fileName = sanitizeExportFileName(call.argument<String>("fileName") ?: "country_itizu_export.json")
                 val mimeType = call.argument<String>("mimeType") ?: "application/json"
                 val content = call.argument<String>("content") ?: ""
                 if (pendingExportResult != null) {
@@ -393,48 +415,81 @@ class ItizuChannelHandler(
                     type = mimeType
                     putExtra(Intent.EXTRA_TITLE, fileName)
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_CREATE_EXPORT_DOC)
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(intent, REQ_CREATE_EXPORT_DOC)
+                } catch (t: Throwable) {
+                    pendingExportResult = null
+                    pendingExportContent = ""
+                    result.error("EXPORT_PICKER_FAILED", t.message ?: t.javaClass.simpleName, null)
+                }
             }
             "shareTemporaryExport" -> {
-                val fileName = (call.argument<String>("fileName") ?: "country_itizu_export.json")
-                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val safeName = sanitizeExportFileName(call.argument<String>("fileName") ?: "country_itizu_export.json")
                 val mimeType = call.argument<String>("mimeType") ?: "application/json"
                 val content = call.argument<String>("content") ?: ""
-                worker.execute {
-                    try {
-                        val exportDir = File(context.cacheDir, "itizu_exports").apply { mkdirs() }
-                        // Sweep stale temporary exports
-                        exportDir.listFiles()?.forEach { f ->
-                            if (System.currentTimeMillis() - f.lastModified() > 3_600_000L) f.delete()
+                try {
+                    worker.execute {
+                        try {
+                            val exportDir = File(context.cacheDir, "itizu_exports").apply { mkdirs() }
+                            // Sweep stale temporary exports
+                            exportDir.listFiles()?.forEach { f ->
+                                if (System.currentTimeMillis() - f.lastModified() > 3_600_000L) f.delete()
+                            }
+                            val dot = safeName.lastIndexOf('.')
+                            val uniqueName = if (dot > 0) {
+                                "${safeName.substring(0, dot)}_${System.nanoTime()}${safeName.substring(dot)}"
+                            } else {
+                                "${safeName}_${System.nanoTime()}"
+                            }
+                            val outFile = File(exportDir, uniqueName)
+                            outFile.writeText(content, Charsets.UTF_8)
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                outFile,
+                            )
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = mimeType
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                clipData = ClipData.newRawUri("Country Itizu Export", uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            val chooser = Intent.createChooser(shareIntent, "Country Itizu 記録を共有")
+                            main.post {
+                                if (activity.isFinishing || activity.isDestroyed) {
+                                    result.error("ACTIVITY_DESTROYED", "画面が終了しています", null)
+                                    return@post
+                                }
+                                try {
+                                    activity.startActivity(chooser)
+                                    result.success(true)
+                                } catch (e: Throwable) {
+                                    result.error("SHARE_FAILED", e.message ?: e.javaClass.simpleName, null)
+                                }
+                            }
+                        } catch (e: Throwable) {
+                            main.post { result.error("SHARE_FAILED", e.message, null) }
                         }
-                        val outFile = File(exportDir, fileName)
-                        outFile.writeText(content, Charsets.UTF_8)
-                        val uri = FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.fileprovider",
-                            outFile,
-                        )
-                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                            type = mimeType
-                            putExtra(Intent.EXTRA_STREAM, uri)
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        val chooser = Intent.createChooser(shareIntent, "Country Itizu 記録を共有")
-                        main.post {
-                            activity.startActivity(chooser)
-                            result.success(true)
-                        }
-                    } catch (e: Throwable) {
-                        main.post { result.error("SHARE_FAILED", e.message, null) }
                     }
+                } catch (_: RejectedExecutionException) {
+                    main.post { result.error("DISPOSED", "Itizu handler disposed", null) }
                 }
             }
             "launchExternalGoogleMaps" -> {
-                val lat = call.argument<Number>("lat")?.toDouble() ?: 0.0
-                val lon = call.argument<Number>("lon")?.toDouble() ?: 0.0
+                val lat = call.argument<Number>("lat")?.toDouble()
+                val lon = call.argument<Number>("lon")?.toDouble()
+                if (lat == null || lon == null || !lat.isFinite() || !lon.isFinite() ||
+                    lat !in -90.0..90.0 || lon !in -180.0..180.0 ||
+                    activity.isFinishing || activity.isDestroyed
+                ) {
+                    result.success(false)
+                    return
+                }
+                val latStr = java.lang.String.format(java.util.Locale.US, "%.6f", lat)
+                val lonStr = java.lang.String.format(java.util.Locale.US, "%.6f", lon)
                 val uri = Uri.parse(
-                    "https://www.google.com/maps/dir/?api=1&destination=$lat,$lon&travelmode=bicycling",
+                    "https://www.google.com/maps/dir/?api=1&destination=$latStr,$lonStr&travelmode=bicycling",
                 )
                 val opened = try {
                     val mapsIntent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -470,12 +525,17 @@ class ItizuChannelHandler(
             result.success(true)
             return
         }
-        if (pendingPermResult != null) {
+        if (activity.isFinishing || activity.isDestroyed || pendingPermResult != null) {
             result.success(false)
             return
         }
         pendingPermResult = result
-        ActivityCompat.requestPermissions(activity, needed.toTypedArray(), REQ_LOCATION_PERMS)
+        try {
+            ActivityCompat.requestPermissions(activity, needed.toTypedArray(), REQ_LOCATION_PERMS)
+        } catch (_: Throwable) {
+            pendingPermResult = null
+            result.success(false)
+        }
     }
 
     fun onRequestPermissionsResult(requestCode: Int, grantResults: IntArray): Boolean {
@@ -496,38 +556,31 @@ class ItizuChannelHandler(
                 val cb = pendingPackImportResult ?: return true
                 val pubHex = pendingPackPubKeyHex
                 pendingPackImportResult = null
+                pendingPackPubKeyHex = ""
                 if (resultCode != Activity.RESULT_OK || data?.data == null) {
                     cb.success(null)
                     return true
                 }
                 val uri = data.data!!
-                worker.execute {
-                    try {
-                        val verified = context.contentResolver.openInputStream(uri)?.use { stream ->
-                            ItizuOfflinePackVerifier.verifyAndExtractZip(
-                                zipStream = stream,
-                                stagingDir = stagingPackDir,
-                                activeDir = activePackDir,
-                                pinnedPubKeyHex = pubHex,
-                            )
-                        } ?: error("選択されたファイルを開けませんでした")
-                        loadHorizonTableIfPresent()
-                        main.post {
-                            cb.success(
-                                mapOf(
-                                    "packId" to verified.packId,
-                                    "packVersion" to verified.packVersion,
-                                    "osmSnapshotDate" to verified.osmSnapshotDate,
-                                    "attribution" to verified.attribution,
-                                    "fileCount" to verified.fileCount,
-                                    "totalBytes" to verified.totalBytes,
-                                    "pmtilesPath" to resolveInstalledPmtiles()?.absolutePath,
-                                ),
-                            )
-                        }
-                    } catch (e: Throwable) {
-                        main.post { cb.error("PACK_VERIFY_FAILED", e.message, null) }
-                    }
+                runWorker(cb, "PACK_VERIFY_FAILED") {
+                    val verified = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        ItizuOfflinePackVerifier.verifyAndExtractZip(
+                            zipStream = stream,
+                            stagingDir = stagingPackDir,
+                            activeDir = activePackDir,
+                            pinnedPubKeyHex = pubHex,
+                        )
+                    } ?: error("選択されたファイルを開けませんでした")
+                    loadHorizonTableIfPresent()
+                    mapOf(
+                        "packId" to verified.packId,
+                        "packVersion" to verified.packVersion,
+                        "osmSnapshotDate" to verified.osmSnapshotDate,
+                        "attribution" to verified.attribution,
+                        "fileCount" to verified.fileCount,
+                        "totalBytes" to verified.totalBytes,
+                        "pmtilesPath" to resolveInstalledPmtiles()?.absolutePath,
+                    )
                 }
                 return true
             }
@@ -541,16 +594,12 @@ class ItizuChannelHandler(
                     return true
                 }
                 val uri = data.data!!
-                worker.execute {
-                    try {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(content.toByteArray(Charsets.UTF_8))
-                            out.flush()
-                        } ?: error("出力先を開けませんでした")
-                        main.post { cb.success(true) }
-                    } catch (e: Throwable) {
-                        main.post { cb.error("EXPORT_WRITE_FAILED", e.message, null) }
-                    }
+                runWorker(cb, "EXPORT_WRITE_FAILED") {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("出力先を開けませんでした")
+                    true
                 }
                 return true
             }
@@ -559,6 +608,7 @@ class ItizuChannelHandler(
     }
 
     private fun openDeviceSetting(target: String): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
         val candidates = when (target) {
             "hyperos_autostart" -> listOf(
                 Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
@@ -592,7 +642,7 @@ class ItizuChannelHandler(
 
     private fun inspectInstalledPack(): Map<String, Any?>? {
         val manifestFile = File(activePackDir, "pack_manifest.json")
-        if (!manifestFile.isFile) return null
+        if (!manifestFile.isFile || manifestFile.length() > MAX_MANIFEST_BYTES) return null
         return runCatching {
             val m = JSONObject(manifestFile.readText(Charsets.UTF_8))
             val pmtiles = resolveInstalledPmtiles()

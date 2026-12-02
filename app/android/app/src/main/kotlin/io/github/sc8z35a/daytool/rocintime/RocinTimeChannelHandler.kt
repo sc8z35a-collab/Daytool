@@ -61,6 +61,7 @@ class RocinTimeChannelHandler(
     private val storage = RocinTimeStorageHelper(context)
     private val beacon = RocinTimeBeaconClient()
 
+    @Volatile
     private var eventSink: EventChannel.EventSink? = null
     private var pendingPickerResult: MethodChannel.Result? = null
     private var pendingDeleteResult: MethodChannel.Result? = null
@@ -89,6 +90,13 @@ class RocinTimeChannelHandler(
     }
 
     fun dispose() {
+        eventSink = null
+        val pickerCb = pendingPickerResult
+        pendingPickerResult = null
+        pickerCb?.let { main.post { runCatching { it.error("DISPOSED", "Rocin'Time handler disposed", null) } } }
+        val deleteCb = pendingDeleteResult
+        pendingDeleteResult = null
+        deleteCb?.let { main.post { runCatching { it.error("DISPOSED", "Rocin'Time handler disposed", null) } } }
         RocinTimeForegroundService.onTimeoutCallback = null
         RocinTimeForegroundService.stopSafely(context)
         if (RocinTimeNativeBridge.isAvailable) {
@@ -109,22 +117,26 @@ class RocinTimeChannelHandler(
                     return true
                 }
                 val uris = collectUris(data)
-                worker.execute {
-                    try {
-                        val items = uris.map { uri ->
-                            val info = storage.queryUriMetadata(uri)
-                            mapOf(
-                                "uri" to info.uriString,
-                                "name" to info.displayName,
-                                "mime" to info.mimeType,
-                                "sizeBytes" to info.sizeBytes,
-                                "entryType" to info.entryType,
-                            )
+                try {
+                    worker.execute {
+                        try {
+                            val items = uris.map { uri ->
+                                val info = storage.queryUriMetadata(uri)
+                                mapOf(
+                                    "uri" to info.uriString,
+                                    "name" to info.displayName,
+                                    "mime" to info.mimeType,
+                                    "sizeBytes" to info.sizeBytes,
+                                    "entryType" to info.entryType,
+                                )
+                            }
+                            main.post { cb.success(items) }
+                        } catch (t: Throwable) {
+                            main.post { cb.error("PICK_FAILED", t.message, null) }
                         }
-                        main.post { cb.success(items) }
-                    } catch (t: Throwable) {
-                        main.post { cb.error("PICK_FAILED", t.message, null) }
                     }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    main.post { cb.error("DISPOSED", "Rocin'Time handler disposed", null) }
                 }
                 return true
             }
@@ -164,7 +176,7 @@ class RocinTimeChannelHandler(
                 is64Bit = is64Bit,
                 nativeAvailable = nativeAvailable,
                 isDebugBuild = BuildConfig.DEBUG,
-                apkTampered = snap?.apkTampered ?: false,
+                apkTampered = snap?.apkTampered ?: true,
                 hookDetected = snap?.hookDetected ?: false,
                 debuggerAttached = snap?.debuggerAttached ?: false,
                 tracerPid = snap?.tracerPid ?: 0,
@@ -197,58 +209,83 @@ class RocinTimeChannelHandler(
         }
     }
 
-    private fun startProgressPoller(opName: String, fgsTitle: String): ScheduledFuture<*> {
-        return poller.scheduleAtFixedRate({
-            val prog = RocinTimeNative.progress()
-            val done = prog.optLong("done", 0L)
-            val total = prog.optLong("total", 0L)
-            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
-            val thermal = RocinTimeForegroundService.readThermalStatus(context)
-            RocinTimeForegroundService.updateProgressSafely(
-                context,
-                fgsTitle,
-                if (thermal.shouldThrottle) "発熱抑制中 (${thermal.label})" else "Super-Stripe $done / $total",
-                pct,
-            )
-            emit(
-                mapOf(
-                    "type" to "progress",
-                    "operation" to opName,
-                    "done" to done,
-                    "total" to total,
-                    "percent" to pct,
-                    "thermalStatus" to thermal.label,
-                    "thermalShouldThrottle" to thermal.shouldThrottle,
-                ),
-            )
-        }, 250L, 450L, TimeUnit.MILLISECONDS)
+    private fun startProgressPoller(opName: String, fgsTitle: String): ScheduledFuture<*>? {
+        return try {
+            poller.scheduleAtFixedRate({
+                runCatching {
+                    val prog = RocinTimeNative.progress()
+                    val done = prog.optLong("done", 0L).coerceAtLeast(0L)
+                    val total = prog.optLong("total", 0L).coerceAtLeast(0L)
+                    val pct = if (total > 0L) {
+                        ((done.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                    } else {
+                        0
+                    }
+                    val thermal = RocinTimeForegroundService.readThermalStatus(context)
+                    RocinTimeForegroundService.updateProgressSafely(
+                        context,
+                        fgsTitle,
+                        if (thermal.shouldThrottle) "発熱抑制中 (${thermal.label})" else "Super-Stripe $done / $total",
+                        pct,
+                    )
+                    emit(
+                        mapOf(
+                            "type" to "progress",
+                            "operation" to opName,
+                            "done" to done,
+                            "total" to total,
+                            "percent" to pct,
+                            "thermalStatus" to thermal.label,
+                            "thermalShouldThrottle" to thermal.shouldThrottle,
+                        ),
+                    )
+                }
+            }, 250L, 450L, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            null
+        }
+    }
+
+    private fun launchPicker(intent: Intent, requestCode: Int, result: MethodChannel.Result) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.error("ACTIVITY_DESTROYED", "画面が終了しています", null)
+            return
+        }
+        if (pendingPickerResult != null) {
+            result.error("PICKER_BUSY", "ファイル選択が既に開いています", null)
+            return
+        }
+        pendingPickerResult = result
+        try {
+            @Suppress("DEPRECATION")
+            activity.startActivityForResult(intent, requestCode)
+        } catch (t: Throwable) {
+            pendingPickerResult = null
+            result.error("PICKER_LAUNCH_FAILED", t.message ?: t.javaClass.simpleName, null)
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "checkEnvironment" -> {
-                worker.execute {
-                    val env = evaluateEnvironment()
-                    main.post { result.success(env) }
-                }
+                runAsync(result) { evaluateEnvironment() }
             }
             "enterRocinTime" -> {
-                SecurityEngine.setScreenProtection(activity, true)
-                activity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (!activity.isDestroyed) {
+                    SecurityEngine.setScreenProtection(activity, true)
+                    activity.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
                 result.success(true)
             }
             "leaveRocinTime" -> {
-                activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                SecurityEngine.setScreenProtection(activity, false)
-                worker.execute { storage.cleanWorkDir() }
+                if (!activity.isDestroyed) {
+                    activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    SecurityEngine.setScreenProtection(activity, false)
+                }
+                runCatching { worker.execute { storage.cleanWorkDir() } }
                 result.success(true)
             }
             "pickMediaFiles" -> {
-                if (pendingPickerResult != null) {
-                    result.error("PICKER_BUSY", "ファイル選択が既に開いています", null)
-                    return
-                }
-                pendingPickerResult = result
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -258,23 +295,16 @@ class RocinTimeChannelHandler(
                     )
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_PICK_MEDIA)
+                launchPicker(intent, REQ_PICK_MEDIA, result)
             }
             "pickCapsuleZips" -> {
-                if (pendingPickerResult != null) {
-                    result.error("PICKER_BUSY", "ファイル選択が既に開いています", null)
-                    return
-                }
-                pendingPickerResult = result
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream", "*/*"))
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_PICK_CAPSULES)
+                launchPicker(intent, REQ_PICK_CAPSULES, result)
             }
             "diagnoseMediaCompat" -> {
                 val uriStr = call.argument<String>("uri") ?: ""
@@ -326,7 +356,9 @@ class RocinTimeChannelHandler(
             }
             "sealCapsule" -> {
                 val inlineText = call.argument<String>("inlineText")
-                val inlineTextName = call.argument<String>("inlineTextName") ?: "letter_2036.txt"
+                val inlineTextName = RocinTimeStorageHelper.sanitizeLeafName(
+                    call.argument<String>("inlineTextName") ?: "letter_2036.txt",
+                )
                 val mediaUris = call.argument<List<String>>("mediaUris") ?: emptyList()
                 val currentRound = call.argument<Number>("currentRound")?.toLong() ?: 0L
                 val timelockOnly = call.argument<Boolean>("timelockOnly") ?: false
@@ -334,7 +366,7 @@ class RocinTimeChannelHandler(
                 val sanitizeMedia = call.argument<Boolean>("sanitizeMedia") ?: true
                 val passphrase = call.argument<ByteArray>("passphrase")
 
-                runAsync(result) {
+                runAsync(result, onReject = { passphrase?.fill(0) }) {
                     try {
                         enforceRuntimeGate()
                         val work = File(storage.workDir(), "seal_${System.nanoTime()}").apply { mkdirs() }
@@ -346,7 +378,7 @@ class RocinTimeChannelHandler(
                                 val txtFile = File(work, "inline_note.txt")
                                 val txtBytes = inlineText.toByteArray(Charsets.UTF_8)
                                 txtFile.writeBytes(txtBytes)
-                                totalInputBytes += txtBytes.size
+                                totalInputBytes = safeAdd(totalInputBytes, txtBytes.size.toLong())
                                 itemsArr.put(
                                     JSONObject()
                                         .put("path", txtFile.absolutePath)
@@ -360,7 +392,7 @@ class RocinTimeChannelHandler(
                                 val meta = storage.queryUriMetadata(uri)
                                 val staged = File(work, "in_${idx}_${meta.displayName}")
                                 val copied = storage.copyUriToFile(uri, staged)
-                                totalInputBytes += copied
+                                totalInputBytes = safeAdd(totalInputBytes, copied)
                                 itemsArr.put(
                                     JSONObject()
                                         .put("path", staged.absolutePath)
@@ -371,8 +403,10 @@ class RocinTimeChannelHandler(
                             }
                             require(itemsArr.length() > 0) { "封印するテキストまたはメディアを指定してください" }
 
-                            // Worst-case 3x budget + 1 GiB free disk margin check
-                            storage.assertFreeSpace(totalInputBytes * 3L + 64L * 1024L * 1024L)
+                            // Worst-case 3x budget + 1 GiB free disk margin check (overflow-safe)
+                            val tripled = if (totalInputBytes > Long.MAX_VALUE / 3L) Long.MAX_VALUE else totalInputBytes * 3L
+                            val estCapsule = safeAdd(tripled, 64L * 1024L * 1024L)
+                            storage.assertFreeSpace(estCapsule)
 
                             val outTmpZip = File(work, "capsule_out.zip")
                             val (wasmFile, wasmSigFile) = extractBundledWasm(work)
@@ -418,6 +452,10 @@ class RocinTimeChannelHandler(
                 }
             }
             "requestDeleteOriginals" -> {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    result.success(false)
+                    return
+                }
                 val uris = call.argument<List<String>>("uris") ?: emptyList()
                 val pi = storage.buildDeleteRequest(uris)
                 if (pi == null) {
@@ -497,7 +535,7 @@ class RocinTimeChannelHandler(
                 val sigHex = call.argument<String>("sigHex") ?: ""
                 val recoveryLines = call.argument<List<String>>("recoveryLines")
                 val passphrase = call.argument<ByteArray>("passphrase")
-                runAsync(result) {
+                runAsync(result, onReject = { passphrase?.fill(0) }) {
                     try {
                         enforceRuntimeGate()
                         require(uris.isNotEmpty()) { "解錠するカプセルZIPを選択してください" }
@@ -526,10 +564,17 @@ class RocinTimeChannelHandler(
                             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
                             val subDir = "DAYTOOL/RocinTime_Unlocked_$ts"
                             val exportedFiles = mutableListOf<Map<String, Any>>()
+                            val canonicalExtract = extractDir.canonicalFile
+                            val extractPrefix = if (canonicalExtract.path.endsWith(File.separator)) {
+                                canonicalExtract.path
+                            } else {
+                                canonicalExtract.path + File.separator
+                            }
                             extractDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
-                                if (f.isFile) {
-                                    val mime = guessMime(f.name)
-                                    exportedFiles.add(storage.exportFileToDownloads(f, f.name, mime, subDir))
+                                val canonical = runCatching { f.canonicalFile }.getOrNull() ?: return@forEach
+                                if (canonical.isFile && canonical.path.startsWith(extractPrefix)) {
+                                    val mime = guessMime(canonical.name)
+                                    exportedFiles.add(storage.exportFileToDownloads(canonical, canonical.name, mime, subDir))
                                 }
                             }
                             val outMap = jsonToMap(res).toMutableMap()
@@ -557,16 +602,27 @@ class RocinTimeChannelHandler(
         }
     }
 
-    private fun runAsync(result: MethodChannel.Result, block: () -> Any?) {
-        worker.execute {
-            try {
-                val value = block()
-                main.post { result.success(value) }
-            } catch (e: RocinTimeNativeException) {
-                main.post { result.error(e.code.uppercase(Locale.US), e.message, null) }
-            } catch (t: Throwable) {
-                main.post { result.error("ROCINTIME_ERROR", t.message ?: t.javaClass.simpleName, null) }
+    private fun safeAdd(a: Long, b: Long): Long {
+        val sa = a.coerceAtLeast(0L)
+        val sb = b.coerceAtLeast(0L)
+        return if (sa > Long.MAX_VALUE - sb) Long.MAX_VALUE else sa + sb
+    }
+
+    private fun runAsync(result: MethodChannel.Result, onReject: (() -> Unit)? = null, block: () -> Any?) {
+        try {
+            worker.execute {
+                try {
+                    val value = block()
+                    main.post { result.success(value) }
+                } catch (e: RocinTimeNativeException) {
+                    main.post { result.error(e.code.uppercase(Locale.US), e.message, null) }
+                } catch (t: Throwable) {
+                    main.post { result.error("ROCINTIME_ERROR", t.message ?: t.javaClass.simpleName, null) }
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            onReject?.invoke()
+            main.post { result.error("DISPOSED", "Rocin'Time handler disposed", null) }
         }
     }
 
@@ -612,25 +668,22 @@ class RocinTimeChannelHandler(
         return Pair(wasmOut, if (hasSig) sigOut else null)
     }
 
+    private fun jsonArrayToList(arr: JSONArray): List<Any?> =
+        (0 until arr.length()).map { i -> jsonValueToPlain(arr.opt(i)) }
+
+    private fun jsonValueToPlain(v: Any?): Any? = when (v) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> jsonToMap(v)
+        is JSONArray -> jsonArrayToList(v)
+        else -> v
+    }
+
     private fun jsonToMap(obj: JSONObject): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
         val it = obj.keys()
         while (it.hasNext()) {
             val k = it.next()
-            val v = obj.opt(k)
-            out[k] = when (v) {
-                null, JSONObject.NULL -> null
-                is JSONObject -> jsonToMap(v)
-                is JSONArray -> (0 until v.length()).map { i ->
-                    val el = v.opt(i)
-                    when (el) {
-                        null, JSONObject.NULL -> null
-                        is JSONObject -> jsonToMap(el)
-                        else -> el
-                    }
-                }
-                else -> v
-            }
+            out[k] = jsonValueToPlain(obj.opt(k))
         }
         return out
     }

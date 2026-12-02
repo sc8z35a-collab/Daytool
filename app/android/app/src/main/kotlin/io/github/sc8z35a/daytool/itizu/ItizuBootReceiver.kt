@@ -24,29 +24,35 @@ class ItizuBootReceiver : BroadcastReceiver() {
         if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) {
             return
         }
-        val appCtx = context.applicationContext
-        val keys = ItizuKeystoreManager()
-        val store = ItizuAnchorFileStore(File(appCtx.filesDir, "itizu_vault"), keys)
-        val (status, snapshot) = store.read()
-        if (status == ItizuAnchorReadStatus.OK && snapshot != null && snapshot.isLocked) {
-            postResumeReminder(
-                context = appCtx,
-                title = "Country Itizu 目的地ロック継続中",
-                body = "${snapshot.spotName}（${snapshot.municipality}）— タップして測位を再開",
-            )
-        } else if (status == ItizuAnchorReadStatus.INVALID) {
-            postResumeReminder(
-                context = appCtx,
-                title = "Country Itizu 整合性警告",
-                body = "再起動後のアンカー検証で異常を検出しました。アプリを開いて確認してください。",
-            )
+        runCatching {
+            val appCtx = context.applicationContext ?: context
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                val um = appCtx.getSystemService(Context.USER_SERVICE) as? android.os.UserManager
+                if (um != null && !um.isUserUnlocked) return
+            }
+            val keys = ItizuKeystoreManager()
+            val store = ItizuAnchorFileStore(File(appCtx.filesDir, "itizu_vault"), keys)
+            val (status, snapshot) = store.read()
+            if (status == ItizuAnchorReadStatus.OK && snapshot != null && snapshot.isLocked) {
+                postResumeReminder(
+                    context = appCtx,
+                    title = "Country Itizu 目的地ロック継続中",
+                    body = "${snapshot.spotName}（${snapshot.municipality}）— タップして測位を再開",
+                )
+            } else if (status == ItizuAnchorReadStatus.INVALID) {
+                postResumeReminder(
+                    context = appCtx,
+                    title = "Country Itizu 整合性警告",
+                    body = "再起動後のアンカー検証で異常を検出しました。アプリを開いて確認してください。",
+                )
+            }
         }
     }
 
     private fun postResumeReminder(context: Context, title: String, body: String) {
         runCatching {
             ItizuLocationForegroundService.ensureChannels(context)
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
