@@ -21,6 +21,7 @@ import '../radio/presentation/radio_shell_screen.dart';
 import '../radio/state/radio_controller.dart';
 import '../rocintime/presentation/rocintime_shell_screen.dart';
 import '../security/security_audit_sheet.dart';
+import '../simbench/presentation/simbench_shell_screen.dart';
 import '../ss_mangan/presentation/ss_mangan_shell_screen.dart';
 
 class HubScreen extends ConsumerWidget {
@@ -37,6 +38,7 @@ class HubScreen extends ConsumerWidget {
     this.onOpenCountryItizu,
     this.onOpenCashDrive,
     this.onOpenSsMangan,
+    this.onOpenSimBench,
   });
 
   final VoidCallback onOpenMediaConcat;
@@ -62,6 +64,9 @@ class HubScreen extends ConsumerWidget {
 
   /// SS Mangan (Security Secret Mangan): ephemeral anonymous search & Airlock isolated WebView.
   final VoidCallback? onOpenSsMangan;
+
+  /// SimBench v1.0 (Tool #9): offline integrated 2D physics, fluid/thermal, and 2D GI optics lab.
+  final VoidCallback? onOpenSimBench;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -174,6 +179,19 @@ class HubScreen extends ConsumerWidget {
           DaytoolPageRoute<void>(
             settings: const RouteSettings(name: SsManganShellScreen.routeName),
             builder: (_) => const SsManganShellScreen(),
+          ),
+        );
+      }
+    }
+
+    void openSimBench() {
+      if (onOpenSimBench != null) {
+        onOpenSimBench!();
+      } else {
+        Navigator.of(context).push(
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: SimBenchShellScreen.routeName),
+            builder: (_) => const SimBenchShellScreen(),
           ),
         );
       }
@@ -586,6 +604,16 @@ class HubScreen extends ConsumerWidget {
                                 title: 'SS Mangan（匿名検索）',
                                 subtitle: 'セキュリティー・シークレット・マンガン（全揮発・Airlock・純フェイルクローズ）',
                                 onTap: openSsMangan,
+                              ),
+                            ),
+                            StaggeredEntrance(
+                              index: 8,
+                              child: _HubToolCard(
+                                key: const ValueKey('hub_simbench_card'),
+                                icon: Icons.science_outlined,
+                                title: 'SimBench（物理・流体・光学ラボ）',
+                                subtitle: '24/30/60/120 Hz 切替・光熱連成・モーダル音響・30プリセット（完全オフライン）',
+                                onTap: openSimBench,
                               ),
                             ),
                           ];

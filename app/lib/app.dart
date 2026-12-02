@@ -29,6 +29,7 @@ import 'features/radio/presentation/radio_shell_screen.dart';
 import 'features/radio/state/radio_controller.dart';
 import 'features/rocintime/presentation/rocintime_shell_screen.dart';
 import 'features/security/security_lockdown_screen.dart';
+import 'features/simbench/presentation/simbench_shell_screen.dart';
 import 'features/ss_mangan/presentation/ss_mangan_shell_screen.dart';
 
 class DaytoolApp extends ConsumerStatefulWidget {
@@ -193,6 +194,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
                             DaytoolPageRoute<void>(
                               settings: const RouteSettings(name: SsManganShellScreen.routeName),
                               builder: (_) => const SsManganShellScreen(),
+                            ),
+                          );
+                        },
+                        onOpenSimBench: () {
+                          Navigator.of(navContext).push(
+                            DaytoolPageRoute<void>(
+                              settings: const RouteSettings(name: SimBenchShellScreen.routeName),
+                              builder: (_) => const SimBenchShellScreen(),
                             ),
                           );
                         },

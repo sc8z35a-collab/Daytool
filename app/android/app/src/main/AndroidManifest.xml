@@ -168,6 +168,33 @@
             android:exported="false"
             android:isolatedProcess="true" />
 
+        <!-- SimBench v1.0 (Tool #9): isolated 2D physics/fluid/optics worker (:sim_worker, non-exported, zero network, zero new permissions) -->
+        <activity
+            android:name=".simbench.SimBenchActivity"
+            android:exported="false"
+            android:process=":sim_worker"
+            android:excludeFromRecents="true"
+            android:hardwareAccelerated="true"
+            android:theme="@style/NormalTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
+
+        <!-- SimBench v1.0: minimal schema-validated IPC broker in main process (non-exported) -->
+        <service
+            android:name=".simbench.SimBenchBrokerService"
+            android:exported="false" />
+
+        <!-- SimBench v1.0 (Q22:A): zero-privilege isolatedProcess pre-quarantine for untrusted .simbench.json blueprints -->
+        <service
+            android:name=".simbench.SimQuarantineService"
+            android:exported="false"
+            android:isolatedProcess="true" />
+
+        <!-- SimBench v1.0 (Idea C / Q9:B): Dual-Gear 24 Hz Cinema Ultra headless offscreen export FGS -->
+        <service
+            android:name=".simbench.SimExportForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProcessing|dataSync" />
+
         <receiver
             android:name=".service.ExportCancelReceiver"
             android:exported="false" />

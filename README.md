@@ -84,6 +84,12 @@ Android 特化の白基調ミニマリズム複合ツールアプリ（**GNU GPL
 - **入力・認証保護**: OS 生体認証 / 端末ロック（`BiometricPrompt`）・`FLAG_SECURE`・`IME_FLAG_NO_PERSONALIZED_LEARNING`＋`PassImeGuard`＋内蔵簡易キーパッド・30 秒自動消去クリップボード・ゼロ PII メモリ内診断（最大 256 件）・Android 17 向け `ACCESS_LOCAL_NETWORK` 非宣言を徹底。
 - 仕様書・POCO F7 実機検証ランブック: [`docs/SS_MANGAN_SPEC_V1_JA.md`](docs/SS_MANGAN_SPEC_V1_JA.md) / [`docs/ss_mangan/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/ss_mangan/POCO_F7_VERIFICATION_RUNBOOK.md)
 
+### ツール 9 作目：「SimBench v1.0」（完全オフライン 2D 物理・流体・光学 GI サンドボックス）
+- **4 段階画質／フレームレートティア切替**: **24 Hz 最高画質**（1.5× SSAA + 4× MSAA・6 段 Radiance Cascades・RGB 分光・65,536 粒子・8 サブステップ）→ **30 Hz 高画質** → **60 Hz FPS 優先** → **120 Hz FPS 最優先** を設定および HUD から即時切替。Android 16 ARR / `Surface.setFrameRate()` と `PowerManager` Thermal Headroom 自動縮退、作業 RAM 512 MiB ハード上限を強制します。
+- **3 大拡張機能（全搭載）**: ① **案 A（Opto-Thermal Coupled Radiance）** レーザー集光＆2D GI 放射輝度から流体熱場へ熱エネルギーを注入し「光→集光→沸騰／融解→タービン駆動」を閉ループ化、② **案 B（Modal-Acoustic Physics Synth）** 録音サンプル 0 B・マイク権限ゼロの Oboe 1.11.2 リアルタイム物理共振音響（衝突嵐集約＋`-0.5 dBFS` リミッタ）、③ **案 C（Dual-Gear Preview-to-Cinema）** 60/120 Hz 編集シーンをワンタップで 24 Hz Cinema Ultra オフスクリーン書き出し（`mediaProcessing` FGS・PNG/CSV・作成時物理密度ロック対応）。
+- **30 種の内蔵商用プリセット＆3 プロセス隔離**: 5 カテゴリ×6 種のプリセット、完全オフライン・新規危険権限ゼロ、入場時 `BiometricPrompt`＋Bucket PASS 即時ロック、無権限 `isolatedProcess`（`SimQuarantineService`）による外部 `.simbench.json` 検疫・任意 ML-DSA-65 署名検証、`SBWL1` 暗号 WAL、`VkPipelineCache` HMAC 封印を実装。
+- 仕様書・POCO F7 実機検証ランブック: [`docs/SIMBENCH_SPEC_V1_JA.md`](docs/SIMBENCH_SPEC_V1_JA.md) / [`docs/simbench/POCO_F7_VERIFICATION_RUNBOOK.md`](docs/simbench/POCO_F7_VERIFICATION_RUNBOOK.md)
+
 ---
 
 ## ディレクトリ構成
@@ -100,15 +106,18 @@ Daytool/
 │   ├── assets/radio/                # DAYTOOL Radio pack_manifest.json（SHA-256・帰属メタ）
 │   └── assets/cash_drive/           # Cash Drive 静的マニフェスト & .cdpak エントリ
 ├── plugins/android-play-forge/      # プラグインの単一ソース（MIT License）
-├── rust/daytool_crypto_common/      # PASS / Rocin'Time 共通暗号クレート
+├── rust/daytool_crypto_common/      # PASS / Rocin'Time / SimBench 共通暗号クレート
 ├── rust/pass_core/                  # Bucket PASS 2026 + Cash Drive .cdsave コア（libpass_core.so）
 ├── rust/mangan_core/                # SS Mangan 匿名検索・Airlock・ODoH・プロキシコア（libmangan_core.so）
 ├── rust/rocintime_core/             # Rocin'Time v1.0 コア（librocintime_core.so + decryptor.wasm）
+├── rust/sim_codec/                  # SimBench v1.0 検疫・SBIR1・ML-DSA-65・SBWL1・PNG/APNG/CSV（libsim_codec.so）
 ├── cpp/radio_core/                  # DAYTOOL Radio C++20 エンジン（Oboe + libFLAC + ORT 1.32.0）
+├── cpp/sim_core/                    # SimBench v1.0 C++20 物理・流体熱相変化・2D GI・モーダル音響（libsim_core.so）
 ├── tools/                           # Radio INT8 ONNX 学習・量子化 & 40 楽器 .rdpk ビルダー
 ├── scripts/setup_dev_env.sh         # 全ツール統合の冪等開発環境セットアップ（apt/Python/ORT/Wasmtime/pmtiles/Rust/npm/Flutter）
 ├── scripts/build_all_native.sh      # 全ネイティブ .so (16 KB) + decryptor.wasm + 任意フル音源パック一括ビルド
 ├── scripts/build_mangan_core.sh     # mangan_core を Android 64-bit 用にビルドし 16 KB アラインを検査
+├── scripts/build_sim_core.sh        # SimBench (sim_codec + sim_core) ホスト ASan/UBSan テスト & Android 16 KB ビルド
 ├── scripts/fetch_radio_studio_packs.sh # GitHub Release radio-packs-v1 から SHA-256 検証取得 / --clean
 ├── scripts/package_plugin.py        # 決定的プラグイン ZIP 生成と --verify
 ├── scripts/package_cash_drive.py    # 決定的 Cash Drive マニフェスト生成と --verify

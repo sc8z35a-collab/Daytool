@@ -37,7 +37,7 @@ object CrashRecorder {
     /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
     const val REASON_MEMORY_LIMITER_API37 = 16
 
-    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, SS_MANGAN_RUNNER, IGNORE }
+    enum class ProcessExitBucket { MAIN_APP, CASH_DRIVE_RUNNER, SS_MANGAN_RUNNER, SIM_WORKER, IGNORE }
 
     data class ClassifiedExit(
         val bucket: ProcessExitBucket,
@@ -47,8 +47,8 @@ object CrashRecorder {
     )
 
     /**
-     * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`
-     * and `:ss_mangan` exits, recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
+     * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`,
+     * `:ss_mangan`, and `:sim_worker` exits, recognizing Android 17 `REASON_MEMORY_LIMITER` / `"MemoryLimiter:AnonSwap"`.
      */
     fun classifyProcessExit(
         processName: String,
@@ -65,6 +65,7 @@ object CrashRecorder {
         val bucket = when {
             processName == "$mainPackage:cash_drive" -> ProcessExitBucket.CASH_DRIVE_RUNNER
             processName == "$mainPackage:ss_mangan" -> ProcessExitBucket.SS_MANGAN_RUNNER
+            processName == "$mainPackage:sim_worker" -> ProcessExitBucket.SIM_WORKER
             processName == mainPackage || processName == "$mainPackage:media_worker" -> ProcessExitBucket.MAIN_APP
             else -> ProcessExitBucket.IGNORE
         }
@@ -96,6 +97,7 @@ object CrashRecorder {
     private val installed = AtomicBoolean(false)
     private val cashDriveInstalled = AtomicBoolean(false)
     private val ssManganInstalled = AtomicBoolean(false)
+    private val simWorkerInstalled = AtomicBoolean(false)
     private val fileLock = Any()
 
     fun installUncaughtExceptionHandler(context: Context) {
@@ -154,6 +156,28 @@ object CrashRecorder {
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             // Intentionally zero disk writes in `:ss_mangan` to guarantee zero forensic residue.
             previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    /**
+     * Scoped zero-PII uncaught exception handler for `:sim_worker` (SimBench v1.0).
+     * Isolates worker crashes from main DAYTOOL `last_crash.txt`.
+     */
+    fun installSimWorkerUncaughtExceptionHandler(context: Context) {
+        if (!simWorkerInstalled.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val dir = File(appContext.filesDir, "simbench/runtime_crash").apply { mkdirs() }
+                val outFile = File(dir, "worker_crash_${System.currentTimeMillis()}.txt")
+                val report = "SIM_WORKER_CRASH|${timestamp()}|${throwable::class.java.simpleName}\n"
+                writeSync(outFile, report, append = false)
+            } catch (_: Throwable) {
+                // Never interfere with default crash propagation
+            } finally {
+                previous?.uncaughtException(thread, throwable)
+            }
         }
     }
 

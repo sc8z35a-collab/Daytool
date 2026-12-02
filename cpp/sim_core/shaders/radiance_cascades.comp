@@ -1,0 +1,65 @@
+#version 450
+// SimBench v1.0 2D Radiance Cascades GI + Idea A Opto-Thermal Radiance Compute Shader (Vulkan 1.3)
+// Supports 6/5/4 cascade levels (24 Hz Cinema Ultra / 30 Hz Studio High / 60 Hz Balanced).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform readonly image2D sceneEmissiveSdf;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly image2D cascadeOut;
+layout(r32f, set = 0, binding = 2) uniform image2D optoThermalFluxOut;
+
+layout(push_constant) uniform CascadePush {
+    uvec2 resolution;
+    uint cascadeIndex;
+    uint angularRays;
+    float rayStart;
+    float rayEnd;
+    float optoThermalGain;
+    float maxCellWatts;
+} pc;
+
+const float TWO_PI = 6.28318530718;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.resolution.x || gid.y >= pc.resolution.y) {
+        return;
+    }
+
+    vec2 origin = vec2(gid) + vec2(0.5);
+    vec3 accumRadiance = vec3(0.0);
+    float rayCount = float(max(pc.angularRays, 4u));
+
+    for (uint i = 0u; i < max(pc.angularRays, 4u); ++i) {
+        float angle = (float(i) + 0.5) / rayCount * TWO_PI;
+        vec2 dir = vec2(cos(angle), sin(angle));
+        float t = pc.rayStart;
+        float transmittance = 1.0;
+
+        for (int stepIdx = 0; stepIdx < 24 && t < pc.rayEnd; ++stepIdx) {
+            vec2 samplePos = origin + dir * t;
+            ivec2 ipos = ivec2(samplePos);
+            if (ipos.x < 0 || ipos.y < 0 || ipos.x >= int(pc.resolution.x) || ipos.y >= int(pc.resolution.y)) {
+                break;
+            }
+            vec4 emSdf = imageLoad(sceneEmissiveSdf, ipos);
+            accumRadiance += emSdf.rgb * transmittance * 0.15;
+            float sdf = emSdf.a;
+            if (sdf <= 0.5) {
+                transmittance *= 0.2;
+                break;
+            }
+            t += max(1.0, sdf * 0.75);
+        }
+    }
+
+    vec3 avgRad = min(accumRadiance / rayCount, vec3(16.0));
+    imageStore(cascadeOut, ivec2(gid), vec4(avgRad, 1.0));
+
+    // Idea A: Deposit clamped radiative thermal flux into thermal field
+    if (pc.optoThermalGain > 0.0) {
+        float luma = dot(avgRad, vec3(0.2126, 0.7152, 0.0722));
+        float watts = clamp(luma * pc.optoThermalGain, 0.0, pc.maxCellWatts);
+        imageStore(optoThermalFluxOut, ivec2(gid), vec4(watts, 0.0, 0.0, 0.0));
+    }
+}
