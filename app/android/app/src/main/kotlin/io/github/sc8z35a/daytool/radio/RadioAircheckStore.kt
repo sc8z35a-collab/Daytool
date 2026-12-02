@@ -46,7 +46,7 @@ class RadioAircheckStore(private val context: Context) {
             .replace(Regex("\\s+"), "_")
             .take(28)
             .ifEmpty { "Radio" }
-        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
         val displayName = "DAYTOOL_Radio_${safeStation}_${ts}.flac"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -61,11 +61,13 @@ class RadioAircheckStore(private val context: Context) {
                 put(MediaStore.Audio.Media.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            val uri = runCatching {
+                resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull()
             if (uri != null) {
                 val pfd = try {
                     resolver.openFileDescriptor(uri, "rw")
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     runCatching { resolver.delete(uri, null, null) }
                     null
                 }
@@ -86,24 +88,45 @@ class RadioAircheckStore(private val context: Context) {
             context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir,
             RELATIVE_SUBDIR,
         ).apply { mkdirs() }
-        var file = File(dir, displayName)
-        var uniqueName = displayName
-        var attempt = 1
-        while (file.exists() && attempt < 1_000) {
-            uniqueName = "DAYTOOL_Radio_${safeStation}_${ts}_${attempt}.flac"
-            file = File(dir, uniqueName)
-            attempt++
+        val canonicalDir = dir.canonicalFile
+        val dirPrefix = if (canonicalDir.path.endsWith(File.separator)) {
+            canonicalDir.path
+        } else {
+            canonicalDir.path + File.separator
         }
-        val pfd = ParcelFileDescriptor.open(
-            file,
-            ParcelFileDescriptor.MODE_CREATE or
-                ParcelFileDescriptor.MODE_READ_WRITE or
-                ParcelFileDescriptor.MODE_TRUNCATE,
-        )
+
+        var uniqueName = displayName
+        var file: File? = null
+        for (attempt in 0 until 1_000) {
+            val candidateName = if (attempt == 0) {
+                displayName
+            } else {
+                "DAYTOOL_Radio_${safeStation}_${ts}_${attempt}.flac"
+            }
+            val candidate = File(canonicalDir, candidateName).canonicalFile
+            if (!candidate.path.startsWith(dirPrefix)) {
+                throw SecurityException("Aircheck fallback path escaped target directory")
+            }
+            if (runCatching { candidate.createNewFile() }.getOrDefault(false)) {
+                uniqueName = candidateName
+                file = candidate
+                break
+            }
+        }
+        val targetFile = file ?: throw java.io.IOException("Failed to allocate unique aircheck fallback file")
+        val pfd = try {
+            ParcelFileDescriptor.open(
+                targetFile,
+                ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
+            )
+        } catch (e: Exception) {
+            runCatching { targetFile.delete() }
+            throw e
+        }
         return PendingAircheck(
             displayName = uniqueName,
-            uri = Uri.fromFile(file),
-            fallbackFile = file,
+            uri = Uri.fromFile(targetFile),
+            fallbackFile = targetFile,
             pfd = pfd,
         )
     }
@@ -117,8 +140,11 @@ class RadioAircheckStore(private val context: Context) {
             val values = ContentValues().apply {
                 put(MediaStore.Audio.Media.IS_PENDING, 0)
             }
-            runCatching {
+            val updated = runCatching {
                 context.contentResolver.update(pending.uri, values, null, null)
+            }.getOrDefault(0)
+            if (updated <= 0) {
+                return ""
             }
         }
         return pending.uri?.toString() ?: pending.fallbackFile?.absolutePath ?: ""
@@ -136,17 +162,27 @@ class RadioAircheckStore(private val context: Context) {
      * Releases or removes stale `IS_PENDING=1` DAYTOOL Radio FLAC entries left behind
      * by an abrupt OS kill (LMK / battery cut) so recovered recordings remain accessible.
      */
-    fun recoverOrphanedPendingRecordings(): Int {
+    fun recoverOrphanedPendingRecordings(excludeUri: Uri? = null): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
         var recovered = 0
         val resolver = context.contentResolver
         val projection = arrayOf(
             MediaStore.Audio.Media._ID,
             MediaStore.Audio.Media.SIZE,
+            MediaStore.Audio.Media.DATE_MODIFIED,
         )
+        val cutoffSec = (System.currentTimeMillis() / 1000L) - 60L
         val selection = "${MediaStore.Audio.Media.IS_PENDING} = 1 AND " +
-            "${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ?"
-        val args = arrayOf("DAYTOOL_Radio_%.flac")
+            "${MediaStore.Audio.Media.OWNER_PACKAGE_NAME} = ? AND " +
+            "${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ? AND " +
+            "${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ? ESCAPE '\\' AND " +
+            "${MediaStore.Audio.Media.DATE_MODIFIED} < ?"
+        val args = arrayOf(
+            context.packageName,
+            "${Environment.DIRECTORY_MUSIC}/$RELATIVE_SUBDIR%",
+            "DAYTOOL\\_Radio\\_%.flac",
+            cutoffSec.toString(),
+        )
 
         runCatching {
             val baseUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
@@ -154,17 +190,23 @@ class RadioAircheckStore(private val context: Context) {
             resolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
                 val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
-                if (idIdx < 0 || sizeIdx < 0) return@use
+                if (idIdx < 0) return@use
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
-                    val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx)
                     val itemUri = ContentUris.withAppendedId(baseUri, id)
-                    if (size > 4096L) {
+                    if (excludeUri != null && itemUri == excludeUri) continue
+                    // MediaStore.SIZE is often 0 while IS_PENDING=1; stat the underlying FD for true size.
+                    val statSize = runCatching {
+                        resolver.openFileDescriptor(itemUri, "r")?.use { it.statSize }
+                    }.getOrNull()
+                    val cursorSize = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    val actualSize = if (statSize != null && statSize >= 0L) statSize else cursorSize
+                    if (actualSize > 4096L) {
                         val cv = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
                         if (runCatching { resolver.update(itemUri, cv, null, null) }.getOrDefault(0) > 0) {
                             recovered++
                         }
-                    } else {
+                    } else if (statSize != null && statSize in 0L..4096L) {
                         runCatching { resolver.delete(itemUri, null, null) }
                     }
                 }
@@ -186,8 +228,9 @@ class RadioAircheckStore(private val context: Context) {
                 MediaStore.Audio.Media.DATE_ADDED,
             )
             val selection = "${MediaStore.Audio.Media.IS_PENDING} = 0 AND " +
-                "${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ?"
-            val args = arrayOf("DAYTOOL_Radio_%.flac")
+                "${MediaStore.Audio.Media.OWNER_PACKAGE_NAME} = ? AND " +
+                "${MediaStore.Audio.Media.DISPLAY_NAME} LIKE ? ESCAPE '\\'"
+            val args = arrayOf(context.packageName, "DAYTOOL\\_Radio\\_%.flac")
             val sort = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
             runCatching {
                 resolver.query(
@@ -220,6 +263,30 @@ class RadioAircheckStore(private val context: Context) {
                 }
             }
         }
-        return out
+        // Include fallback airchecks stored in app-scoped external/internal storage
+        val fallbackDirs = listOfNotNull(
+            context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)?.let { File(it, RELATIVE_SUBDIR) },
+            File(context.filesDir, RELATIVE_SUBDIR),
+        ).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        val seenUris = out.mapTo(HashSet()) { it.uriString }
+        for (dir in fallbackDirs) {
+            if (!dir.isDirectory) continue
+            dir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("DAYTOOL_Radio_") && it.name.endsWith(".flac") && it.length() > 0L }
+                ?.forEach { file ->
+                    val uriStr = Uri.fromFile(file).toString()
+                    if (seenUris.add(uriStr)) {
+                        out.add(
+                            SavedAircheckInfo(
+                                displayName = file.name,
+                                uriString = uriStr,
+                                sizeBytes = file.length(),
+                                dateAddedSec = file.lastModified() / 1000L,
+                            ),
+                        )
+                    }
+                }
+        }
+        return out.sortedByDescending { it.dateAddedSec }.take(safeLimit)
     }
 }
