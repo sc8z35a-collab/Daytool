@@ -135,7 +135,9 @@ object TeppekiCrypto {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     fun readTlv(der: ByteArray, offset: Int, limit: Int = der.size): Tlv {
-        require(offset < limit) { "DER: no element at $offset" }
+        require(offset >= 0 && limit >= 0 && limit <= der.size && offset < limit) {
+            "DER: no element at $offset"
+        }
         var pos = offset
         val first = der[pos++].toInt() and 0xFF
         val tagClass = first ushr 6
@@ -165,7 +167,7 @@ object TeppekiCrypto {
             }
         }
         val end = pos + length
-        require(length >= 0 && end <= limit) { "DER: truncated value" }
+        require(length >= 0 && end >= pos && end <= limit) { "DER: truncated value" }
         return Tlv(tagClass, constructed, tagNumber, pos, end, end)
     }
 
@@ -284,7 +286,8 @@ object TeppekiCrypto {
         }
         if (expectedPackage !in record.applicationPackages) return false
         val normalizedSig = expectedSigningSha256.replace(":", "").trim().lowercase()
-        if (normalizedSig.length == 64 && record.applicationSignatureDigests.isNotEmpty()) {
+        if (normalizedSig.length == 64) {
+            if (record.applicationSignatureDigests.isEmpty()) return false
             return normalizedSig in record.applicationSignatureDigests
         }
         return true
@@ -378,6 +381,7 @@ object TeppekiCrypto {
     fun parseAttestation(extensionValue: ByteArray): AttestationRecord? = try {
         val wrapper = readTlv(extensionValue, 0)
         require(wrapper.tagClass == CLASS_UNIVERSAL && wrapper.tagNumber == TAG_OCTET_STRING)
+        require(wrapper.next == extensionValue.size)
         val description = readTlv(extensionValue, wrapper.valueStart, wrapper.valueEnd)
         require(description.constructed && description.tagNumber == TAG_SEQUENCE)
         val fields = children(extensionValue, description)
@@ -417,6 +421,7 @@ object TeppekiCrypto {
             require(parts.size >= 3)
             require(parts[0].tagNumber == TAG_OCTET_STRING)
             require(parts[1].tagNumber == TAG_BOOLEAN && parts[2].tagNumber == TAG_ENUMERATED)
+            require(parts[1].valueEnd - parts[1].valueStart == 1)
             bootKey = extensionValue.copyOfRange(parts[0].valueStart, parts[0].valueEnd)
             locked = extensionValue[parts[1].valueStart].toInt() != 0
             boot = when (smallInt(extensionValue, parts[2])) {
@@ -461,12 +466,17 @@ object TeppekiCrypto {
      * fixed-size r||s form (IEEE P1363) that WebCrypto verifies on the server.
      */
     fun derSignatureToP1363(der: ByteArray, componentSize: Int = 32): ByteArray {
+        require(componentSize > 0) { "invalid component size" }
         val sequence = readTlv(der, 0)
-        require(sequence.constructed && sequence.tagNumber == TAG_SEQUENCE) { "not an ECDSA signature" }
+        require(sequence.constructed && sequence.tagNumber == TAG_SEQUENCE && sequence.next == der.size) {
+            "not an ECDSA signature"
+        }
         val parts = children(der, sequence)
         require(parts.size == 2 && parts.all { it.tagNumber == TAG_INTEGER }) { "not an ECDSA signature" }
         val out = ByteArray(componentSize * 2)
         for ((i, part) in parts.withIndex()) {
+            require(part.valueEnd > part.valueStart) { "empty signature component" }
+            require((der[part.valueStart].toInt() and 0x80) == 0) { "negative signature component" }
             var start = part.valueStart
             // Positive INTEGERs may carry a leading 0x00; drop leading zeros
             while (start < part.valueEnd - 1 && der[start].toInt() == 0) start++
@@ -516,17 +526,33 @@ object TeppekiCrypto {
     ): Boolean {
         val method = htm.trim().uppercase()
         if (method != "GET" && method != "POST") return false
+        if (htu.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmedUrl = htu.trim()
         if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
-        if (trimmedUrl.contains('?') || trimmedUrl.contains('#') || trimmedUrl.any { it.isWhitespace() }) {
+        if (trimmedUrl.contains('?') ||
+            trimmedUrl.contains('#') ||
+            trimmedUrl.contains('\\') ||
+            trimmedUrl.contains('@') ||
+            trimmedUrl.any { it.isWhitespace() }
+        ) {
             return false
         }
-        val schemeOk = trimmedUrl.startsWith("https://") ||
-            (allowInsecureLocalhost &&
-                (trimmedUrl.startsWith("http://localhost:") ||
-                    trimmedUrl.startsWith("http://127.0.0.1:") ||
-                    trimmedUrl == "http://localhost" ||
-                    trimmedUrl == "http://127.0.0.1"))
+        val uri = try {
+            java.net.URI(trimmedUrl)
+        } catch (_: Throwable) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isEmpty() || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
+            return false
+        }
+        if (uri.port != -1 && uri.port !in 1..65535) return false
+        val schemeOk = when (scheme) {
+            "https" -> true
+            "http" -> allowInsecureLocalhost && (host == "localhost" || host == "127.0.0.1")
+            else -> false
+        }
         if (!schemeOk) return false
         if (ath != null && !BASE64URL_SHA256.matches(ath)) return false
         return true
@@ -589,11 +615,15 @@ object TeppekiCrypto {
         val extractMac = javax.crypto.Mac.getInstance("HmacSHA256")
         extractMac.init(javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"))
         val prk = extractMac.doFinal(ikm)
-
-        val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
-        expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
-        expandMac.update(domain.toByteArray(Charsets.UTF_8))
-        expandMac.update(0x01.toByte())
-        return expandMac.doFinal()
+        try {
+            val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
+            expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
+            expandMac.update(domain.toByteArray(Charsets.UTF_8))
+            expandMac.update(0x01.toByte())
+            return expandMac.doFinal()
+        } finally {
+            prk.fill(0)
+            salt.fill(0)
+        }
     }
 }

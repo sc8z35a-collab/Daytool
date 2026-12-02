@@ -72,6 +72,7 @@ class RadioMediaService : MediaSessionService() {
         Thread(r, "radio-telemetry")
     }
     private val callbacks = RemoteCallbackList<IRadioEngineCallback>()
+    private val callbackLock = Any()
 
     private val engineHandle = AtomicLong(0L)
     private val playing = AtomicBoolean(false)
@@ -275,15 +276,19 @@ class RadioMediaService : MediaSessionService() {
         telemetryFuture?.cancel(true)
         telemetryExecutor.shutdownNow()
 
-        val h = engineHandle.getAndSet(0L)
-        if (h != 0L && RadioNativeBridge.isAvailable) {
-            runCatching { RadioNativeBridge.nativeDestroy(h) }
+        synchronized(this) {
+            val h = engineHandle.getAndSet(0L)
+            if (h != 0L && RadioNativeBridge.isAvailable) {
+                runCatching { RadioNativeBridge.nativeDestroy(h) }
+            }
         }
 
         mediaSession?.release()
         mediaSession = null
         radioPlayer = null
-        callbacks.kill()
+        synchronized(callbackLock) {
+            callbacks.kill()
+        }
         super.onDestroy()
     }
 
@@ -423,7 +428,7 @@ class RadioMediaService : MediaSessionService() {
                 durationSec = obj.optInt("recordedSeconds", 0)
                 chapterCount = obj.optInt("recordedChapters", 0)
             }
-            RadioNativeBridge.nativeStopAircheck(handle)
+            runCatching { RadioNativeBridge.nativeStopAircheck(handle) }
         }
 
         val pending = activePendingAircheck
@@ -528,12 +533,14 @@ class RadioMediaService : MediaSessionService() {
     private fun startTelemetryLoop() {
         telemetryFuture = telemetryExecutor.scheduleAtFixedRate(
             {
-                runCatching { updateThermalTier() }
-                val h = engineHandle.get()
-                if (h != 0L && RadioNativeBridge.isAvailable && (playing.get() || recording.get())) {
-                    val json = runCatching { RadioNativeBridge.nativePollTelemetryJson(h) }.getOrNull()
-                    if (!json.isNullOrEmpty()) {
-                        broadcastTelemetry(json)
+                runCatching {
+                    updateThermalTier()
+                    val h = engineHandle.get()
+                    if (h != 0L && RadioNativeBridge.isAvailable && (playing.get() || recording.get())) {
+                        val json = runCatching { RadioNativeBridge.nativePollTelemetryJson(h) }.getOrNull()
+                        if (!json.isNullOrEmpty()) {
+                            broadcastTelemetry(json)
+                        }
                     }
                 }
             },
@@ -553,28 +560,32 @@ class RadioMediaService : MediaSessionService() {
     }
 
     private fun broadcastTelemetry(json: String) {
-        val n = callbacks.beginBroadcast()
-        try {
-            for (i in 0 until n) {
-                runCatching { callbacks.getBroadcastItem(i).onTelemetryJson(json) }
+        synchronized(callbackLock) {
+            val n = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until n) {
+                    runCatching { callbacks.getBroadcastItem(i).onTelemetryJson(json) }
+                }
+            } finally {
+                callbacks.finishBroadcast()
             }
-        } finally {
-            callbacks.finishBroadcast()
         }
     }
 
     private fun broadcastState(statusMessage: String) {
         val isPlay = playing.get()
         val isRec = recording.get()
-        val n = callbacks.beginBroadcast()
-        try {
-            for (i in 0 until n) {
-                runCatching {
-                    callbacks.getBroadcastItem(i).onPlaybackStateChanged(isPlay, isRec, statusMessage)
+        synchronized(callbackLock) {
+            val n = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until n) {
+                    runCatching {
+                        callbacks.getBroadcastItem(i).onPlaybackStateChanged(isPlay, isRec, statusMessage)
+                    }
                 }
+            } finally {
+                callbacks.finishBroadcast()
             }
-        } finally {
-            callbacks.finishBroadcast()
         }
     }
 
@@ -584,31 +595,35 @@ class RadioMediaService : MediaSessionService() {
         durationSec: Int,
         chapterCount: Int,
     ) {
-        val n = callbacks.beginBroadcast()
-        try {
-            for (i in 0 until n) {
-                runCatching {
-                    callbacks.getBroadcastItem(i).onAircheckFinalized(
-                        displayName,
-                        contentUri,
-                        durationSec,
-                        chapterCount,
-                    )
+        synchronized(callbackLock) {
+            val n = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until n) {
+                    runCatching {
+                        callbacks.getBroadcastItem(i).onAircheckFinalized(
+                            displayName,
+                            contentUri,
+                            durationSec,
+                            chapterCount,
+                        )
+                    }
                 }
+            } finally {
+                callbacks.finishBroadcast()
             }
-        } finally {
-            callbacks.finishBroadcast()
         }
     }
 
     private fun broadcastError(code: String, message: String) {
-        val n = callbacks.beginBroadcast()
-        try {
-            for (i in 0 until n) {
-                runCatching { callbacks.getBroadcastItem(i).onError(code, message) }
+        synchronized(callbackLock) {
+            val n = callbacks.beginBroadcast()
+            try {
+                for (i in 0 until n) {
+                    runCatching { callbacks.getBroadcastItem(i).onError(code, message) }
+                }
+            } finally {
+                callbacks.finishBroadcast()
             }
-        } finally {
-            callbacks.finishBroadcast()
         }
     }
 

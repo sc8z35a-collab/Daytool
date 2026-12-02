@@ -92,6 +92,7 @@ class DeviceBindingKeys {
     }
 
     /** Base64 (standard, no wrap) X.509 SubjectPublicKeyInfo of the device key; null on failure. */
+    @Synchronized
     fun publicKeySpkiBase64(): String? = try {
         ensureKey()
         val cert = keyStore().getCertificate(ALIAS) ?: error("no certificate")
@@ -109,21 +110,27 @@ class DeviceBindingKeys {
      * was minted inside verified Android hardware for this app.
      */
     @Synchronized
-    fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? = try {
-        require(challenge.size in 8..128) { "invalid attestation challenge length" }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
-        if (!generateKeyInternal(attestationChallenge = challenge)) return null
-        val chain = keyStore().getCertificateChain(ALIAS) ?: return null
-        if (chain.size < 2) return null
-        chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
-    } catch (_: Throwable) {
-        null
+    fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? {
+        val copy = challenge.copyOf()
+        return try {
+            require(copy.size in 8..128) { "invalid attestation challenge length" }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+            if (!generateKeyInternal(attestationChallenge = copy)) return null
+            val chain = keyStore().getCertificateChain(ALIAS) ?: return null
+            if (chain.size < 2) return null
+            chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            copy.fill(0)
+        }
     }
 
     /**
      * ECDSA P-256 / SHA-256 signature as base64url (no padding) of raw r||s; null on failure
      * or when [message] is not one of the two proof messages (the key signs nothing else).
      */
+    @Synchronized
     fun signProof(message: String): String? = try {
         require(TeppekiCrypto.isProofMessage(message)) { "not a proof message" }
         ensureKey()
@@ -145,6 +152,7 @@ class DeviceBindingKeys {
      * hardware-held device-binding key. Validates `(htm, htu, ath)` before signing so arbitrary
      * data cannot be signed through the method channel.
      */
+    @Synchronized
     fun signDpopProof(
         htm: String,
         htu: String,
@@ -192,6 +200,7 @@ class DeviceBindingKeys {
     }
 
     /** "StrongBox HSM" / "TEE ハードウェア保護" / "ソフトウェア" / null when there is no key yet. */
+    @Synchronized
     fun securityLevel(): String? = try {
         val ks = keyStore()
         val key = ks.getKey(ALIAS, null) as? PrivateKey

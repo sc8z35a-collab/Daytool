@@ -37,9 +37,10 @@ class PlayIntegrityBridge(private val context: Context) {
         val projectNumber = BuildConfig.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER.trim().toLongOrNull()
             ?: return null
         if (requestHash.isBlank()) return null
+        val boundedTimeoutMs = timeoutMs.coerceIn(1_000L, 60_000L)
 
         return try {
-            val provider = getOrPrepareProvider(projectNumber, timeoutMs / 2) ?: return null
+            val provider = getOrPrepareProvider(projectNumber, boundedTimeoutMs / 2) ?: return null
             val request = StandardIntegrityManager.StandardIntegrityTokenRequest.builder()
                 .setRequestHash(requestHash)
                 .build()
@@ -55,16 +56,23 @@ class PlayIntegrityBridge(private val context: Context) {
                     cachedProvider = null
                     latch.countDown()
                 }
-            if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+                .addOnCanceledListener {
+                    latch.countDown()
+                }
+            if (latch.await(boundedTimeoutMs, TimeUnit.MILLISECONDS)) {
                 resultRef.get()
             } else {
                 null
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
         } catch (_: Throwable) {
             null
         }
     }
 
+    @Synchronized
     private fun getOrPrepareProvider(
         projectNumber: Long,
         timeoutMs: Long,
@@ -86,7 +94,13 @@ class PlayIntegrityBridge(private val context: Context) {
                 .addOnFailureListener {
                     latch.countDown()
                 }
-            if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) ref.get() else null
+                .addOnCanceledListener {
+                    latch.countDown()
+                }
+            if (latch.await(timeoutMs.coerceAtLeast(500L), TimeUnit.MILLISECONDS)) ref.get() else null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
         } catch (_: Throwable) {
             null
         }

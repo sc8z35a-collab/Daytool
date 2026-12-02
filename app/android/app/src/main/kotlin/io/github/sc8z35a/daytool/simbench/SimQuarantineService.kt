@@ -159,6 +159,13 @@ object SimQuarantineCoordinator {
         timeoutMs: Long = 5_000L,
     ): Verdict {
         val localSha = SimBenchGatePolicy.sha256Hex(rawBytes)
+        if (rawBytes.isEmpty()) {
+            return Verdict(false, sha256 = localSha, sizeBytes = 0, error = "EMPTY_BLUEPRINT")
+        }
+        if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
+            return Verdict(false, sha256 = localSha, sizeBytes = rawBytes.size, error = "BLUEPRINT_EXCEEDS_2MIB")
+        }
+        val safeTimeoutMs = timeoutMs.coerceAtLeast(200L)
         val appContext = context.applicationContext
         val replyThread = HandlerThread("simbench-quarantine-reply").apply { start() }
         val connectedLatch = CountDownLatch(1)
@@ -182,16 +189,28 @@ object SimQuarantineCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                connectedLatch.countDown()
                 replyLatch.countDown()
             }
         }
 
         var bound = false
         var pipe: Array<ParcelFileDescriptor>? = null
+        var writerThread: Thread? = null
         return try {
             val intent = Intent(appContext, SimQuarantineService::class.java)
             bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
+            if (!bound || !connectedLatch.await(safeTimeoutMs / 2, TimeUnit.MILLISECONDS)) {
                 return Verdict(false, error = "QUARANTINE_BIND_FAILED")
             }
             val remote = serviceRef.get() ?: return Verdict(false, error = "QUARANTINE_NO_BINDER")
@@ -199,14 +218,17 @@ object SimQuarantineCoordinator {
             val readEnd = pipe[0]
             val writeEnd = pipe[1]
 
-            Thread({
+            writerThread = Thread({
                 runCatching {
                     ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { os ->
                         os.write(rawBytes)
                         os.flush()
                     }
                 }
-            }, "simbench-quarantine-pipe-writer").start()
+            }, "simbench-quarantine-pipe-writer").apply {
+                isDaemon = true
+                start()
+            }
 
             val msg = Message.obtain(null, SimQuarantineService.MSG_QUARANTINE_BLUEPRINT).apply {
                 data = Bundle().apply {
@@ -217,7 +239,7 @@ object SimQuarantineCoordinator {
             remote.send(msg)
             runCatching { readEnd.close() }
 
-            if (!replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (!replyLatch.await(safeTimeoutMs, TimeUnit.MILLISECONDS)) {
                 return Verdict(false, error = "QUARANTINE_TIMEOUT")
             }
             val res = resultRef.get() ?: return Verdict(false, error = "QUARANTINE_EMPTY_REPLY")
@@ -241,10 +263,16 @@ object SimQuarantineCoordinator {
                 signedVerified = signedVerified,
                 sbirBytes = sbirBytes,
             )
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Verdict(false, error = "QUARANTINE_INTERRUPTED")
         } catch (_: Throwable) {
             Verdict(false, error = "QUARANTINE_IPC_ERROR")
         } finally {
             pipe?.forEach { runCatching { it.close() } }
+            if (writerThread?.isAlive == true) {
+                writerThread.interrupt()
+            }
             if (bound) runCatching { appContext.unbindService(conn) }
             replyThread.quitSafely()
         }

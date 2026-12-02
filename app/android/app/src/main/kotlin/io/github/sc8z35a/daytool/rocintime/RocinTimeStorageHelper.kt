@@ -29,6 +29,17 @@ class RocinTimeStorageHelper(private val context: Context) {
         const val WORK_DIR_NAME = "rocintime_work"
         const val SAFETY_FREE_MARGIN_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
         private const val IO_BUF_SIZE = 256 * 1024
+
+        fun sanitizeLeafName(raw: String): String {
+            val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+            val cleaned = base
+                .replace(Regex("[^A-Za-z0-9._\\-\\p{L}]"), "_")
+                .trimStart('.')
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
+                return "capsule_item"
+            }
+            return cleaned.take(120)
+        }
     }
 
     data class StagedFileInfo(
@@ -55,14 +66,19 @@ class RocinTimeStorageHelper(private val context: Context) {
             val st = StatFs(context.cacheDir.absolutePath)
             st.availableBytes
         } catch (_: Throwable) {
-            0L
+            -1L
         }
     }
 
     fun assertFreeSpace(estimatedCapsuleBytes: Long) {
-        val required = estimatedCapsuleBytes + SAFETY_FREE_MARGIN_BYTES
+        val safeEstimate = estimatedCapsuleBytes.coerceAtLeast(0L)
+        val required = if (safeEstimate > Long.MAX_VALUE - SAFETY_FREE_MARGIN_BYTES) {
+            Long.MAX_VALUE
+        } else {
+            safeEstimate + SAFETY_FREE_MARGIN_BYTES
+        }
         val avail = availableSpaceBytes()
-        if (avail in 1 until required) {
+        if (avail in 0L until required) {
             val needMb = (required / (1024 * 1024))
             val availMb = (avail / (1024 * 1024))
             throw IllegalStateException(
@@ -71,7 +87,14 @@ class RocinTimeStorageHelper(private val context: Context) {
         }
     }
 
+    private fun requireContentUri(uri: Uri) {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            throw SecurityException("許可されていない URI スキームです（content:// のみ許可）")
+        }
+    }
+
     fun queryUriMetadata(uri: Uri): StagedFileInfo {
+        requireContentUri(uri)
         var name = "item"
         var size = 0L
         val cr = context.contentResolver
@@ -83,7 +106,7 @@ class RocinTimeStorageHelper(private val context: Context) {
                 val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (nameIdx >= 0 && !cursor.isNull(nameIdx)) name = cursor.getString(nameIdx)
-                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
             }
         } finally {
             cursor?.close()
@@ -104,6 +127,7 @@ class RocinTimeStorageHelper(private val context: Context) {
     }
 
     fun copyUriToFile(uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE): Long {
+        requireContentUri(uri)
         val cr = context.contentResolver
         val input = cr.openInputStream(uri)
             ?: throw IllegalStateException("選択したファイルを開けませんでした: $uri")
@@ -185,11 +209,5 @@ class RocinTimeStorageHelper(private val context: Context) {
         }
         if (mediaUris.isEmpty()) return null
         return MediaStore.createDeleteRequest(context.contentResolver, mediaUris)
-    }
-
-    private fun sanitizeLeafName(raw: String): String {
-        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
-        val cleaned = base.replace(Regex("[^A-Za-z0-9._\\-\\p{L}]"), "_")
-        return cleaned.ifEmpty { "capsule_item" }.take(120)
     }
 }

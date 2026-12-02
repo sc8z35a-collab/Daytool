@@ -71,8 +71,9 @@ object RadioGatePolicy {
         } else {
             MemoryBudget(maxAnonMb = STANDARD_MAX_ANON_MB, maxMmapWsMb = STANDARD_MAX_MMAP_MB)
         }
-        // Cap working set safely within 3.5 GB total budget and 35% of device RAM.
-        val deviceCap = (deviceTotalRamMb * 35) / 100
+        // Cap working set safely within 3.5 GB total budget and 35% of device RAM (using Long to avoid Int overflow).
+        val safeRamMb = deviceTotalRamMb.toLong().coerceAtLeast(0L)
+        val deviceCap = ((safeRamMb * 35L) / 100L).coerceAtMost(MAX_TOTAL_RAM_MB.toLong()).toInt()
         val cappedTotal = minOf(MAX_TOTAL_RAM_MB, maxOf(1024, deviceCap))
         val anon = minOf(raw.maxAnonMb, cappedTotal / 3)
         val mmap = minOf(raw.maxMmapWsMb, maxOf(256, cappedTotal - anon))
@@ -134,11 +135,13 @@ object RadioGatePolicy {
         }
     }
 
+    private val SAFE_PACK_FILE_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,90}\\.(rdpk|onnx)$")
+
     fun isSafePackFileName(fileName: String): Boolean {
         val trimmed = fileName.trim()
         if (trimmed.isEmpty() || trimmed.length > 96) return false
         if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) return false
-        return trimmed.endsWith(".rdpk") || trimmed.endsWith(".onnx")
+        return SAFE_PACK_FILE_REGEX.matches(trimmed)
     }
 
     private val ALLOWED_PACK_HOSTS = setOf(
@@ -150,14 +153,52 @@ object RadioGatePolicy {
 
     fun isAllowedPackUrl(url: String): Boolean {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("https://") || trimmed.length <= 12 || trimmed.contains(' ')) {
+        if (trimmed.length <= 12 || trimmed.length > 2048) return false
+        if (trimmed.contains('@') ||
+            trimmed.contains('\\') ||
+            trimmed.contains('#') ||
+            trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+        ) {
             return false
         }
-        val hostStart = "https://".length
-        val slash = trimmed.indexOf('/', hostStart)
-        val rawHost = if (slash > hostStart) trimmed.substring(hostStart, slash) else trimmed.substring(hostStart)
-        val host = rawHost.substringBefore(':').lowercase()
-        return host.isNotEmpty() && !host.contains('@')
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (uri.rawUserInfo != null || uri.rawFragment != null) return false
+        if (uri.port != -1 && uri.port !in 1..65535) return false
+        val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+        if (host.isEmpty() || !host.contains('.') && !host.startsWith("[")) return false
+        if (isPrivateOrLocalHost(host)) return false
+        return true
+    }
+
+    private fun isPrivateOrLocalHost(host: String): Boolean {
+        val h = host.removePrefix("[").removeSuffix("]").lowercase()
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+            return true
+        }
+        if (h.contains(':')) {
+            return h == "::" || h == "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") ||
+                h.startsWith("::ffff:") || h.startsWith("ff")
+        }
+        val parts = h.split('.')
+        if (parts.size == 4 && parts.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+            if (parts.any { it.length > 1 && it.startsWith('0') }) return true
+            val octets = parts.map { it.toIntOrNull() ?: return true }
+            if (octets.any { it !in 0..255 }) return true
+            val (a, b, _, _) = octets
+            return a == 0 || a == 10 || a == 127 ||
+                (a == 100 && b in 64..127) ||
+                (a == 169 && b == 254) ||
+                (a == 172 && b in 16..31) ||
+                (a == 192 && b == 168) ||
+                a >= 224
+        }
+        if (h.all(Char::isDigit) || h.startsWith("0x")) return true
+        return false
     }
 
     fun isAllowedRedirectHost(host: String): Boolean {
