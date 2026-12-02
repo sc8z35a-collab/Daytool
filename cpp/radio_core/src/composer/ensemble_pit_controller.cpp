@@ -11,21 +11,35 @@ namespace daytool::radio {
 
 namespace {
 
+uint64_t satAddU64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+uint32_t mulClampU32(uint64_t a, uint64_t b) noexcept {
+    if (a != 0ULL && b > UINT64_MAX / a) {
+        return UINT32_MAX;
+    }
+    const uint64_t prod = a * b;
+    return static_cast<uint32_t>(std::min<uint64_t>(prod, UINT32_MAX));
+}
+
 uint8_t clampToInstrumentRange(uint16_t inst_id, int midi_note) noexcept {
     const auto& spec = canonicalInstrument(inst_id);
-    while (midi_note < static_cast<int>(spec.min_note)) midi_note += 12;
-    while (midi_note > static_cast<int>(spec.max_note)) midi_note -= 12;
-    return static_cast<uint8_t>(std::clamp(midi_note,
-                                           static_cast<int>(spec.min_note),
-                                           static_cast<int>(spec.max_note)));
+    const int lo = std::clamp<int>(static_cast<int>(spec.min_note), 0, 127);
+    const int hi = std::clamp<int>(static_cast<int>(spec.max_note), lo, 127);
+    int safe = std::clamp(midi_note, -256, 512);
+    while (safe < lo) safe += 12;
+    while (safe > hi) safe -= 12;
+    return static_cast<uint8_t>(std::clamp(safe, lo, hi));
 }
 
 uint8_t nearestPitchInRegister(uint8_t pitch_class, int target_midi, uint16_t inst_id) noexcept {
-    int best = target_midi;
+    const int safe_target = std::clamp(target_midi, 0, 127);
+    int best = safe_target;
     int best_dist = 999;
     for (int oct = 1; oct <= 8; ++oct) {
         const int cand = oct * 12 + static_cast<int>(pitch_class % 12U);
-        const int dist = std::abs(cand - target_midi);
+        const int dist = std::abs(cand - safe_target);
         if (dist < best_dist) {
             best_dist = dist;
             best = cand;
@@ -77,13 +91,14 @@ uint32_t EnsemblePitController::sampleCategoricalLogits(const float* logits,
             continue;
         }
         const float v = std::exp(std::clamp((logits[i] - max_l) * inv_t, -30.0f, 0.0f));
-        probs[i] = v;
-        sum += v;
+        probs[i] = std::isfinite(v) ? v : 0.0f;
+        sum += probs[i];
     }
-    if (sum <= 0.0f) return 0;
+    if (!std::isfinite(sum) || sum <= 0.0f) return 0;
 
     // Nucleus / top-p style threshold (p = 0.90) by drawing uniformly and clamping tail.
-    const float u = rng.nextUnitFloat() * sum;
+    const float raw_u = std::clamp(rng.nextUnitFloat(), 0.0f, 1.0f) * sum;
+    const float u = std::isfinite(raw_u) ? raw_u : 0.0f;
     float accum = 0.0f;
     uint32_t last_valid = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -118,7 +133,7 @@ uint16_t EnsemblePitController::sampleMaskedInstrument(const std::array<float, 6
     }
     if (!any_ready) return 0;
     const uint32_t picked = sampleCategoricalLogits(masked.data(), 64U, rng, temperature);
-    if ((ready_instrument_mask & (1ULL << picked)) == 0ULL) {
+    if (picked >= 64U || (ready_instrument_mask & (1ULL << picked)) == 0ULL) {
         // Guaranteed fallback to lowest set bit
         for (uint16_t id = 0; id < 64U; ++id) {
             if ((ready_instrument_mask & (1ULL << id)) != 0ULL) return id;
@@ -147,14 +162,16 @@ void EnsemblePitController::generateDeterministicFallbackBar(const BarPlan& plan
                                                              uint16_t lead_inst,
                                                              uint16_t harm_inst,
                                                              uint16_t bass_inst,
-                                                             std::vector<NoteEvent>& notes) noexcept {
+                                                             std::vector<NoteEvent>& notes) {
     (void)ready_instrument_mask;
-    const uint32_t beat = std::max<uint32_t>(1U, frames_per_bar / 4U);
+    const uint32_t safe_bar = std::max<uint32_t>(4U, frames_per_bar);
+    const uint32_t beat = std::max<uint32_t>(1U, safe_bar / 4U);
 
     // Warm chorale bass + gentle arpeggio continuity under severe thermal throttling.
     NoteEvent bass{};
     bass.start_frame = bar_cursor_frame_;
-    bass.duration_frames = (frames_per_bar > beat / 4U) ? (frames_per_bar - beat / 4U) : frames_per_bar;
+    bass.duration_frames = std::max<uint32_t>(
+        1U, (safe_bar > beat / 4U) ? (safe_bar - beat / 4U) : safe_bar);
     bass.instrument_id = bass_inst;
     bass.midi_note = nearestPitchInRegister(plan.chord.root_pc, 42, bass_inst);
     bass.velocity = 74;
@@ -166,16 +183,17 @@ void EnsemblePitController::generateDeterministicFallbackBar(const BarPlan& plan
 
     for (uint32_t b = 0; b < 4U; ++b) {
         NoteEvent arp{};
-        arp.start_frame = bar_cursor_frame_ + static_cast<uint64_t>(b) * beat;
-        arp.duration_frames = beat + beat / 2U;
+        arp.start_frame = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(b) * beat);
+        arp.duration_frames = static_cast<uint32_t>(
+            std::min<uint64_t>(static_cast<uint64_t>(beat) + static_cast<uint64_t>(beat / 2U), UINT32_MAX));
         arp.instrument_id = (b % 2U == 0U) ? lead_inst : harm_inst;
         const uint8_t pc = plan.chord.tones[b % 4U];
         arp.midi_note = nearestPitchInRegister(pc, (b % 2U == 0U) ? 67 : 58, arp.instrument_id);
         arp.velocity = static_cast<uint8_t>(62 + (b == 0 ? 12 : 0));
         arp.role = static_cast<uint8_t>((b % 2U == 0U) ? TrackRole::Lead : TrackRole::Harmony);
         arp.expression_cc11 = 92;
-        arp.pan = canonicalInstrument(arp.instrument_id).default_pan;
-        arp.reverb_send = canonicalInstrument(arp.instrument_id).default_reverb_send;
+        arp.pan = std::min<uint8_t>(canonicalInstrument(arp.instrument_id).default_pan, 127U);
+        arp.reverb_send = std::min<uint8_t>(canonicalInstrument(arp.instrument_id).default_reverb_send, 127U);
         notes.push_back(arp);
     }
 }
@@ -190,6 +208,9 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
     const auto t0 = std::chrono::steady_clock::now();
 
     out.notes.clear();
+    if (out.notes.capacity() < 64U) {
+        out.notes.reserve(64U);
+    }
     out.has_chapter = false;
 
     const uint32_t safe_sr = (sample_rate_hz == 0U)
@@ -199,16 +220,22 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
     const BarPlan plan = planner_.advanceBar(rng);
     out.plan = plan;
 
-    const double sec_per_bar = (60.0 / static_cast<double>(std::max(40.0f, plan.bpm))) * 4.0;
-    const uint32_t frames_per_bar = std::max<uint32_t>(
-        safe_sr,
-        static_cast<uint32_t>(std::llround(sec_per_bar * static_cast<double>(safe_sr))));
+    const float safe_bpm = std::isfinite(plan.bpm) ? std::clamp(plan.bpm, 40.0f, 240.0f) : 84.0f;
+    const float safe_energy = std::isfinite(plan.energy) ? std::clamp(plan.energy, 0.0f, 1.0f) : 0.5f;
+    const double sec_per_bar = (60.0 / static_cast<double>(safe_bpm)) * 4.0;
+    const double raw_bar_frames = sec_per_bar * static_cast<double>(safe_sr);
+    const uint32_t max_bar_frames = safe_sr * 16U;
+    const uint32_t frames_per_bar = std::isfinite(raw_bar_frames)
+        ? static_cast<uint32_t>(std::clamp(std::llround(raw_bar_frames),
+                                           static_cast<long long>(safe_sr),
+                                           static_cast<long long>(max_bar_frames)))
+        : (safe_sr * 2U);
     const uint32_t step16 = std::max<uint32_t>(1U, frames_per_bar / 16U);
 
     // 16-bar anchor re-injection refreshes rhythmic motif to prevent long-horizon drift.
     if (plan.is_anchor_bar) {
         for (int i = 0; i < 8; ++i) {
-            phrase_motif_steps_[i] = static_cast<uint8_t>(rng.nextRange(0, 6));
+            phrase_motif_steps_[i] = static_cast<uint8_t>(std::clamp(rng.nextRange(0, 6), 0, 6));
         }
     }
 
@@ -249,21 +276,22 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
                 runner.inferStepLogits(plan, s, TrackRole::Bass, prev_bass_note_, lg);
                 const uint8_t pc = (h == 0)
                     ? plan.chord.root_pc
-                    : static_cast<uint8_t>(sampleCategoricalLogits(lg.pitch_class_logits.data(), 12, rng, 0.70f));
+                    : static_cast<uint8_t>(sampleCategoricalLogits(lg.pitch_class_logits.data(), 12, rng, 0.70f) % 12U);
                 const uint8_t note = nearestPitchInRegister(pc, 42, bass_inst);
                 prev_bass_note_ = note;
 
                 NoteEvent ev{};
-                ev.start_frame = bar_cursor_frame_ + static_cast<uint64_t>(s) * step16;
+                ev.start_frame = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(s) * step16);
+                const double raw_dur = static_cast<double>(stride) * static_cast<double>(step16) * 0.92;
                 ev.duration_frames = static_cast<uint32_t>(
-                    static_cast<double>(stride) * static_cast<double>(step16) * 0.92);
+                    std::clamp(raw_dur, 1.0, static_cast<double>(UINT32_MAX)));
                 ev.instrument_id = bass_inst;
                 ev.midi_note = note;
-                ev.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(68 + plan.energy * 32.0f), 45, 112));
+                ev.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(68 + safe_energy * 32.0f), 45, 112));
                 ev.role = static_cast<uint8_t>(TrackRole::Bass);
                 ev.expression_cc11 = 104;
-                ev.pan = canonicalInstrument(bass_inst).default_pan;
-                ev.reverb_send = canonicalInstrument(bass_inst).default_reverb_send;
+                ev.pan = std::min<uint8_t>(canonicalInstrument(bass_inst).default_pan, 127U);
+                ev.reverb_send = std::min<uint8_t>(canonicalInstrument(bass_inst).default_reverb_send, 127U);
                 out.notes.push_back(ev);
             }
         }
@@ -276,34 +304,36 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
                 const uint8_t pc = plan.chord.tones[(v + 1U) % 4U];
                 const uint8_t note = nearestPitchInRegister(pc, harmony_center + static_cast<int>(v) * 4 - 4, harm_inst);
                 const uint32_t delay_steps = (plan.station_id == 2 && (v == 1U)) ? 2U : 0U;
-                const uint32_t delay_frames = delay_steps * step16;
+                const uint32_t delay_frames = mulClampU32(delay_steps, step16);
                 NoteEvent ev{};
-                ev.start_frame = bar_cursor_frame_ + static_cast<uint64_t>(delay_frames);
-                ev.duration_frames = (frames_per_bar > delay_frames) ? (frames_per_bar - delay_frames) : step16;
+                ev.start_frame = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(delay_frames));
+                ev.duration_frames = std::max<uint32_t>(
+                    1U, (frames_per_bar > delay_frames) ? (frames_per_bar - delay_frames) : step16);
                 ev.instrument_id = harm_inst;
                 ev.midi_note = note;
-                ev.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(48 + plan.energy * 30.0f), 36, 92));
+                ev.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(48 + safe_energy * 30.0f), 36, 92));
                 ev.role = static_cast<uint8_t>(TrackRole::Harmony);
-                ev.expression_cc11 = static_cast<uint8_t>(84 + static_cast<int>(plan.energy * 26.0f));
+                ev.expression_cc11 = static_cast<uint8_t>(
+                    std::clamp(84 + static_cast<int>(safe_energy * 26.0f), 1, 127));
                 ev.sustain_cc64 = (canonicalInstrument(harm_inst).category == InstrumentCategory::Keys) ? 127 : 0;
                 ev.pan = static_cast<uint8_t>(std::clamp(
                     static_cast<int>(canonicalInstrument(harm_inst).default_pan) + (static_cast<int>(v) - 1) * 10,
                     16, 112));
-                ev.reverb_send = canonicalInstrument(harm_inst).default_reverb_send;
+                ev.reverb_send = std::min<uint8_t>(canonicalInstrument(harm_inst).default_reverb_send, 127U);
                 out.notes.push_back(ev);
             }
 
             if (plan.section != FormSection::Intro || is_ultra) {
                 NoteEvent pad{};
                 pad.start_frame = bar_cursor_frame_;
-                pad.duration_frames = frames_per_bar;
+                pad.duration_frames = std::max<uint32_t>(1U, frames_per_bar);
                 pad.instrument_id = pad_inst;
                 pad.midi_note = nearestPitchInRegister(plan.chord.tones[2], 54, pad_inst);
-                pad.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(38 + plan.energy * 24.0f), 30, 74));
+                pad.velocity = static_cast<uint8_t>(std::clamp(static_cast<int>(38 + safe_energy * 24.0f), 30, 74));
                 pad.role = static_cast<uint8_t>(TrackRole::Pad);
                 pad.expression_cc11 = 88;
                 pad.pan = 64;
-                pad.reverb_send = canonicalInstrument(pad_inst).default_reverb_send;
+                pad.reverb_send = std::min<uint8_t>(canonicalInstrument(pad_inst).default_reverb_send, 127U);
                 out.notes.push_back(pad);
             }
         }
@@ -315,7 +345,7 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
             while (s < 16U) {
                 const float density = (plan.section == FormSection::Intro || plan.section == FormSection::Coda)
                     ? 0.42f
-                    : (0.58f + 0.25f * plan.energy);
+                    : (0.58f + 0.25f * safe_energy);
                 const bool on_strong = (s % 4U == 0U);
                 if (!on_strong && rng.nextUnitFloat() > density) {
                     s += 2U;
@@ -325,14 +355,15 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
                 SymbolicStepLogits lg{};
                 runner.inferStepLogits(plan, s, TrackRole::Lead, prev_lead_note_, lg);
 
-                // Subtle motif coherence bias on phrase beats
-                const uint8_t motif_pc = plan.scale_pcs[phrase_motif_steps_[(s / 2U) & 7U] % 7U];
+                // Subtle motif coherence bias on phrase beats (strictly mod 12 to prevent OOB write).
+                const uint8_t motif_pc = static_cast<uint8_t>(
+                    plan.scale_pcs[phrase_motif_steps_[(s / 2U) & 7U] % 7U] % 12U);
                 lg.pitch_class_logits[motif_pc] += 0.35f;
 
                 const uint8_t pc = static_cast<uint8_t>(
-                    sampleCategoricalLogits(lg.pitch_class_logits.data(), 12, rng, 0.92f));
-                const uint32_t dur_cls = sampleCategoricalLogits(lg.duration_logits.data(), 4, rng, 0.85f);
-                const uint32_t vel_cls = sampleCategoricalLogits(lg.velocity_logits.data(), 4, rng, 0.80f);
+                    sampleCategoricalLogits(lg.pitch_class_logits.data(), 12, rng, 0.92f) % 12U);
+                const uint32_t dur_cls = sampleCategoricalLogits(lg.duration_logits.data(), 4, rng, 0.85f) % 4U;
+                const uint32_t vel_cls = sampleCategoricalLogits(lg.velocity_logits.data(), 4, rng, 0.80f) % 4U;
 
                 static constexpr uint32_t kDurSteps[4] = {1U, 2U, 4U, 8U};
                 static constexpr uint8_t  kVelVals[4]  = {52U, 72U, 92U, 108U};
@@ -347,8 +378,8 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
 
                 // Micro-humanization (+/- 14 ms timing feel, non-negative frame, overflow-safe)
                 const int64_t jitter_frames = static_cast<int64_t>(
-                    (rng.nextUnitFloat() - 0.5f) * static_cast<float>(safe_sr) * 0.018f);
-                const uint64_t raw_start = bar_cursor_frame_ + static_cast<uint64_t>(s) * step16;
+                    (std::clamp(rng.nextUnitFloat(), 0.0f, 1.0f) - 0.5f) * static_cast<float>(safe_sr) * 0.018f);
+                const uint64_t raw_start = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(s) * step16);
                 uint64_t start_frame = raw_start;
                 if (jitter_frames < 0) {
                     const uint64_t delta = static_cast<uint64_t>(-jitter_frames);
@@ -357,22 +388,24 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
                     }
                 } else {
                     const uint64_t delta = static_cast<uint64_t>(jitter_frames);
-                    start_frame = (raw_start > UINT64_MAX - delta) ? UINT64_MAX : (raw_start + delta);
+                    start_frame = satAddU64(raw_start, delta);
                 }
 
                 NoteEvent ev{};
                 ev.start_frame = start_frame;
+                const double raw_dur = static_cast<double>(dur_steps) * static_cast<double>(step16) * 0.94;
                 ev.duration_frames = static_cast<uint32_t>(
-                    static_cast<double>(dur_steps) * static_cast<double>(step16) * 0.94);
+                    std::clamp(raw_dur, 1.0, static_cast<double>(UINT32_MAX)));
                 ev.instrument_id = lead_inst;
                 ev.midi_note = note;
                 ev.velocity = static_cast<uint8_t>(std::clamp(
                     static_cast<int>(kVelVals[vel_cls]) + rng.nextRange(-6, 6), 38, 118));
                 ev.role = static_cast<uint8_t>(TrackRole::Lead);
                 ev.articulation = (dur_steps == 1U) ? 1U : 0U;
-                ev.expression_cc11 = static_cast<uint8_t>(92 + static_cast<int>(plan.energy * 30.0f));
-                ev.pan = canonicalInstrument(lead_inst).default_pan;
-                ev.reverb_send = canonicalInstrument(lead_inst).default_reverb_send;
+                ev.expression_cc11 = static_cast<uint8_t>(
+                    std::clamp(92 + static_cast<int>(safe_energy * 30.0f), 1, 127));
+                ev.pan = std::min<uint8_t>(canonicalInstrument(lead_inst).default_pan, 127U);
+                ev.reverb_send = std::min<uint8_t>(canonicalInstrument(lead_inst).default_reverb_send, 127U);
                 out.notes.push_back(ev);
 
                 prev_lead_note_ = note;
@@ -384,18 +417,19 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
         // --- 4. Countermelody in Ultra tier during Development/BridgeB ---
         if (is_ultra && (plan.section == FormSection::Development || plan.section == FormSection::BridgeB)) {
             const uint16_t counter_inst = (harm_inst != lead_inst) ? harm_inst : lead_inst;
+            const uint8_t lead_pan = std::min<uint8_t>(canonicalInstrument(lead_inst).default_pan, 127U);
             for (uint32_t beat = 0; beat < 2U; ++beat) {
                 const uint8_t pc = plan.chord.tones[(beat * 2U + 1U) % 4U];
                 NoteEvent ev{};
-                ev.start_frame = bar_cursor_frame_ + static_cast<uint64_t>(beat * 8U + 2U) * step16;
-                ev.duration_frames = 6U * step16;
+                ev.start_frame = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(beat * 8U + 2U) * step16);
+                ev.duration_frames = std::max<uint32_t>(1U, mulClampU32(6ULL, step16));
                 ev.instrument_id = counter_inst;
                 ev.midi_note = nearestPitchInRegister(pc, 64, counter_inst);
                 ev.velocity = 64;
                 ev.role = static_cast<uint8_t>(TrackRole::Harmony);
                 ev.expression_cc11 = 86;
-                ev.pan = static_cast<uint8_t>(127 - canonicalInstrument(lead_inst).default_pan);
-                ev.reverb_send = canonicalInstrument(counter_inst).default_reverb_send;
+                ev.pan = static_cast<uint8_t>(127U - lead_pan);
+                ev.reverb_send = std::min<uint8_t>(canonicalInstrument(counter_inst).default_reverb_send, 127U);
                 out.notes.push_back(ev);
             }
         }
@@ -405,17 +439,17 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
             for (uint32_t s = 0; s < 16U; s += 4U) {
                 if (plan.station_id == 0 && s != 0U) continue; // Sparse timpani accent for Nocturne
                 NoteEvent ev{};
-                ev.start_frame = bar_cursor_frame_ + static_cast<uint64_t>(s) * step16;
-                ev.duration_frames = step16 * 2U;
+                ev.start_frame = satAddU64(bar_cursor_frame_, static_cast<uint64_t>(s) * step16);
+                ev.duration_frames = std::max<uint32_t>(1U, mulClampU32(2ULL, step16));
                 ev.instrument_id = perc_inst;
                 ev.midi_note = clampToInstrumentRange(
                     perc_inst, (s == 0U) ? 42 : ((s == 8U) ? 48 : 54));
                 ev.velocity = static_cast<uint8_t>(std::clamp(
-                    static_cast<int>((s == 0U ? 66 : 44) + plan.energy * 24.0f), 28, 96));
+                    static_cast<int>((s == 0U ? 66 : 44) + safe_energy * 24.0f), 28, 96));
                 ev.role = static_cast<uint8_t>(TrackRole::Perc);
                 ev.expression_cc11 = 96;
-                ev.pan = canonicalInstrument(perc_inst).default_pan;
-                ev.reverb_send = canonicalInstrument(perc_inst).default_reverb_send;
+                ev.pan = std::min<uint8_t>(canonicalInstrument(perc_inst).default_pan, 127U);
+                ev.reverb_send = std::min<uint8_t>(canonicalInstrument(perc_inst).default_reverb_send, 127U);
                 out.notes.push_back(ev);
             }
         }
@@ -435,7 +469,8 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
         if (duplicated) {
             for (auto& n : out.notes) {
                 if (n.role == static_cast<uint8_t>(TrackRole::Lead)) {
-                    const uint8_t alt_pc = plan.chord.tones[rng.nextRange(0, 3)];
+                    const std::size_t tone_idx = static_cast<std::size_t>(std::clamp(rng.nextRange(0, 3), 0, 3));
+                    const uint8_t alt_pc = plan.chord.tones[tone_idx];
                     n.midi_note = nearestPitchInRegister(alt_pc, static_cast<int>(n.midi_note) + 3, n.instrument_id);
                     break;
                 }
@@ -454,19 +489,21 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
 
     // Populate Idea #3 BarMixCue
     out.mix_cue.start_frame = bar_cursor_frame_;
-    out.mix_cue.station_id = static_cast<uint16_t>(plan.station_id);
-    out.mix_cue.bpm_x10 = static_cast<int16_t>(std::lrintf(plan.bpm * 10.0f));
+    out.mix_cue.station_id = static_cast<uint16_t>(plan.station_id % kStationCount);
+    out.mix_cue.bpm_x10 = static_cast<int16_t>(
+        std::clamp<long>(std::lrintf(safe_bpm * 10.0f), 400L, 2400L));
     const bool is_minor_like = (plan.mode == ScaleMode::Minor || plan.mode == ScaleMode::Dorian);
-    out.mix_cue.key_pc = static_cast<uint8_t>((plan.tonic_pc & 0x0FU) | (is_minor_like ? 0x10U : 0x00U));
+    out.mix_cue.key_pc = static_cast<uint8_t>(((plan.tonic_pc % 12U) & 0x0FU) | (is_minor_like ? 0x10U : 0x00U));
     out.mix_cue.form_section = static_cast<uint8_t>(plan.section);
-    out.mix_cue.energy_u8 = static_cast<uint8_t>(std::clamp(static_cast<int>(plan.energy * 255.0f), 0, 255));
+    out.mix_cue.energy_u8 = static_cast<uint8_t>(std::clamp(static_cast<int>(safe_energy * 255.0f), 0, 255));
     out.mix_cue.reverb_room_u8 = static_cast<uint8_t>(
         (plan.station_id == 4 || plan.station_id == 1) ? 185 : (plan.station_id == 2 ? 105 : 145));
 
-    // Unique active instrument list (max 12) for telemetry UI
+    // Unique active instrument list (max 12) for telemetry UI (guard < kRdpkMaxInstruments so 0xFF sentinel is safe)
     std::memset(out.mix_cue.active_instruments, 0xFF, sizeof(out.mix_cue.active_instruments));
     uint8_t active_n = 0;
     for (const auto& ev : out.notes) {
+        if (ev.instrument_id >= kRdpkMaxInstruments) continue;
         const uint8_t id = static_cast<uint8_t>(ev.instrument_id);
         bool exists = false;
         for (uint8_t k = 0; k < active_n; ++k) {
@@ -485,7 +522,7 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
     if (plan.section_changed || plan.key_modulated) {
         out.has_chapter = true;
         out.chapter.frame_position = bar_cursor_frame_;
-        out.chapter.station_id = static_cast<uint16_t>(plan.station_id);
+        out.chapter.station_id = static_cast<uint16_t>(plan.station_id % kStationCount);
         out.chapter.bpm_x10 = out.mix_cue.bpm_x10;
         out.chapter.key_pc = out.mix_cue.key_pc;
         out.chapter.form_section = out.mix_cue.form_section;
@@ -496,15 +533,16 @@ void EnsemblePitController::generateNextBar(ISymbolicModelRunner& runner,
                       formSectionName(plan.section),
                       pitchClassName(out.mix_cue.key_pc),
                       is_minor_like ? "Minor" : "Major",
-                      static_cast<double>(plan.bpm));
+                      static_cast<double>(safe_bpm));
     }
 
-    bar_cursor_frame_ += frames_per_bar;
+    bar_cursor_frame_ = satAddU64(bar_cursor_frame_, frames_per_bar);
     out.next_bar_start_frame = bar_cursor_frame_;
 
     const auto t1 = std::chrono::steady_clock::now();
+    const int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
     out.infer_elapsed_us = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        std::clamp<int64_t>(elapsed_us, 0LL, static_cast<int64_t>(UINT32_MAX)));
 }
 
 } // namespace daytool::radio

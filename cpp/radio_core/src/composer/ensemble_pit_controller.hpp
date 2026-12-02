@@ -61,7 +61,7 @@ private:
                                           uint16_t lead_inst,
                                           uint16_t harm_inst,
                                           uint16_t bass_inst,
-                                          std::vector<NoteEvent>& notes) noexcept;
+                                          std::vector<NoteEvent>& notes);
 
     uint64_t computeMelodicHash(const std::vector<NoteEvent>& notes) const noexcept;
 

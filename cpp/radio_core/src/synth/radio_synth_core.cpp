@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace daytool::radio {
 
@@ -31,9 +32,13 @@ RadioSynthCore::RadioSynthCore(uint32_t sample_rate_hz) noexcept {
 }
 
 void RadioSynthCore::setSampleRate(uint32_t sample_rate_hz) noexcept {
-    sample_rate_hz_ = (sample_rate_hz == 0)
+    const uint32_t clamped = (sample_rate_hz == 0)
         ? 48000U
         : std::clamp(sample_rate_hz, 8000U, 384000U);
+    if (clamped != sample_rate_hz_) {
+        sample_rate_hz_ = clamped;
+        resetAllVoices();
+    }
 }
 
 void RadioSynthCore::setVoiceBudget(uint32_t max_active_voices) noexcept {
@@ -48,23 +53,29 @@ void RadioSynthCore::resetAllVoices() noexcept {
 }
 
 RadioSynthCore::Voice* RadioSynthCore::allocateVoiceSlot() noexcept {
+    const uint32_t budget = std::clamp(voice_budget_, 1U, kMaxVoices);
     // 1. Prefer inactive slot within current voice budget.
-    for (uint32_t i = 0; i < voice_budget_; ++i) {
+    for (uint32_t i = 0; i < budget; ++i) {
         if (!voices_[i].active) {
             return &voices_[i];
         }
     }
 
-    // 2. Steal quietest releasing voice first, otherwise quietest oldest voice.
+    // 2. Steal already-fading (FastStealFade) voices first, then quietest Release, then oldest active voice.
     Voice* victim = &voices_[0];
     float lowest_score = 1e9f;
-    for (uint32_t i = 0; i < voice_budget_; ++i) {
+    uint64_t oldest_age = UINT64_MAX;
+    for (uint32_t i = 0; i < budget; ++i) {
         Voice& v = voices_[i];
-        const float env = std::isfinite(v.env_val) ? v.env_val : -1.0f;
-        float score = env + (v.stage == EnvStage::Release ? 0.0f : 1.5f) +
-                      (v.role == static_cast<uint8_t>(TrackRole::Lead) ? 2.0f : 0.0f);
-        if (score < lowest_score) {
+        const float env = std::isfinite(v.env_val) ? std::max(0.0f, v.env_val) : -1.0f;
+        const float stage_bias = (v.stage == EnvStage::FastStealFade) ? -1.0f
+                               : (v.stage == EnvStage::Release)       ? 0.0f
+                                                                      : 1.5f;
+        const float score = env + stage_bias +
+                            (v.role == static_cast<uint8_t>(TrackRole::Lead) ? 2.0f : 0.0f);
+        if (score < lowest_score || (score == lowest_score && v.age_counter < oldest_age)) {
             lowest_score = score;
+            oldest_age = v.age_counter;
             victim = &v;
         }
     }
@@ -84,8 +95,8 @@ void RadioSynthCore::sampleHermite(const RuntimeRegion& region,
 
     const uint32_t last = total - 1U;
     const double clamped_pos = std::clamp(pos, 0.0, static_cast<double>(last));
-    const uint32_t i1 = static_cast<uint32_t>(clamped_pos);
-    const float frac = static_cast<float>(clamped_pos - static_cast<double>(i1));
+    const uint32_t i1 = std::min(static_cast<uint32_t>(clamped_pos), last);
+    const float frac = std::clamp(static_cast<float>(clamped_pos - static_cast<double>(i1)), 0.0f, 1.0f);
     const uint32_t i0 = (i1 > 0U) ? (i1 - 1U) : 0U;
     const uint32_t i2 = (i1 < last) ? (i1 + 1U) : last;
     const uint32_t i3 = (i2 < last) ? (i2 + 1U) : last;
@@ -102,8 +113,10 @@ void RadioSynthCore::sampleHermite(const RuntimeRegion& region,
 
 void RadioSynthCore::triggerNote(const RdpkBank* bank, const NoteEvent& ev) noexcept {
     if (bank == nullptr) return;
+    const uint8_t safe_midi = std::min<uint8_t>(ev.midi_note, 127U);
+    const uint8_t safe_vel = std::min<uint8_t>(ev.velocity, 127U);
     const RuntimeRegion* region = bank->findRegion(
-        ev.instrument_id, ev.midi_note, ev.velocity, ev.articulation, rr_counter_++);
+        ev.instrument_id, safe_midi, safe_vel, ev.articulation, rr_counter_++);
     if (region == nullptr || region->desc.total_frames == 0) return;
 
     Voice* v = allocateVoiceSlot();
@@ -112,10 +125,11 @@ void RadioSynthCore::triggerNote(const RdpkBank* bank, const NoteEvent& ev) noex
     const double sr = static_cast<double>(sample_rate_hz_);
     const uint32_t raw_bank_sr = bank->sampleRateHz();
     const double bank_sr = static_cast<double>(raw_bank_sr == 0U ? sample_rate_hz_ : raw_bank_sr);
-    const double semitone_delta = static_cast<double>(ev.midi_note) -
-                                  static_cast<double>(region->desc.pitch_keycenter) +
-                                  (static_cast<double>(region->desc.tune_cents) +
-                                   static_cast<double>(ev.pitch_bend_cents)) / 100.0;
+    const int32_t safe_tune = std::clamp<int32_t>(region->desc.tune_cents, -2400, 2400);
+    const int32_t safe_bend = std::clamp<int32_t>(ev.pitch_bend_cents, -2400, 2400);
+    const double semitone_delta = static_cast<double>(safe_midi) -
+                                  static_cast<double>(std::min<uint8_t>(region->desc.pitch_keycenter, 127U)) +
+                                  static_cast<double>(safe_tune + safe_bend) / 100.0;
 
     v->active = true;
     v->region = region;
@@ -126,16 +140,16 @@ void RadioSynthCore::triggerNote(const RdpkBank* bank, const NoteEvent& ev) noex
     v->role = std::min<uint8_t>(ev.role, static_cast<uint8_t>(kBusCount - 1U));
 
     // Equal-power stereo panning + velocity + CC11 expression curve
-    const float vel_norm = std::clamp(static_cast<float>(ev.velocity) / 127.0f, 0.05f, 1.0f);
+    const float vel_norm = std::clamp(static_cast<float>(safe_vel) / 127.0f, 0.05f, 1.0f);
     const float expr_norm = std::clamp(static_cast<float>(ev.expression_cc11 == 0 ? 100 : ev.expression_cc11) / 127.0f,
                                        0.1f, 1.0f);
     const float reg_gain = std::isfinite(region->desc.region_gain_linear)
         ? std::clamp(region->desc.region_gain_linear, 0.0f, 8.0f)
         : 1.0f;
-    const float amp = (vel_norm * vel_norm) * expr_norm * reg_gain * 0.42f;
+    const float amp = sanitizeFloat((vel_norm * vel_norm) * expr_norm * reg_gain * 0.42f);
     const float pan_rad = std::clamp(static_cast<float>(ev.pan) / 127.0f, 0.0f, 1.0f) * (kPi * 0.5f);
-    v->gain_l = amp * std::cos(pan_rad);
-    v->gain_r = amp * std::sin(pan_rad);
+    v->gain_l = sanitizeFloat(amp * std::cos(pan_rad));
+    v->gain_r = sanitizeFloat(amp * std::sin(pan_rad));
     v->reverb_send = std::clamp(static_cast<float>(ev.reverb_send) / 127.0f, 0.0f, 1.0f);
 
     // AHDSR parameters
@@ -156,17 +170,21 @@ void RadioSynthCore::triggerNote(const RdpkBank* bank, const NoteEvent& ev) noex
         : 0.7f;
 
     const float atk_frames = std::max(16.0f, atk_sec * static_cast<float>(sample_rate_hz_));
-    v->attack_inc = 1.0f / atk_frames;
+    const float raw_atk_inc = 1.0f / atk_frames;
+    v->attack_inc = std::isfinite(raw_atk_inc) ? std::clamp(raw_atk_inc, 1e-6f, 1.0f) : 0.01f;
     const double hold_frames_d = static_cast<double>(hold_sec) * sr;
     v->hold_remaining = static_cast<uint32_t>(
         std::clamp(hold_frames_d, 0.0, static_cast<double>(UINT32_MAX - 1U)));
     const float dec_frames = std::max(64.0f, dec_sec * static_cast<float>(sample_rate_hz_));
-    v->decay_mul = std::exp(-4.6f / dec_frames);
+    const float raw_dec_mul = std::exp(-4.6f / dec_frames);
+    v->decay_mul = std::isfinite(raw_dec_mul) ? std::clamp(raw_dec_mul, 0.0f, 0.999999f) : 0.999f;
     v->sustain_level = sus;
     const float rel_sec = rel_base_sec * (ev.sustain_cc64 >= 64 ? 1.65f : 1.0f);
     const float rel_frames = std::max(128.0f, rel_sec * static_cast<float>(sample_rate_hz_));
-    v->release_mul = std::exp(-6.9f / rel_frames);
-    v->steal_dec = 1.0f / std::max(32.0f, 0.005f * static_cast<float>(sample_rate_hz_));
+    const float raw_rel_mul = std::exp(-6.9f / rel_frames);
+    v->release_mul = std::isfinite(raw_rel_mul) ? std::clamp(raw_rel_mul, 0.0f, 0.999999f) : 0.999f;
+    const float raw_steal_dec = 1.0f / std::max(32.0f, 0.005f * static_cast<float>(sample_rate_hz_));
+    v->steal_dec = std::isfinite(raw_steal_dec) ? std::clamp(raw_steal_dec, 1e-5f, 1.0f) : 0.005f;
 
     v->env_val = 0.0f;
     v->stage = EnvStage::Attack;
@@ -181,7 +199,8 @@ void RadioSynthCore::triggerNote(const RdpkBank* bank, const NoteEvent& ev) noex
         ? region->desc.filter_cutoff_hz
         : 12000.0f;
     const float cutoff = std::clamp(raw_cutoff * (0.45f + 0.55f * vel_norm), 220.0f, max_cutoff);
-    v->svf_g = std::tan(kPi * cutoff / static_cast<float>(sample_rate_hz_));
+    const float raw_g = std::tan(kPi * cutoff / static_cast<float>(sample_rate_hz_));
+    v->svf_g = std::isfinite(raw_g) ? std::clamp(raw_g, 1e-4f, 100.0f) : 0.5f;
     v->svf_k = 1.41421356f; // Butterworth Q = 0.707
     v->ic1_l = 0.0f;
     v->ic2_l = 0.0f;
@@ -194,15 +213,21 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
                                      uint32_t num_frames,
                                      float* bus_interleaved_lr[kBusCount],
                                      float* reverb_send_lr) noexcept {
+    if (num_frames == 0U ||
+        static_cast<std::size_t>(num_frames) > (std::numeric_limits<std::size_t>::max() / (2U * sizeof(float)))) {
+        return active_voice_count_;
+    }
+
+    const std::size_t bus_bytes = static_cast<std::size_t>(num_frames) * 2U * sizeof(float);
     if (bus_interleaved_lr != nullptr) {
         for (uint32_t b = 0; b < kBusCount; ++b) {
             if (bus_interleaved_lr[b] != nullptr) {
-                std::memset(bus_interleaved_lr[b], 0, static_cast<std::size_t>(num_frames) * 2U * sizeof(float));
+                std::memset(bus_interleaved_lr[b], 0, bus_bytes);
             }
         }
     }
     if (reverb_send_lr != nullptr) {
-        std::memset(reverb_send_lr, 0, static_cast<std::size_t>(num_frames) * 2U * sizeof(float));
+        std::memset(reverb_send_lr, 0, bus_bytes);
     }
 
     if (bank == nullptr || bus_interleaved_lr == nullptr) {
@@ -226,10 +251,12 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
             v.stage = EnvStage::Off;
             continue;
         }
-        float* bus = bus_interleaved_lr[v.role];
-        const float g = v.svf_g;
-        const float k = v.svf_k;
-        const float a1 = 1.0f / (1.0f + g * (g + k));
+        const uint8_t safe_role = std::min<uint8_t>(v.role, static_cast<uint8_t>(kBusCount - 1U));
+        float* bus = bus_interleaved_lr[safe_role];
+        const float g = std::isfinite(v.svf_g) ? std::clamp(v.svf_g, 1e-4f, 100.0f) : 0.5f;
+        const float k = std::isfinite(v.svf_k) ? std::clamp(v.svf_k, 0.1f, 10.0f) : 1.41421356f;
+        const float denom = 1.0f + g * (g + k);
+        const float a1 = (std::isfinite(denom) && denom > 1e-6f) ? (1.0f / denom) : 1.0f;
         const float a2 = g * a1;
         const float a3 = g * a2;
 
@@ -241,8 +268,20 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
         const double loop_len = has_loop ? (loop_end_d - loop_start_d) : 0.0;
         const double total_frames_d = static_cast<double>(reg.desc.total_frames);
 
+        auto wrapLoopPos = [&](double pos) noexcept -> double {
+            if (!has_loop || loop_len <= 0.0 || !std::isfinite(pos)) {
+                return pos;
+            }
+            double rem = std::fmod(pos - loop_start_d, loop_len);
+            if (!std::isfinite(rem)) return loop_start_d;
+            if (rem < 0.0) rem += loop_len;
+            return loop_start_d + rem;
+        };
+
         for (uint32_t n = 0; n < num_frames; ++n) {
-            const uint64_t cur_frame = block_start_frame + n;
+            const uint64_t cur_frame = (block_start_frame > UINT64_MAX - n)
+                ? UINT64_MAX
+                : (block_start_frame + n);
             if (cur_frame >= v.note_off_frame &&
                 v.stage != EnvStage::Release &&
                 v.stage != EnvStage::FastStealFade) {
@@ -255,8 +294,13 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
                 break;
             }
             if (v.sample_pos >= total_frames_d) {
-                if (has_loop && v.stage != EnvStage::FastStealFade) {
-                    v.sample_pos = loop_start_d + std::fmod(v.sample_pos - loop_start_d, loop_len);
+                if (has_loop && loop_len > 0.0 && v.stage != EnvStage::FastStealFade) {
+                    v.sample_pos = wrapLoopPos(v.sample_pos);
+                    if (!std::isfinite(v.sample_pos) || v.sample_pos < 0.0 || v.sample_pos >= total_frames_d) {
+                        v.active = false;
+                        v.stage = EnvStage::Off;
+                        break;
+                    }
                 } else {
                     v.active = false;
                     v.stage = EnvStage::Off;
@@ -315,8 +359,8 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
 
             // Advance playback cursor with seamless sustain loop wrap
             v.sample_pos += v.pitch_ratio;
-            if (has_loop && v.sample_pos >= loop_end_d) {
-                v.sample_pos = loop_start_d + std::fmod(v.sample_pos - loop_start_d, loop_len);
+            if (has_loop && loop_len > 0.0 && v.sample_pos >= loop_end_d) {
+                v.sample_pos = wrapLoopPos(v.sample_pos);
             }
 
             // TPT-SVF 12 dB/oct lowpass (Cytomic formulation, unconditionally stable)
@@ -332,16 +376,17 @@ uint32_t RadioSynthCore::renderBuses(const RdpkBank* bank,
             v.ic1_r = sanitizeFloat(2.0f * v1_r - v.ic1_r + kDenormalGuard);
             v.ic2_r = sanitizeFloat(2.0f * v2_r - v.ic2_r + kDenormalGuard);
 
-            const float out_l = v2_l * v.env_val * v.gain_l;
-            const float out_r = v2_r * v.env_val * v.gain_r;
+            const float out_l = sanitizeFloat(v2_l * v.env_val * v.gain_l);
+            const float out_r = sanitizeFloat(v2_r * v.env_val * v.gain_r);
+            const std::size_t idx = static_cast<std::size_t>(n) * 2U;
 
             if (bus != nullptr) {
-                bus[n * 2U]     += out_l;
-                bus[n * 2U + 1U] += out_r;
+                bus[idx]       += out_l;
+                bus[idx + 1U]  += out_r;
             }
             if (reverb_send_lr != nullptr && v.reverb_send > 0.001f) {
-                reverb_send_lr[n * 2U]      += out_l * v.reverb_send;
-                reverb_send_lr[n * 2U + 1U] += out_r * v.reverb_send;
+                reverb_send_lr[idx]      += sanitizeFloat(out_l * v.reverb_send);
+                reverb_send_lr[idx + 1U] += sanitizeFloat(out_r * v.reverb_send);
             }
         }
 
