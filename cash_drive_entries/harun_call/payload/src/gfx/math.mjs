@@ -20,9 +20,12 @@ export function mat4Identity(out) {
 }
 
 export function mat4Ortho(out, left, right, bottom, top, near, far) {
-  const lr = 1 / (left - right);
-  const bt = 1 / (bottom - top);
-  const nf = 1 / (near - far);
+  const dx = left - right;
+  const dy = bottom - top;
+  const dz = near - far;
+  const lr = Math.abs(dx) > 1e-6 ? 1 / dx : -0.5;
+  const bt = Math.abs(dy) > 1e-6 ? 1 / dy : -0.5;
+  const nf = Math.abs(dz) > 1e-6 ? 1 / dz : -0.5;
   out.fill(0);
   out[0] = -2 * lr;
   out[5] = -2 * bt;
@@ -38,15 +41,34 @@ export function mat4LookAt(out, eye, center, up) {
   let zx = eye[0] - center[0];
   let zy = eye[1] - center[1];
   let zz = eye[2] - center[2];
-  let len = Math.hypot(zx, zy, zz) || 1;
-  zx /= len;
-  zy /= len;
-  zz /= len;
+  let len = Math.hypot(zx, zy, zz);
+  if (len < 1e-6) {
+    zx = 0;
+    zy = 0;
+    zz = 1;
+  } else {
+    zx /= len;
+    zy /= len;
+    zz /= len;
+  }
 
-  let xx = up[1] * zz - up[2] * zy;
-  let xy = up[2] * zx - up[0] * zz;
-  let xz = up[0] * zy - up[1] * zx;
-  len = Math.hypot(xx, xy, xz) || 1;
+  let ux = up[0];
+  let uy = up[1];
+  let uz = up[2];
+  let xx = uy * zz - uz * zy;
+  let xy = uz * zx - ux * zz;
+  let xz = ux * zy - uy * zx;
+  len = Math.hypot(xx, xy, xz);
+  if (len < 1e-5) {
+    // Fallback up axis when view ray is collinear with requested up vector
+    ux = Math.abs(zy) > 0.9 ? 0 : 0;
+    uy = Math.abs(zy) > 0.9 ? 0 : 1;
+    uz = Math.abs(zy) > 0.9 ? 1 : 0;
+    xx = uy * zz - uz * zy;
+    xy = uz * zx - ux * zz;
+    xz = ux * zy - uy * zx;
+    len = Math.hypot(xx, xy, xz) || 1;
+  }
   xx /= len;
   xy /= len;
   xz /= len;
@@ -99,16 +121,16 @@ export function mat4PartTransform(out, tx, ty, tz, rx, ry, rz, sx, sy, sz, px = 
   const cy = Math.cos(ry), syr = Math.sin(ry);
   const cz = Math.cos(rz), szr = Math.sin(rz);
 
-  // R = Ry * Rz * Rx
+  // Exact orthonormal R = Ry * Rz * Rx (det = +1, identity at rx=ry=rz=0)
   const r00 = cy * cz;
-  const r01 = cy * szr * sxr - syr * cx;
-  const r02 = cy * szr * cx + syr * sxr;
+  const r01 = -cy * szr * cx + syr * sxr;
+  const r02 = cy * szr * sxr + syr * cx;
   const r10 = szr;
   const r11 = cz * cx;
   const r12 = -cz * sxr;
   const r20 = -syr * cz;
-  const r21 = syr * szr * sxr + cy * cx;
-  const r22 = syr * szr * cx - cy * sxr;
+  const r21 = syr * szr * cx + cy * sxr;
+  const r22 = -syr * szr * sxr + cy * cx;
 
   out[0] = r00 * sx;
   out[1] = r10 * sx;
@@ -140,9 +162,12 @@ export function mat4PartTransform(out, tx, ty, tz, rx, ry, rz, sx, sy, sz, px = 
  * - 1080 x 2400 phone    : scale=3 -> 360 x 800 exact!
  */
 export function computeIntegerVirtualViewport(devW, devH, targetBaseWidth = 360) {
-  const safeW = Math.max(240, devW | 0);
-  const safeH = Math.max(320, devH | 0);
-  const scale = Math.max(1, Math.floor(safeW / targetBaseWidth));
+  const safeW = Math.max(240, Number.isFinite(devW) ? devW | 0 : 1080);
+  const safeH = Math.max(320, Number.isFinite(devH) ? devH | 0 : 2400);
+  const safeBase = Number.isFinite(targetBaseWidth) && targetBaseWidth > 0
+    ? Math.max(120, Math.min(2048, targetBaseWidth))
+    : 360;
+  const scale = Math.max(1, Math.floor(safeW / safeBase));
   const virtW = Math.max(180, Math.floor(safeW / scale));
   const virtH = Math.max(240, Math.floor(safeH / scale));
   const drawW = virtW * scale;

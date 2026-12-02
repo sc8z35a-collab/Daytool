@@ -120,7 +120,9 @@ void main() {
   vec4 worldPos = worldM * vec4(pos, 1.0);
 
   vWorldPos = worldPos.xyz;
-  vNormal = normalize(mat3(worldM) * decodeFaceNormal(nIdx));
+  vec3 rawN = mat3(worldM) * decodeFaceNormal(nIdx);
+  float rawNLen = length(rawN);
+  vNormal = rawNLen > 1e-5 ? rawN / rawNLen : vec3(0.0, 1.0, 0.0);
   vAlbedo = pow(aColorMat.rgb, vec3(2.2)); // sRGB -> linear
   vPbr = aPbr;
   vAo = 0.42 + 0.58 * (float(aoInt) / 3.0);
@@ -186,7 +188,8 @@ void main() {
     emissiveAmt = max(emissiveAmt, heat * 0.25 * metallic);
   }
 
-  vec3 n = normalize(vNormal);
+  float vnLen = length(vNormal);
+  vec3 n = vnLen > 1e-5 ? vNormal / vnLen : vec3(0.0, 1.0, 0.0);
   vec3 emissiveCol = albedo * (emissiveAmt * 3.2);
   gAlbedoMetal = vec4(albedo, metallic);
   gNormalRoughAo = vec4(octEncode(n), roughness, vAo);
@@ -214,17 +217,20 @@ mat3 rotMat(vec3 r) {
   float cx = cos(r.x), sx = sin(r.x);
   float cy = cos(r.y), sy = sin(r.y);
   float cz = cos(r.z), sz = sin(r.z);
+  // Column-major exact orthonormal R = Ry * Rz * Rx
   return mat3(
     cy * cz, sz, -sy * cz,
-    cy * sz * sx - sy * cx, cz * cx, sy * sz * sx + cy * cx,
-    cy * sz * cx + sy * sx, -cz * sx, sy * sz * cx - cy * sx
+    -cy * sz * cx + sy * sx, cz * cx, sy * sz * cx + cy * sx,
+    cy * sz * sx + sy * cx, -cz * sx, -sy * sz * sx + cy * cx
   );
 }
 
 void main() {
   mat3 rm = rotMat(aInstRot);
   vec3 worldPos = aInstPosScale.xyz + rm * (aCubePos * aInstPosScale.w);
-  vNormal = normalize(rm * aCubeNorm);
+  vec3 rawN = rm * aCubeNorm;
+  float rawNLen = length(rawN);
+  vNormal = rawNLen > 1e-5 ? rawN / rawNLen : vec3(0.0, 1.0, 0.0);
   vAlbedo = pow(aInstColorEm.rgb, vec3(2.2));
   vEmissive = aInstColorEm.a;
   gl_Position = uVP * vec4(worldPos, 1.0);
@@ -253,7 +259,9 @@ vec2 octEncode(vec3 n) {
 
 void main() {
   gAlbedoMetal = vec4(vAlbedo, 0.35);
-  gNormalRoughAo = vec4(octEncode(normalize(vNormal)), 0.38, 0.92);
+  float vnLen = length(vNormal);
+  vec3 n = vnLen > 1e-5 ? vNormal / vnLen : vec3(0.0, 1.0, 0.0);
+  gNormalRoughAo = vec4(octEncode(n), 0.38, 0.92);
   gEmissiveTrans = vec4(vAlbedo * (vEmissive * 3.4), vEmissive * 0.4);
 }
 `;
@@ -290,14 +298,16 @@ vec3 octDecode(vec2 e) {
     vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
     v.xy = (1.0 - abs(v.yx)) * s;
   }
-  return normalize(v);
+  float len = length(v);
+  return len > 1e-5 ? v / len : vec3(0.0, 1.0, 0.0);
 }
 
 float calcShadow(vec3 worldPos, vec3 N) {
   if (uShadowEnabled < 0.5) return 1.0;
   vec4 lp = uLightVP * vec4(worldPos + N * 0.22, 1.0);
-  vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
-  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z > 1.0) return 1.0;
+  if (abs(lp.w) < 1e-5) return 1.0;
+  vec3 proj = (lp.xyz / lp.w) * 0.5 + 0.5;
+  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) return 1.0;
   vec2 ts = 1.0 / vec2(textureSize(uShadowMap, 0));
   float vis = 0.0;
   for (int x = -1; x <= 1; x++) {
@@ -310,7 +320,9 @@ float calcShadow(vec3 worldPos, vec3 N) {
 }
 
 vec3 evalPbrLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float metallic, float rough, float trans) {
-  vec3 H = normalize(V + L);
+  vec3 hv = V + L;
+  float hLen = length(hv);
+  vec3 H = hLen > 1e-5 ? hv / hLen : N;
   float ndl = max(dot(N, L), 0.0);
   // Cryo cooling gel subsurface wrap approximation
   float wrapNdl = max(0.0, (dot(N, L) + trans * 0.55) / (1.0 + trans * 0.55));

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -20,13 +22,17 @@ from .search_engine import MetaSearchOrchestrator
 from .security import detect_muse_environment
 from .telemetry import TelemetryLogger
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
 
 def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
     """Verify every payload file against MANIFEST.sha256 (Q5:A fail-closed integrity)."""
     manifest_path = install_root / "MANIFEST.sha256"
-    if not manifest_path.is_file():
+    if not manifest_path.is_file() or manifest_path.is_symlink():
         return {"verified": False, "error": f"MANIFEST_MISSING:{manifest_path}", "checked": 0}
+    root_resolved = install_root.resolve()
     mismatches: list[str] = []
+    seen_rels: set[str] = set()
     checked = 0
     for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
@@ -37,9 +43,20 @@ def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
             mismatches.append(f"malformed:{line}")
             continue
         expected_sha, rel = parts[0].lower(), parts[1].lstrip("*").strip()
-        target = (install_root / rel).resolve()
+        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+            mismatches.append(f"invalid_sha256:{rel}")
+            continue
+        if rel in seen_rels:
+            mismatches.append(f"duplicate:{rel}")
+            continue
+        seen_rels.add(rel)
+        raw_target = install_root / rel
+        if raw_target.is_symlink():
+            mismatches.append(f"symlink_forbidden:{rel}")
+            continue
+        target = raw_target.resolve()
         try:
-            target.relative_to(install_root.resolve())
+            target.relative_to(root_resolved)
         except ValueError:
             mismatches.append(f"path_escape:{rel}")
             continue
@@ -48,7 +65,7 @@ def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
             continue
         actual_sha = hashlib.sha256(target.read_bytes()).hexdigest().lower()
         checked += 1
-        if actual_sha != expected_sha:
+        if not hmac.compare_digest(actual_sha, expected_sha):
             mismatches.append(f"mismatch:{rel}")
     return {
         "verified": len(mismatches) == 0 and checked > 0,
@@ -59,14 +76,16 @@ def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
 
 def _profile_status(cfg: PluginConfig) -> dict[str, Any]:
     pdir = cfg.profile_dir
-    exists = pdir.is_dir()
+    exists = pdir.is_dir() and not pdir.is_symlink()
     mode_octal = oct(os.stat(pdir).st_mode & 0o777) if exists else "none"
     total_bytes = 0
     file_count = 0
     if exists:
-        for root, _, files in os.walk(pdir):
+        for root, _, files in os.walk(pdir, followlinks=False):
             for fn in files:
                 fp = Path(root) / fn
+                if fp.is_symlink():
+                    continue
                 try:
                     total_bytes += fp.stat().st_size
                     file_count += 1
@@ -84,7 +103,9 @@ def _profile_status(cfg: PluginConfig) -> dict[str, Any]:
 
 def _clear_profile(cfg: PluginConfig) -> dict[str, Any]:
     pdir = cfg.profile_dir
-    if pdir.is_dir():
+    if pdir.is_symlink():
+        pdir.unlink(missing_ok=True)
+    elif pdir.is_dir():
         shutil.rmtree(pdir, ignore_errors=True)
     cfg.ensure_secure_dirs()
     return {"ok": True, "cleared": True, **_profile_status(cfg)}
@@ -241,8 +262,8 @@ def main(argv: list[str] | None = None) -> int:
             category=args.category,
             lang=args.lang,
             time_range=args.time_range,
-            page=args.page,
-            limit=args.limit,
+            page=max(1, min(100, args.page)),
+            limit=max(1, min(50, args.limit)),
             engines_mode=args.engines,
         )
     elif args.cmd == "open":
@@ -252,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             budget=args.budget,
             max_chars=args.max_chars,
-            cursor=args.cursor,
+            cursor=max(0, args.cursor),
             full_dom=args.full_dom,
             allow_local_host=args.allow_local_host,
         )
@@ -265,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": True,
                 **slice_page_lossless(
                     page,
-                    cursor=args.cursor,
+                    cursor=max(0, args.cursor),
                     section=args.section,
                     budget=args.budget,
                     max_chars=args.max_chars,
@@ -277,7 +298,12 @@ def main(argv: list[str] | None = None) -> int:
         if page is None:
             out = {"ok": False, "error": f"PAGE_NOT_FOUND:{args.page_id}"}
         else:
-            out = search_in_page(page, args.pattern, is_regex=args.regex, context_paragraphs=args.context)
+            out = search_in_page(
+                page,
+                args.pattern,
+                is_regex=args.regex,
+                context_paragraphs=max(0, min(10, args.context)),
+            )
     elif args.cmd == "act":
         try:
             steps = json.loads(args.steps_json)
