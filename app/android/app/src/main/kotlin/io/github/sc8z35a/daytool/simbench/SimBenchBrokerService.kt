@@ -32,21 +32,32 @@ class SimBenchBrokerService : Service() {
         const val RESULT_ACCEPTED = "accepted"
         const val RESULT_REASON = "reason"
 
-        private data class IssuedNonce(val nonce: String, val expiresAtMs: Long)
+        private const val MAX_PENDING_NONCES = 64
+
+        private data class IssuedNonce(val nonce: String, val expiresAtElapsedMs: Long)
+
+        private data class ActiveWorker(
+            val messenger: Messenger,
+            val deathRecipient: IBinder.DeathRecipient?,
+        )
 
         private val pendingNonces = ConcurrentHashMap<String, IssuedNonce>()
-        private val activeWorkerMessengers = CopyOnWriteArraySet<Messenger>()
+        private val activeWorkers = ConcurrentHashMap<IBinder, ActiveWorker>()
         private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
         private val rng = SecureRandom()
 
         val diagBuffer = SimBenchGatePolicy.ZeroPiiDiagBuffer(256)
 
         fun issueSessionNonce(): String {
-            val now = System.currentTimeMillis()
-            pendingNonces.entries.removeIf { it.value.expiresAtMs < now }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
+            if (pendingNonces.size >= MAX_PENDING_NONCES) {
+                pendingNonces.clear()
+            }
             val raw = ByteArray(16).also { rng.nextBytes(it) }
             val hex = raw.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-            pendingNonces[hex] = IssuedNonce(hex, now + SimBenchGatePolicy.SESSION_NONCE_TTL_MS)
+            raw.fill(0)
+            pendingNonces[hex] = IssuedNonce(hex, nowElapsed + SimBenchGatePolicy.SESSION_NONCE_TTL_MS)
             diagBuffer.record("NONCE_ISSUED", "ttl_15s")
             return hex
         }
@@ -54,7 +65,7 @@ class SimBenchBrokerService : Service() {
         fun consumeSessionNonce(nonce: String?): Boolean {
             if (nonce.isNullOrBlank() || nonce.length != 32) return false
             val entry = pendingNonces.remove(nonce) ?: return false
-            val ok = System.currentTimeMillis() <= entry.expiresAtMs
+            val ok = android.os.SystemClock.elapsedRealtime() <= entry.expiresAtElapsedMs
             diagBuffer.record(if (ok) "NONCE_ACCEPTED" else "NONCE_EXPIRED")
             return ok
         }
@@ -74,13 +85,14 @@ class SimBenchBrokerService : Service() {
         fun terminateAllActiveSessions(reason: String) {
             pendingNonces.clear()
             diagBuffer.record("KILL_SWITCH", reason.take(64))
-            val msgBundle = Bundle().apply { putString(RESULT_REASON, reason) }
-            activeWorkerMessengers.forEach { remote ->
+            for ((binder, worker) in activeWorkers.entries.toList()) {
                 runCatching {
-                    remote.send(Message.obtain(null, MSG_TERMINATE_SESSION).apply { data = msgBundle })
+                    val payload = Bundle().apply { putString(RESULT_REASON, reason) }
+                    worker.messenger.send(Message.obtain(null, MSG_TERMINATE_SESSION).apply { data = payload })
                 }
+                worker.deathRecipient?.let { dr -> runCatching { binder.unlinkToDeath(dr, 0) } }
+                activeWorkers.remove(binder)
             }
-            activeWorkerMessengers.clear()
             notifyStateChanged()
         }
     }
@@ -94,13 +106,24 @@ class SimBenchBrokerService : Service() {
         messenger = Messenger(
             object : Handler(workerThread.looper) {
                 override fun handleMessage(msg: Message) {
+                    if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
+                    val payload = msg.peekData() ?: return
                     when (msg.what) {
                         MSG_HANDSHAKE -> {
-                            val nonce = msg.data.getString(EXTRA_NONCE)
+                            val nonce = payload.getString(EXTRA_NONCE)
                             val ok = consumeSessionNonce(nonce)
                             val reply = msg.replyTo
                             if (ok && reply != null) {
-                                activeWorkerMessengers.add(reply)
+                                val binder = reply.binder
+                                val dr = IBinder.DeathRecipient {
+                                    activeWorkers.remove(binder)
+                                    notifyStateChanged()
+                                }
+                                val linked = runCatching {
+                                    binder.linkToDeath(dr, 0)
+                                    true
+                                }.getOrDefault(false)
+                                activeWorkers[binder] = ActiveWorker(reply, if (linked) dr else null)
                             }
                             reply?.let {
                                 runCatching {
@@ -117,8 +140,8 @@ class SimBenchBrokerService : Service() {
                             notifyStateChanged()
                         }
                         MSG_HEARTBEAT_DIAG -> {
-                            val code = msg.data.getString(EXTRA_EVENT_CODE).orEmpty()
-                            val detail = msg.data.getString(EXTRA_EVENT_DETAIL).orEmpty()
+                            val code = payload.getString(EXTRA_EVENT_CODE).orEmpty()
+                            val detail = payload.getString(EXTRA_EVENT_DETAIL).orEmpty()
                             if (code.isNotEmpty()) {
                                 diagBuffer.record(code, detail)
                                 notifyStateChanged()

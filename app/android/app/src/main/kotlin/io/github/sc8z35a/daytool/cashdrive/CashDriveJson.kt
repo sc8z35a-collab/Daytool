@@ -13,6 +13,7 @@ package io.github.sc8z35a.daytool.cashdrive
 internal object CashDriveJson {
 
     private const val MAX_DEPTH = 8
+    private const val MAX_CONTAINER_ELEMENTS = 4096
 
     fun escapeString(s: String): String {
         val sb = StringBuilder(s.length + 2)
@@ -28,7 +29,7 @@ internal object CashDriveJson {
                 '\t' -> sb.append("\\t")
                 else -> {
                     if (ch.code < 0x20) {
-                        sb.append("\\u%04x".format(ch.code))
+                        sb.append("\\u%04x".format(java.util.Locale.US, ch.code))
                     } else {
                         sb.append(ch)
                     }
@@ -90,6 +91,9 @@ internal object CashDriveJson {
                 return map
             }
             while (true) {
+                if (map.size >= MAX_CONTAINER_ELEMENTS) {
+                    throw IllegalArgumentException("JSON object too large")
+                }
                 skipWs()
                 if (isEof() || s[pos] != '"') throw IllegalArgumentException("Expected key string")
                 val key = parseStr()
@@ -120,6 +124,9 @@ internal object CashDriveJson {
                 return list
             }
             while (true) {
+                if (list.size >= MAX_CONTAINER_ELEMENTS) {
+                    throw IllegalArgumentException("JSON array too large")
+                }
                 list.add(parseValue(depth))
                 skipWs()
                 if (isEof()) throw IllegalArgumentException("Unterminated array")
@@ -154,9 +161,14 @@ internal object CashDriveJson {
                             't' -> sb.append('\t')
                             'u' -> {
                                 if (pos + 4 > s.length) throw IllegalArgumentException("Short unicode escape")
-                                val hex = s.substring(pos, pos + 4)
+                                var codePoint = 0
+                                for (k in 0 until 4) {
+                                    val digit = Character.digit(s[pos + k], 16)
+                                    if (digit < 0) throw IllegalArgumentException("Invalid unicode hex escape")
+                                    codePoint = (codePoint shl 4) or digit
+                                }
                                 pos += 4
-                                sb.append(hex.toInt(16).toChar())
+                                sb.append(codePoint.toChar())
                             }
                             else -> throw IllegalArgumentException("Invalid escape \\$esc")
                         }
@@ -171,21 +183,41 @@ internal object CashDriveJson {
         private fun parseNum(): Number {
             val start = pos
             if (s[pos] == '-') pos++
-            while (pos < s.length && s[pos] in '0'..'9') pos++
+            if (isEof() || s[pos] !in '0'..'9') {
+                throw IllegalArgumentException("Invalid number at $start")
+            }
+            if (s[pos] == '0') {
+                pos++
+                if (!isEof() && s[pos] in '0'..'9') {
+                    throw IllegalArgumentException("Leading zero in JSON number")
+                }
+            } else {
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+            }
             var isFloat = false
             if (pos < s.length && s[pos] == '.') {
                 isFloat = true
                 pos++
+                val fracStart = pos
                 while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (pos == fracStart) throw IllegalArgumentException("Expected fraction digits")
             }
             if (pos < s.length && (s[pos] == 'e' || s[pos] == 'E')) {
                 isFloat = true
                 pos++
                 if (pos < s.length && (s[pos] == '+' || s[pos] == '-')) pos++
+                val expStart = pos
                 while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (pos == expStart) throw IllegalArgumentException("Expected exponent digits")
             }
             val token = s.substring(start, pos)
-            return if (isFloat) token.toDouble() else token.toLong()
+            return if (isFloat) {
+                val d = token.toDouble()
+                if (!d.isFinite()) throw IllegalArgumentException("Non-finite JSON number")
+                d
+            } else {
+                token.toLong()
+            }
         }
     }
 }
