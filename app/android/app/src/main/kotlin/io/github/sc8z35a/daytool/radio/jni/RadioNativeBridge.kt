@@ -1,5 +1,9 @@
 package io.github.sc8z35a.daytool.radio.jni
 
+import android.app.Application
+import android.os.Build
+import java.io.File
+
 /**
  * JNI boundary for `libradio_core.so` (hosted exclusively inside the dedicated
  * `android:process=":radio_engine"` process).
@@ -13,14 +17,42 @@ object RadioNativeBridge {
     var loadError: String? = null
         private set
 
+    @Volatile
+    var onnxLoadError: String? = null
+        private set
+
+    private fun currentProcessName(): String? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val name = runCatching { Application.getProcessName() }.getOrNull()
+            if (!name.isNullOrBlank()) return name
+        }
+        return runCatching {
+            File("/proc/self/cmdline").readText(Charsets.US_ASCII).substringBefore('\u0000').trim()
+        }.getOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
     init {
-        try {
-            runCatching { System.loadLibrary("onnxruntime") }
-            System.loadLibrary("radio_core")
-            isAvailable = true
-        } catch (t: Throwable) {
+        val proc = currentProcessName()
+        if (proc != null && !proc.endsWith(":radio_engine")) {
             isAvailable = false
-            loadError = "${t::class.java.simpleName}: ${t.message}"
+            loadError = "Refusing to load libradio_core.so outside :radio_engine process ($proc)"
+        } else {
+            try {
+                try {
+                    System.loadLibrary("onnxruntime")
+                } catch (e: UnsatisfiedLinkError) {
+                    onnxLoadError = "${e::class.java.simpleName}: ${e.message}"
+                } catch (e: SecurityException) {
+                    onnxLoadError = "${e::class.java.simpleName}: ${e.message}"
+                }
+                System.loadLibrary("radio_core")
+                isAvailable = true
+            } catch (e: VirtualMachineError) {
+                throw e
+            } catch (t: Throwable) {
+                isAvailable = false
+                loadError = "${t::class.java.simpleName}: ${t.message}"
+            }
         }
     }
 

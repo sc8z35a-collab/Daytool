@@ -1,9 +1,16 @@
 package io.github.sc8z35a.daytool.pass.internal
 
+import android.os.Build
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 
 /** Everything PASS must remember outside the encrypted vault, sealed by the hardware HMAC. */
 data class PassState(
@@ -31,32 +38,43 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
         private const val MAX_STATE_BYTES = 1024 * 1024 // 1 MiB
     }
 
-    enum class ReadStatus { OK, MISSING, INVALID }
+    enum class ReadStatus { OK, MISSING, INVALID, KEYSTORE_UNAVAILABLE }
 
     private val file get() = File(dir, "pass_state.seal")
 
+    @Synchronized
     fun exists(): Boolean = file.exists()
 
     @Synchronized
     fun read(): Pair<ReadStatus, PassState> {
         val f = file
         if (!f.exists()) return ReadStatus.MISSING to PassState()
+        var raw: ByteArray? = null
+        var body: ByteArray? = null
+        var mac: ByteArray? = null
         return try {
-            val fileLen = f.length()
-            if (fileLen < 37L || fileLen > MAX_STATE_BYTES) return ReadStatus.INVALID to PassState()
-            val raw = f.readBytes()
+            if (!f.isFile || PassSealedFile.isSymlinkSafe(f)) return ReadStatus.INVALID to PassState()
+            raw = PassSealedFile.readBounded(f, MAX_STATE_BYTES) ?: return ReadStatus.INVALID to PassState()
             if (raw.size < 37 || raw.size > MAX_STATE_BYTES) return ReadStatus.INVALID to PassState()
             val len = ByteBuffer.wrap(raw, 0, 4).int
             require(len in 1..(raw.size - 36))
-            val body = raw.copyOfRange(4, 4 + len)
-            val mac = raw.copyOfRange(4 + len, raw.size)
-            if (mac.size != 32 || !keys.verifySeal(body, mac)) {
-                ReadStatus.INVALID to PassState()
-            } else {
-                ReadStatus.OK to decode(JSONObject(String(body, Charsets.UTF_8)))
+            body = raw.copyOfRange(4, 4 + len)
+            mac = raw.copyOfRange(4 + len, raw.size)
+            if (mac.size != 32) return ReadStatus.INVALID to PassState()
+            when (keys.verifySealDetailed(body, mac)) {
+                PassKeystoreManager.SealVerifyResult.VALID ->
+                    ReadStatus.OK to decode(JSONObject(String(body, Charsets.UTF_8)))
+                PassKeystoreManager.SealVerifyResult.KEYSTORE_UNAVAILABLE ->
+                    ReadStatus.KEYSTORE_UNAVAILABLE to PassState()
+                PassKeystoreManager.SealVerifyResult.MISMATCH ->
+                    ReadStatus.INVALID to PassState()
             }
         } catch (_: Throwable) {
             ReadStatus.INVALID to PassState()
+        } finally {
+            raw?.fill(0)
+            body?.fill(0)
+            mac?.fill(0)
         }
     }
 
@@ -64,9 +82,10 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
     fun write(state: PassState) {
         dir.mkdirs()
         val body = encode(state).toString().toByteArray(Charsets.UTF_8)
-        val mac = keys.seal(body)
+        var mac: ByteArray? = null
         val tmp = File(dir, "pass_state.seal.${System.nanoTime()}.tmp")
         try {
+            mac = keys.seal(body)
             FileOutputStream(tmp).use { out ->
                 out.write(ByteBuffer.allocate(4).putInt(body.size).array())
                 out.write(body)
@@ -79,10 +98,11 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
             throw t
         } finally {
             body.fill(0)
-            mac.fill(0)
+            mac?.fill(0)
         }
     }
 
+    @Synchronized
     fun delete() {
         file.delete()
     }
@@ -130,13 +150,79 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
 /** Small files sealed with the hardware HMAC (vault header, resume checkpoints). */
 object PassSealedFile {
     private const val MAX_SEALED_FILE_BYTES = 4 * 1024 * 1024 // 4 MiB
+    private val ioLock = Any()
+
+    enum class SealReadStatus { OK, MISSING, INVALID, KEYSTORE_UNAVAILABLE }
+
+    data class SealReadResult(val status: SealReadStatus, val body: ByteArray?)
+
+    internal fun isSymlinkSafe(file: File): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Files.isSymbolicLink(file.toPath())
+        } else {
+            false
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    internal fun readBounded(file: File, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        try {
+            FileInputStream(file).use { input ->
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    if (n > maxBytes - total) return null
+                    out.write(buf, 0, n)
+                    total += n
+                }
+            }
+            return out.toByteArray()
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            buf.fill(0)
+        }
+    }
+
+    private fun fsyncParentDir(file: File) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val parent = file.parentFile ?: return
+        try {
+            FileChannel.open(parent.toPath(), StandardOpenOption.READ).use { ch ->
+                ch.force(true)
+            }
+        } catch (_: Throwable) {}
+    }
 
     internal fun atomicReplace(tmp: File, dest: File) {
-        if (tmp.renameTo(dest)) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    dest.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+                fsyncParentDir(dest)
+                return
+            } catch (_: Throwable) {
+                // Fall back to standard renameTo below when filesystem rejects ATOMIC_MOVE.
+            }
+        }
+        if (tmp.renameTo(dest)) {
+            fsyncParentDir(dest)
+            return
+        }
         val backup = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.bak")
         val movedOld = dest.exists() && dest.renameTo(backup)
         if (tmp.renameTo(dest)) {
             if (movedOld) backup.delete()
+            fsyncParentDir(dest)
             return
         }
         if (movedOld) backup.renameTo(dest)
@@ -144,11 +230,12 @@ object PassSealedFile {
         throw java.io.IOException("Failed to atomically replace ${dest.name}")
     }
 
-    fun write(file: File, body: ByteArray, keys: PassKeystoreManager) {
+    fun write(file: File, body: ByteArray, keys: PassKeystoreManager) = synchronized(ioLock) {
         file.parentFile?.mkdirs()
-        val mac = keys.seal(body)
+        var mac: ByteArray? = null
         val tmp = File(file.parentFile, "${file.name}.${System.nanoTime()}.tmp")
         try {
+            mac = keys.seal(body)
             FileOutputStream(tmp).use { out ->
                 out.write(body)
                 out.write(mac)
@@ -159,36 +246,41 @@ object PassSealedFile {
             tmp.delete()
             throw t
         } finally {
-            mac.fill(0)
+            mac?.fill(0)
         }
     }
 
-    /** Body without the MAC, or null when the file is missing or the MAC does not match. */
-    fun read(file: File, keys: PassKeystoreManager): ByteArray? {
-        if (!file.exists()) return null
-        val len = file.length()
-        if (len < 33L || len > MAX_SEALED_FILE_BYTES) return null
-        val raw = try {
-            file.readBytes()
-        } catch (_: Throwable) {
-            return null
-        }
+    /** Detailed read distinguishing missing, tampered MAC, and transient Keystore unavailability. */
+    fun readDetailed(file: File, keys: PassKeystoreManager): SealReadResult = synchronized(ioLock) {
+        if (!file.exists()) return SealReadResult(SealReadStatus.MISSING, null)
+        if (!file.isFile || isSymlinkSafe(file)) return SealReadResult(SealReadStatus.INVALID, null)
+        val raw = readBounded(file, MAX_SEALED_FILE_BYTES)
+            ?: return SealReadResult(SealReadStatus.INVALID, null)
         if (raw.size < 33 || raw.size > MAX_SEALED_FILE_BYTES) {
             raw.fill(0)
-            return null
+            return SealReadResult(SealReadStatus.INVALID, null)
         }
         val body = raw.copyOfRange(0, raw.size - 32)
         val mac = raw.copyOfRange(raw.size - 32, raw.size)
         raw.fill(0)
         return try {
-            if (keys.verifySeal(body, mac)) {
-                body
-            } else {
-                body.fill(0)
-                null
+            when (keys.verifySealDetailed(body, mac)) {
+                PassKeystoreManager.SealVerifyResult.VALID ->
+                    SealReadResult(SealReadStatus.OK, body)
+                PassKeystoreManager.SealVerifyResult.KEYSTORE_UNAVAILABLE -> {
+                    body.fill(0)
+                    SealReadResult(SealReadStatus.KEYSTORE_UNAVAILABLE, null)
+                }
+                PassKeystoreManager.SealVerifyResult.MISMATCH -> {
+                    body.fill(0)
+                    SealReadResult(SealReadStatus.INVALID, null)
+                }
             }
         } finally {
             mac.fill(0)
         }
     }
+
+    /** Body without the MAC, or null when the file is missing or the MAC does not match. */
+    fun read(file: File, keys: PassKeystoreManager): ByteArray? = readDetailed(file, keys).body
 }

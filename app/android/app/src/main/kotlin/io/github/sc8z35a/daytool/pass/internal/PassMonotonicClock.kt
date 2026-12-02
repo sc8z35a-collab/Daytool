@@ -51,13 +51,19 @@ object LockoutPolicy {
     fun durationMs(lockoutIndex: Int): Long =
         DURATIONS_MIN[lockoutIndex.coerceIn(0, DURATIONS_MIN.size - 1)] * MINUTE
 
+    private fun safeAdd(a: Long, b: Long): Long {
+        if (b > 0L && a > Long.MAX_VALUE - b) return Long.MAX_VALUE
+        if (b < 0L && a < Long.MIN_VALUE - b) return Long.MIN_VALUE
+        return a + b
+    }
+
     private fun rebooted(state: LockoutState, now: ClockReading): Boolean {
-        val bootKnown = now.bootCount != null && state.lockoutBootCount >= 0
-        return if (bootKnown) {
-            now.bootCount != state.lockoutBootCount
-        } else {
-            // No boot counter: the elapsed clock restarting is the reboot signal.
-            now.elapsedMs < state.lastElapsedMs
+        val nowHasBoot = now.bootCount != null && now.bootCount >= 0
+        val prevHasBoot = state.lockoutBootCount >= 0
+        return when {
+            nowHasBoot && prevHasBoot -> now.bootCount != state.lockoutBootCount
+            nowHasBoot != prevHasBoot -> true
+            else -> now.elapsedMs < state.lastElapsedMs
         }
     }
 
@@ -65,8 +71,9 @@ object LockoutPolicy {
     fun remaining(state: LockoutState, now: ClockReading): Pair<Long, LockoutState> {
         if (state.untilElapsedMs <= 0L) return 0L to observe(state, now)
         val anchored = if (rebooted(state, now)) {
+            val safeRemaining = state.remainingAtLastCheckMs.coerceAtLeast(0L)
             state.copy(
-                untilElapsedMs = now.elapsedMs + state.remainingAtLastCheckMs,
+                untilElapsedMs = safeAdd(now.elapsedMs, safeRemaining),
                 lockoutBootCount = now.bootCount ?: -1,
             )
         } else {
@@ -82,28 +89,39 @@ object LockoutPolicy {
     }
 
     private fun observe(state: LockoutState, now: ClockReading) =
-        state.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1)
+        state.copy(
+            lastElapsedMs = now.elapsedMs,
+            lastBootCount = now.bootCount ?: state.lastBootCount,
+        )
 
-    /** True when the elapsed clock went backwards within the same boot (tampering). */
-    fun clockRolledBack(state: LockoutState, now: ClockReading): Boolean =
-        now.bootCount != null &&
-            state.lastBootCount >= 0 &&
-            now.bootCount == state.lastBootCount &&
-            now.elapsedMs + 1_000L < state.lastElapsedMs
+    /** True when the boot counter decreased or the elapsed clock went backwards within the same boot (tampering). */
+    fun clockRolledBack(state: LockoutState, now: ClockReading): Boolean {
+        if (now.bootCount == null || state.lastBootCount < 0) return false
+        if (now.bootCount < state.lastBootCount) return true
+        return now.bootCount == state.lastBootCount &&
+            safeAdd(now.elapsedMs, 1_000L) < state.lastElapsedMs
+    }
 
     fun beginAttempt(state: LockoutState, now: ClockReading): LockoutState =
         observe(state.copy(attemptInFlight = true), now)
 
     /** Counts a failure; returns the new state and the lockout length if one starts. */
     fun registerFailure(state: LockoutState, now: ClockReading): Pair<LockoutState, Long> {
-        val fails = state.failCount + 1
+        val currentFails = state.failCount.coerceAtLeast(0)
+        // Avoid Int.MAX_VALUE overflow while preserving modulo FAILS_PER_LOCKOUT cadence.
+        val fails = if (currentFails >= Int.MAX_VALUE - FAILS_PER_LOCKOUT) {
+            (currentFails % FAILS_PER_LOCKOUT) + 1
+        } else {
+            currentFails + 1
+        }
         var next = state.copy(failCount = fails, attemptInFlight = false)
         var started = 0L
         if (fails % FAILS_PER_LOCKOUT == 0) {
-            started = durationMs(state.lockouts)
+            val currentLockouts = state.lockouts.coerceAtLeast(0)
+            started = durationMs(currentLockouts)
             next = next.copy(
-                lockouts = state.lockouts + 1,
-                untilElapsedMs = now.elapsedMs + started,
+                lockouts = (currentLockouts + 1).coerceAtMost(DURATIONS_MIN.size),
+                untilElapsedMs = safeAdd(now.elapsedMs, started),
                 lockoutBootCount = now.bootCount ?: -1,
                 remainingAtLastCheckMs = started,
             )

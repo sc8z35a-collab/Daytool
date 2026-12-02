@@ -11,6 +11,7 @@ import io.github.sc8z35a.daytool.security.SecurityEngine
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Orchestrates the vault on the Kotlin side: hardware keys, sealed state, monotonic
@@ -23,13 +24,43 @@ class PassVaultService(private val context: Context, private val securityEngine:
         const val VAULT_PASSWORD = "パスワード格納"
         const val VAULT_MEDIA = "メディア格納"
         private const val RECOVERY_KDF_MIB = 64
+        private const val MAX_REVOCATION_ASSET_BYTES = 4 * 1024 * 1024
+
+        internal fun requirePositiveInt(v: Any?, name: String): Int {
+            val l = when (v) {
+                is Byte -> v.toLong()
+                is Short -> v.toLong()
+                is Int -> v.toLong()
+                is Long -> v
+                else -> throw PassNativeException("invalid_input", "$name must be an integer")
+            }
+            if (l <= 0L || l > Int.MAX_VALUE.toLong()) {
+                throw PassNativeException("invalid_input", "$name out of range")
+            }
+            return l.toInt()
+        }
+
+        internal fun normalizeGenesisForRotate(genesis: ByteArray?): ByteArray {
+            if (genesis == null || genesis.isEmpty() || genesis.all { it == 0.toByte() }) {
+                return ByteArray(0)
+            }
+            return genesis
+        }
     }
+
+    private data class GateCache(
+        val allowed: Boolean,
+        val elapsedMs: Long,
+        val reasons: List<String>,
+    )
 
     val dir = File(context.filesDir, "pass_vault")
     val keys = PassKeystoreManager()
     private val stateStore = PassStateStore(dir, keys)
     private val clock = PassMonotonicClock(context)
     private val headerFile = File(dir, "vault_header.bin")
+    private val sessionLock = Any()
+    private val lockEpoch = AtomicLong(0L)
 
     @Volatile
     var unlocked = false
@@ -44,15 +75,26 @@ class PassVaultService(private val context: Context, private val securityEngine:
 
     private var initialized = false
 
-    private val revocations: Set<String> by lazy {
-        try {
-            context.assets.open("pass/attestation_revoked_serials.txt").use {
-                PassStrictGate.parseRevocationSnapshot(it.readBytes().toString(Charsets.UTF_8))
+    @Volatile
+    private var cachedRevocations: Set<String>? = null
+    private val revocationsLock = Any()
+    private val revocations: Set<String>
+        get() {
+            cachedRevocations?.let { return it }
+            synchronized(revocationsLock) {
+                cachedRevocations?.let { return it }
+                val loaded = try {
+                    context.assets.open("pass/attestation_revoked_serials.txt").use { stream ->
+                        val bytes = SecurityEngine.readStreamBounded(stream, MAX_REVOCATION_ASSET_BYTES)
+                        PassStrictGate.parseRevocationSnapshot(bytes.toString(Charsets.UTF_8))
+                    }
+                } catch (_: Throwable) {
+                    emptySet()
+                }
+                if (loaded.isNotEmpty()) cachedRevocations = loaded
+                return loaded
             }
-        } catch (_: Throwable) {
-            emptySet()
         }
-    }
 
     fun nativeAvailable(): Boolean = PassNativeBridge.isAvailable
 
@@ -94,18 +136,38 @@ class PassVaultService(private val context: Context, private val securityEngine:
         if (!vaultExists()) return st
         return when (status) {
             PassStateStore.ReadStatus.OK -> st
-            PassStateStore.ReadStatus.MISSING -> haltState(st, "状態封印ファイルが削除されています")
-            PassStateStore.ReadStatus.INVALID -> haltState(st, "状態封印ファイルの改ざん（ハードウェア HMAC 不一致）")
+            PassStateStore.ReadStatus.KEYSTORE_UNAVAILABLE ->
+                throw PassNativeException("keystore_unavailable", "Keystore が一時的に利用できません（端末ロック解除後に再試行してください）")
+            PassStateStore.ReadStatus.MISSING -> haltState(st, "状態封印ファイルが削除されています", applyLockoutFloor = true)
+            PassStateStore.ReadStatus.INVALID -> haltState(st, "状態封印ファイルの改ざん（ハードウェア HMAC 不一致）", applyLockoutFloor = true)
         }
     }
 
-    private fun haltState(st: PassState, reason: String): PassState {
-        // Keep a conservative lockout floor: whoever removed the state also removed it.
-        val halted = st.copy(tamperHalted = true, tamperReason = reason)
+    private fun haltState(st: PassState, reason: String, applyLockoutFloor: Boolean = false): PassState {
+        // Keep a conservative lockout floor when the state file itself was deleted/corrupted
+        // so deleting pass_state.seal cannot bypass an active lockout.
+        val effectiveLockout = if (applyLockoutFloor && st.lockout.untilElapsedMs <= 0L) {
+            val now = clock.now()
+            val floorMs = LockoutPolicy.durationMs(0)
+            st.lockout.copy(
+                lockouts = maxOf(st.lockout.lockouts, 1),
+                untilElapsedMs = if (now.elapsedMs > Long.MAX_VALUE - floorMs) Long.MAX_VALUE else now.elapsedMs + floorMs,
+                lockoutBootCount = now.bootCount ?: -1,
+                remainingAtLastCheckMs = floorMs,
+                lastElapsedMs = now.elapsedMs,
+                lastBootCount = now.bootCount ?: st.lockout.lastBootCount,
+            )
+        } else {
+            st.lockout
+        }
+        var halted = st.copy(lockout = effectiveLockout, tamperHalted = true, tamperReason = reason)
         try {
             stateStore.write(halted)
         } catch (_: Throwable) {}
-        engrave("AUDIT_TAMPER_DETECTED", "PASS", reason)
+        val head = engraveReturningHead("AUDIT_TAMPER_DETECTED", "PASS", reason)
+        if (head != null) {
+            halted = halted.copy(logSeq = head.first, logHash = head.second)
+        }
         return halted
     }
 
@@ -116,13 +178,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
     // ---------------------------------------------------------------------------------
 
     @Volatile
-    private var lastGateAllowed = false
-
-    @Volatile
-    private var lastGateElapsedMs = 0L
-
-    @Volatile
-    private var lastGateReasons: List<String> = emptyList()
+    private var gateCache = GateCache(allowed = false, elapsedMs = 0L, reasons = emptyList())
 
     private val gateTtlMs = 120_000L
 
@@ -132,11 +188,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
      */
     private fun requireGatePassed() {
         val nowElapsed = android.os.SystemClock.elapsedRealtime()
-        if (!lastGateAllowed || nowElapsed - lastGateElapsedMs > gateTtlMs) {
+        var cache = gateCache
+        if (!cache.allowed || nowElapsed < cache.elapsedMs || nowElapsed - cache.elapsedMs > gateTtlMs) {
             runGate()
+            cache = gateCache
         }
-        if (!lastGateAllowed) {
-            val detail = lastGateReasons.firstOrNull() ?: "PASS 厳格ゲートを通過していません"
+        if (!cache.allowed) {
+            val detail = cache.reasons.firstOrNull() ?: "PASS 厳格ゲートを通過していません"
             throw PassNativeException("gate_blocked", detail)
         }
     }
@@ -171,17 +229,26 @@ class PassVaultService(private val context: Context, private val securityEngine:
         var fingerprintChanged = false
         val fp = native.optString("apkFingerprint", "")
         if (snap != null && fp.isNotEmpty() && vaultExists() && stateStore.exists()) {
-            val st = loadState()
+            val st = try {
+                loadState()
+            } catch (_: Throwable) {
+                null
+            }
             val vc = versionCode()
-            when {
-                st.apkFingerprint.isEmpty() ->
-                    runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
-                // Only accept a new APK fingerprint on a strictly monotonic version upgrade
-                // that also passed L2/L3 signing-pin & APK integrity checks (prevents TOFU bypass).
-                vc > st.apkVersionCode && !snap.apkTampered ->
-                    runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
-                st.apkFingerprint != fp || vc < st.apkVersionCode ->
-                    fingerprintChanged = true
+            if (st != null && vc > 0L) {
+                when {
+                    st.apkFingerprint.isEmpty() -> {
+                        if (!snap.apkTampered) {
+                            runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
+                        }
+                    }
+                    // Only accept a new APK fingerprint on a strictly monotonic version upgrade
+                    // that also passed L2/L3 signing-pin & APK integrity checks (prevents TOFU bypass).
+                    vc > st.apkVersionCode && !snap.apkTampered ->
+                        runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
+                    st.apkFingerprint != fp || vc < st.apkVersionCode ->
+                        fingerprintChanged = true
+                }
             }
         }
         val facts = GateFacts(
@@ -213,9 +280,11 @@ class PassVaultService(private val context: Context, private val securityEngine:
             nativeAntiTamperErrors = nativeErrors,
         )
         val res = PassStrictGate.evaluate(facts)
-        lastGateAllowed = res.allowed
-        lastGateElapsedMs = if (res.allowed) android.os.SystemClock.elapsedRealtime() else 0L
-        lastGateReasons = res.reasons
+        gateCache = GateCache(
+            allowed = res.allowed,
+            elapsedMs = if (res.allowed) android.os.SystemClock.elapsedRealtime() else 0L,
+            reasons = res.reasons,
+        )
         return mapOf(
             "allowed" to res.allowed,
             "reasons" to res.reasons,
@@ -253,7 +322,11 @@ class PassVaultService(private val context: Context, private val securityEngine:
             st = haltState(st, "単調時計の巻き戻しを検知しました")
         }
         val (settled, started) = LockoutPolicy.settleStaleAttempt(st.lockout, now)
-        if (started > 0) engrave("AUTH_DENIED_3X", "PASS", "DENIED: 中断された試行を失敗として計上")
+        if (started > 0) {
+            engraveReturningHead("AUTH_DENIED_3X", "PASS", "DENIED: 中断された試行を失敗として計上")?.let { (seq, hash) ->
+                st = st.copy(logSeq = seq, logHash = hash)
+            }
+        }
         val (remaining, anchored) = LockoutPolicy.remaining(settled, now)
         st = st.copy(lockout = anchored)
         saveState(st)
@@ -285,9 +358,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
     // engraved log
     // ---------------------------------------------------------------------------------
 
-    /** Appends a signed entry (ECDSA by the Keystore + ML-DSA-65 in Rust). Never throws. */
-    fun engrave(eventType: String, vaultName: String, result: String): Boolean {
-        if (!nativeAvailable()) return false
+    private fun engraveReturningHead(eventType: String, vaultName: String, result: String): Pair<Long, String>? {
+        if (!nativeAvailable()) return null
         var seed: ByteArray? = null
         var seedCopy1: ByteArray? = null
         var seedCopy2: ByteArray? = null
@@ -310,19 +382,25 @@ class PassVaultService(private val context: Context, private val securityEngine:
             val sigCkp = ckp?.let { keys.signLog(PassNative.hexToBytes(it)) }
             seedCopy2 = seed.copyOf()
             val head = PassNative.json("logCommit", JSONObject().put("pendingId", prep.getLong("pendingId")), seedCopy2, sigEntry, sigCkp)
+            val seqNo = head.getLong("seqNo")
+            val lastHash = head.getString("lastHashHex")
             if (stateStore.exists()) {
                 val (status, st) = stateStore.read()
                 if (status == PassStateStore.ReadStatus.OK) {
-                    saveState(st.copy(logSeq = head.getLong("seqNo"), logHash = head.getString("lastHashHex")))
+                    saveState(st.copy(logSeq = seqNo, logHash = lastHash))
                 }
             }
-            true
+            seqNo to lastHash
         } catch (_: Throwable) {
-            false
+            null
         } finally {
             wipe(seed, seedCopy1, seedCopy2)
         }
     }
+
+    /** Appends a signed entry (ECDSA by the Keystore + ML-DSA-65 in Rust). Never throws. */
+    fun engrave(eventType: String, vaultName: String, result: String): Boolean =
+        engraveReturningHead(eventType, vaultName, result) != null
 
     /** Head seal + quick chain check (checkpoints + latest segment). Halts on tampering. */
     private fun checkLogIntegrity(st: PassState): PassState {
@@ -359,10 +437,20 @@ class PassVaultService(private val context: Context, private val securityEngine:
 
     fun calibrate(): Map<String, Any> {
         ensureInit()
-        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-        val mem = android.app.ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        val mem = android.app.ActivityManager.MemoryInfo()
+        val availMem = if (am != null) {
+            try {
+                am.getMemoryInfo(mem)
+                mem.availMem.coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                0L
+            }
+        } else {
+            0L
+        }
         // Never ask Argon2id for more than a quarter of the RAM that is free now.
-        val maxKib = minOf(256L * 1024, (mem.availMem / 1024 / 4)).coerceAtLeast(64L * 1024)
+        val maxKib = minOf(256L * 1024, (availMem / 1024 / 4)).coerceAtLeast(64L * 1024)
         val cal = PassNative.json(
             "calibrate",
             JSONObject().put("minMs", 2000).put("maxMs", 3500).put("maxMKib", maxKib).put("lanes", 4),
@@ -391,6 +479,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 throw IllegalStateException("vault already exists")
             }
             requireGatePassed()
+            val epoch = lockEpoch.get()
             val level = keys.ensureKeys()
             hwSalt = randomBytes(32)
             pepper = keys.pepper(hwSalt)
@@ -398,12 +487,9 @@ class PassVaultService(private val context: Context, private val securityEngine:
             genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
             val args = JSONObject().put("strongBox", level.strongBox)
             if (kdf != null) {
-                val mKib = (kdf["mKib"] as? Number)?.toInt()
-                    ?: throw PassNativeException("invalid_input", "kdf.mKib missing")
-                val tCost = (kdf["tCost"] as? Number)?.toInt()
-                    ?: throw PassNativeException("invalid_input", "kdf.tCost missing")
-                val pLanes = (kdf["pLanes"] as? Number)?.toInt()
-                    ?: throw PassNativeException("invalid_input", "kdf.pLanes missing")
+                val mKib = requirePositiveInt(kdf["mKib"], "kdf.mKib")
+                val tCost = requirePositiveInt(kdf["tCost"], "kdf.tCost")
+                val pLanes = requirePositiveInt(kdf["pLanes"], "kdf.pLanes")
                 args.put(
                     "kdf",
                     JSONObject()
@@ -417,11 +503,30 @@ class PassVaultService(private val context: Context, private val securityEngine:
             seedCopy = seed.copyOf()
             val out = PassNative.json("vaultCreate", args, password, pepperCopy, hwSalt, seedCopy, genesis)
             signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
-            PassSealedFile.write(headerFile, signed, keys)
+            // Write sealed state BEFORE headerFile so a disk/Keystore failure cannot leave an orphan
+            // header with MISSING state (which would permanently tamper-halt the new vault).
             stateStore.write(PassState(apkVersionCode = versionCode()))
-            unlocked = true
-            viaRecovery = false
-            reauthFailures = 0
+            try {
+                PassSealedFile.write(headerFile, signed, keys)
+            } catch (t: Throwable) {
+                stateStore.delete()
+                lock()
+                throw t
+            }
+            val stillSameEpoch = synchronized(sessionLock) {
+                if (lockEpoch.get() == epoch) {
+                    unlocked = true
+                    viaRecovery = false
+                    reauthFailures = 0
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!stillSameEpoch) {
+                // Instant lock fired during Argon2id creation; keep the created vault locked cleanly.
+                lock()
+            }
             return mapOf("recoveryCode" to out.getString("recoveryCode"), "protectionLevel" to level.label, "strongBox" to level.strongBox)
         } finally {
             wipe(password, pepper, pepperCopy, seed, seedCopy, hwSalt, genesis, signed)
@@ -429,9 +534,15 @@ class PassVaultService(private val context: Context, private val securityEngine:
     }
 
     private fun header(): ByteArray {
-        return PassSealedFile.read(headerFile, keys) ?: run {
-            haltState(loadState(), "金庫ヘッダの改ざん（ハードウェア HMAC 不一致）")
-            throw PassNativeException("tampered", "vault header seal mismatch")
+        val res = PassSealedFile.readDetailed(headerFile, keys)
+        return when (res.status) {
+            PassSealedFile.SealReadStatus.OK -> res.body ?: throw PassNativeException("tampered", "vault header seal mismatch")
+            PassSealedFile.SealReadStatus.KEYSTORE_UNAVAILABLE ->
+                throw PassNativeException("keystore_unavailable", "Keystore が一時的に利用できません")
+            else -> {
+                haltState(loadState(), "金庫ヘッダの改ざん（ハードウェア HMAC 不一致）")
+                throw PassNativeException("tampered", "vault header seal mismatch")
+            }
         }
     }
 
@@ -453,6 +564,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
         var seed: ByteArray? = null
         var seedCopy: ByteArray? = null
         var genesis: ByteArray? = null
+        var attemptMarked = false
         try {
             ensureInit()
             try {
@@ -460,31 +572,49 @@ class PassVaultService(private val context: Context, private val securityEngine:
             } catch (e: PassNativeException) {
                 return mapOf("ok" to false, "error" to e.code, "message" to e.message)
             }
+            val epoch = lockEpoch.get()
             var st = loadState()
             val now = clock.now()
-            val (remaining, anchored) = LockoutPolicy.remaining(st.lockout, now)
+            if (!st.tamperHalted && LockoutPolicy.clockRolledBack(st.lockout, now)) {
+                st = haltState(st, "単調時計の巻き戻しを検知しました")
+            }
+            val (settled, started) = LockoutPolicy.settleStaleAttempt(st.lockout, now)
+            if (started > 0) {
+                engraveReturningHead("AUTH_DENIED_3X", "PASS", "DENIED: 中断された試行を失敗として計上")?.let { (seq, hash) ->
+                    st = st.copy(logSeq = seq, logHash = hash)
+                }
+            }
+            val (remaining, anchored) = LockoutPolicy.remaining(settled, now)
+            st = st.copy(lockout = anchored)
             if (remaining > 0) {
-                saveState(st.copy(lockout = anchored))
+                saveState(st)
                 return mapOf("ok" to false, "error" to "lockout", "remainingMs" to remaining)
             }
+            if (!st.tamperHalted) {
+                st = checkLogIntegrity(st)
+            }
             if (st.tamperHalted && !recovery) {
+                saveState(st)
                 return mapOf("ok" to false, "error" to "tamper_halted", "reason" to st.tamperReason)
             }
             header = try {
                 header()
             } catch (e: PassNativeException) {
-                return mapOf("ok" to false, "error" to "tampered")
+                return mapOf("ok" to false, "error" to e.code, "message" to e.message)
             }
-            // Count the attempt before the slow derivation: killing the app mid-attempt
-            // cannot be used to get free guesses.
-            st = st.copy(lockout = LockoutPolicy.beginAttempt(anchored, now))
-            saveState(st)
+            // Prepare hardware inputs BEFORE persisting attemptInFlight so transient Keystore or
+            // snapshot errors never falsely count as a failed password attempt.
             salt = hwSalt(header)
             pepper = keys.pepper(salt)
             seed = keys.mldsaSeed()
             genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
             pepperCopy = pepper.copyOf()
             seedCopy = seed.copyOf()
+            // Count the attempt right before the slow derivation: killing the app mid-attempt
+            // cannot be used to get free guesses.
+            st = st.copy(lockout = LockoutPolicy.beginAttempt(st.lockout, now))
+            saveState(st)
+            attemptMarked = true
             val bins: Array<ByteArray?> = if (recovery) {
                 arrayOf(header, secret, pepperCopy, seedCopy)
             } else {
@@ -494,6 +624,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
             try {
                 PassNative.unwrap(framed).fill(0)
             } catch (e: PassNativeException) {
+                attemptMarked = false
                 val cur = loadState()
                 return when (e.code) {
                     "wrong_password", "wrong_recovery_code" -> {
@@ -516,19 +647,51 @@ class PassVaultService(private val context: Context, private val securityEngine:
                     }
                 }
             }
+            attemptMarked = false
+            // Verify no concurrent forceLockNow() fired during Argon2id derivation.
+            val acquiredSession = synchronized(sessionLock) {
+                if (lockEpoch.get() == epoch) {
+                    unlocked = true
+                    viaRecovery = recovery
+                    reauthFailures = 0
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!acquiredSession) {
+                val cur = loadState()
+                saveState(cur.copy(lockout = cur.lockout.copy(attemptInFlight = false)))
+                lock()
+                return mapOf("ok" to false, "error" to "cancelled")
+            }
             // Success
             st = loadState()
             st = st.copy(lockout = LockoutPolicy.registerSuccess(st.lockout, clock.now()))
             saveState(st)
-            unlocked = true
-            viaRecovery = recovery
-            reauthFailures = 0
             var newCode: String? = null
             if (recovery) {
+                // Rotate single-use recovery code BEFORE clearing tamper-halt so a rotation failure
+                // never clears tamper while leaving the old recovery code reusable. Never overwrite
+                // attestation genesis with 32 zero bytes when attestation is unavailable.
+                val safeGenesis = normalizeGenesisForRotate(genesis)
+                try {
+                    newCode = rotateRecovery(pepper, seed, safeGenesis)
+                } catch (t: Throwable) {
+                    lock()
+                    throw t
+                }
                 if (st.tamperHalted) clearTamperAfterRecovery(st)
-                newCode = rotateRecovery(pepper, seed, genesis)
             }
             return mapOf("ok" to true, "viaRecovery" to recovery, "newRecoveryCode" to newCode)
+        } catch (t: Throwable) {
+            if (attemptMarked) {
+                runCatching {
+                    val cur = loadState()
+                    saveState(cur.copy(lockout = cur.lockout.copy(attemptInFlight = false)))
+                }
+            }
+            throw t
         } finally {
             wipe(secret, header, salt, pepper, pepperCopy, seed, seedCopy, genesis)
         }
@@ -538,7 +701,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
         val reason = st.tamperReason
         try {
             val v = PassNative.json("logVerify", JSONObject().put("full", false))
-            if (!v.optBoolean("ok", true)) {
+            // Fail-closed: quarantine whenever ok is missing or false.
+            if (!v.optBoolean("ok", false)) {
                 // Keep the broken chain as permanent evidence and start a new one.
                 PassNative.json("logQuarantine")
             }
@@ -568,7 +732,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 *bins.toTypedArray(),
             )
             signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
-            PassSealedFile.write(headerFile, signed, keys)
+            try {
+                PassSealedFile.write(headerFile, signed, keys)
+            } catch (t: Throwable) {
+                // Rust already mutated in-memory session header; lock to prevent disk/memory divergence.
+                lock()
+                throw t
+            }
             out.getString("recoveryCode")
         } finally {
             bins.forEach { it.fill(0) }
@@ -612,7 +782,12 @@ class PassVaultService(private val context: Context, private val securityEngine:
             if (current != null) bins += current.copyOf()
             val out = reauthenticated { PassNative.json("vaultChangePassword", JSONObject(), *bins.toTypedArray()) }
             signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
-            PassSealedFile.write(headerFile, signed, keys)
+            try {
+                PassSealedFile.write(headerFile, signed, keys)
+            } catch (t: Throwable) {
+                lock()
+                throw t
+            }
             viaRecovery = false
             return mapOf("ok" to true)
         } finally {
@@ -625,6 +800,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
     @Volatile
     private var reauthFailures = 0
 
+    internal fun <T> withReauth(block: () -> T): T = reauthenticated(block)
+
     private inline fun <T> reauthenticated(block: () -> T): T {
         try {
             return block().also { reauthFailures = 0 }
@@ -632,6 +809,10 @@ class PassVaultService(private val context: Context, private val securityEngine:
             if (e.code == "wrong_password" && ++reauthFailures >= 3) {
                 reauthFailures = 0
                 engrave("AUTH_DENIED_3X", "PASS", "DENIED: 設定での本人確認に3回失敗 → ロック")
+                // Lock synchronously BEFORE posting UI teardown so queued serial requests cannot slip a 4th guess.
+                try {
+                    lock()
+                } catch (_: Throwable) {}
                 onReauthLockout()
             }
             throw e
@@ -658,11 +839,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
     }
 
     fun lock(): String {
-        unlocked = false
-        viaRecovery = false
-        reauthFailures = 0
-        lastGateAllowed = false
-        lastGateElapsedMs = 0L
+        synchronized(sessionLock) {
+            lockEpoch.incrementAndGet()
+            unlocked = false
+            viaRecovery = false
+            reauthFailures = 0
+            gateCache = GateCache(allowed = false, elapsedMs = 0L, reasons = emptyList())
+        }
         return if (nativeAvailable()) PassNativeBridge.nativeLockAndZeroize() else "{}"
     }
 }
