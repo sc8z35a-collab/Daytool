@@ -32,18 +32,33 @@ class PluginPackageInfo {
   final String sha256;
   final int fileCount;
 
+  static int _requireNonNegativeInt(Object? raw, String field) {
+    if (raw is int && raw >= 0) return raw;
+    if (raw is double && raw.isFinite && raw >= 0) return raw.toInt();
+    throw FormatException('Invalid $field in plugin manifest');
+  }
+
+  static String _requireNonEmptyString(Object? raw, String field) {
+    if (raw is String && raw.isNotEmpty) return raw;
+    throw FormatException('Missing or invalid $field in plugin manifest');
+  }
+
   factory PluginPackageInfo.fromJson(Map<String, dynamic> json) {
+    final rawFileCount = json['fileCount'];
+    final fileCount = rawFileCount == null
+        ? 0
+        : _requireNonNegativeInt(rawFileCount, 'fileCount');
     return PluginPackageInfo(
-      id: json['id'] as String,
-      fileName: json['fileName'] as String,
-      title: json['title'] as String,
-      target: (json['target'] as String?) ?? '',
-      description: (json['description'] as String?) ?? '',
-      installHint: (json['installHint'] as String?) ?? '',
-      recommended: (json['recommended'] as bool?) ?? false,
-      sizeBytes: (json['sizeBytes'] as num).toInt(),
-      sha256: (json['sha256'] as String).toLowerCase(),
-      fileCount: (json['fileCount'] as num?)?.toInt() ?? 0,
+      id: _requireNonEmptyString(json['id'], 'id'),
+      fileName: _requireNonEmptyString(json['fileName'], 'fileName'),
+      title: _requireNonEmptyString(json['title'], 'title'),
+      target: json['target'] is String ? json['target'] as String : '',
+      description: json['description'] is String ? json['description'] as String : '',
+      installHint: json['installHint'] is String ? json['installHint'] as String : '',
+      recommended: json['recommended'] == true,
+      sizeBytes: _requireNonNegativeInt(json['sizeBytes'], 'sizeBytes'),
+      sha256: _requireNonEmptyString(json['sha256'], 'sha256').toLowerCase(),
+      fileCount: fileCount,
     );
   }
 }
@@ -84,28 +99,54 @@ class PluginManifest {
   }
 
   factory PluginManifest.fromJson(Map<String, dynamic> json) {
-    final schema = (json['schema'] as num?)?.toInt() ?? 0;
+    final rawSchema = json['schema'];
+    final schema = rawSchema is int
+        ? rawSchema
+        : (rawSchema is double && rawSchema.isFinite ? rawSchema.toInt() : 0);
     if (schema != 1) {
       throw FormatException('Unsupported plugin manifest schema: $schema');
     }
-    final packages = (json['packages'] as List<dynamic>)
-        .map((e) => PluginPackageInfo.fromJson(e as Map<String, dynamic>))
-        .toList(growable: false);
+    final rawPackages = json['packages'];
+    if (rawPackages is! List<dynamic>) {
+      throw const FormatException('Plugin manifest packages must be a list');
+    }
+    final packages = <PluginPackageInfo>[];
+    for (final entry in rawPackages) {
+      if (entry is! Map) {
+        throw const FormatException('Plugin package entry must be a JSON object');
+      }
+      packages.add(
+        PluginPackageInfo.fromJson(entry.map((k, v) => MapEntry(k.toString(), v))),
+      );
+    }
     if (packages.isEmpty) {
       throw const FormatException('Plugin manifest has no packages');
     }
-    final manual = json['manual'] as Map<String, dynamic>;
+    final rawManual = json['manual'];
+    if (rawManual is! Map) {
+      throw const FormatException('Plugin manifest missing manual section');
+    }
+    final manual = rawManual.map((k, v) => MapEntry(k.toString(), v));
     return PluginManifest(
       schema: schema,
-      plugin: json['plugin'] as String,
-      version: json['version'] as String,
-      verifiedAt: (json['verifiedAt'] as String?) ?? '',
-      license: (json['license'] as String?) ?? '',
-      sourceSha256: (json['sourceSha256'] as String?) ?? '',
-      packages: packages,
-      manualFileName: manual['fileName'] as String,
-      manualSizeBytes: (manual['sizeBytes'] as num).toInt(),
-      manualSha256: (manual['sha256'] as String).toLowerCase(),
+      plugin: PluginPackageInfo._requireNonEmptyString(json['plugin'], 'plugin'),
+      version: PluginPackageInfo._requireNonEmptyString(json['version'], 'version'),
+      verifiedAt: json['verifiedAt'] is String ? json['verifiedAt'] as String : '',
+      license: json['license'] is String ? json['license'] as String : '',
+      sourceSha256: json['sourceSha256'] is String ? json['sourceSha256'] as String : '',
+      packages: List<PluginPackageInfo>.unmodifiable(packages),
+      manualFileName: PluginPackageInfo._requireNonEmptyString(
+        manual['fileName'],
+        'manual.fileName',
+      ),
+      manualSizeBytes: PluginPackageInfo._requireNonNegativeInt(
+        manual['sizeBytes'],
+        'manual.sizeBytes',
+      ),
+      manualSha256: PluginPackageInfo._requireNonEmptyString(
+        manual['sha256'],
+        'manual.sha256',
+      ).toLowerCase(),
     );
   }
 }
@@ -139,10 +180,20 @@ class PluginCatalog {
   final AssetBundle _bundle;
   final String basePath;
   final String _expectedManifestSha256;
+  static final RegExp _unsafeFileNameChars = RegExp(r'[\u0000-\u001F\u007F]');
 
   static bool _isSafeAssetFileName(String fileName) {
-    if (fileName.isEmpty || fileName == '.' || fileName == '..') return false;
-    if (fileName.contains('/') || fileName.contains('\\') || fileName.contains('..')) {
+    if (fileName.isEmpty || fileName.trim() != fileName || fileName == '.' || fileName == '..') {
+      return false;
+    }
+    if (fileName.contains('/') ||
+        fileName.contains('\\') ||
+        fileName.contains('..') ||
+        _unsafeFileNameChars.hasMatch(fileName)) {
+      return false;
+    }
+    final lower = fileName.toLowerCase();
+    if (lower.contains('%2f') || lower.contains('%5c')) {
       return false;
     }
     return true;
@@ -229,11 +280,22 @@ class PluginPromptBuilder {
     return owner != '.' && owner != '..' && repo != '.' && repo != '..';
   }
 
+  static final RegExp _unsafePromptChars = RegExp(
+    r'[\u0000-\u001F\u007F\u0085\u2028\u2029\u202A-\u202E\u2066-\u2069]',
+  );
+
   /// Removes control characters / newlines so a pasted target cannot inject extra instructions.
   static String sanitizeTarget(String raw) {
-    final singleLine = raw.replaceAll(RegExp(r'[\u0000-\u001F\u007F]'), ' ').trim();
+    final singleLine = raw.replaceAll(_unsafePromptChars, ' ').trim();
     final collapsed = singleLine.replaceAll(RegExp(r'\s{2,}'), ' ');
-    return collapsed.length > 300 ? collapsed.substring(0, 300) : collapsed;
+    if (collapsed.length <= 300) return collapsed;
+    var cut = 300;
+    // Never split a UTF-16 surrogate pair at the truncation boundary.
+    final lastUnit = collapsed.codeUnitAt(cut - 1);
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+      cut--;
+    }
+    return collapsed.substring(0, cut);
   }
 
   static String build({

@@ -86,7 +86,7 @@ class SyncResponseData {
 
   factory SyncResponseData.fromJson(Map<String, dynamic> json) {
     final rawServerTime = json['serverTimeMs'];
-    if (rawServerTime is! num) {
+    if (rawServerTime is! num || !rawServerTime.isFinite || rawServerTime < 0) {
       throw const ApiException(
         statusCode: 200,
         code: 'INVALID_RESPONSE',
@@ -121,8 +121,8 @@ class SyncResponseData {
 
     return SyncResponseData(
       serverTimeMs: rawServerTime.toInt(),
-      deviceProfileUpdated: (json['deviceProfileUpdated'] as bool?) ?? false,
-      hasMore: (json['hasMore'] as bool?) ?? false,
+      deviceProfileUpdated: json['deviceProfileUpdated'] == true,
+      hasMore: json['hasMore'] == true,
       settings: parseList(rawSettings as List<dynamic>?),
       exportLogs: parseList(rawExportLogs as List<dynamic>?),
     );
@@ -196,12 +196,25 @@ class ApiClient {
       // A pinned connection must reach the server directly (no proxy tunnel).
       inner.findProxy = (_) => 'DIRECT';
       inner.connectionFactory = (uri, proxyHost, proxyPort) async {
+        if (uri.scheme != 'https') {
+          throw const ApiException(
+            statusCode: 0,
+            code: 'INSECURE_TRANSPORT',
+            message: 'TLS ピニング有効時は HTTPS 接続のみ許可されます。',
+          );
+        }
         final task = await SecureSocket.startConnect(
           uri.host,
           uri.port,
           onBadCertificate: (_) => false,
-        );
-        final verified = task.socket.then((socket) {
+        ).timeout(const Duration(seconds: 15));
+        final verified = task.socket.timeout(
+          const Duration(seconds: 15),
+          onTimeout: () {
+            task.cancel();
+            throw TimeoutException('TLS handshake timed out');
+          },
+        ).then((socket) {
           if (!TlsPinVerifier.matches(socket.peerCertificate, pins)) {
             socket.destroy();
             throw const ApiException(
@@ -225,6 +238,23 @@ class ApiClient {
 
   Uri _uri(String path) {
     final normalized = _baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final Uri baseParsed;
+    try {
+      baseParsed = Uri.parse(normalized);
+    } on FormatException {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_TRANSPORT',
+        message: '接続先 URL の形式が不正です。',
+      );
+    }
+    if (baseParsed.hasQuery || baseParsed.hasFragment) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_TRANSPORT',
+        message: '接続先 URL の形式が不正です。',
+      );
+    }
     final Uri parsed;
     try {
       parsed = Uri.parse('$normalized$path');
@@ -304,6 +334,8 @@ class ApiClient {
       }
     }
 
+    final hasChain = attestationChain != null && attestationChain.isNotEmpty;
+    final hasIntegrity = playIntegrityToken != null && playIntegrityToken.isNotEmpty;
     final binding = await _deviceBindingFields(
       DeviceBindingMessages.signIn(deviceId: deviceId, idToken: idToken),
     );
@@ -313,13 +345,10 @@ class ApiClient {
         'idToken': idToken,
         'deviceId': deviceId,
         ...?binding,
-        if (attestationChallenge != null &&
-            (attestationChain != null || playIntegrityToken != null))
+        if (attestationChallenge != null && (hasChain || hasIntegrity))
           'attestationChallenge': attestationChallenge,
-        if (attestationChain != null && attestationChain.isNotEmpty)
-          'attestationChain': attestationChain,
-        if (playIntegrityToken != null && playIntegrityToken.isNotEmpty)
-          'playIntegrityToken': playIntegrityToken,
+        if (hasChain) 'attestationChain': attestationChain,
+        if (hasIntegrity) 'playIntegrityToken': playIntegrityToken,
       },
     );
     return _sessionFrom(data, deviceId);
@@ -351,9 +380,13 @@ class ApiClient {
         accessToken is! String ||
         accessToken.isEmpty ||
         accessExpiresAt is! num ||
+        !accessExpiresAt.isFinite ||
+        accessExpiresAt < 0 ||
         refreshToken is! String ||
         refreshToken.isEmpty ||
-        refreshExpiresAt is! num) {
+        refreshExpiresAt is! num ||
+        !refreshExpiresAt.isFinite ||
+        refreshExpiresAt < 0) {
       throw const ApiException(
         statusCode: 200,
         code: 'INVALID_RESPONSE',
@@ -546,11 +579,18 @@ class ApiClient {
       );
     }
 
+    if (response.statusCode == 204 && response.bodyBytes.isEmpty) {
+      return const <String, dynamic>{};
+    }
+
     Map<String, dynamic> decoded;
     try {
       // Always decode as UTF-8 (http falls back to latin1 when charset is missing).
-      decoded =
-          jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+      final parsed = jsonDecode(utf8.decode(response.bodyBytes));
+      if (parsed is! Map<String, dynamic>) {
+        throw const FormatException('Expected JSON object');
+      }
+      decoded = parsed;
     } catch (_) {
       throw ApiException(
         statusCode: response.statusCode,
@@ -594,8 +634,9 @@ class TlsPinVerifier {
   const TlsPinVerifier._();
 
   static bool matches(X509Certificate? cert, Set<String> pins) {
-    if (cert == null) return false;
+    if (cert == null || pins.isEmpty) return false;
     final der = cert.der;
+    if (der.isEmpty) return false;
     final candidates = <String>{
       ..._encodings(crypto.sha256.convert(der).bytes),
     };
@@ -603,7 +644,7 @@ class TlsPinVerifier {
     if (spki != null) {
       candidates.addAll(_encodings(crypto.sha256.convert(spki).bytes));
     }
-    return pins.any((p) => candidates.contains(_normalize(p)));
+    return pins.any((p) => candidates.contains(normalizePin(p)));
   }
 
   static Set<String> _encodings(List<int> digest) {
@@ -611,10 +652,12 @@ class TlsPinVerifier {
     return {hex, 'sha256/${base64.encode(digest)}'};
   }
 
-  static String _normalize(String pin) {
+  static String normalizePin(String pin) {
     final trimmed = pin.trim();
-    if (trimmed.startsWith('sha256/')) return trimmed;
-    return trimmed.toLowerCase().replaceAll(':', '');
+    if (trimmed.length >= 7 && trimmed.substring(0, 7).toLowerCase() == 'sha256/') {
+      return 'sha256/${trimmed.substring(7).replaceAll(' ', '')}';
+    }
+    return trimmed.replaceAll(':', '').replaceAll(' ', '').toLowerCase();
   }
 
   /// Extracts the DER-encoded SubjectPublicKeyInfo from an X.509 certificate.
@@ -622,7 +665,7 @@ class TlsPinVerifier {
   static Uint8List? extractSpki(Uint8List der) {
     try {
       final cert = _readTlv(der, 0, der.length); // Certificate SEQUENCE
-      if (cert.tag != 0x30) return null;
+      if (cert.tag != 0x30 || cert.end != der.length) return null;
       final tbs = _readTlv(der, cert.valueStart, cert.end); // TBSCertificate SEQUENCE
       if (tbs.tag != 0x30 || tbs.valueStart >= tbs.end) return null;
       var offset = tbs.valueStart;
@@ -667,9 +710,16 @@ class TlsPinVerifier {
       if (numBytes == 0 || numBytes > 4 || pos + numBytes > limit) {
         throw const FormatException('bad length');
       }
+      // Reject non-canonical DER long-form leading zero bytes.
+      if (der[pos] == 0) {
+        throw const FormatException('non-canonical length');
+      }
       length = 0;
       for (var i = 0; i < numBytes; i++) {
         length = (length << 8) | der[pos++];
+      }
+      if (length < 128) {
+        throw const FormatException('non-canonical short length');
       }
     }
     final end = pos + length;

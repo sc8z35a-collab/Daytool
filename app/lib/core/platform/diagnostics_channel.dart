@@ -23,9 +23,9 @@ class DiagnosticsReport {
   final String nonFatalLog;
 
   bool get hasAnyLog =>
-      lastCrashText.isNotEmpty ||
-      exportStageLog.isNotEmpty ||
-      nonFatalLog.isNotEmpty;
+      lastCrashText.trim().isNotEmpty ||
+      exportStageLog.trim().isNotEmpty ||
+      nonFatalLog.trim().isNotEmpty;
 
   /// True when the last crash looks like a native signal crash that occurred while
   /// encoding with Android HW MediaCodec, so the UI can guide the user to try SW mode.
@@ -47,16 +47,16 @@ class DiagnosticsReport {
     final buf = StringBuffer();
     buf.writeln('Build SHA: ${AppConfig.buildCommitSha}');
     buf.writeln();
-    if (lastCrashText.isNotEmpty) {
+    if (lastCrashText.trim().isNotEmpty) {
       buf.writeln(lastCrashText.trim());
       buf.writeln();
     }
-    if (exportStageLog.isNotEmpty) {
+    if (exportStageLog.trim().isNotEmpty) {
       buf.writeln('=== Export Stage Trace ===');
       buf.writeln(exportStageLog.trim());
       buf.writeln();
     }
-    if (nonFatalLog.isNotEmpty) {
+    if (nonFatalLog.trim().isNotEmpty) {
       buf.writeln('=== Non-Fatal Native Warnings ===');
       buf.writeln(nonFatalLog.trim());
     }
@@ -66,10 +66,10 @@ class DiagnosticsReport {
   factory DiagnosticsReport.fromMap(Map<Object?, Object?>? raw) {
     if (raw == null) return empty;
     return DiagnosticsReport(
-      hasUnreadCrash: (raw['hasUnreadCrash'] as bool?) ?? false,
-      lastCrashText: (raw['lastCrashText'] as String?) ?? '',
-      exportStageLog: (raw['exportStageLog'] as String?) ?? '',
-      nonFatalLog: (raw['nonFatalLog'] as String?) ?? '',
+      hasUnreadCrash: raw['hasUnreadCrash'] == true,
+      lastCrashText: raw['lastCrashText'] is String ? raw['lastCrashText'] as String : '',
+      exportStageLog: raw['exportStageLog'] is String ? raw['exportStageLog'] as String : '',
+      nonFatalLog: raw['nonFatalLog'] is String ? raw['nonFatalLog'] as String : '',
     );
   }
 }
@@ -99,8 +99,10 @@ class DiagnosticsChannel {
   Future<AppVersionInfo> getAppVersion() async {
     try {
       final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getAppVersion');
-      final name = (raw?['versionName'] as String?)?.trim() ?? '';
-      final code = (raw?['versionCode'] as num?)?.toInt() ?? 0;
+      final rawName = raw?['versionName'];
+      final rawCode = raw?['versionCode'];
+      final name = rawName is String ? rawName.trim() : '';
+      final code = rawCode is num && rawCode.isFinite ? rawCode.toInt() : 0;
       if (name.isEmpty || code <= 0) return AppVersionInfo.fallback;
       return AppVersionInfo(name: name, buildNumber: code);
     } catch (_) {
