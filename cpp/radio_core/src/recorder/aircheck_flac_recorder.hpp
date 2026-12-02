@@ -67,6 +67,7 @@ private:
 
     std::atomic<bool> active_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> encode_error_{false};
     std::atomic<uint32_t> recorded_seconds_{0};
     std::atomic<uint32_t> recorded_chapters_{0};
     std::atomic<uint64_t> dropped_chunks_{0};

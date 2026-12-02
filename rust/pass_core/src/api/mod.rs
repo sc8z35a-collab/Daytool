@@ -108,32 +108,41 @@ fn session(g: &mut Core) -> Result<&mut Session> {
 pub fn lock() -> Value {
     LOCK_EPOCH.fetch_add(1, Ordering::SeqCst);
     let mut cancelled = 0;
-    if let Ok(j) = jobs().lock() {
+    {
+        let j = jobs().lock().unwrap_or_else(|p| p.into_inner());
         for (shared, _) in j.values() {
             shared.cancel.store(true, Ordering::SeqCst);
             cancelled += 1;
         }
     }
-    let closed = streams().lock().map(|mut s| {
+    let closed = {
+        let mut s = streams().lock().unwrap_or_else(|p| p.into_inner());
         let n = s.len();
         s.clear();
         n
-    });
+    };
     let wiped_now = match core().try_lock() {
         Ok(mut g) => {
             g.session = None;
             g.pending_block = None;
             true
         }
-        Err(_) => {
+        Err(std::sync::TryLockError::Poisoned(p)) => {
+            let mut g = p.into_inner();
+            g.session = None;
+            g.pending_block = None;
+            true
+        }
+        Err(std::sync::TryLockError::WouldBlock) => {
             LOCK_REQUESTED.store(true, Ordering::SeqCst);
             false
         }
     };
-    if let Ok(mut p) = pending_logs().lock() {
+    {
+        let mut p = pending_logs().lock().unwrap_or_else(|p| p.into_inner());
         p.clear();
     }
-    json!({"jobsCancelled": cancelled, "streamsClosed": closed.unwrap_or(0), "wipedImmediately": wiped_now})
+    json!({"jobsCancelled": cancelled, "streamsClosed": closed, "wipedImmediately": wiped_now})
 }
 
 // ---------------------------------------------------------------------------------------
@@ -159,6 +168,14 @@ fn opt_s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 
 fn u(v: &Value, k: &str, default: u64) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(default)
+}
+
+fn u32_sat(v: &Value, k: &str, default: u32) -> u32 {
+    u(v, k, default as u64).min(u32::MAX as u64) as u32
+}
+
+fn usize_sat(v: &Value, k: &str, default: usize) -> usize {
+    u(v, k, default as u64).min(usize::MAX as u64) as usize
 }
 
 fn b(v: &Value, k: &str, default: bool) -> bool {
@@ -208,6 +225,13 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
         "init" => {
             let dir = PathBuf::from(s(&a, "vaultDir")?);
             fs::create_dir_all(&dir)?;
+            let switching = {
+                let g = guard()?;
+                g.vault_dir.as_ref().is_some_and(|prev| prev != &dir)
+            };
+            if switching {
+                let _ = lock();
+            }
             guard()?.vault_dir = Some(dir);
             to_json(
                 &json!({"version": crate::VERSION, "directSyscalls": crate::anti_tamper::DIRECT_SYSCALLS}),
@@ -230,13 +254,13 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let cal = kdf::calibrate(
                 u(&a, "minMs", 2000),
                 u(&a, "maxMs", 3500),
-                u(&a, "maxMKib", 256 * 1024) as u32,
-                u(&a, "lanes", 4) as u32,
+                u32_sat(&a, "maxMKib", 256 * 1024),
+                u32_sat(&a, "lanes", 4),
             )?;
             to_json(&cal)
         }
         "benchmark" => {
-            let mibs = crate::crypto::benchmark_throughput(u(&a, "mib", 16) as usize)?;
+            let mibs = crate::crypto::benchmark_throughput(usize_sat(&a, "mib", 16))?;
             to_json(&json!({"mibPerSec": mibs}))
         }
         "setBlockWords" => {
@@ -283,7 +307,7 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                 .and_then(|s| s.block_list())
                 .or_else(|| g.pending_block.clone());
             drop(g);
-            let pw = password_judge::generate_green(u(&a, "length", 20) as usize, list.as_ref())?;
+            let pw = password_judge::generate_green(usize_sat(&a, "length", 20), list.as_ref())?;
             Ok(pw.as_bytes().to_vec())
         }
 
@@ -297,8 +321,10 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let mut g = guard()?;
             let sess = session(&mut g)?;
             let signer = MlDsaKeypair::from_seed(bin(bins, 0, "ml-dsa seed")?)?;
-            sess.header.attestation_genesis_hash = arr32(bin(bins, 1, "genesis")?, "genesis")?;
-            let signed = sess.header.sign(&signer)?;
+            let mut next_hdr = sess.header.clone();
+            next_hdr.attestation_genesis_hash = arr32(bin(bins, 1, "genesis")?, "genesis")?;
+            let signed = next_hdr.sign(&signer)?;
+            sess.header = next_hdr;
             to_json(&json!({"signedHeaderHex": hex(&signed)}))
         }
         "headerInfo" => {
@@ -425,7 +451,7 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                     .unwrap_or_default();
             let mut total = 0u64;
             for p in &paths {
-                total += fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+                total = total.saturating_add(fs::metadata(p).map(|m| m.len()).unwrap_or(0));
             }
             let mibs = throughput_estimate();
             let eta_ms = ((total as f64 / (1024.0 * 1024.0)) / mibs * 1000.0) as u64;
@@ -447,7 +473,7 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                     &json!({"ok": true, "entries": 0, "checkpoints": 0, "signaturesChecked": 0, "full": true, "breaks": [], "head": store.head()?}),
                 );
             }
-            to_json(&store.verify(b(&a, "full", false), u(&a, "threads", 4) as usize)?)
+            to_json(&store.verify(b(&a, "full", false), usize_sat(&a, "threads", 4))?)
         }
         "logList" => {
             let dir = match opt_s(&a, "archiveId") {
@@ -468,8 +494,8 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                 })
                 .unwrap_or_default();
             let (entries, total) = LogStore::new(&dir).list(
-                u(&a, "offset", 0) as usize,
-                u(&a, "limit", 100) as usize,
+                usize_sat(&a, "offset", 0),
+                usize_sat(&a, "limit", 100),
                 &filter,
                 opt_s(&a, "query").unwrap_or(""),
             )?;
@@ -488,7 +514,7 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let g = guard()?;
             let dir = backup::archive_dir(&vault_dir(&g)?, s(&a, "id")?)?;
             drop(g);
-            to_json(&LogStore::new(&dir).verify(true, u(&a, "threads", 4) as usize)?)
+            to_json(&LogStore::new(&dir).verify(true, usize_sat(&a, "threads", 4))?)
         }
 
         // --- backup ------------------------------------------------------------------
@@ -529,9 +555,13 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                     obj.insert(k.clone(), v.clone());
                 }
             }
-            sess.index.settings = serde_json::from_value(cur)
+            let next_settings = serde_json::from_value(cur)
                 .map_err(|_| PassError::InvalidInput("settings".into()))?;
-            sess.save_index()?;
+            let prev_settings = std::mem::replace(&mut sess.index.settings, next_settings);
+            if let Err(e) = sess.save_index() {
+                sess.index.settings = prev_settings;
+                return Err(e);
+            }
             to_json(&sess.index.settings)
         }
 
@@ -577,8 +607,9 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let hw_salt = arr32(bin(bins, 2, "hw salt")?, "hw salt")?;
     let signer = MlDsaKeypair::from_seed(bin(bins, 3, "ml-dsa seed")?)?;
     let genesis = arr32(bin(bins, 4, "genesis")?, "genesis")?;
+    let allow_weak = b(a, "allowWeakKdfForTests", false);
     let kdf = kdf_of(a, "kdf", KdfParams::RECOMMENDED)?;
-    if kdf.m_kib < KdfParams::MIN_M_KIB && !b(a, "allowWeakKdfForTests", false) {
+    if kdf.m_kib < KdfParams::MIN_M_KIB && !allow_weak {
         return Err(PassError::InvalidInput(
             "Argon2id memory below the 64 MiB floor".into(),
         ));
@@ -592,6 +623,11 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
             p_lanes: 4,
         },
     )?;
+    if recovery_kdf.m_kib < KdfParams::MIN_M_KIB && !allow_weak {
+        return Err(PassError::InvalidInput(
+            "Recovery Argon2id memory below the 64 MiB floor".into(),
+        ));
+    }
     let dir = current_vault_dir()?;
     if dir.join(session::HEADER_FILE).exists() && !b(a, "overwrite", false) {
         return Err(PassError::InvalidInput("vault already exists".into()));
@@ -647,12 +683,13 @@ fn vault_unlock(a: &Value, bins: &[&[u8]], recovery: bool) -> Result<Vec<u8>> {
     let dir = current_vault_dir()?;
     let mut sess = Session::open(&dir, header, dek, recovery)?;
     let adopted = adopt_pending_records(&mut sess)?;
-    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch {
-        // The app left PASS while the key was being derived: do not keep the session.
-        return Err(PassError::Cancelled);
-    }
     let info = sess.header.info();
     let mut g = guard()?;
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch {
+        // The app left PASS while the key was being derived or before acquiring core():
+        // do not keep the session.
+        return Err(PassError::Cancelled);
+    }
     g.session = Some(sess);
     g.pending_block = None;
     let _ = a;
@@ -691,6 +728,12 @@ fn vault_change_password(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let sess = session(&mut g)?;
     require_current_password(sess, bins.get(3).copied(), pepper)?;
     let kdf = kdf_of(a, "kdf", sess.header.kdf)?;
+    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
+    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+        return Err(PassError::InvalidInput(
+            "Argon2id memory below the 64 MiB floor".into(),
+        ));
+    }
     let dek = sess.root_dek().duplicate();
     let mut hdr = sess.header.clone();
     header::rewrap_password(&mut hdr, &dek, new_pw, pepper, kdf)?;
@@ -708,6 +751,12 @@ fn vault_rotate_recovery(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let sess = session(&mut g)?;
     require_current_password(sess, bins.get(3).copied(), pepper)?;
     let kdf = kdf_of(a, "recoveryKdf", sess.header.recovery.kdf)?;
+    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.recovery.kdf.m_kib);
+    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+        return Err(PassError::InvalidInput(
+            "Recovery Argon2id memory below the 64 MiB floor".into(),
+        ));
+    }
     let code = header::new_recovery_code()?;
     let dek = sess.root_dek().duplicate();
     let mut hdr = sess.header.clone();
@@ -749,7 +798,10 @@ fn adopt_pending_records(sess: &mut Session) -> Result<usize> {
                 .ok()
                 .and_then(|plain| serde_json::from_slice(&plain).ok());
         if let Some(rec) = rec {
-            if sess.blob_path(id)?.exists() && !sess.index.media.iter().any(|m| m.id == rec.id) {
+            if rec.id == id
+                && sess.blob_path(id)?.exists()
+                && !sess.index.media.iter().any(|m| m.id == rec.id)
+            {
                 sess.index.media.push(rec);
                 adopted += 1;
             }
@@ -786,8 +838,8 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         display_name: &name,
         strip: b(a, "strip", strip_default),
         keep_orientation: b(a, "keepOrientation", settings.keep_orientation),
-        width: u(a, "width", 0) as u32,
-        height: u(a, "height", 0) as u32,
+        width: u32_sat(a, "width", 0),
+        height: u32_sat(a, "height", 0),
         duration_ms: u(a, "durationMs", 0),
     };
     let work = media_job::prepare_new(&sess.blobs_dir(), sess.root_dek(), &req, &item_id)?;
@@ -870,14 +922,19 @@ fn import_run(job_id: &str) -> Result<Vec<u8>> {
         )?;
         let mut g = guard()?;
         if let Some(sess) = g.session.as_mut() {
-            if let Some(t) = &thumb {
-                if sess.write_thumb(&outcome.item_id, t).is_ok() {
-                    rec.has_thumb = true;
+            if sess.blobs_dir() == blobs_dir {
+                if let Some(t) = &thumb {
+                    if sess.write_thumb(&outcome.item_id, t).is_ok() {
+                        rec.has_thumb = true;
+                    }
                 }
+                sess.index.media.push(rec);
+                if let Err(e) = sess.save_index() {
+                    sess.index.media.pop();
+                    return Err(e);
+                }
+                let _ = fs::remove_file(&pending_path);
             }
-            sess.index.media.push(rec);
-            sess.save_index()?;
-            let _ = fs::remove_file(&pending_path);
         }
     }
     to_json(&outcome)
@@ -1064,9 +1121,6 @@ fn backup_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
             "バックアップ用パスフレーズが登録条件（青・緑）を満たしていません".into(),
         ));
     }
-    // The master password must be this vault's (checked with the hardware pepper).
-    let header = VaultHeader::parse_signed(signed, None)?;
-    header::unlock_with_password(&header, master, pepper)?;
     let kind = if opt_s(a, "kind") == Some("share") {
         CapsuleKind::Share
     } else {
@@ -1088,6 +1142,15 @@ fn backup_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let mut g = guard()?;
     let dir = vault_dir(&g)?;
     let sess = session(&mut g)?;
+    // Bind the supplied signed header to the active unlocked vault so a foreign self-signed
+    // header cannot bypass master-password re-authentication.
+    let header = VaultHeader::parse_signed(signed, Some(&sess.header.mldsa_pk))?;
+    if header.vault_id != sess.header.vault_id {
+        return Err(PassError::Tampered(
+            "backup header does not match active vault".into(),
+        ));
+    }
+    header::unlock_with_password(&header, master, pepper)?;
     let req = CreateRequest {
         dest: &dest,
         kind,

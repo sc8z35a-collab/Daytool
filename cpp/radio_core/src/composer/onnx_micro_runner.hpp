@@ -5,7 +5,9 @@
 #include "music_types.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace daytool::radio {
@@ -58,6 +60,8 @@ public:
 
 private:
     struct Impl;
+    mutable std::mutex runner_mutex_;
+    std::atomic<bool> onnx_active_{false};
     Impl* impl_{nullptr};
     bool ultra_tier_{false};
     std::array<uint8_t, 16> recent_lead_pcs_{};

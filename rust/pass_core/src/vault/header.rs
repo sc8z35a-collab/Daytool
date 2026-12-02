@@ -172,6 +172,12 @@ impl VaultHeader {
             )));
         }
         let flags = r.u16()?;
+        const KNOWN_FLAGS: u16 = FLAG_STRONGBOX | FLAG_DUAL_AEAD | FLAG_PQC_HYBRID;
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(PassError::Unsupported(format!(
+                "unknown vault header flags 0x{flags:04x}"
+            )));
+        }
         let kdf = KdfParams {
             m_kib: r.u32()?,
             t_cost: r.u32()?,
@@ -185,6 +191,9 @@ impl VaultHeader {
         let created_at_ms = r.i64()?;
         let slot_salt = r.array()?;
         let mlkem_ct = r.bytes32(MLKEM1024_CT_LEN)?.to_vec();
+        if mlkem_ct.len() != MLKEM1024_CT_LEN {
+            return Err(PassError::Format("ml-kem ciphertext length".into()));
+        }
         let x25519_eph_pk = r.array()?;
         let wrapped_kem_secret = r.bytes32(512)?.to_vec();
         let wrapped_root_dek = r.bytes32(512)?.to_vec();
@@ -197,15 +206,21 @@ impl VaultHeader {
         rec_kdf.validate()?;
         let rec_wrapped = r.bytes32(512)?.to_vec();
         let mldsa_pk = r.bytes32(MLDSA65_PK_LEN)?.to_vec();
+        if mldsa_pk.len() != MLDSA65_PK_LEN {
+            return Err(PassError::Format("ml-dsa public key length".into()));
+        }
         let body_len = r.position();
         let sig = r.bytes32(MLDSA65_SIG_LEN)?;
+        if sig.len() != MLDSA65_SIG_LEN {
+            return Err(PassError::Format("ml-dsa signature length".into()));
+        }
         if !r.is_empty() {
             return Err(PassError::Tampered(
                 "bytes after the header signature".into(),
             ));
         }
         if let Some(pk) = expected_pk {
-            if pk != mldsa_pk.as_slice() {
+            if !crate::secure::ct_eq(pk, mldsa_pk.as_slice()) {
                 return Err(PassError::Tampered("header signed by another key".into()));
             }
         }
@@ -247,6 +262,9 @@ pub fn build_primary_slot(
     root_dek: &SecureBuf,
     vault_id: &[u8; 16],
 ) -> Result<PrimarySlot> {
+    if root_dek.len() != ROOT_DEK_LEN {
+        return Err(PassError::InvalidInput("root DEK must be 64 bytes".into()));
+    }
     let slot_salt: [u8; 32] = random_array()?;
     let hybrid = HybridSecret::generate()?;
     let k1 = DualKey::derive(
@@ -338,7 +356,8 @@ pub const RECOVERY_CHARS: usize = 25; // 125 bits
 
 /// New single-use recovery code `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX` (Crockford base32).
 pub fn new_recovery_code() -> Result<zeroize::Zeroizing<String>> {
-    let raw: [u8; RECOVERY_CHARS] = random_array()?;
+    use zeroize::Zeroize;
+    let mut raw: [u8; RECOVERY_CHARS] = random_array()?;
     let mut s = zeroize::Zeroizing::new(String::with_capacity(RECOVERY_CHARS + 4));
     for (i, b) in raw.iter().enumerate() {
         if i > 0 && i % 5 == 0 {
@@ -346,6 +365,7 @@ pub fn new_recovery_code() -> Result<zeroize::Zeroizing<String>> {
         }
         s.push(CROCKFORD[(b & 31) as usize] as char);
     }
+    raw.zeroize();
     Ok(s)
 }
 
@@ -382,6 +402,9 @@ pub fn build_recovery_slot(
     root_dek: &SecureBuf,
     vault_id: &[u8; 16],
 ) -> Result<RecoverySlot> {
+    if root_dek.len() != ROOT_DEK_LEN {
+        return Err(PassError::InvalidInput("root DEK must be 64 bytes".into()));
+    }
     let norm = normalize_recovery_code(code)?;
     let rec_salt: [u8; 32] = random_array()?;
     let rk = argon2id(norm.as_bytes(), pepper, &rec_salt, kdf, 64)?;

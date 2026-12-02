@@ -62,10 +62,12 @@ impl ByteWriter {
 
     /// u16 length + UTF-8 (callers keep strings short: event fields).
     pub fn str16(&mut self, v: &str) -> &mut Self {
-        let b = v.as_bytes();
-        let len = b.len().min(u16::MAX as usize);
+        let mut len = v.len().min(u16::MAX as usize);
+        while len > 0 && !v.is_char_boundary(len) {
+            len -= 1;
+        }
         self.u16(len as u16);
-        self.raw(&b[..len])
+        self.raw(&v.as_bytes()[..len])
     }
 
     pub fn into_vec(self) -> Vec<u8> {
@@ -210,24 +212,43 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Writes `data` to `path` atomically: temp file in the same directory, fsync, rename,
-/// then fsync of the directory, so a crash leaves either the old or the new file.
+/// Writes `data` to `path` atomically: unique temp file in the same directory, fsync,
+/// rename, then fsync of the directory, so a crash leaves either the old or the new file.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| PassError::InvalidInput("path without parent".into()))?;
     fs::create_dir_all(dir)?;
-    let tmp = tmp_path(path);
+    let suffix = new_id()?;
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{suffix}.tmp"));
+    let tmp = path.with_file_name(name);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<()> {
+        let mut f = opts.open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     sync_dir(dir);
     Ok(())
 }
@@ -247,11 +268,19 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
-/// Overwrites a file with zeros (best effort, flash may keep old pages) and deletes it.
+/// Overwrites a regular file (never following symlinks) with zeros (best effort, flash
+/// may keep old pages) and deletes it.
 pub fn shred_file(path: &Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.is_file() {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let mut opts = OpenOptions::new();
+            opts.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            if let Ok(mut f) = opts.open(path) {
                 let zeros = vec![0u8; 64 * 1024];
                 let mut left = meta.len();
                 while left > 0 {
@@ -311,5 +340,33 @@ mod tests {
         assert!(check_id(&id).is_ok());
         assert!(check_id("../../etc/passwd").is_err());
         assert!(check_id("ABCDEF0123456789ABCDEF0123456789").is_err());
+    }
+
+    #[test]
+    fn str16_truncates_on_utf8_char_boundary() {
+        // 3-byte Japanese char repeated past 65535 bytes must stay valid UTF-8.
+        let s = "あ".repeat(25_000);
+        let mut w = ByteWriter::new();
+        w.str16(&s);
+        let bytes = w.into_vec();
+        let mut r = ByteReader::new(&bytes);
+        let decoded = r.str16().unwrap();
+        assert_eq!(decoded.len(), 65535);
+        assert!(decoded.chars().all(|c| c == 'あ'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shred_file_does_not_overwrite_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("pass_core_shred_{}", new_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim.txt");
+        let link = dir.join("link.txt");
+        fs::write(&target, b"keep-me-intact").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        shred_file(&link);
+        assert!(!link.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me-intact");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

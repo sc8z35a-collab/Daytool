@@ -188,7 +188,7 @@ impl JobShared {
             done_bytes: done,
             total_bytes: total,
             eta_ms: eta,
-            checkpoint_seq: self.checkpoint_seq.load(Ordering::Relaxed),
+            checkpoint_seq: self.checkpoint_seq.load(Ordering::Acquire),
         }
     }
 }
@@ -271,6 +271,8 @@ pub fn prepare_new(
     let kind = probe_kind(req.source_path, req.display_name)?;
     let size = fs::metadata(req.source_path)?.len();
     let raw_id = check_id(item_id)?;
+    let source_mtime_ms = mtime_ms(req.source_path);
+    let fp = fingerprint(req.source_path, size, 0)?;
     fs::create_dir_all(blobs_dir)?;
     let resume_path = blobs_dir.join(format!("{item_id}.vp26.resume"));
     let final_path = blobs_dir.join(format!("{item_id}.vp26"));
@@ -278,7 +280,13 @@ pub fn prepare_new(
         .write(true)
         .create_new(true)
         .open(&resume_path)?;
-    let writer = ContainerWriter::create(file, root_dek.as_slice(), raw_id)?;
+    let writer = match ContainerWriter::create(file, root_dek.as_slice(), raw_id) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = fs::remove_file(&resume_path);
+            return Err(e);
+        }
+    };
     let hasher = ContentHasher::new();
     let (chain, _) = hasher.boundary_state();
     let meta = ResumeMeta {
@@ -290,12 +298,12 @@ pub fn prepare_new(
         strip: req.strip,
         keep_orientation: req.keep_orientation,
         source_size: size,
-        source_mtime_ms: mtime_ms(req.source_path),
+        source_mtime_ms,
         created_at_ms: now_ms(),
         completed_chunks: 0,
         file_salt: hex(&writer.header().file_salt),
         chain_hash: hex(&chain),
-        fingerprint: fingerprint(req.source_path, size, 0)?,
+        fingerprint: fp,
         width: req.width,
         height: req.height,
         duration_ms: req.duration_ms,
@@ -314,6 +322,7 @@ pub fn prepare_new(
 
 /// Checks a checkpoint against the source file and the partial container.
 pub fn verify_resume(blobs_dir: &Path, meta: &ResumeMeta) -> Result<()> {
+    let expected_uuid = check_id(&meta.item_id)?;
     let src = Path::new(&meta.source_path);
     let md =
         fs::metadata(src).map_err(|_| PassError::Tampered("元ファイルが見つかりません".into()))?;
@@ -343,12 +352,16 @@ pub fn verify_resume(blobs_dir: &Path, meta: &ResumeMeta) -> Result<()> {
     let partial = blobs_dir.join(format!("{}.vp26.resume", meta.item_id));
     let mut f =
         File::open(&partial).map_err(|_| PassError::NotFound("中断データがありません".into()))?;
-    let needed = HEADER_LEN + meta.completed_chunks * FULL_REC;
+    let needed = meta
+        .completed_chunks
+        .checked_mul(FULL_REC)
+        .and_then(|v| v.checked_add(HEADER_LEN))
+        .ok_or_else(|| PassError::Tampered("中断データのチャンク数が不正です".into()))?;
     if f.seek(SeekFrom::End(0))? < needed {
         return Err(PassError::Tampered("中断データが記録より短い".into()));
     }
     let header = read_header(&mut f)?;
-    if hex(&header.file_salt) != meta.file_salt || header.item_uuid != check_id(&meta.item_id)? {
+    if hex(&header.file_salt) != meta.file_salt || header.item_uuid != expected_uuid {
         return Err(PassError::Tampered(
             "中断データの見出しが一致しません".into(),
         ));
@@ -371,14 +384,21 @@ pub fn prepare_resume(
         .write(true)
         .open(&resume_path)?;
     let header: ContainerHeader = read_header(&mut file)?;
-    let keep = HEADER_LEN + meta.completed_chunks * FULL_REC;
+    let keep = meta
+        .completed_chunks
+        .checked_mul(FULL_REC)
+        .and_then(|v| v.checked_add(HEADER_LEN))
+        .ok_or_else(|| PassError::Tampered("中断データのチャンク数が不正です".into()))?;
+    let done = meta
+        .completed_chunks
+        .checked_mul(CHUNK as u64)
+        .ok_or_else(|| PassError::Tampered("中断データのバイト数が不正です".into()))?;
     file.set_len(keep)?;
     file.seek(SeekFrom::Start(keep))?;
     let writer = ContainerWriter::resume(file, root_dek.as_slice(), header, meta.completed_chunks);
     let chain: [u8; 32] = unhex(&meta.chain_hash)?
         .try_into()
         .map_err(|_| PassError::Format("chain".into()))?;
-    let done = meta.completed_chunks * CHUNK as u64;
     let hasher = ContentHasher::resume(chain, done);
     Ok(ImportWork {
         meta,
@@ -427,14 +447,14 @@ impl JobSink<'_> {
         self.writer.get_mut().sync_data()?;
         let src = PathBuf::from(&self.meta.source_path);
         let size = self.meta.source_size;
-        self.meta.fingerprint = fingerprint(&src, size, (n * CHUNK as u64).min(size))?;
+        self.meta.fingerprint = fingerprint(&src, size, n.saturating_mul(CHUNK as u64).min(size))?;
         self.meta.completed_chunks = n;
         self.meta.chain_hash = hex(&chain);
         let sealed = seal_meta(self.meta_root, self.meta)?;
         if let Ok(mut slot) = self.shared.checkpoint.lock() {
             *slot = Some(sealed);
         }
-        self.shared.checkpoint_seq.fetch_add(1, Ordering::Relaxed);
+        self.shared.checkpoint_seq.fetch_add(1, Ordering::Release);
         self.last_ckp_chunks = n;
         self.last_ckp_at = Instant::now();
         Ok(())
@@ -595,7 +615,8 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
                 Some(chain) => {
                     meta.completed_chunks = n;
                     meta.chain_hash = hex(&chain);
-                    meta.fingerprint = fingerprint(&src_path, size, (n * CHUNK as u64).min(size))?;
+                    meta.fingerprint =
+                        fingerprint(&src_path, size, n.saturating_mul(CHUNK as u64).min(size))?;
                     Some(hex(&seal_meta(&meta_root, &meta)?))
                 }
                 // Fall back to the last published checkpoint (it records fewer records;
@@ -610,7 +631,7 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
             Ok(ImportOutcome {
                 item_id: meta.item_id.clone(),
                 status: "interrupted".into(),
-                plaintext_len: meta.completed_chunks * CHUNK as u64,
+                plaintext_len: meta.completed_chunks.saturating_mul(CHUNK as u64),
                 content_hash: String::new(),
                 report,
                 checkpoint_hex,
@@ -648,17 +669,24 @@ pub fn resume_info(
     ttl_ms: Option<i64>,
     now: i64,
 ) -> ResumeInfo {
-    let partial = fs::metadata(blobs_dir.join(format!("{}.vp26.resume", meta.item_id)))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let expires = ttl_ms.map(|t| meta.created_at_ms + t);
+    let partial = if check_id(&meta.item_id).is_ok() {
+        fs::metadata(blobs_dir.join(format!("{}.vp26.resume", meta.item_id)))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let expires = ttl_ms.map(|t| meta.created_at_ms.saturating_add(t));
     ResumeInfo {
         item_id: meta.item_id.clone(),
         display_name: meta.display_name.clone(),
         source_path: meta.source_path.clone(),
         kind: meta.kind.clone(),
         source_size: meta.source_size,
-        done_bytes: (meta.completed_chunks * CHUNK as u64).min(meta.source_size),
+        done_bytes: meta
+            .completed_chunks
+            .saturating_mul(CHUNK as u64)
+            .min(meta.source_size),
         partial_file_bytes: partial,
         created_at_ms: meta.created_at_ms,
         expires_at_ms: expires,

@@ -4,11 +4,13 @@
 #include <FLAC/stream_encoder.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <unistd.h>
 
 namespace daytool::radio {
@@ -17,6 +19,22 @@ namespace {
 
 constexpr uint32_t kPaddingReserveBytes = 16384; // 16 KB reserved for chapters + SEEKTABLE in-place update
 constexpr uint32_t kFlushIntervalSeconds = 2;
+constexpr std::size_t kMaxTagTextLen = 96;
+
+std::string sanitizeTagText(const std::string& raw, const char* fallback) {
+    std::string out;
+    out.reserve(std::min(raw.size(), kMaxTagTextLen));
+    for (unsigned char c : raw) {
+        if (c < 0x20U || c == 0x7FU) {
+            continue;
+        }
+        out.push_back(static_cast<char>(c));
+        if (out.size() >= kMaxTagTextLen) {
+            break;
+        }
+    }
+    return out.empty() ? std::string(fallback) : out;
+}
 
 struct FdStreamContext {
     int fd{-1};
@@ -37,6 +55,9 @@ FLAC__StreamEncoderWriteStatus fdWriteCallback(const FLAC__StreamEncoder*,
     size_t remaining = bytes;
     while (remaining > 0) {
         const ssize_t n = ::write(ctx->fd, ptr, remaining);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n <= 0) {
             ctx->write_error = true;
             return FLAC__STREAM_ENCODER_WRITE_STATUS_FATAL_ERROR;
@@ -82,12 +103,14 @@ struct MetadataFdHandle {
 
 size_t metaReadCb(void* ptr, size_t size, size_t nmemb, FLAC__IOHandle handle) {
     auto* h = static_cast<MetadataFdHandle*>(handle);
-    if (h == nullptr || h->fd < 0 || size == 0 || nmemb == 0) return 0;
+    if (h == nullptr || h->fd < 0 || ptr == nullptr || size == 0 || nmemb == 0) return 0;
+    if (nmemb > std::numeric_limits<size_t>::max() / size) return 0;
     const size_t total = size * nmemb;
     uint8_t* dst = static_cast<uint8_t*>(ptr);
     size_t got = 0;
     while (got < total) {
         const ssize_t n = ::read(h->fd, dst + got, total - got);
+        if (n < 0 && errno == EINTR) continue;
         if (n < 0) return 0;
         if (n == 0) {
             h->eof_flag = true;
@@ -100,12 +123,14 @@ size_t metaReadCb(void* ptr, size_t size, size_t nmemb, FLAC__IOHandle handle) {
 
 size_t metaWriteCb(const void* ptr, size_t size, size_t nmemb, FLAC__IOHandle handle) {
     auto* h = static_cast<MetadataFdHandle*>(handle);
-    if (h == nullptr || h->fd < 0 || size == 0 || nmemb == 0) return 0;
+    if (h == nullptr || h->fd < 0 || ptr == nullptr || size == 0 || nmemb == 0) return 0;
+    if (nmemb > std::numeric_limits<size_t>::max() / size) return 0;
     const size_t total = size * nmemb;
     const uint8_t* src = static_cast<const uint8_t*>(ptr);
     size_t written = 0;
     while (written < total) {
         const ssize_t n = ::write(h->fd, src + written, total - written);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return 0;
         written += static_cast<size_t>(n);
     }
@@ -167,7 +192,7 @@ bool AircheckFlacRecorder::startFromFd(int writable_fd,
                                        uint64_t engine_frame_origin,
                                        const std::string& station_label) {
     std::lock_guard<std::mutex> lock(start_stop_mutex_);
-    if (active_.load(std::memory_order_acquire)) {
+    if (active_.load(std::memory_order_acquire) || encoder_thread_.joinable()) {
         return false;
     }
     if (writable_fd < 0) {
@@ -185,10 +210,12 @@ bool AircheckFlacRecorder::startFromFd(int writable_fd,
     }
 
     fd_ = dup_fd;
-    sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+    sample_rate_hz_ = (sample_rate_hz == 0)
+        ? 48000U
+        : std::clamp(sample_rate_hz, 8000U, 384000U);
     engine_frame_origin_ = engine_frame_origin;
     total_encoded_frames_ = 0;
-    station_label_ = station_label.empty() ? "DAYTOOL Radio" : station_label;
+    station_label_ = sanitizeTagText(station_label, "DAYTOOL Radio");
     chapters_.clear();
 
     pcm_ring_.resetAndZero();
@@ -196,10 +223,18 @@ bool AircheckFlacRecorder::startFromFd(int writable_fd,
     recorded_seconds_.store(0, std::memory_order_relaxed);
     recorded_chapters_.store(0, std::memory_order_relaxed);
     dropped_chunks_.store(0, std::memory_order_relaxed);
+    encode_error_.store(false, std::memory_order_release);
     stop_requested_.store(false, std::memory_order_release);
     active_.store(true, std::memory_order_release);
 
-    encoder_thread_ = std::thread(&AircheckFlacRecorder::encoderThreadMain, this);
+    try {
+        encoder_thread_ = std::thread(&AircheckFlacRecorder::encoderThreadMain, this);
+    } catch (...) {
+        active_.store(false, std::memory_order_release);
+        ::close(fd_);
+        fd_ = -1;
+        return false;
+    }
     return true;
 }
 
@@ -209,8 +244,8 @@ bool AircheckFlacRecorder::startFromPath(const std::string& output_path,
                                          const std::string& station_label) {
     if (output_path.empty()) return false;
     const int raw_fd = ::open(output_path.c_str(),
-                              O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC,
-                              0644);
+                              O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                              0600);
     if (raw_fd < 0) {
         return false;
     }
@@ -260,9 +295,11 @@ bool AircheckFlacRecorder::stopAndFinalize() {
         encoder_thread_.join();
     }
 
-    bool meta_ok = true;
+    bool ok = !encode_error_.load(std::memory_order_acquire);
     if (fd_ >= 0) {
-        meta_ok = writeMetadataChaptersInPlace(fd_);
+        if (ok) {
+            ok = writeMetadataChaptersInPlace(fd_);
+        }
         ::fsync(fd_);
         ::close(fd_);
         fd_ = -1;
@@ -270,12 +307,13 @@ bool AircheckFlacRecorder::stopAndFinalize() {
 
     pcm_ring_.resetAndZero();
     chapter_ring_.resetAndZero();
-    return meta_ok;
+    return ok;
 }
 
 void AircheckFlacRecorder::encoderThreadMain() {
     FLAC__StreamEncoder* enc = FLAC__stream_encoder_new();
     if (enc == nullptr) {
+        encode_error_.store(true, std::memory_order_release);
         active_.store(false, std::memory_order_release);
         return;
     }
@@ -329,6 +367,7 @@ void AircheckFlacRecorder::encoderThreadMain() {
             if (m != nullptr) FLAC__metadata_object_delete(m);
         }
         FLAC__stream_encoder_delete(enc);
+        encode_error_.store(true, std::memory_order_release);
         active_.store(false, std::memory_order_release);
         return;
     }
@@ -341,20 +380,26 @@ void AircheckFlacRecorder::encoderThreadMain() {
     uint32_t dither_rng = 0x5A17C3E9U;
     uint64_t frames_since_sync = 0;
     const uint64_t sync_period_frames = static_cast<uint64_t>(sample_rate_hz_) * kFlushIntervalSeconds;
+    const uint64_t min_chapter_gap = static_cast<uint64_t>(sample_rate_hz_) * 2ULL;
 
     auto drainChapters = [&]() {
         AircheckChapterEvent ch{};
         while (chapter_ring_.tryPop(ch)) {
             if (chapters_.size() >= 120) continue; // keep well inside 16 KB padding
-            const uint64_t rel = (ch.frame_position >= engine_frame_origin_)
-                ? (ch.frame_position - engine_frame_origin_)
-                : total_encoded_frames_;
-            // Avoid duplicate chapter markers less than 2 seconds apart
-            if (!chapters_.empty() && rel < chapters_.back().relative_frame + sample_rate_hz_ * 2ULL) {
+            // Ignore stale chapters scheduled before aircheck recording started.
+            if (ch.frame_position < engine_frame_origin_) {
                 continue;
             }
+            const uint64_t rel = ch.frame_position - engine_frame_origin_;
+            // Avoid duplicate chapter markers less than 2 seconds apart (overflow-safe).
+            if (!chapters_.empty()) {
+                const uint64_t prev = chapters_.back().relative_frame;
+                if (rel <= prev || (rel - prev) < min_chapter_gap) {
+                    continue;
+                }
+            }
             ch.title[sizeof(ch.title) - 1] = '\0';
-            chapters_.push_back(StoredChapter{rel, std::string(ch.title)});
+            chapters_.push_back(StoredChapter{rel, sanitizeTagText(std::string(ch.title), "Chapter")});
             recorded_chapters_.store(static_cast<uint32_t>(chapters_.size()), std::memory_order_relaxed);
         }
     };
@@ -368,7 +413,9 @@ void AircheckFlacRecorder::encoderThreadMain() {
             did_work = true;
             const uint32_t n = std::min<uint32_t>(chunk.num_frames, kChunkFrames);
             for (uint32_t i = 0; i < n * 2U; ++i) {
-                const float clamped = std::clamp(chunk.samples[i], -1.0f, 1.0f);
+                const float raw_s = chunk.samples[i];
+                const float finite_s = std::isfinite(raw_s) ? raw_s : 0.0f;
+                const float clamped = std::clamp(finite_s, -1.0f, 1.0f);
                 // 24-bit TPDF dithered quantization ([-8388607, +8388607])
                 const float dithered = clamped * 8388606.0f + nextTpdfDither(dither_rng);
                 pcm24[i] = static_cast<FLAC__int32>(
@@ -403,7 +450,10 @@ void AircheckFlacRecorder::encoderThreadMain() {
         }
     }
 
-    FLAC__stream_encoder_finish(enc);
+    const FLAC__bool finish_ok = FLAC__stream_encoder_finish(enc);
+    if (fd_ctx.write_error || !finish_ok) {
+        encode_error_.store(true, std::memory_order_release);
+    }
     for (auto* m : meta_blocks) {
         if (m != nullptr) FLAC__metadata_object_delete(m);
     }

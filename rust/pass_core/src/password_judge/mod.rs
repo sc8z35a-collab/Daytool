@@ -94,8 +94,9 @@ impl BlockList {
                 "禁止語は3文字以上にしてください".into(),
             ));
         }
-        for variant in leet_variants(&norm) {
+        for mut variant in leet_variants(&norm) {
             self.hashes.insert(salted_hash(&self.salt, &variant));
+            variant.zeroize();
         }
         self.hashes.insert(salted_hash(&self.salt, &norm));
         norm.zeroize();
@@ -392,6 +393,7 @@ fn dictionaries() -> &'static Dictionaries {
 /// Evaluates a candidate master password / backup passphrase. `password` is wiped by the
 /// caller; every copy made here is wiped before returning.
 pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
+    const MAX_ANALYZE_CHARS: usize = 128;
     let mut red: Vec<String> = Vec::new();
     let mut orange: Vec<String> = Vec::new();
 
@@ -466,7 +468,7 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
     {
         red.push(format!("推測されやすい語（{w} など）が含まれています"));
     }
-    let letter_variants: Vec<String> = variants.iter().map(|v| letters_only(v)).collect();
+    let mut letter_variants: Vec<String> = variants.iter().map(|v| letters_only(v)).collect();
     if let Some(w) = dicts
         .weak
         .iter()
@@ -476,9 +478,11 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
             "よく使われる弱いパスワードの語（{w} など）が含まれています"
         ));
     }
-    if let Some(list) = block {
-        if list.matches_any_substring(&variants) {
-            red.push("登録した個人禁止語が含まれています".into());
+    if length <= MAX_ANALYZE_CHARS {
+        if let Some(list) = block {
+            if list.matches_any_substring(&variants) {
+                red.push("登録した個人禁止語が含まれています".into());
+            }
         }
     }
     let run = max_run(&chars);
@@ -493,13 +497,14 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         orange.push("1つの文字が全体の25%を超えています".into());
     }
 
-    // zxcvbn with the extra dictionaries as "user inputs".
-    let mut user_inputs: Vec<&str> = BANNED_WORDS.to_vec();
-    user_inputs.extend(dicts.romaji.iter().copied());
-    user_inputs.extend(dicts.weak.iter().copied());
-    let (log10_guesses, l33t_hit) = if length == 0 {
+    // zxcvbn with the extra dictionaries as "user inputs". Skip quadratic/cubic checks on
+    // vastly overlong (>128 char) inputs that are already rejected as DangerRed above.
+    let (log10_guesses, l33t_hit) = if length == 0 || length > MAX_ANALYZE_CHARS {
         (0.0, false)
     } else {
+        let mut user_inputs: Vec<&str> = BANNED_WORDS.to_vec();
+        user_inputs.extend(dicts.romaji.iter().copied());
+        user_inputs.extend(dicts.weak.iter().copied());
         let entropy = zxcvbn::zxcvbn(&text, &user_inputs);
         let l33t = entropy.sequence().iter().any(|m| match &m.pattern {
             zxcvbn::matching::patterns::MatchPattern::Dictionary(d) => {
@@ -509,30 +514,32 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         });
         (entropy.guesses_log10(), l33t)
     };
-    if log10_guesses < 8.0 {
-        red.push(format!(
-            "推測に必要な回数が少なすぎます（約10^{log10_guesses:.1}回）"
-        ));
-    } else if log10_guesses < 12.0 {
-        orange.push(format!(
-            "推測されにくさが足りません（約10^{log10_guesses:.1}回、10^12回以上が必要）"
-        ));
-    }
+    if length <= MAX_ANALYZE_CHARS {
+        if log10_guesses < 8.0 {
+            red.push(format!(
+                "推測に必要な回数が少なすぎます（約10^{log10_guesses:.1}回）"
+            ));
+        } else if log10_guesses < 12.0 {
+            orange.push(format!(
+                "推測されにくさが足りません（約10^{log10_guesses:.1}回、10^12回以上が必要）"
+            ));
+        }
 
-    if longest_sequence(&chars) >= 4 {
-        orange.push("連続した並び（abcd・1234 など）が含まれています".into());
-    }
-    if longest_keyboard_walk(&chars) >= 4 {
-        orange.push("キーボードの並び（qwer・asdf・1qaz など）が含まれています".into());
-    }
-    if has_repeated_substring(&chars) {
-        orange.push("同じ並びが繰り返されています（abcabc など）".into());
-    }
-    if has_date_like(&text) {
-        orange.push("日付・西暦らしき数字が含まれています".into());
-    }
-    if l33t_hit {
-        orange.push("記号・数字に置き換えた単語（p@ss など）が含まれています".into());
+        if longest_sequence(&chars) >= 4 {
+            orange.push("連続した並び（abcd・1234 など）が含まれています".into());
+        }
+        if longest_keyboard_walk(&chars) >= 4 {
+            orange.push("キーボードの並び（qwer・asdf・1qaz など）が含まれています".into());
+        }
+        if has_repeated_substring(&chars) {
+            orange.push("同じ並びが繰り返されています（abcabc など）".into());
+        }
+        if has_date_like(&text) {
+            orange.push("日付・西暦らしき数字が含まれています".into());
+        }
+        if l33t_hit {
+            orange.push("記号・数字に置き換えた単語（p@ss など）が含まれています".into());
+        }
     }
     if let Some(w) = dicts
         .romaji
@@ -556,6 +563,9 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
     }
 
     for v in variants.iter_mut() {
+        v.zeroize();
+    }
+    for v in letter_variants.iter_mut() {
         v.zeroize();
     }
 

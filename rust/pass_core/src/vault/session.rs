@@ -515,18 +515,22 @@ impl Session {
     }
 
     pub fn delete_secret(&mut self, id: &str) -> Result<()> {
-        let before = self.index.secrets.len();
-        self.index.secrets.retain(|s| s.id != id);
-        if self.index.secrets.len() == before {
+        let Some(pos) = self.index.secrets.iter().position(|s| s.id == id) else {
             return Err(PassError::NotFound("secret".into()));
+        };
+        let removed = self.index.secrets.remove(pos);
+        if let Err(e) = self.save_index() {
+            self.index.secrets.insert(pos, removed);
+            return Err(e);
         }
-        self.save_index()
+        Ok(())
     }
 
     /// Bulk import (TXT / JSON dry run already reviewed by the user). Invalid rows are
     /// counted and skipped. Returns (imported, skipped).
     pub fn import_secrets(&mut self, inputs: &[SecretInput]) -> Result<(usize, usize)> {
         let now = now_ms();
+        let prev_len = self.index.secrets.len();
         let mut ok = 0;
         let mut skipped = 0;
         for input in inputs {
@@ -551,7 +555,10 @@ impl Session {
             });
             ok += 1;
         }
-        self.save_index()?;
+        if let Err(e) = self.save_index() {
+            self.index.secrets.truncate(prev_len);
+            return Err(e);
+        }
         Ok((ok, skipped))
     }
 
@@ -615,6 +622,11 @@ impl Session {
         kind: crate::media_sanitize::MediaKind,
         data: &[u8],
     ) -> Result<String> {
+        if data.len() as u64 > MAX_INLINE_BYTES {
+            return Err(PassError::InvalidInput(
+                "サイズが大きすぎます（128 MiB 上限）".into(),
+            ));
+        }
         if kind == crate::media_sanitize::MediaKind::Text {
             std::str::from_utf8(data)
                 .map_err(|_| PassError::InvalidInput("UTF-8 ではありません".into()))?;
@@ -633,12 +645,21 @@ impl Session {
             ContentHasher::of(data),
             now,
         ));
-        self.save_index()?;
+        if let Err(e) = self.save_index() {
+            self.index.media.pop();
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
         Ok(id)
     }
 
     /// Re-encrypts edited text in place (fresh file salt: no key / nonce reuse).
     pub fn save_text(&mut self, id: &str, text: &[u8]) -> Result<()> {
+        if text.len() as u64 > MAX_INLINE_BYTES {
+            return Err(PassError::InvalidInput(
+                "テキストが大きすぎます（128 MiB 上限）".into(),
+            ));
+        }
         std::str::from_utf8(text)
             .map_err(|_| PassError::InvalidInput("UTF-8 ではありません".into()))?;
         let rec = self.media(id)?;
@@ -650,35 +671,58 @@ impl Session {
         let sealed = container::seal_bytes(self.root_dek.as_slice(), check_id(id)?, text)?;
         atomic_write(&self.blob_path(id)?, &sealed)?;
         let hash = ContentHasher::of(text);
+        let prev = self
+            .index
+            .media
+            .iter()
+            .find(|m| m.id == id)
+            .map(|r| (r.size, r.content_hash.clone(), r.updated_at_ms));
         if let Some(r) = self.index.media.iter_mut().find(|m| m.id == id) {
             r.size = text.len() as u64;
             r.content_hash = hash;
             r.updated_at_ms = now_ms();
         }
-        self.save_index()
+        if let Err(e) = self.save_index() {
+            if let (Some((sz, ch, ts)), Some(r)) =
+                (prev, self.index.media.iter_mut().find(|m| m.id == id))
+            {
+                r.size = sz;
+                r.content_hash = ch;
+                r.updated_at_ms = ts;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn rename_media(&mut self, id: &str, name: &str) -> Result<()> {
-        let rec = self
-            .index
-            .media
-            .iter_mut()
-            .find(|m| m.id == id)
-            .ok_or_else(|| PassError::NotFound("media".into()))?;
-        rec.name = sanitize_name(name);
-        rec.updated_at_ms = now_ms();
-        self.save_index()
+        let Some(pos) = self.index.media.iter().position(|m| m.id == id) else {
+            return Err(PassError::NotFound("media".into()));
+        };
+        let prev_name = std::mem::replace(&mut self.index.media[pos].name, sanitize_name(name));
+        let prev_ts = std::mem::replace(&mut self.index.media[pos].updated_at_ms, now_ms());
+        if let Err(e) = self.save_index() {
+            self.index.media[pos].name = prev_name;
+            self.index.media[pos].updated_at_ms = prev_ts;
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn delete_media(&mut self, id: &str) -> Result<()> {
-        let before = self.index.media.len();
-        self.index.media.retain(|m| m.id != id);
-        if before == self.index.media.len() {
+        let blob = self.blob_path(id)?;
+        let thumb = self.thumb_path(id)?;
+        let Some(pos) = self.index.media.iter().position(|m| m.id == id) else {
             return Err(PassError::NotFound("media".into()));
+        };
+        let removed = self.index.media.remove(pos);
+        if let Err(e) = self.save_index() {
+            self.index.media.insert(pos, removed);
+            return Err(e);
         }
-        let _ = fs::remove_file(self.blob_path(id)?);
-        let _ = fs::remove_file(self.thumb_path(id)?);
-        self.save_index()
+        let _ = fs::remove_file(blob);
+        let _ = fs::remove_file(thumb);
+        Ok(())
     }
 
     /// Decrypted export into a folder chosen in the PASS file browser. Never overwrites:
@@ -736,16 +780,20 @@ pub fn thumb_uuid(item: &[u8; 16]) -> [u8; 16] {
     out
 }
 
-/// Display name without path separators or control characters.
+/// Display name without path separators, control characters, or FAT/Android-illegal chars.
 pub fn sanitize_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = base
         .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .to_string();
-    let cleaned = cleaned.trim_start_matches('.').to_string();
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if cleaned.is_empty() {
         "untitled".into()
     } else {
@@ -756,7 +804,9 @@ pub fn sanitize_name(name: &str) -> String {
 pub fn split_name(name: &str) -> (String, String) {
     let n = sanitize_name(name);
     match n.rfind('.') {
-        Some(i) if i > 0 && n.len() - i <= 10 => (n[..i].to_string(), n[i..].to_string()),
+        Some(i) if i > 0 && n.len() - i >= 2 && n.len() - i <= 10 => {
+            (n[..i].to_string(), n[i..].to_string())
+        }
         _ => (n, String::new()),
     }
 }
@@ -767,7 +817,7 @@ pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
     f.seek(SeekFrom::Start(offset))?;
     let mut h = Sha256::new();
     let mut left = len;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     while left > 0 {
         let want = left.min(buf.len() as u64) as usize;
         let n = f.read(&mut buf[..want])?;
@@ -777,7 +827,6 @@ pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
         h.update(&buf[..n]);
         left -= n as u64;
     }
-    buf.zeroize();
     Ok(h.finalize().into())
 }
 
@@ -837,5 +886,8 @@ mod tests {
         );
         assert_eq!(split_name("README"), ("README".into(), "".into()));
         assert_eq!(sanitize_name("a\u{0}b"), "ab");
+        assert_eq!(sanitize_name("foo:bar*baz?.txt."), "foobarbaz.txt");
+        assert_eq!(sanitize_name("safe\u{202e}gpj.exe"), "safegpj.exe");
+        assert_eq!(split_name("a."), ("a".into(), "".into()));
     }
 }

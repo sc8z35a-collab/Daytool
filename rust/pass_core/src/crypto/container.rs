@@ -74,6 +74,12 @@ impl ContainerHeader {
                 "container version {version}"
             )));
         }
+        let flags = u16::from_be_bytes([b[10], b[11]]);
+        if flags != 0 {
+            return Err(PassError::Unsupported(format!(
+                "container flags 0x{flags:04x}"
+            )));
+        }
         let chunk = u32::from_be_bytes([b[12], b[13], b[14], b[15]]) as usize;
         if chunk != CHUNK {
             return Err(PassError::Format("unexpected chunk size".into()));
@@ -151,7 +157,7 @@ impl<W: Write> ContainerWriter<W> {
             item_key,
             next_idx,
             pending,
-            plain_written: next_idx * CHUNK as u64,
+            plain_written: next_idx.saturating_mul(CHUNK as u64),
         }
     }
 
@@ -177,7 +183,7 @@ impl<W: Write> ContainerWriter<W> {
             }
             let take = (CHUNK - self.pending.len()).min(data.len());
             self.pending.extend_from_slice(&data[..take]);
-            self.plain_written += take as u64;
+            self.plain_written = self.plain_written.saturating_add(take as u64);
             data = &data[take..];
         }
         Ok(())
@@ -191,22 +197,29 @@ impl<W: Write> ContainerWriter<W> {
             debug_assert_eq!(real_len, CHUNK);
             FULL_STORED
         };
-        self.pending.resize(stored_len - 4, 0);
-        self.pending
-            .extend_from_slice(&(real_len as u32).to_be_bytes());
-        let chunk_salt: [u8; 16] = random_array()?;
-        let idx = self.next_idx;
-        let key = chunk_key(&self.item_key, &chunk_salt, idx);
-        let a = aad(&self.header.item_uuid, idx, is_final, stored_len as u32);
-        key.seal_in_place(idx, &a, &mut self.pending)?;
-        let mut rec_hdr = [0u8; REC_HDR];
-        rec_hdr[..16].copy_from_slice(&chunk_salt);
-        rec_hdr[16] = is_final as u8;
-        rec_hdr[17..21].copy_from_slice(&(stored_len as u32).to_be_bytes());
-        self.w.write_all(&rec_hdr)?;
-        self.w.write_all(&self.pending)?;
+        let res = (|| -> Result<()> {
+            self.pending.resize(stored_len - 4, 0);
+            self.pending
+                .extend_from_slice(&(real_len as u32).to_be_bytes());
+            let chunk_salt: [u8; 16] = random_array()?;
+            let idx = self.next_idx;
+            let key = chunk_key(&self.item_key, &chunk_salt, idx);
+            let a = aad(&self.header.item_uuid, idx, is_final, stored_len as u32);
+            key.seal_in_place(idx, &a, &mut self.pending)?;
+            let mut rec_hdr = [0u8; REC_HDR];
+            rec_hdr[..16].copy_from_slice(&chunk_salt);
+            rec_hdr[16] = is_final as u8;
+            rec_hdr[17..21].copy_from_slice(&(stored_len as u32).to_be_bytes());
+            self.w.write_all(&rec_hdr)?;
+            self.w.write_all(&self.pending)?;
+            Ok(())
+        })();
         self.pending.zeroize();
-        self.next_idx += 1;
+        res?;
+        self.next_idx = self
+            .next_idx
+            .checked_add(1)
+            .ok_or(PassError::Crypto("chunk index overflow"))?;
         Ok(())
     }
 
@@ -266,11 +279,15 @@ impl<R: Read + Seek> ContainerReader<R> {
             if !(MIN_FINAL_REC..=MAX_FINAL_REC).contains(&rem) {
                 continue;
             }
-            r.seek(SeekFrom::Start(HEADER_LEN + full_before * FULL_REC))?;
+            let pos = full_before
+                .checked_mul(FULL_REC)
+                .and_then(|v| v.checked_add(HEADER_LEN))
+                .ok_or_else(|| PassError::Tampered("container offset overflow".into()))?;
+            r.seek(SeekFrom::Start(pos))?;
             let mut rh = [0u8; REC_HDR];
             r.read_exact(&mut rh)?;
             let stored = u32::from_be_bytes([rh[17], rh[18], rh[19], rh[20]]) as u64;
-            if rh[16] & 1 == 1 && stored + (REC_HDR + DUAL_OVERHEAD) as u64 == rem {
+            if rh[16] == 1 && stored + (REC_HDR + DUAL_OVERHEAD) as u64 == rem {
                 found = Some(full_before + 1);
                 break;
             }
@@ -288,7 +305,10 @@ impl<R: Read + Seek> ContainerReader<R> {
             cache: Zeroizing::new(Vec::new()),
         };
         let last = reader.decrypt_chunk(chunk_count - 1)?;
-        reader.plain_len = (chunk_count - 1) * CHUNK as u64 + last.len() as u64;
+        reader.plain_len = (chunk_count - 1)
+            .checked_mul(CHUNK as u64)
+            .and_then(|v| v.checked_add(last.len() as u64))
+            .ok_or_else(|| PassError::Tampered("container length overflow".into()))?;
         reader.cache = last;
         reader.cache_idx = Some(chunk_count - 1);
         Ok(reader)
@@ -311,7 +331,11 @@ impl<R: Read + Seek> ContainerReader<R> {
             return Err(PassError::InvalidInput("chunk index out of range".into()));
         }
         let is_final = idx == self.chunk_count - 1;
-        self.r.seek(SeekFrom::Start(HEADER_LEN + idx * FULL_REC))?;
+        let offset = idx
+            .checked_mul(FULL_REC)
+            .and_then(|v| v.checked_add(HEADER_LEN))
+            .ok_or_else(|| PassError::Tampered("chunk offset overflow".into()))?;
+        self.r.seek(SeekFrom::Start(offset))?;
         let mut rh = [0u8; REC_HDR];
         self.r.read_exact(&mut rh)?;
         let stored = u32::from_be_bytes([rh[17], rh[18], rh[19], rh[20]]) as usize;
