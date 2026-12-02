@@ -592,8 +592,9 @@ class ExportSettings {
   /// Resolves exact dimensions for a single clip preserving its submitted aspect ratio.
   OutputDimensions resolveClipDimensions(MediaClip clip, {int alignment = 2}) {
     final safeAlign = math.max(2, alignment);
-    final arW = (clip.width > 0 ? clip.width : 16).toDouble();
-    final arH = (clip.height > 0 ? clip.height : 9).toDouble();
+    final hasValidDims = clip.width > 0 && clip.height > 0;
+    final arW = (hasValidDims ? clip.width : 16).toDouble();
+    final arH = (hasValidDims ? clip.height : 9).toDouble();
     final shortSide = resolutionPreset.shortSide.toDouble();
     int w;
     int h;

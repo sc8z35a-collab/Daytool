@@ -67,6 +67,18 @@ class _PassSecureImageState extends State<PassSecureImage> {
     unawaited(_decode());
   }
 
+  @override
+  void didUpdateWidget(covariant PassSecureImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.targetWidth != widget.targetWidth) {
+      final oldImg = _image;
+      _image = null;
+      _failed = false;
+      oldImg?.dispose();
+      unawaited(_decode());
+    }
+  }
+
   Future<void> _decode() async {
     final gen = ++_generation;
     Uint8List? bytes;
@@ -74,15 +86,24 @@ class _PassSecureImageState extends State<PassSecureImage> {
       bytes = await widget.load();
       if (!mounted || gen != _generation || bytes.isEmpty) return;
       final codec = await ui.instantiateImageCodec(bytes, targetWidth: widget.targetWidth);
-      final frame = await codec.getNextFrame();
-      codec.dispose();
+      final ui.FrameInfo frame;
+      try {
+        frame = await codec.getNextFrame();
+      } finally {
+        codec.dispose();
+      }
       if (!mounted || gen != _generation) {
         frame.image.dispose();
         return;
       }
-      setState(() => _image = frame.image);
+      final prev = _image;
+      setState(() {
+        _failed = false;
+        _image = frame.image;
+      });
+      prev?.dispose();
     } catch (_) {
-      if (mounted) setState(() => _failed = true);
+      if (mounted && gen == _generation) setState(() => _failed = true);
     } finally {
       bytes?.fillRange(0, bytes.length, 0);
     }

@@ -106,11 +106,12 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
       _step = _SetupStep.creating;
       _error = null;
     });
+    final pw = _password.takeCopy();
     try {
-      final code = await ref.read(passControllerProvider.notifier).createVault(_password.takeCopy(), _kdf);
+      final code = await ref.read(passControllerProvider.notifier).createVault(pw, _kdf);
+      if (!mounted) return;
       _password.clear();
       _confirm.clear();
-      if (!mounted) return;
       setState(() {
         _recoveryCode = code;
         _step = _SetupStep.recoveryCode;
@@ -121,6 +122,8 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         _error = passErrorMessage(e);
         _step = _SetupStep.password;
       });
+    } finally {
+      pw.fillRange(0, pw.length, 0);
     }
   }
 
@@ -290,8 +293,12 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
         PassStrengthMeter(
           result: _judge,
           onGenerate: () async {
-            final pw = await ref.read(passChannelProvider).generatePassword();
-            _password.setText(pw);
+            try {
+              final pw = await ref.read(passChannelProvider).generatePassword();
+              if (mounted) _password.setText(pw);
+            } catch (e) {
+              if (mounted) setState(() => _error = passErrorMessage(e));
+            }
           },
         ),
         const SizedBox(height: 10),

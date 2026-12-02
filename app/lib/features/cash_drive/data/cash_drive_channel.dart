@@ -10,12 +10,17 @@ class CashDriveChannel {
 
   static const MethodChannel _methods = MethodChannel('io.github.sc8z35a.daytool/cash_drive');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/cash_drive_events');
+  static Stream<Map<String, dynamic>>? _runtimeEventsStream;
+
+  static Map<String, dynamic> _asStringMap(Map<dynamic, dynamic> raw) =>
+      raw.map((k, v) => MapEntry(k.toString(), v));
 
   Stream<Map<String, dynamic>> runtimeEvents() {
-    return _events
+    return _runtimeEventsStream ??= _events
         .receiveBroadcastStream()
         .where((e) => e is Map)
-        .map((e) => (e as Map).cast<String, dynamic>());
+        .map((e) => _asStringMap(e as Map))
+        .asBroadcastStream();
   }
 
   Future<void> enterCashDrive() async {
@@ -44,7 +49,7 @@ class CashDriveChannel {
     for (final e in raw.entries) {
       if (e.value is Map) {
         out[e.key] = CashDriveEntryRuntimeState.fromMap(
-          (e.value as Map).cast<String, dynamic>(),
+          _asStringMap(e.value as Map),
         );
       }
     }
@@ -73,7 +78,7 @@ class CashDriveChannel {
     if (raw == null) return const [];
     return raw
         .whereType<Map>()
-        .map((m) => CashDriveFailureCapsule.fromMap(m.cast<String, dynamic>()))
+        .map((m) => CashDriveFailureCapsule.fromMap(_asStringMap(m)))
         .toList(growable: false);
   }
 

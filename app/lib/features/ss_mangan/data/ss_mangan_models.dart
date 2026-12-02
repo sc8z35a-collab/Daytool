@@ -92,32 +92,121 @@ class SsManganConfig {
     );
   }
 
+  static bool _isBlockedIpv4Octets(int a, int b, int c, int d) {
+    if (a == 0) return true; // 0.0.0.0/8
+    if (a == 10) return true; // 10.0.0.0/8
+    if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+    if (a == 127) return true; // 127.0.0.0/8 (loopback)
+    if (a == 169 && b == 254) return true; // 169.254.0.0/16 (link-local)
+    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918)
+    if (a == 192 && b == 0 && c == 0) return true; // 192.0.0.0/24
+    if (a == 192 && b == 0 && c == 2) return true; // 192.0.2.0/24
+    if (a == 192 && b == 168) return true; // 192.168.0.0/16 (RFC1918)
+    if (a == 198 && (b == 18 || b == 19)) return true; // 198.18.0.0/15
+    if (a == 198 && b == 51 && c == 100) return true; // 198.51.100.0/24
+    if (a == 203 && b == 0 && c == 113) return true; // 203.0.113.0/24
+    if (a >= 224) return true; // multicast / reserved / broadcast
+    return false;
+  }
+
+  static bool _isBlockedHost(String rawHost) {
+    final host = rawHost.toLowerCase();
+    if (host.isEmpty || host.endsWith('.')) return true;
+
+    // IPv6 literal (Uri.host may keep or strip brackets depending on platform/Dart version)
+    final unbracketed = (host.startsWith('[') && host.endsWith(']'))
+        ? host.substring(1, host.length - 1)
+        : host;
+    if (unbracketed.contains(':')) {
+      try {
+        final bytes = Uri.parseIPv6Address(unbracketed);
+        final allZero = bytes.every((b) => b == 0);
+        if (allZero) return true; // ::
+        final isLoopback = bytes.take(15).every((b) => b == 0) && bytes[15] == 1;
+        if (isLoopback) return true; // ::1
+        if ((bytes[0] & 0xfe) == 0xfc) return true; // fc00::/7 ULA
+        if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+        if (bytes[0] == 0xff) return true; // ff00::/8 multicast
+        // IPv4-mapped ::ffff:a.b.c.d
+        final isV4Mapped =
+            bytes.take(10).every((b) => b == 0) && bytes[10] == 0xff && bytes[11] == 0xff;
+        if (isV4Mapped) {
+          return _isBlockedIpv4Octets(bytes[12], bytes[13], bytes[14], bytes[15]);
+        }
+        // IPv4-compatible ::a.b.c.d
+        if (bytes.take(12).every((b) => b == 0)) return true;
+        return false;
+      } catch (_) {
+        return true; // malformed IPv6 -> fail closed
+      }
+    }
+
+    if (!host.contains('.')) return true;
+    if (host == 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host.endsWith('.home.arpa')) {
+      return true;
+    }
+
+    final parts = host.split('.');
+    // Block numeric-only IPv4 forms (including octal/hex/shortened IPv4 literals)
+    final allNumericLike = parts.every(
+      (p) => RegExp(r'^(0x[0-9a-f]+|[0-9]+)$').hasMatch(p),
+    );
+    if (allNumericLike) {
+      if (parts.length != 4) return true;
+      final octets = <int>[];
+      for (final p in parts) {
+        if (p.length > 1 && p.startsWith('0')) return true; // reject octal/hex ambiguity
+        final v = int.tryParse(p);
+        if (v == null || v < 0 || v > 255) return true;
+        octets.add(v);
+      }
+      return _isBlockedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
+    }
+    return false;
+  }
+
   /// Client-side validation mirroring Kotlin `SsManganGatePolicy.isValidCustomSearxngUrl`.
   static bool isValidCustomSearxngUrl(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return true;
     if (!trimmed.startsWith('https://') || trimmed.length > 512) return false;
-    if (trimmed.contains('@') || RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(trimmed)) return false;
-    final after = trimmed.substring('https://'.length);
-    final hostPort = after.split('/').first;
-    final host = hostPort.split(':').first.toLowerCase();
-    if (host.isEmpty || !host.contains('.')) return false;
-    if (host == 'localhost' ||
-        host.endsWith('.local') ||
-        host.startsWith('127.') ||
-        host.startsWith('10.') ||
-        host.startsWith('192.168.') ||
-        host.startsWith('169.254.')) {
+    if (trimmed.contains('@') ||
+        trimmed.contains('\\') ||
+        RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(trimmed)) {
       return false;
     }
-    return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment) {
+      return false;
+    }
+    if (uri.hasPort && (uri.port < 1 || uri.port > 65535)) {
+      return false;
+    }
+    return !_isBlockedHost(uri.host);
   }
 
   /// Client-side validation mirroring Kotlin `SsManganGatePolicy.isValidExternalProxy`.
   static bool isValidExternalProxy(SsManganProxyType type, String host, int port) {
     if (type == SsManganProxyType.none) return true;
     final clean = host.trim();
-    if (clean.isEmpty || clean.length > 253 || RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(clean)) {
+    if (clean.isEmpty ||
+        clean.length > 253 ||
+        RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(clean) ||
+        clean.contains('://') ||
+        clean.contains('/') ||
+        clean.contains('\\') ||
+        clean.contains('?') ||
+        clean.contains('#') ||
+        clean.contains('@')) {
       return false;
     }
     return port >= 1 && port <= 65535;
@@ -163,7 +252,10 @@ class SsManganEnvironment {
         : const <String>[];
     final cfgRaw = map['config'];
     final config = cfgRaw is Map
-        ? SsManganConfig.fromMap(cfgRaw.cast<String, dynamic>())
+        ? SsManganConfig.fromMap(<String, dynamic>{
+            for (final entry in cfgRaw.entries)
+              if (entry.key != null) entry.key.toString(): entry.value,
+          })
         : const SsManganConfig();
     return SsManganEnvironment(
       apiLevel: (map['apiLevel'] as num?)?.toInt() ?? 0,

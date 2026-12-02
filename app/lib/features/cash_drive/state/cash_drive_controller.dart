@@ -130,31 +130,50 @@ class CashDriveController extends Notifier<CashDriveState> {
   }
 
   Future<void> initialize() async {
+    if (!ref.mounted) return;
     final channel = ref.read(cashDriveChannelProvider);
     _eventSub?.cancel();
-    _eventSub = channel.runtimeEvents().listen((_) {
-      unawaited(refreshRuntimeStates());
-    });
+    _eventSub = channel.runtimeEvents().listen(
+      (_) {
+        if (ref.mounted) unawaited(refreshRuntimeStates());
+      },
+      onError: (_) {},
+    );
     try {
       await channel.enterCashDrive();
     } catch (_) {
       // Safe fallback in unit tests without platform channel handler
     }
+    if (!ref.mounted) return;
     await refreshAll();
   }
 
   Future<void> leave() async {
+    if (!ref.mounted) return;
     try {
       await ref.read(cashDriveChannelProvider).leaveCashDrive();
     } catch (_) {}
   }
 
   Future<void> refreshAll() async {
+    if (!ref.mounted) return;
     state = state.copyWith(loading: true, clearError: true);
     final loader = ref.read(cashDriveManifestLoaderProvider);
     final channel = ref.read(cashDriveChannelProvider);
 
-    final manifest = await loader.loadAndVerify();
+    CashDriveManifestResult manifest;
+    try {
+      manifest = await loader.loadAndVerify();
+    } catch (e) {
+      manifest = CashDriveManifestResult(
+        verified: false,
+        actualSha256: '',
+        entries: const [],
+        errorMessage: 'マニフェスト読込失敗: $e',
+      );
+    }
+    if (!ref.mounted) return;
+
     CashDriveEnvironment? env;
     Map<String, CashDriveEntryRuntimeState> rtStates = const {};
     String? err;
@@ -164,10 +183,12 @@ class CashDriveController extends Notifier<CashDriveState> {
         expectedManifestSha256: kExpectedCashDriveManifestSha256,
         trustTier: _resolveTrustTier(),
       );
+      if (!ref.mounted) return;
       rtStates = await channel.getRuntimeStates();
     } catch (e) {
       err = 'Cash Drive 環境プローブ失敗: $e';
     }
+    if (!ref.mounted) return;
 
     state = state.copyWith(
       loading: false,
@@ -182,8 +203,10 @@ class CashDriveController extends Notifier<CashDriveState> {
   }
 
   Future<void> refreshRuntimeStates() async {
+    if (!ref.mounted) return;
     try {
       final rt = await ref.read(cashDriveChannelProvider).getRuntimeStates();
+      if (!ref.mounted) return;
       state = state.copyWith(runtimeStates: rt);
     } catch (_) {}
   }
@@ -204,38 +227,44 @@ class CashDriveController extends Notifier<CashDriveState> {
   }
 
   Future<void> setPacingMode(String entryId, CashDriveFramePacingMode mode) async {
+    if (!ref.mounted || state.busy) return;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await ref.read(cashDriveChannelProvider).setPacingMode(entryId, mode);
       await refreshRuntimeStates();
+      if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
         statusMessage: '年代別ペース補正を ${mode.shortLabel} へ更新しました',
       );
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: 'ペース設定エラー: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: 'ペース設定エラー: $e');
     }
   }
 
   Future<void> clearQuarantine(String entryId) async {
+    if (!ref.mounted || state.busy) return;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await ref.read(cashDriveChannelProvider).clearQuarantine(entryId);
       await refreshRuntimeStates();
+      if (!ref.mounted) return;
       state = state.copyWith(busy: false, statusMessage: 'セーフモードで自動隔離を解除しました');
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: '隔離解除エラー: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: '隔離解除エラー: $e');
     }
   }
 
   Future<void> wipeEntryData(String entryId) async {
+    if (!ref.mounted || state.busy) return;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await ref.read(cashDriveChannelProvider).wipeEntryData(entryId);
       await refreshRuntimeStates();
+      if (!ref.mounted) return;
       state = state.copyWith(busy: false, statusMessage: '作品データを暗号消去（ソルト更新＋削除）しました');
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: 'データ消去エラー: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: 'データ消去エラー: $e');
     }
   }
 
@@ -244,6 +273,7 @@ class CashDriveController extends Notifier<CashDriveState> {
   }
 
   Future<void> launchEntry(CashDriveEntry entry) async {
+    if (!ref.mounted || state.busy) return;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await ref.read(cashDriveChannelProvider).launchEntry(
@@ -251,20 +281,26 @@ class CashDriveController extends Notifier<CashDriveState> {
             expectedManifestSha256: kExpectedCashDriveManifestSha256,
             trustTier: _resolveTrustTier(),
           );
+      if (!ref.mounted) return;
       state = state.copyWith(busy: false, statusMessage: '${entry.title} を :cash_drive で起動しました');
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: '起動ブロック: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: '起動ブロック: $e');
     }
   }
 
   Future<void> exportSnapshot(String entryId, String passphrase) async {
     final bytes = Uint8List.fromList(utf8.encode(passphrase));
+    if (!ref.mounted || state.busy) {
+      bytes.fillRange(0, bytes.length, 0);
+      return;
+    }
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       final res = await ref.read(cashDriveChannelProvider).exportSnapshotSaf(
             entryId: entryId,
             passphraseBytes: bytes,
           );
+      if (!ref.mounted) return;
       if (res['cancelled'] == true) {
         state = state.copyWith(busy: false);
       } else {
@@ -274,7 +310,7 @@ class CashDriveController extends Notifier<CashDriveState> {
         );
       }
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: 'スナップショット書出失敗: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: 'スナップショット書出失敗: $e');
     } finally {
       bytes.fillRange(0, bytes.length, 0);
     }
@@ -282,16 +318,22 @@ class CashDriveController extends Notifier<CashDriveState> {
 
   Future<void> importSnapshot({String entryId = '', required String passphrase}) async {
     final bytes = Uint8List.fromList(utf8.encode(passphrase));
+    if (!ref.mounted || state.busy) {
+      bytes.fillRange(0, bytes.length, 0);
+      return;
+    }
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       final res = await ref.read(cashDriveChannelProvider).importSnapshotSaf(
             entryId: entryId,
             passphraseBytes: bytes,
           );
+      if (!ref.mounted) return;
       if (res['cancelled'] == true) {
         state = state.copyWith(busy: false);
       } else {
         await refreshRuntimeStates();
+        if (!ref.mounted) return;
         state = state.copyWith(
           busy: false,
           statusMessage:
@@ -299,7 +341,7 @@ class CashDriveController extends Notifier<CashDriveState> {
         );
       }
     } catch (e) {
-      state = state.copyWith(busy: false, errorMessage: 'スナップショット復元拒否: $e');
+      if (ref.mounted) state = state.copyWith(busy: false, errorMessage: 'スナップショット復元拒否: $e');
     } finally {
       bytes.fillRange(0, bytes.length, 0);
     }

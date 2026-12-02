@@ -12,7 +12,7 @@ import 'widgets/pass_secure_text_field.dart';
 import 'widgets/pass_ui.dart';
 
 String passFormatTime(int ms) {
-  if (ms <= 0) return '—';
+  if (ms <= 0 || ms > 8640000000000000) return '—';
   final t = DateTime.fromMillisecondsSinceEpoch(ms);
   String two(int v) => v.toString().padLeft(2, '0');
   return '${t.year}/${two(t.month)}/${two(t.day)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
@@ -41,6 +41,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   int _total = 0;
   bool _loading = true;
   bool _loadingMore = false;
+  int _querySeq = 0;
   String? _error;
   Timer? _debounce;
 
@@ -65,6 +66,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   void _wipe() {
+    _querySeq++;
     _debounce?.cancel();
     _query.clear();
     _entries.clear();
@@ -73,6 +75,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
 
   @override
   void dispose() {
+    _querySeq++;
     _ctrl.unregisterWiper(_wipe);
     _debounce?.cancel();
     _query.dispose();
@@ -80,8 +83,10 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Future<void> _reload() async {
+    final seq = ++_querySeq;
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _error = null;
     });
     try {
@@ -91,7 +96,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
             types: _types.toList(),
             archiveId: widget.archive?.id,
           );
-      if (!mounted) return;
+      if (!mounted || seq != _querySeq) return;
       setState(() {
         _entries
           ..clear()
@@ -100,7 +105,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
         _loading = false;
       });
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _querySeq) {
         setState(() {
           _error = passErrorMessage(e);
           _loading = false;
@@ -110,7 +115,8 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Future<void> _loadMore() async {
-    if (_loadingMore || _entries.length >= _total) return;
+    if (_loading || _loadingMore || _entries.length >= _total) return;
+    final seq = _querySeq;
     setState(() => _loadingMore = true);
     try {
       final page = await ref.read(passChannelProvider).logsList(
@@ -120,11 +126,11 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
             types: _types.toList(),
             archiveId: widget.archive?.id,
           );
-      if (mounted) setState(() => _entries.addAll(page.entries));
+      if (mounted && seq == _querySeq) setState(() => _entries.addAll(page.entries));
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && seq == _querySeq) showPassSnack(context, passErrorMessage(e));
     } finally {
-      if (mounted) setState(() => _loadingMore = false);
+      if (mounted && seq == _querySeq) setState(() => _loadingMore = false);
     }
   }
 

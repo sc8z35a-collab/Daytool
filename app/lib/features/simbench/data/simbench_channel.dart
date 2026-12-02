@@ -7,14 +7,15 @@ class SimBenchChannel {
 
   static const MethodChannel _methods = MethodChannel('io.github.sc8z35a.daytool/simbench');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/simbench_events');
+  static Stream<Map<String, dynamic>>? _sharedEventsStream;
 
   Stream<Map<String, dynamic>> events() {
-    return _events.receiveBroadcastStream().map((event) {
+    return _sharedEventsStream ??= _events.receiveBroadcastStream().map((event) {
       if (event is Map) {
         return event.map((k, v) => MapEntry(k.toString(), v));
       }
       return const <String, dynamic>{};
-    });
+    }).asBroadcastStream();
   }
 
   Future<bool> enterShell() async {

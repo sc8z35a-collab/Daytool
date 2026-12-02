@@ -124,6 +124,19 @@ class RocinTimeCompatReport {
   }
 }
 
+const int _kMaxValidUnixSeconds = 8640000000000;
+
+DateTime _safeUtcDateTime(int unixSeconds) {
+  final clamped = unixSeconds.clamp(0, _kMaxValidUnixSeconds);
+  return DateTime.fromMillisecondsSinceEpoch(clamped * 1000, isUtc: true);
+}
+
+double _finiteDouble(Object? raw, {double fallback = 0.0}) {
+  final value = (raw as num?)?.toDouble();
+  if (value == null || !value.isFinite) return fallback;
+  return value;
+}
+
 class RocinTimeQuorum {
   const RocinTimeQuorum({
     required this.currentRound,
@@ -139,8 +152,7 @@ class RocinTimeQuorum {
   final int lockRounds;
   final List<String> verifiedRelays;
 
-  DateTime get unlockUtcDateTime =>
-      DateTime.fromMillisecondsSinceEpoch(unlockUtcUnix * 1000, isUtc: true);
+  DateTime get unlockUtcDateTime => _safeUtcDateTime(unlockUtcUnix);
 
   factory RocinTimeQuorum.fromMap(Map<Object?, Object?> m) {
     final relays = (m['verifiedRelays'] as List<Object?>?) ?? const [];
@@ -215,7 +227,7 @@ class RocinTimeSealResult {
       geometryTier: m['geometryTier'] as String? ?? '',
       recoverySheet: sheetRaw?.map((e) => e.toString()).toList(growable: false),
       healthySuperblocks: (m['healthySuperblocks'] as num?)?.toInt() ?? 0,
-      healthRatio: (m['healthRatio'] as num?)?.toDouble() ?? 0.0,
+      healthRatio: _finiteDouble(m['healthRatio']),
       savedRelativePath: saved['relativePath'] as String? ?? '',
       sourceMediaUris: uris.map((e) => e.toString()).toList(growable: false),
       embeddedWasm: m['embeddedWasm'] as bool? ?? false,
@@ -264,8 +276,7 @@ class RocinTimeHealthSummary {
 
   bool get isTwoFactor => protectionMode == 'two-factor-and';
 
-  DateTime get unlockUtcDateTime =>
-      DateTime.fromMillisecondsSinceEpoch(unlockUtcUnix * 1000, isUtc: true);
+  DateTime get unlockUtcDateTime => _safeUtcDateTime(unlockUtcUnix);
 
   factory RocinTimeHealthSummary.fromMap(Map<Object?, Object?> m) {
     return RocinTimeHealthSummary(
@@ -281,7 +292,7 @@ class RocinTimeHealthSummary {
       totalShards: (m['total_shards'] as num?)?.toInt() ?? 0,
       healthyShards: (m['healthy_shards'] as num?)?.toInt() ?? 0,
       damagedShards: (m['damaged_shards'] as num?)?.toInt() ?? 0,
-      healthRatio: (m['health_ratio'] as num?)?.toDouble() ?? 0.0,
+      healthRatio: _finiteDouble(m['health_ratio']),
       worstStripeMargin: (m['worst_stripe_margin'] as num?)?.toInt() ?? 0,
       remainingBurstToleranceBytes:
           (m['remaining_burst_tolerance_bytes'] as num?)?.toInt() ?? 0,
@@ -315,7 +326,7 @@ class RocinTimeScrubResult {
       repairedShards: (m['repairedShards'] as num?)?.toInt() ?? 0,
       usedCarving: m['usedCarving'] as bool? ?? false,
       healthySuperblocks: (m['healthySuperblocks'] as num?)?.toInt() ?? 0,
-      healthRatio: (m['healthRatio'] as num?)?.toDouble() ?? 0.0,
+      healthRatio: _finiteDouble(m['healthRatio']),
       savedRelativePath: saved['relativePath'] as String? ?? '',
     );
   }
@@ -379,7 +390,7 @@ class RocinTimeProgressEvent {
       operation: m['operation'] as String? ?? '',
       done: (m['done'] as num?)?.toInt() ?? 0,
       total: (m['total'] as num?)?.toInt() ?? 0,
-      percent: (m['percent'] as num?)?.toInt() ?? 0,
+      percent: ((m['percent'] as num?)?.toInt() ?? 0).clamp(0, 100),
       thermalStatus: m['thermalStatus'] as String? ?? 'normal',
       thermalShouldThrottle: m['thermalShouldThrottle'] as bool? ?? false,
     );
@@ -396,33 +407,39 @@ bool verifyRecoveryQuizLocal(
   if (sheet.length != 4 || blockIndices.length != 3 || answers.length != 3) {
     return false;
   }
+  if (blockIndices.toSet().length != 3) {
+    return false;
+  }
   final blocks = sheet.expand((line) => line.split('-')).toList(growable: false);
   if (blocks.length != 16) return false;
   for (var i = 0; i < 3; i++) {
     final idx = blockIndices[i];
     if (idx < 0 || idx >= 16) return false;
+    final expected = blocks[idx].trim().toUpperCase();
+    if (expected.isEmpty) return false;
     final norm = answers[i]
         .trim()
         .toUpperCase()
         .replaceAll('O', '0')
         .replaceAll('I', '1')
         .replaceAll('L', '1');
-    if (norm != blocks[idx]) return false;
+    if (norm != expected) return false;
   }
   return true;
 }
 
 String formatBytesHuman(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
-  if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MiB';
+  final safe = bytes < 0 ? 0 : bytes;
+  if (safe < 1024) return '$safe B';
+  if (safe < 1024 * 1024) return '${(safe / 1024).toStringAsFixed(1)} KiB';
+  if (safe < 1024 * 1024 * 1024) {
+    return '${(safe / (1024 * 1024)).toStringAsFixed(2)} MiB';
   }
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GiB';
+  return '${(safe / (1024 * 1024 * 1024)).toStringAsFixed(2)} GiB';
 }
 
 String formatUtcTimestamp(int unixSeconds) {
-  if (unixSeconds <= 0) return '—';
+  if (unixSeconds <= 0 || unixSeconds > _kMaxValidUnixSeconds) return '—';
   final dt = DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000, isUtc: true);
   String p2(int n) => n.toString().padLeft(2, '0');
   return '${dt.year}-${p2(dt.month)}-${p2(dt.day)} ${p2(dt.hour)}:${p2(dt.minute)}:${p2(dt.second)} UTC';

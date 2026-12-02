@@ -179,15 +179,17 @@ class SimBenchConfig {
   final int exportFps;
 
   factory SimBenchConfig.fromMap(Map<Object?, Object?> raw) {
+    final rawScale = (raw['slowMotionScale'] as num?)?.toDouble();
+    final safeScale = (rawScale != null && rawScale.isFinite) ? rawScale.clamp(0.1, 2.0) : 1.0;
     return SimBenchConfig(
       qualityTier: SimBenchQualityTier.fromId(raw['qualityTierId'] as String?),
       optoThermalEnabled: (raw['optoThermalEnabled'] as bool?) ?? true,
       modalAudioEnabled: (raw['modalAudioEnabled'] as bool?) ?? true,
       lockAuthoredPhysics: (raw['lockAuthoredPhysics'] as bool?) ?? false,
-      slowMotionScale: ((raw['slowMotionScale'] as num?)?.toDouble() ?? 1.0).clamp(0.1, 2.0),
+      slowMotionScale: safeScale,
       lastPresetId: (raw['lastPresetId'] as String?) ?? 'cpl_solar_steam_turbine',
       exportFormat: (raw['exportFormat'] as String?) ?? 'png',
-      exportFps: (raw['exportFps'] as int?) ?? 24,
+      exportFps: (raw['exportFps'] as num?)?.toInt() ?? 24,
     );
   }
 
@@ -283,12 +285,12 @@ class SimBenchEnvironment {
     return SimBenchEnvironment(
       allowed: (raw['allowed'] as bool?) ?? false,
       reasons: reasonsRaw.map((e) => e.toString()).toList(growable: false),
-      sdkInt: (raw['sdkInt'] as int?) ?? 0,
+      sdkInt: (raw['sdkInt'] as num?)?.toInt() ?? 0,
       is64Bit: (raw['is64Bit'] as bool?) ?? false,
       deviceSecure: (raw['deviceSecure'] as bool?) ?? false,
       offlineOnly: (raw['offlineOnly'] as bool?) ?? true,
-      memoryCapMb: (raw['memoryCapMb'] as int?) ?? 512,
-      presetCount: (raw['presetCount'] as int?) ?? 30,
+      memoryCapMb: (raw['memoryCapMb'] as num?)?.toInt() ?? 512,
+      presetCount: (raw['presetCount'] as num?)?.toInt() ?? 30,
       isolation: SimBenchIsolationPosture.fromMap(isoRaw),
       config: SimBenchConfig.fromMap(cfgRaw),
     );
@@ -309,7 +311,7 @@ class SimBenchDiagEntry {
 
   factory SimBenchDiagEntry.fromMap(Map<Object?, Object?> raw) {
     return SimBenchDiagEntry(
-      timestampMs: (raw['timestampMs'] as int?) ?? 0,
+      timestampMs: (raw['timestampMs'] as num?)?.toInt() ?? 0,
       code: (raw['code'] as String?) ?? '',
       detail: (raw['detail'] as String?) ?? '',
     );

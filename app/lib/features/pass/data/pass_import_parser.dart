@@ -62,11 +62,14 @@ String _reasonOf(PassImportRowStatus s, String value) => switch (s) {
       PassImportRowStatus.invalid => value.isEmpty ? '保護する文字列が空です' : '改行を含む値は取り込めません',
     };
 
+String _stripLeadingBom(String text) =>
+    text.startsWith('\uFEFF') ? text.substring(1) : text;
+
 /// TXT: one entry per non-empty line. `title<TAB>value[<TAB>username[<TAB>url[<TAB>notes]]]`
 /// or just `value` (title = "取り込み N"). `#` lines are comments.
 PassImportPreview parsePassTxt(String text) {
   final rows = <PassImportRow>[];
-  final lines = const LineSplitter().convert(text.replaceFirst('﻿', ''));
+  final lines = const LineSplitter().convert(_stripLeadingBom(text));
   var n = 0;
   for (var i = 0; i < lines.length; i++) {
     final line = lines[i];
@@ -93,7 +96,7 @@ PassImportPreview parsePassTxt(String text) {
 String _pick(Map<String, Object?> m, List<String> keys) {
   for (final k in keys) {
     final v = m[k];
-    if (v is String) return v;
+    if (v is String && v.isNotEmpty) return v;
     if (v is num) return '$v';
   }
   return '';
@@ -102,7 +105,7 @@ String _pick(Map<String, Object?> m, List<String> keys) {
 /// JSON: an array of objects (or `{"items": [...]}`) with `title|name`, `value|password|secret`,
 /// `username|login|user`, `url|uri`, `notes|note`.
 PassImportPreview parsePassJson(String text) {
-  final decoded = jsonDecode(text.replaceFirst('﻿', ''));
+  final decoded = jsonDecode(_stripLeadingBom(text));
   final List<Object?> items = switch (decoded) {
     final List<Object?> l => l,
     final Map<String, Object?> m when m['items'] is List => m['items']! as List<Object?>,

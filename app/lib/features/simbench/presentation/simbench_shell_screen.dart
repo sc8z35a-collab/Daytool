@@ -35,49 +35,10 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
   }
 
   Future<void> _showImportBlueprintDialog() async {
-    final ctrl = TextEditingController();
     final submitted = await showDialog<String>(
       context: context,
-      builder: (dlgCtx) => AlertDialog(
-        scrollable: true,
-        title: const Text(
-          '外部ブループリント JSON 検疫取込',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              '権限ゼロの isolatedProcess で 2 MiB 上限・ネスト深さ 24・NaN 排除・任意 ML-DSA-65 署名を検証します（未署名は安全枠 50% 適用）。',
-              style: TextStyle(fontSize: 12, height: 1.45, color: DaytoolColors.inkMuted),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              key: const ValueKey('simbench_import_json_field'),
-              controller: ctrl,
-              maxLines: 6,
-              decoration: const InputDecoration(
-                hintText: '{"schema_version":1,"preset_id":"custom",...}',
-                border: OutlineInputBorder(),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(null),
-            child: const Text('キャンセル'),
-          ),
-          FilledButton(
-            key: const ValueKey('simbench_import_submit_btn'),
-            onPressed: () => Navigator.of(dlgCtx).pop(ctrl.text),
-            child: const Text('検疫して起動'),
-          ),
-        ],
-      ),
+      builder: (_) => const _SimBenchImportBlueprintDialog(),
     );
-    ctrl.dispose();
     if (submitted != null && submitted.trim().isNotEmpty && mounted) {
       await ref.read(simBenchControllerProvider.notifier).importQuarantinedJson(submitted);
     }
@@ -359,7 +320,7 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                       key: ValueKey('simbench_preset_${preset.id}'),
                       preset: preset,
                       isActive: cfg.lastPresetId == preset.id,
-                      onLaunch: () => notifier.launchPreset(preset.id),
+                      onLaunch: st.busy ? null : () => notifier.launchPreset(preset.id),
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -425,6 +386,74 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _SimBenchImportBlueprintDialog extends StatefulWidget {
+  const _SimBenchImportBlueprintDialog();
+
+  @override
+  State<_SimBenchImportBlueprintDialog> createState() =>
+      _SimBenchImportBlueprintDialogState();
+}
+
+class _SimBenchImportBlueprintDialogState
+    extends State<_SimBenchImportBlueprintDialog> {
+  final TextEditingController _ctrl = TextEditingController();
+  bool _popped = false;
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _popOnce(String? value) {
+    if (_popped) return;
+    _popped = true;
+    Navigator.of(context).pop(value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      scrollable: true,
+      title: const Text(
+        '外部ブループリント JSON 検疫取込',
+        style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '権限ゼロの isolatedProcess で 2 MiB 上限・ネスト深さ 24・NaN 排除・任意 ML-DSA-65 署名を検証します（未署名は安全枠 50% 適用）。',
+            style: TextStyle(fontSize: 12, height: 1.45, color: DaytoolColors.inkMuted),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('simbench_import_json_field'),
+            controller: _ctrl,
+            maxLines: 6,
+            decoration: const InputDecoration(
+              hintText: '{"schema_version":1,"preset_id":"custom",...}',
+              border: OutlineInputBorder(),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => _popOnce(null),
+          child: const Text('キャンセル'),
+        ),
+        FilledButton(
+          key: const ValueKey('simbench_import_submit_btn'),
+          onPressed: () => _popOnce(_ctrl.text),
+          child: const Text('検疫して起動'),
+        ),
+      ],
     );
   }
 }
@@ -571,7 +600,7 @@ class _PresetRow extends StatelessWidget {
 
   final SimBenchPreset preset;
   final bool isActive;
-  final VoidCallback onLaunch;
+  final VoidCallback? onLaunch;
 
   @override
   Widget build(BuildContext context) {
