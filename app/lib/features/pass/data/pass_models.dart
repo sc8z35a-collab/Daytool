@@ -3,9 +3,11 @@ library;
 
 T _as<T>(Object? v, T fallback) => v is T ? v : fallback;
 
-int _int(Object? v, [int fallback = 0]) => v is num ? v.toInt() : fallback;
+int _int(Object? v, [int fallback = 0]) =>
+    v is num && v.isFinite ? v.toInt() : fallback;
 
-double _double(Object? v, [double fallback = 0]) => v is num ? v.toDouble() : fallback;
+double _double(Object? v, [double fallback = 0]) =>
+    v is num && v.isFinite ? v.toDouble() : fallback;
 
 List<String> _strings(Object? v) =>
     v is List ? v.whereType<Object?>().map((e) => '$e').toList(growable: false) : const [];
@@ -657,18 +659,20 @@ class PassMergeReport {
 }
 
 String formatBytes(int bytes) {
+  final safeBytes = bytes < 0 ? 0 : bytes;
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  var v = bytes.toDouble();
+  var v = safeBytes.toDouble();
   var i = 0;
   while (v >= 1024 && i < units.length - 1) {
     v /= 1024;
     i++;
   }
-  return i == 0 ? '$bytes B' : '${v.toStringAsFixed(v >= 100 ? 0 : 1)} ${units[i]}';
+  return i == 0 ? '$safeBytes B' : '${v.toStringAsFixed(v >= 100 ? 0 : 1)} ${units[i]}';
 }
 
 String formatDuration(int ms) {
-  final s = (ms / 1000).ceil();
+  final safeMs = ms < 0 ? 0 : ms;
+  final s = (safeMs / 1000).ceil();
   if (s < 60) return '$s秒';
   final m = s ~/ 60;
   if (m < 60) return '$m分${s % 60}秒';

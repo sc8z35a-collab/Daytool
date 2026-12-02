@@ -63,9 +63,13 @@ class PassChannel {
   Future<PassKdfCalibration> calibrate() async => PassKdfCalibration.fromMap(await _map('calibrate'));
 
   Future<PassJudgeResult> evaluatePassword(Uint8List password) async {
-    final copy = Uint8List.fromList(password);
-    final raw = await _withSecrets<Map<Object?, Object?>>('evaluatePassword', {'password': copy});
-    return PassJudgeResult.fromMap(raw ?? const {});
+    try {
+      final copy = Uint8List.fromList(password);
+      final raw = await _withSecrets<Map<Object?, Object?>>('evaluatePassword', {'password': copy});
+      return PassJudgeResult.fromMap(raw ?? const {});
+    } finally {
+      password.fillRange(0, password.length, 0);
+    }
   }
 
   Future<String> generatePassword({int length = 20}) async =>

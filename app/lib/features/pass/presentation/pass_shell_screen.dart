@@ -78,7 +78,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state != AppLifecycleState.resumed) {
       // The native side locks in onPause / focus loss; wipe Dart-side data right now.
-      ref.read(passControllerProvider.notifier).onBackground();
+      _ctrl.onBackground();
     }
   }
 
@@ -86,8 +86,11 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
     if (_leaving) return;
     _leaving = true;
     final keepSecure = ref.read(securityControllerProvider).screenProtected;
-    await ref.read(passControllerProvider.notifier).leave(reason, keepSecure: keepSecure);
-    if (mounted) Navigator.of(context).pop();
+    await _ctrl.leave(reason, keepSecure: keepSecure);
+    if (mounted) {
+      final nav = Navigator.of(context);
+      if (nav.canPop()) nav.pop();
+    }
   }
 
   void _handleBack() {

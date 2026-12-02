@@ -451,8 +451,9 @@ class _LiveBroadcastDeck extends StatelessWidget {
   }
 
   static String _formatSec(int seconds) {
-    final m = (seconds ~/ 60).toString().padLeft(2, '0');
-    final s = (seconds % 60).toString().padLeft(2, '0');
+    final safe = seconds < 0 ? 0 : seconds;
+    final m = (safe ~/ 60).toString().padLeft(2, '0');
+    final s = (safe % 60).toString().padLeft(2, '0');
     return '$m:$s';
   }
 }

@@ -16,15 +16,31 @@ class RocinTimeChannel {
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
   })  : _method = methodChannel ?? const MethodChannel('io.github.sc8z35a.daytool/rocintime'),
-        _events = eventChannel ?? const EventChannel('io.github.sc8z35a.daytool/rocintime_events');
+        _events = eventChannel ?? _defaultEvents,
+        _useDefaultEvents = eventChannel == null;
+
+  static const EventChannel _defaultEvents =
+      EventChannel('io.github.sc8z35a.daytool/rocintime_events');
+  static Stream<RocinTimeProgressEvent>? _sharedProgressStream;
 
   final MethodChannel _method;
   final EventChannel _events;
+  final bool _useDefaultEvents;
+  Stream<RocinTimeProgressEvent>? _localProgressStream;
 
   Stream<RocinTimeProgressEvent> progressEvents() {
-    return _events.receiveBroadcastStream().where((e) => e is Map).map((e) {
-      return RocinTimeProgressEvent.fromMap(e as Map<Object?, Object?>);
-    });
+    if (_useDefaultEvents) {
+      return _sharedProgressStream ??= _events
+          .receiveBroadcastStream()
+          .where((e) => e is Map)
+          .map((e) => RocinTimeProgressEvent.fromMap(e as Map<Object?, Object?>))
+          .asBroadcastStream();
+    }
+    return _localProgressStream ??= _events
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => RocinTimeProgressEvent.fromMap(e as Map<Object?, Object?>))
+        .asBroadcastStream();
   }
 
   Future<RocinTimeEnvironment> checkEnvironment() async {

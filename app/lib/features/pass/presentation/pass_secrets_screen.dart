@@ -128,7 +128,8 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
     final channel = ref.read(passChannelProvider);
     try {
       final settings = await channel.settingsGet();
-      if (!settings.clipboardWarned && mounted) {
+      if (!mounted) return;
+      if (!settings.clipboardWarned) {
         final ok = await showPassConfirm(
           context,
           title: 'コピーについて',
@@ -136,8 +137,9 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
               'ただし消去されるまでの 30 秒間は、ほかのアプリが読み取れる可能性があります。',
           confirm: 'コピーする',
         );
-        if (!ok) return;
+        if (!ok || !mounted) return;
         await channel.settingsSet({'clipboardWarned': true});
+        if (!mounted) return;
       }
       await channel.secretCopy(s.id);
       if (mounted) showPassSnack(context, 'コピーしました（30 秒後に自動消去）');
@@ -153,15 +155,15 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
       useSafeArea: true,
       builder: (_) => PassSecretEditorSheet(existing: existing),
     );
-    if (saved == true) await _reload();
+    if (saved == true && mounted) await _reload();
   }
 
   Future<void> _delete(PassSecretSummary s) async {
     final ok = await showPassConfirm(context, title: '「${s.title}」を削除しますか？', body: '削除すると元に戻せません。', confirm: '削除', danger: true);
-    if (!ok) return;
+    if (!ok || !mounted) return;
     try {
       await ref.read(passChannelProvider).secretDelete(s.id);
-      await _reload();
+      if (mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     }
@@ -172,18 +174,22 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
       DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'text', 'json'}, title: 'TXT / JSON を選択')),
     );
     if (path == null || !mounted) return;
+    Uint8List? bytes;
     try {
-      final bytes = await ref.read(passChannelProvider).readImportFile(path);
+      bytes = await ref.read(passChannelProvider).readImportFile(path);
       final text = utf8.decode(bytes, allowMalformed: false);
       bytes.fillRange(0, bytes.length, 0);
+      bytes = null;
       final preview = parsePassImport(path, text);
       if (!mounted) return;
       final done = await Navigator.of(context).push<bool>(
         DaytoolPageRoute(builder: (_) => PassImportPreviewScreen(preview: preview, fileName: path.split('/').last)),
       );
-      if (done == true) await _reload();
+      if (done == true && mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, e is FormatException ? 'ファイルを読み取れません（${e.message}）' : passErrorMessage(e));
+    } finally {
+      bytes?.fillRange(0, bytes.length, 0);
     }
   }
 
@@ -320,6 +326,7 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
   late final _tags = TextEditingController(text: widget.existing?.tags.join(' ') ?? '');
   final _value = PassSecureBuffer(capacity: 4 * kPassMaxSecretChars);
   final _imeValue = TextEditingController();
+  late final PassController _ctrl = ref.read(passControllerProvider.notifier);
   bool _useIme = false;
   bool _saving = false;
   String? _error;
@@ -327,6 +334,7 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
   @override
   void initState() {
     super.initState();
+    _ctrl.registerWiper(_wipe);
     _value.addListener(_rebuild);
     final existing = widget.existing;
     if (existing != null) {
@@ -336,10 +344,20 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
     }
   }
 
-  void _rebuild() => setState(() {});
+  void _wipe() {
+    for (final c in [_title, _user, _url, _notes, _tags, _imeValue]) {
+      c.clear();
+    }
+    _value.clear(notify: false);
+  }
+
+  void _rebuild() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {
+    _ctrl.unregisterWiper(_wipe);
     for (final c in [_title, _user, _url, _notes, _tags, _imeValue]) {
       c.clear();
       c.dispose();
@@ -357,12 +375,13 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
           'キーボードの種類によっては入力内容が記録される可能性があるため、英数字だけなら PASS キーパッドをおすすめします。',
       confirm: '切り替える',
     );
-    if (!ok) return;
+    if (!ok || !mounted) return;
     _imeValue.text = _value.reveal();
     setState(() => _useIme = true);
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     if (_useIme) _value.setText(_imeValue.text);
     final value = _value.reveal();
     if (value.isEmpty || value.runes.length > kPassMaxSecretChars || value.contains('\n')) {
@@ -383,11 +402,12 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
             notes: _notes.text,
             tags: _tags.text.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList(),
           ));
+      if (!mounted) return;
       _value.clear();
       _imeValue.clear();
-      if (mounted) Navigator.of(context).pop(true);
+      Navigator.of(context).pop(true);
     } catch (e) {
-      setState(() => _error = passErrorMessage(e));
+      if (mounted) setState(() => _error = passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _saving = false);
     }

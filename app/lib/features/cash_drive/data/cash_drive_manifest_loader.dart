@@ -99,10 +99,29 @@ class CashDriveManifestLoader {
           errorMessage: 'entries 配列が欠落しています',
         );
       }
-      final entries = rawEntries
-          .whereType<Map>()
-          .map((e) => CashDriveEntry.fromJson(e.cast<String, dynamic>()))
-          .toList(growable: false);
+      final hex64 = RegExp(r'^[0-9a-fA-F]{64}$');
+      final entries = <CashDriveEntry>[];
+      for (final item in rawEntries) {
+        if (item is! Map) {
+          return CashDriveManifestResult(
+            verified: false,
+            actualSha256: actualSha,
+            entries: const [],
+            errorMessage: 'entries に不正な非オブジェクト要素が含まれています',
+          );
+        }
+        final map = item.map((k, v) => MapEntry(k.toString(), v));
+        final entry = CashDriveEntry.fromJson(map);
+        if (entry.id.trim().isEmpty || !hex64.hasMatch(entry.packageInfo.sha256.trim())) {
+          return CashDriveManifestResult(
+            verified: false,
+            actualSha256: actualSha,
+            entries: const [],
+            errorMessage: 'マニフェスト作品の ID または SHA-256 が不正です',
+          );
+        }
+        entries.add(entry);
+      }
       if (entries.length != expectedEntryCount) {
         return CashDriveManifestResult(
           verified: false,
@@ -114,7 +133,7 @@ class CashDriveManifestLoader {
       return CashDriveManifestResult(
         verified: true,
         actualSha256: actualSha,
-        entries: entries,
+        entries: List<CashDriveEntry>.unmodifiable(entries),
       );
     } catch (e) {
       return CashDriveManifestResult(

@@ -88,15 +88,20 @@ class PassController extends Notifier<PassState> {
   StreamSubscription<Map<Object?, Object?>>? _events;
   Timer? _lockoutTicker;
   final List<void Function()> _wipers = [];
+  int _opEpoch = 0;
 
   PassChannel get _channel => ref.read(passChannelProvider);
 
   @override
   PassState build() {
+    _opEpoch = 0;
     _events = ref.read(passChannelProvider).events.listen(_onEvent, onError: (_) {});
     ref.onDispose(() {
+      _opEpoch++;
       _events?.cancel();
       _lockoutTicker?.cancel();
+      _wipers.clear();
+      backOverride = null;
     });
     return const PassState();
   }
@@ -107,11 +112,15 @@ class PassController extends Notifier<PassState> {
   void unregisterWiper(void Function() wipe) => _wipers.remove(wipe);
 
   void _onEvent(Map<Object?, Object?> e) {
+    if (!ref.mounted) return;
     if (e['type'] == 'locked') {
+      _opEpoch++;
+      _lockoutTicker?.cancel();
       _wipeDart();
       final wasUnlocked = state.phase == PassPhase.unlocked;
       state = state.copyWith(
         phase: wasUnlocked ? PassPhase.locked : state.phase,
+        busy: false,
         lockGeneration: state.lockGeneration + 1,
         lastLockReason: '${e['reason'] ?? 'lock'}',
         viaRecovery: false,
@@ -142,23 +151,25 @@ class PassController extends Notifier<PassState> {
 
   /// Opens PASS: window protection first (FLAG_SECURE etc.), then the gate.
   Future<void> enter() async {
+    final epoch = _opEpoch;
     state = state.copyWith(phase: PassPhase.checking, clearMessage: true);
     try {
       await _channel.enterPass();
     } catch (_) {}
-    if (ref.mounted) await refresh();
+    if (ref.mounted && epoch == _opEpoch) await refresh();
   }
 
   Future<void> refresh() async {
+    final epoch = _opEpoch;
     try {
       final gate = await _channel.runGate();
-      if (!ref.mounted) return;
+      if (!ref.mounted || epoch != _opEpoch) return;
       if (!gate.allowed) {
         state = state.copyWith(phase: PassPhase.blocked, gate: gate);
         return;
       }
       final st = await _channel.getStatus();
-      if (!ref.mounted) return;
+      if (!ref.mounted || epoch != _opEpoch) return;
       state = state.copyWith(gate: gate, status: st, lockoutRemainingMs: st.lockoutRemainingMs);
       if (!st.nativeAvailable) {
         state = state.copyWith(phase: PassPhase.nativeMissing);
@@ -174,19 +185,24 @@ class PassController extends Notifier<PassState> {
         state = state.copyWith(phase: PassPhase.locked);
       }
     } on MissingPluginException {
-      if (ref.mounted) state = state.copyWith(phase: PassPhase.nativeMissing, message: 'この環境では PASS を利用できません');
+      if (ref.mounted && epoch == _opEpoch) {
+        state = state.copyWith(phase: PassPhase.nativeMissing, message: 'この環境では PASS を利用できません');
+      }
     } catch (e) {
-      if (ref.mounted) state = state.copyWith(phase: PassPhase.blocked, gate: PassGateResult(allowed: false, reasons: [passErrorMessage(e)]));
+      if (ref.mounted && epoch == _opEpoch) {
+        state = state.copyWith(phase: PassPhase.blocked, gate: PassGateResult(allowed: false, reasons: [passErrorMessage(e)]));
+      }
     }
   }
 
   void _startLockoutTicker(int remainingMs) {
     _lockoutTicker?.cancel();
+    final epoch = _opEpoch;
     state = state.copyWith(phase: PassPhase.lockout, lockoutRemainingMs: remainingMs);
     var ticks = 0;
     _lockoutTicker = Timer.periodic(const Duration(seconds: 1), (t) async {
       ticks++;
-      if (!ref.mounted) {
+      if (!ref.mounted || epoch != _opEpoch) {
         t.cancel();
         return;
       }
@@ -204,36 +220,58 @@ class PassController extends Notifier<PassState> {
   /// Creates the vault. The phase stays [PassPhase.setup] so the setup screen can show the
   /// recovery code and the back-press practice; [finishSetup] opens the vault.
   Future<String> createVault(Uint8List password, PassKdfCalibration? kdf) async {
+    if (state.busy) {
+      password.fillRange(0, password.length, 0);
+      throw StateError('pass_busy');
+    }
+    final epoch = _opEpoch;
     state = state.copyWith(busy: true, clearMessage: true);
     try {
       final code = await _channel.createVault(password, kdf);
-      if (ref.mounted) state = state.copyWith(busy: false);
+      if (ref.mounted && epoch == _opEpoch) state = state.copyWith(busy: false);
       return code;
     } catch (e) {
-      if (ref.mounted) state = state.copyWith(busy: false, message: passErrorMessage(e));
+      if (ref.mounted && epoch == _opEpoch) {
+        state = state.copyWith(busy: false, message: passErrorMessage(e));
+      }
       rethrow;
+    } finally {
+      password.fillRange(0, password.length, 0);
     }
   }
 
   Future<void> finishSetup() async {
+    final epoch = _opEpoch;
     try {
       await _channel.markBackPracticeDone();
     } catch (_) {}
-    if (ref.mounted) state = state.copyWith(phase: PassPhase.unlocked);
+    if (ref.mounted && epoch == _opEpoch) state = state.copyWith(phase: PassPhase.unlocked);
   }
 
   /// When set (back-press practice), Android back presses go here instead of the shell.
   void Function()? backOverride;
 
-  Future<PassUnlockResult> unlock(Uint8List password) => _unlock(() => _channel.unlock(password));
+  Future<PassUnlockResult> unlock(Uint8List password) =>
+      _unlock(password, () => _channel.unlock(password));
 
-  Future<PassUnlockResult> unlockWithRecovery(Uint8List code) => _unlock(() => _channel.unlockWithRecovery(code));
+  Future<PassUnlockResult> unlockWithRecovery(Uint8List code) =>
+      _unlock(code, () => _channel.unlockWithRecovery(code));
 
-  Future<PassUnlockResult> _unlock(Future<PassUnlockResult> Function() run) async {
+  Future<PassUnlockResult> _unlock(
+    Uint8List secret,
+    Future<PassUnlockResult> Function() run,
+  ) async {
+    if (state.busy) {
+      secret.fillRange(0, secret.length, 0);
+      return const PassUnlockResult(ok: false, error: 'busy');
+    }
+    final epoch = _opEpoch;
     state = state.copyWith(busy: true, clearMessage: true);
     try {
       final r = await run();
-      if (!ref.mounted) return r;
+      if (!ref.mounted || epoch != _opEpoch) {
+        return const PassUnlockResult(ok: false, error: 'cancelled');
+      }
       if (r.ok) {
         state = state.copyWith(
           busy: false,
@@ -251,8 +289,12 @@ class PassController extends Notifier<PassState> {
       }
       return r;
     } catch (e) {
-      if (ref.mounted) state = state.copyWith(busy: false, message: passErrorMessage(e));
+      if (ref.mounted && epoch == _opEpoch) {
+        state = state.copyWith(busy: false, message: passErrorMessage(e));
+      }
       rethrow;
+    } finally {
+      secret.fillRange(0, secret.length, 0);
     }
   }
 
@@ -271,12 +313,18 @@ class PassController extends Notifier<PassState> {
         _ => r.message ?? 'サインインできませんでした',
       };
 
-  /// After a recovery sign-in: the code shown once, then cleared from memory.
+  /// After a recovery-code sign-in: the code shown once, then cleared from memory.
   void recoveryCodeShown() => state = state.copyWith(clearRecoveryCode: true);
 
   Future<void> changePassword(Uint8List password, {Uint8List? current}) async {
-    await _channel.changePassword(password, current: current);
-    if (ref.mounted) state = state.copyWith(viaRecovery: false);
+    final epoch = _opEpoch;
+    try {
+      await _channel.changePassword(password, current: current);
+      if (ref.mounted && epoch == _opEpoch) state = state.copyWith(viaRecovery: false);
+    } finally {
+      password.fillRange(0, password.length, 0);
+      current?.fillRange(0, current.length, 0);
+    }
   }
 
   /// Manual / double-back lock while staying on the PASS screen.
@@ -284,6 +332,7 @@ class PassController extends Notifier<PassState> {
 
   /// Leaves PASS: native lock + window protection off, everything in Dart wiped.
   Future<void> leave(String reason, {bool keepSecure = false}) async {
+    _opEpoch++;
     _lockoutTicker?.cancel();
     _wipeDart();
     try {

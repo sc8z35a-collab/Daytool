@@ -39,7 +39,7 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: '切り取り',
         onPressed: () {
-          unawaited(copySensitive(selected));
+          unawaited(copySensitive(selected).catchError((_) {}));
           state.userUpdateTextEditingValue(
             value.copyWith(
               text: sel.textBefore(value.text) + sel.textAfter(value.text),
@@ -54,7 +54,7 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: 'コピー（30秒で消去）',
         onPressed: () {
-          unawaited(copySensitive(selected));
+          unawaited(copySensitive(selected).catchError((_) {}));
           state.hideToolbar();
         },
       ),
@@ -62,7 +62,13 @@ Widget passContextMenu(
       ContextMenuButtonItem(
         label: '貼り付け',
         onPressed: () async {
-          final data = await Clipboard.getData(Clipboard.kTextPlain);
+          ClipboardData? data;
+          try {
+            data = await Clipboard.getData(Clipboard.kTextPlain);
+          } catch (_) {
+            return;
+          }
+          if (!state.mounted) return;
           final paste = data?.text ?? '';
           if (paste.isEmpty) return;
           final v = state.textEditingValue;

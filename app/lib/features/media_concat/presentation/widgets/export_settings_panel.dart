@@ -170,7 +170,10 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     final hwSupported = encoder.isHardware;
     final maxBitrateSliderBps = () {
       if (cap != null && cap.hardwareAccelerated && cap.maxBitrateBps > 0) {
-        return math.max(cap.maxBitrateBps, settings.format.maxSwBitrateBps);
+        return math.min(
+          math.max(ExportSettings.minBitrateBps, cap.maxBitrateBps),
+          settings.format.maxSwBitrateBps,
+        );
       }
       return settings.format.maxSwBitrateBps;
     }();
@@ -182,6 +185,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     );
 
     final clampedFps = fpsRange.clampFps(settings.fps);
+    final fpsCanSlide = fpsRange.maxFps > fpsRange.minFps;
     final sliderDivisions = math.max(1, fpsRange.maxFps - fpsRange.minFps);
 
     final audioCodec = settings.effectiveAudioCodec;
@@ -677,17 +681,22 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
           min: fpsRange.minFps.toDouble(),
           max: math.max(fpsRange.minFps + 1, fpsRange.maxFps).toDouble(),
           divisions: sliderDivisions,
-          value: clampedFps.toDouble(),
+          value: clampedFps.toDouble().clamp(
+            fpsRange.minFps.toDouble(),
+            math.max(fpsRange.minFps + 1, fpsRange.maxFps).toDouble(),
+          ),
           label: '$clampedFps fps',
-          onChanged: (v) {
-            final rounded = v.round();
-            if (rounded != clampedFps) {
-              if (kStandardFpsMarks.contains(rounded)) {
-                HapticFeedback.selectionClick();
-              }
-              ctrl.setFps(rounded);
-            }
-          },
+          onChanged: fpsCanSlide
+              ? (v) {
+                  final rounded = v.round();
+                  if (rounded != clampedFps) {
+                    if (kStandardFpsMarks.contains(rounded)) {
+                      HapticFeedback.selectionClick();
+                    }
+                    ctrl.setFps(rounded);
+                  }
+                }
+              : null,
         ),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,

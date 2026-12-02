@@ -10,12 +10,24 @@ class SsManganChannel {
 
   static const MethodChannel _methods = MethodChannel('io.github.sc8z35a.daytool/ss_mangan');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/ss_mangan_events');
+  static Stream<Map<String, dynamic>>? _sharedStateEventsStream;
+
+  static Map<String, dynamic> _asStringMap(Map<Object?, Object?> raw) {
+    final result = <String, dynamic>{};
+    raw.forEach((key, value) {
+      if (key != null) {
+        result[key.toString()] = value;
+      }
+    });
+    return result;
+  }
 
   Stream<Map<String, dynamic>> stateEvents() {
-    return _events
+    return _sharedStateEventsStream ??= _events
         .receiveBroadcastStream()
         .where((e) => e is Map)
-        .map((e) => (e as Map).cast<String, dynamic>());
+        .map((e) => _asStringMap(e as Map<Object?, Object?>))
+        .asBroadcastStream();
   }
 
   Future<void> enterShell() async {
@@ -27,10 +39,10 @@ class SsManganChannel {
   }
 
   Future<SsManganEnvironment> probeEnvironment({required String trustTier}) async {
-    final raw = await _methods.invokeMapMethod<String, dynamic>('probeEnvironment', {
+    final raw = await _methods.invokeMapMethod<Object?, Object?>('probeEnvironment', {
       'trustTier': trustTier,
     });
-    return SsManganEnvironment.fromMap(raw ?? const {});
+    return SsManganEnvironment.fromMap(raw != null ? _asStringMap(raw) : const {});
   }
 
   Future<SsManganConfig> saveConfig({
@@ -61,8 +73,8 @@ class SsManganChannel {
     if (braveApiKey != null && braveApiKey.trim().isNotEmpty) {
       args['braveApiKey'] = braveApiKey.trim();
     }
-    final raw = await _methods.invokeMapMethod<String, dynamic>('saveConfig', args);
-    return SsManganConfig.fromMap(raw ?? const {});
+    final raw = await _methods.invokeMapMethod<Object?, Object?>('saveConfig', args);
+    return SsManganConfig.fromMap(raw != null ? _asStringMap(raw) : const {});
   }
 
   Future<void> launchSession({required String trustTier}) async {
@@ -79,8 +91,8 @@ class SsManganChannel {
     final raw = await _methods.invokeListMethod<dynamic>('getZeroPiiDiagnostics');
     if (raw == null) return const [];
     return raw
-        .whereType<Map>()
-        .map((m) => SsManganDiagEntry.fromMap(m.cast<String, dynamic>()))
+        .whereType<Map<Object?, Object?>>()
+        .map((m) => SsManganDiagEntry.fromMap(_asStringMap(m)))
         .toList(growable: false);
   }
 }

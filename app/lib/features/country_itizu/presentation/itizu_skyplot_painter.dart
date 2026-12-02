@@ -80,7 +80,8 @@ class _ItizuSkyplotPainter extends CustomPainter {
       final path = Path();
       for (var i = 0; i < 36; i++) {
         final azRad = (i * 10.0) * math.pi / 180.0;
-        final elClamped = horizon[i].clamp(0.0, 85.0);
+        final rawH = horizon[i];
+        final elClamped = rawH.isFinite ? rawH.clamp(0.0, 85.0) : 0.0;
         final r = radius * (1.0 - elClamped / 90.0);
         final x = center.dx + r * math.sin(azRad);
         final y = center.dy - r * math.cos(azRad);
@@ -112,6 +113,7 @@ class _ItizuSkyplotPainter extends CustomPainter {
 
     // Plot tracked satellites: zenith (90 deg) at center, horizon (0 deg) at perimeter
     for (final sat in satellites) {
+      if (!sat.azimuthDeg.isFinite || !sat.elevationDeg.isFinite) continue;
       final azRad = sat.azimuthDeg * math.pi / 180.0;
       final r = radius * (1.0 - sat.elevationDeg.clamp(0.0, 90.0) / 90.0);
       final pt = Offset(center.dx + r * math.sin(azRad), center.dy - r * math.cos(azRad));
@@ -173,8 +175,13 @@ class _ItizuSkyplotPainter extends CustomPainter {
         ),
       ),
       textDirection: TextDirection.ltr,
-    )..layout();
-    tp.paint(canvas, Offset(center.dx - tp.width / 2, center.dy - radius - tp.height - 2));
+    );
+    try {
+      tp.layout();
+      tp.paint(canvas, Offset(center.dx - tp.width / 2, center.dy - radius - tp.height - 2));
+    } finally {
+      tp.dispose();
+    }
   }
 
   @override

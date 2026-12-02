@@ -20,35 +20,47 @@ class ClipTrimSheet extends ConsumerStatefulWidget {
 
 class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
   final TextEditingController _directInputCtrl = TextEditingController();
+  late final TimelineController _timelineCtrl;
 
   @override
   void initState() {
     super.initState();
+    _timelineCtrl = ref.read(timelineControllerProvider.notifier);
     Future.microtask(() {
-      ref.read(timelineControllerProvider.notifier).ensureMetadataProbed(widget.clipId);
+      if (!mounted) return;
+      _timelineCtrl.ensureMetadataProbed(widget.clipId);
     });
   }
 
   @override
   void dispose() {
+    _timelineCtrl.endEditGesture();
     _directInputCtrl.dispose();
     super.dispose();
   }
 
   void _applyDirectSeconds(MediaClip clip) {
     final parsed = double.tryParse(_directInputCtrl.text.trim());
-    if (parsed == null || parsed <= 0) return;
-    final ticks = (parsed * 20.0).round().clamp(kMinClipTicks, kMaxImageTicks);
-    final ctrl = ref.read(timelineControllerProvider.notifier);
+    if (parsed == null || !parsed.isFinite || parsed <= 0) return;
     if (!clip.isVideo) {
-      ctrl.updateImageDurationTicks(clip.id, ticks);
+      final rawTicks = (parsed * 20.0).clamp(
+        kMinClipTicks.toDouble(),
+        kMaxImageTicks.toDouble(),
+      );
+      _timelineCtrl.updateImageDurationTicks(clip.id, rawTicks.round());
     } else {
-      final maxT = clip.sourceTotalTicks;
-      final end = (clip.trimStartTicks + ticks).clamp(
-        clip.trimStartTicks + kMinClipTicks,
+      final maxT = math.max(kMinClipTicks, clip.sourceTotalTicks);
+      final safeStart = clip.trimStartTicks.clamp(0, maxT - kMinClipTicks);
+      final maxSpan = math.max(kMinClipTicks, maxT - safeStart);
+      final rawTicks = (parsed * 20.0).clamp(
+        kMinClipTicks.toDouble(),
+        maxSpan.toDouble(),
+      );
+      final end = (safeStart + rawTicks.round()).clamp(
+        safeStart + kMinClipTicks,
         maxT,
       );
-      ctrl.updateVideoTrimTicks(clip.id, clip.trimStartTicks, end);
+      _timelineCtrl.updateVideoTrimTicks(clip.id, safeStart, end);
     }
   }
 
@@ -214,7 +226,7 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                       onPressed: () async {
                         await ctrl.applyDurationTicksToAllImages(clip.effectiveTicks);
                         if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                             SnackBar(
                               content: Text(
                                 'すべての画像に ${TimelineMath.formatTicks(clip.effectiveTicks)} を適用しました',
@@ -230,7 +242,7 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                     OutlinedButton.icon(
                       onPressed: () {
                         ctrl.applyDurationTicksToSelected(clip.effectiveTicks);
-                        ScaffoldMessenger.of(context).showSnackBar(
+                        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                           SnackBar(
                             content: Text(
                               '選択中の $selectedCount 件に ${TimelineMath.formatTicks(clip.effectiveTicks)} を適用しました',

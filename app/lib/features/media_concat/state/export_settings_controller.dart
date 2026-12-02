@@ -29,9 +29,11 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   }
 
   Future<void> _restorePersistedFilenamePattern() async {
+    if (!ref.mounted) return;
     try {
-      final row = await ref.read(appDatabaseProvider).getSetting(_settingKey);
-      if (row == null || _filenameTouched) return;
+      final db = ref.read(appDatabaseProvider);
+      final row = await db.getSetting(_settingKey);
+      if (!ref.mounted || row == null || _filenameTouched) return;
       final saved = ExportSettings.fromJson(
         jsonDecode(row.settingValue) as Map<String, dynamic>,
       ).outputFilenamePattern;
@@ -52,6 +54,7 @@ class ExportSettingsController extends Notifier<ExportSettings> {
 
   /// Restores settings embedded inside an auto-saved draft.
   void applyRestoredSettings(ExportSettings restored) {
+    _filenameTouched = true;
     final spec = ref.read(deviceSpecProvider).asData?.value;
     final range = restored.resolveFpsRange(deviceSpec: spec);
     state = restored.copyWith(fps: range.clampFps(restored.fps));
@@ -172,11 +175,14 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   }
 
   Future<void> _flushPersist() async {
+    if (!ref.mounted) return;
     try {
       final db = ref.read(appDatabaseProvider);
-      await db.upsertLocalSetting(_settingKey, jsonEncode(state.toJson()));
-      await ref.read(syncServiceProvider).refreshPendingCount();
-      unawaited(ref.read(syncServiceProvider).syncIfPossible(force: false));
+      final sync = ref.read(syncServiceProvider);
+      final encoded = jsonEncode(state.toJson());
+      await db.upsertLocalSetting(_settingKey, encoded);
+      await sync.refreshPendingCount();
+      unawaited(sync.syncIfPossible(force: false));
     } catch (_) {}
   }
 }
