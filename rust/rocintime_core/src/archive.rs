@@ -147,12 +147,29 @@ fn contains_fourcc(haystack: &[u8], needle: &[u8; 4]) -> bool {
     haystack.windows(4).any(|w| w == needle)
 }
 
+/// Validates that an archive item name is a plain safe filename with zero path traversal or control chars.
+pub fn validate_archive_item_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > MAX_NAME_LEN {
+        return Err(RocinError::InvalidInput("invalid item name length".into()));
+    }
+    if name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(RocinError::InvalidInput(format!(
+            "unsafe archive item name: {name}"
+        )));
+    }
+    Ok(())
+}
+
 /// Losslessly strips metadata (EXIF/XMP/IPTC/GPS for JPEG; GPS/user metadata for MP4/MOV;
 /// validates UTF-8 for Text) using the shared zero-network `daytool_crypto_common::media_sanitize`.
 pub fn sanitize_item(item: &ArchiveInputItem) -> Result<ArchiveInputItem> {
-    if item.name.is_empty() || item.name.len() > MAX_NAME_LEN {
-        return Err(RocinError::InvalidInput("invalid item name length".into()));
-    }
+    validate_archive_item_name(&item.name)?;
     let mut sanitized = Vec::with_capacity(item.data.len());
     let mut sink = |chunk: &[u8]| -> daytool_crypto_common::Result<()> {
         sanitized.extend_from_slice(chunk);
@@ -225,10 +242,9 @@ pub fn encode_archive_unpadded(items: &[ArchiveInputItem]) -> Result<Vec<u8>> {
     }
     let mut total_est = 20usize;
     for it in items {
-        if it.name.is_empty() || it.name.len() > MAX_NAME_LEN || it.mime.len() > MAX_NAME_LEN {
-            return Err(RocinError::InvalidInput(
-                "item name or mime length invalid".into(),
-            ));
+        validate_archive_item_name(&it.name)?;
+        if it.mime.len() > MAX_NAME_LEN {
+            return Err(RocinError::InvalidInput("item mime length invalid".into()));
         }
         total_est = total_est
             .checked_add(1 + 2 + it.name.len() + 2 + it.mime.len() + 8 + it.data.len() + 32)
@@ -278,22 +294,21 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
         return Err(RocinError::Tampered("invalid inner archive magic".into()));
     }
     let entry_count = u32::from_be_bytes(padded[8..12].try_into().unwrap()) as usize;
-    let raw_end = u64::from_be_bytes(padded[12..20].try_into().unwrap()) as usize;
+    let raw_end_u64 = u64::from_be_bytes(padded[12..20].try_into().unwrap());
     if entry_count == 0 || entry_count > MAX_ARCHIVE_ENTRIES {
         return Err(RocinError::Format(
             "invalid inner archive entry count".into(),
         ));
     }
-    if raw_end < 20 || raw_end > padded.len() {
-        return Err(RocinError::Tampered(
-            "inner archive raw_end out of bounds".into(),
-        ));
-    }
+    let raw_end = usize::try_from(raw_end_u64)
+        .ok()
+        .filter(|&e| e >= 20 && e <= padded.len())
+        .ok_or_else(|| RocinError::Tampered("inner archive raw_end out of bounds".into()))?;
 
     let mut pos = 20usize;
     let mut items = Vec::with_capacity(entry_count);
     for _ in 0..entry_count {
-        if pos + 1 + 2 > raw_end {
+        if pos.checked_add(3).is_none_or(|e| e > raw_end) {
             return Err(RocinError::Tampered("truncated archive entry".into()));
         }
         let entry_type = EntryType::from_u8(padded[pos])?;
@@ -301,17 +316,30 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
 
         let name_len = u16::from_be_bytes(padded[pos..pos + 2].try_into().unwrap()) as usize;
         pos += 2;
-        if name_len == 0 || name_len > MAX_NAME_LEN || pos + name_len + 2 > raw_end {
+        if name_len == 0
+            || name_len > MAX_NAME_LEN
+            || pos
+                .checked_add(name_len)
+                .and_then(|e| e.checked_add(2))
+                .is_none_or(|e| e > raw_end)
+        {
             return Err(RocinError::Tampered("invalid archive entry name".into()));
         }
         let name = std::str::from_utf8(&padded[pos..pos + name_len])
             .map_err(|_| RocinError::Tampered("non-UTF-8 entry name".into()))?
             .to_string();
+        validate_archive_item_name(&name)
+            .map_err(|_| RocinError::Tampered("unsafe archive entry name".into()))?;
         pos += name_len;
 
         let mime_len = u16::from_be_bytes(padded[pos..pos + 2].try_into().unwrap()) as usize;
         pos += 2;
-        if mime_len > MAX_NAME_LEN || pos + mime_len + 8 > raw_end {
+        if mime_len > MAX_NAME_LEN
+            || pos
+                .checked_add(mime_len)
+                .and_then(|e| e.checked_add(8))
+                .is_none_or(|e| e > raw_end)
+        {
             return Err(RocinError::Tampered("invalid archive entry mime".into()));
         }
         let mime = std::str::from_utf8(&padded[pos..pos + mime_len])
@@ -319,17 +347,23 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             .to_string();
         pos += mime_len;
 
-        let data_len = u64::from_be_bytes(padded[pos..pos + 8].try_into().unwrap()) as usize;
+        let data_len_u64 = u64::from_be_bytes(padded[pos..pos + 8].try_into().unwrap());
         pos += 8;
-        if pos + data_len + 32 > raw_end {
-            return Err(RocinError::Tampered("truncated archive entry data".into()));
-        }
-        let data = padded[pos..pos + data_len].to_vec();
-        pos += data_len;
+        let data_len = usize::try_from(data_len_u64)
+            .map_err(|_| RocinError::Tampered("archive entry data_len overflow".into()))?;
+        let data_end = pos
+            .checked_add(data_len)
+            .ok_or_else(|| RocinError::Tampered("truncated archive entry data".into()))?;
+        let sha_end = data_end
+            .checked_add(32)
+            .filter(|&e| e <= raw_end)
+            .ok_or_else(|| RocinError::Tampered("truncated archive entry data".into()))?;
+        let data = padded[pos..data_end].to_vec();
+        pos = data_end;
 
         let mut expected_sha = [0u8; 32];
-        expected_sha.copy_from_slice(&padded[pos..pos + 32]);
-        pos += 32;
+        expected_sha.copy_from_slice(&padded[pos..sha_end]);
+        pos = sha_end;
 
         let actual_sha: [u8; 32] = Sha256::digest(&data).into();
         if actual_sha != expected_sha {

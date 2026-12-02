@@ -116,21 +116,22 @@ pub fn rerank_results(
         } else {
             idx + 1
         };
-        let mut base_score = (1000i32 - (pos as i32 * 22)).max(100);
+        let penalty = i32::try_from(pos).unwrap_or(i32::MAX).saturating_mul(22);
+        let mut base_score = 1000i32.saturating_sub(penalty).max(100);
         let mut demoted = false;
 
         if boosted {
-            base_score += 240;
+            base_score = base_score.saturating_add(240);
         }
         if blocked {
-            base_score -= 400;
+            base_score = base_score.saturating_sub(400);
             demoted = true;
         }
         if is_primary_reference_host(&verdict.host) {
-            base_score += 90;
+            base_score = base_score.saturating_add(90);
         }
         if looks_like_seo_noise(&item.title, &verdict.normalized_url) {
-            base_score -= 120;
+            base_score = base_score.saturating_sub(120);
             demoted = true;
         }
 
@@ -145,10 +146,14 @@ pub fn rerank_results(
             if !existing.sources.contains(&engine_label) {
                 existing.sources.push(engine_label);
                 // Multi-engine consensus bonus (independent indices agreeing).
-                existing.score += 75;
+                existing.score = existing.score.saturating_add(75);
             }
-            if existing.snippet.len() < item.snippet.len() {
-                existing.snippet = item.snippet.trim().chars().take(360).collect();
+            if existing.title.is_empty() && !item.title.trim().is_empty() {
+                existing.title = item.title.trim().chars().take(200).collect();
+            }
+            let candidate_snippet: String = item.snippet.trim().chars().take(360).collect();
+            if existing.snippet.len() < candidate_snippet.len() {
+                existing.snippet = candidate_snippet;
             }
         } else {
             merged.insert(

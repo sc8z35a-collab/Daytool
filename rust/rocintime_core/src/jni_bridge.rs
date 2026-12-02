@@ -403,7 +403,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
                 Some(ref sp) if !sp.is_empty() => Some(std::fs::read_to_string(sp)?),
                 _ => None,
             };
-            let pinned = crate::signing::pinned_release_public_key();
+            let pinned = crate::signing::pinned_release_public_key_checked()?;
             let verified_sig = crate::signing::verify_wasm_for_embed(
                 &bytes,
                 sig_json.as_deref(),

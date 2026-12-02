@@ -33,27 +33,20 @@ const CREATE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS device_keys (
   FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 )`;
 
-let tableReady: Promise<void> | null = null;
+let tableReady = false;
 
 /**
  * Creates the table on first use as well (migrations/0002 has the same statement):
  * Workers Builds deploys the code, not the D1 migrations.
  */
-export function ensureDeviceKeysTable(env: Env): Promise<void> {
-  if (!tableReady) {
-    tableReady = env.DB.prepare(CREATE_TABLE_SQL)
-      .run()
-      .then(() => undefined)
-      .catch((err: unknown) => {
-        tableReady = null; // try again on the next request
-        throw err;
-      });
-  }
-  return tableReady;
+export async function ensureDeviceKeysTable(env: Env): Promise<void> {
+  if (tableReady) return;
+  await env.DB.prepare(CREATE_TABLE_SQL).run();
+  tableReady = true;
 }
 
 export function resetDeviceKeysTableCacheForTesting(): void {
-  tableReady = null;
+  tableReady = false;
 }
 
 function decodeBase64(value: string, urlSafe: boolean): Uint8Array | null {

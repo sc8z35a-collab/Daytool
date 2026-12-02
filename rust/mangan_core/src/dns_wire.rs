@@ -15,6 +15,13 @@ const MAX_COMPRESSION_JUMPS: usize = 16;
 pub fn build_dns_query(hostname: &str, qtype: u16) -> Result<Vec<u8>> {
     let lower = hostname.trim().trim_end_matches('.').to_ascii_lowercase();
     validate_public_hostname(&lower)?;
+    if lower
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .is_ok()
+    {
+        return Err(ManganError::DnsWireError("ip_literal_not_dns_name"));
+    }
     if qtype != DNS_TYPE_A && qtype != DNS_TYPE_AAAA {
         return Err(ManganError::DnsWireError("unsupported_qtype"));
     }
@@ -46,8 +53,9 @@ pub fn parse_dns_response_ips(resp: &[u8]) -> Result<Vec<IpAddr>> {
     }
     let flags = u16::from_be_bytes([resp[2], resp[3]]);
     let is_response = (flags & 0x8000) != 0;
+    let is_truncated = (flags & 0x0200) != 0;
     let rcode = flags & 0x000f;
-    if !is_response || rcode != 0 {
+    if !is_response || is_truncated || rcode != 0 {
         return Err(ManganError::DnsWireError("dns_error_rcode_or_not_response"));
     }
 

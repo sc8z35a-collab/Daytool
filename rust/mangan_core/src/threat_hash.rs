@@ -51,76 +51,130 @@ impl LocalThreatHashStore {
         self.len() == 0
     }
 
-    pub fn insert_host(&mut self, host: &str) -> Result<()> {
-        if self.len() >= MAX_THREAT_ENTRIES {
-            return Err(ManganError::PayloadTooLarge(
-                "threat_store_capacity_exceeded",
-            ));
-        }
+    pub fn insert_host(&mut self, host: &str) -> Result<bool> {
         let canon = canonicalize_host(host);
         if canon.is_empty() {
             return Err(ManganError::InvalidInput("empty_threat_host"));
         }
-        self.host_prefixes.insert(hash_prefix(canon.as_bytes()));
-        Ok(())
-    }
-
-    pub fn insert_url(&mut self, normalized_url: &str) -> Result<()> {
+        let prefix = hash_prefix(canon.as_bytes());
+        if self.host_prefixes.contains(&prefix) {
+            return Ok(false);
+        }
         if self.len() >= MAX_THREAT_ENTRIES {
             return Err(ManganError::PayloadTooLarge(
                 "threat_store_capacity_exceeded",
             ));
         }
-        let canon = normalized_url.trim().to_ascii_lowercase();
+        Ok(self.host_prefixes.insert(prefix))
+    }
+
+    pub fn insert_url(&mut self, normalized_url: &str) -> Result<bool> {
+        let canon = canonicalize_url(normalized_url);
         if canon.is_empty() {
             return Err(ManganError::InvalidInput("empty_threat_url"));
         }
-        self.url_prefixes.insert(hash_prefix(canon.as_bytes()));
-        Ok(())
+        let prefix = hash_prefix(canon.as_bytes());
+        if self.url_prefixes.contains(&prefix) {
+            return Ok(false);
+        }
+        if self.len() >= MAX_THREAT_ENTRIES {
+            return Err(ManganError::PayloadTooLarge(
+                "threat_store_capacity_exceeded",
+            ));
+        }
+        Ok(self.url_prefixes.insert(prefix))
     }
 
     /// Loads a newline-delimited list of malicious domains, URLs, or pre-hashed 32-hex-char prefixes
     /// (format: `host:<domain>`, `url:<https://...>`, or `sha256p:<32 hex chars>`).
     pub fn load_feed_lines(&mut self, raw: &str) -> Result<usize> {
-        let mut added = 0usize;
+        let mut staged_hosts: HashSet<[u8; PREFIX_BYTES]> = HashSet::new();
+        let mut staged_urls: HashSet<[u8; PREFIX_BYTES]> = HashSet::new();
+        let base_len = self.len();
+
+        let check_capacity = |staged_h: &HashSet<[u8; PREFIX_BYTES]>,
+                              staged_u: &HashSet<[u8; PREFIX_BYTES]>|
+         -> Result<()> {
+            if base_len
+                .saturating_add(staged_h.len())
+                .saturating_add(staged_u.len())
+                >= MAX_THREAT_ENTRIES
+            {
+                return Err(ManganError::PayloadTooLarge(
+                    "threat_store_capacity_exceeded",
+                ));
+            }
+            Ok(())
+        };
+
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
                 continue;
             }
             if let Some(hex) = trimmed.strip_prefix("sha256p:") {
-                if self.len() >= MAX_THREAT_ENTRIES {
-                    return Err(ManganError::PayloadTooLarge(
-                        "threat_store_capacity_exceeded",
-                    ));
-                }
                 let prefix = parse_hex_prefix(hex.trim())?;
-                self.host_prefixes.insert(prefix);
-                added += 1;
+                if !self.host_prefixes.contains(&prefix) && !staged_hosts.contains(&prefix) {
+                    check_capacity(&staged_hosts, &staged_urls)?;
+                    staged_hosts.insert(prefix);
+                }
             } else if let Some(u) = trimmed.strip_prefix("url:") {
-                self.insert_url(u.trim())?;
-                added += 1;
+                let canon = canonicalize_url(u.trim());
+                if canon.is_empty() {
+                    return Err(ManganError::InvalidInput("empty_threat_url"));
+                }
+                let prefix = hash_prefix(canon.as_bytes());
+                if !self.url_prefixes.contains(&prefix) && !staged_urls.contains(&prefix) {
+                    check_capacity(&staged_hosts, &staged_urls)?;
+                    staged_urls.insert(prefix);
+                }
             } else if let Some(h) = trimmed.strip_prefix("host:") {
-                self.insert_host(h.trim())?;
-                added += 1;
+                let canon = canonicalize_host(h.trim());
+                if canon.is_empty() {
+                    return Err(ManganError::InvalidInput("empty_threat_host"));
+                }
+                let prefix = hash_prefix(canon.as_bytes());
+                if !self.host_prefixes.contains(&prefix) && !staged_hosts.contains(&prefix) {
+                    check_capacity(&staged_hosts, &staged_urls)?;
+                    staged_hosts.insert(prefix);
+                }
             } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-                self.insert_url(trimmed)?;
-                added += 1;
+                let canon = canonicalize_url(trimmed);
+                if canon.is_empty() {
+                    return Err(ManganError::InvalidInput("empty_threat_url"));
+                }
+                let prefix = hash_prefix(canon.as_bytes());
+                if !self.url_prefixes.contains(&prefix) && !staged_urls.contains(&prefix) {
+                    check_capacity(&staged_hosts, &staged_urls)?;
+                    staged_urls.insert(prefix);
+                }
             } else {
-                self.insert_host(trimmed)?;
-                added += 1;
+                let canon = canonicalize_host(trimmed);
+                if canon.is_empty() {
+                    return Err(ManganError::InvalidInput("empty_threat_host"));
+                }
+                let prefix = hash_prefix(canon.as_bytes());
+                if !self.host_prefixes.contains(&prefix) && !staged_hosts.contains(&prefix) {
+                    check_capacity(&staged_hosts, &staged_urls)?;
+                    staged_hosts.insert(prefix);
+                }
             }
         }
+
+        let added = staged_hosts.len() + staged_urls.len();
+        self.host_prefixes.extend(staged_hosts);
+        self.url_prefixes.extend(staged_urls);
         Ok(added)
     }
 
     /// Checks both the exact normalized URL and every parent suffix of `host` offline.
     pub fn check(&self, host: &str, normalized_url: Option<&str>) -> ThreatCheckVerdict {
         if let Some(url) = normalized_url {
-            let canon_url = url.trim().to_ascii_lowercase();
-            if self
-                .url_prefixes
-                .contains(&hash_prefix(canon_url.as_bytes()))
+            let canon_url = canonicalize_url(url);
+            if !canon_url.is_empty()
+                && self
+                    .url_prefixes
+                    .contains(&hash_prefix(canon_url.as_bytes()))
             {
                 return ThreatCheckVerdict {
                     blocked: true,
@@ -168,6 +222,25 @@ fn canonicalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn canonicalize_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        parsed.set_fragment(None);
+        if let Some(url::Host::Domain(d)) = parsed.host() {
+            let clean = d.trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() && clean != d {
+                let _ = parsed.set_host(Some(&clean));
+            }
+        }
+        return parsed.as_str().to_ascii_lowercase();
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    without_frag.to_ascii_lowercase()
+}
+
 pub fn hash_prefix(input: &[u8]) -> [u8; PREFIX_BYTES] {
     let digest = Sha256::digest(input);
     let mut out = [0u8; PREFIX_BYTES];
@@ -176,7 +249,7 @@ pub fn hash_prefix(input: &[u8]) -> [u8; PREFIX_BYTES] {
 }
 
 fn parse_hex_prefix(hex: &str) -> Result<[u8; PREFIX_BYTES]> {
-    if hex.len() != PREFIX_BYTES * 2 {
+    if hex.len() != PREFIX_BYTES * 2 || !hex.is_ascii() {
         return Err(ManganError::InvalidInput("invalid_sha256_prefix_len"));
     }
     let mut out = [0u8; PREFIX_BYTES];

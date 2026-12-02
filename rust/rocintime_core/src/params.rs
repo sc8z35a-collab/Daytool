@@ -106,9 +106,15 @@ impl LockDuration {
                 "current round must be >= 1".into(),
             ));
         }
-        current_round
+        let unlock = current_round
             .checked_add(self.delta_rounds())
-            .ok_or_else(|| RocinError::InvalidInput("unlock round overflow".into()))
+            .ok_or_else(|| RocinError::InvalidInput("unlock round overflow".into()))?;
+        unlock
+            .saturating_sub(1)
+            .checked_mul(DRAND_PERIOD_SEC)
+            .and_then(|s| DRAND_GENESIS_TIME.checked_add(s))
+            .ok_or_else(|| RocinError::InvalidInput("unlock timestamp overflow".into()))?;
+        Ok(unlock)
     }
 }
 
@@ -117,7 +123,7 @@ pub const fn quicknet_round_to_unix(round: u64) -> u64 {
     if round <= 1 {
         DRAND_GENESIS_TIME
     } else {
-        DRAND_GENESIS_TIME + (round - 1) * DRAND_PERIOD_SEC
+        DRAND_GENESIS_TIME.saturating_add((round - 1).saturating_mul(DRAND_PERIOD_SEC))
     }
 }
 
@@ -362,6 +368,8 @@ impl CapsuleGeometry {
 
     /// Reconstructs and validates geometry from stored header parameters.
     pub fn from_exact_params(tier: GeometryTier, padded_plain_len: u64) -> Result<Self> {
+        /// Matches `Superblock::deserialize_body` upper bound on `super_stripe_roots`.
+        const MAX_SUPER_STRIPES: u64 = 10_000;
         let chunk_plain_len = tier.chunk_plain_len();
         let interleave_stripes = tier.interleave_stripes();
         let unit = (chunk_plain_len as u64) * (interleave_stripes as u64);
@@ -375,6 +383,11 @@ impl CapsuleGeometry {
         let max_k_per_stripe = tier.max_k_per_stripe();
         let max_chunks_per_super = (interleave_stripes * max_k_per_stripe) as u64;
         let super_stripe_count = total_data_chunks.div_ceil(max_chunks_per_super);
+        if super_stripe_count == 0 || super_stripe_count > MAX_SUPER_STRIPES {
+            return Err(RocinError::Format(format!(
+                "super_stripe_count {super_stripe_count} exceeds max {MAX_SUPER_STRIPES}"
+            )));
+        }
         Ok(Self {
             tier,
             chunk_plain_len,
@@ -431,22 +444,31 @@ impl CapsuleGeometry {
 
     /// Computes exact byte offsets of Superblock Copies `[0, 1, 2]` and total `capsule.rtime` length.
     pub fn layout_offsets(&self) -> Result<([u64; 3], Vec<u64>, u64)> {
+        let ss_cap = usize::try_from(self.super_stripe_count)
+            .map_err(|_| RocinError::Format("super_stripe_count exceeds platform usize".into()))?;
         let sb = self.superblock_len as u64;
         let mid_after = self.mid_superblock_after_stripe();
         let mut cursor = sb; // Copy #0 is at offset 0
-        let mut ss_offsets = Vec::with_capacity(self.super_stripe_count as usize);
+        let mut ss_offsets = Vec::with_capacity(ss_cap);
         let mut sb1_offset = 0u64;
 
         for idx in 0..self.super_stripe_count {
             ss_offsets.push(cursor);
-            cursor += self.super_stripe_wire_len(idx)?;
+            let wire_len = self.super_stripe_wire_len(idx)?;
+            cursor = cursor
+                .checked_add(wire_len)
+                .ok_or_else(|| RocinError::Format("container layout offset overflow".into()))?;
             if idx + 1 == mid_after {
                 sb1_offset = cursor;
-                cursor += sb;
+                cursor = cursor
+                    .checked_add(sb)
+                    .ok_or_else(|| RocinError::Format("container layout offset overflow".into()))?;
             }
         }
         let sb2_offset = cursor;
-        cursor += sb;
+        cursor = cursor
+            .checked_add(sb)
+            .ok_or_else(|| RocinError::Format("container layout offset overflow".into()))?;
         Ok(([0, sb1_offset, sb2_offset], ss_offsets, cursor))
     }
 

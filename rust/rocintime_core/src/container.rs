@@ -244,6 +244,10 @@ impl Superblock {
         let unlock_round = u64::from_be_bytes(read_exact(&mut p, 8)?.try_into().unwrap());
         let unlock_utc_sec = u64::from_be_bytes(read_exact(&mut p, 8)?.try_into().unwrap());
 
+        if unlock_round == 0 {
+            return Err(RocinError::Format("unlock_round must be >= 1".into()));
+        }
+
         let slot_count = read_exact(&mut p, 1)?[0] as usize;
         if slot_count == 0 || slot_count > 8 {
             return Err(RocinError::Format("invalid timelock_slots count".into()));
@@ -255,6 +259,11 @@ impl Superblock {
             chain_hash.copy_from_slice(read_exact(&mut p, 32)?);
             let slot_round = u64::from_be_bytes(read_exact(&mut p, 8)?.try_into().unwrap());
             let ct = TimelockCiphertext::from_bytes(read_exact(&mut p, TIMELOCK_CT_LEN)?)?;
+            if slot_type != 1 || chain_hash != DRAND_CHAIN_HASH || slot_round != unlock_round {
+                return Err(RocinError::Tampered(
+                    "Superblock timelock slot inconsistent with drand quicknet header".into(),
+                ));
+            }
             timelock_slots.push(TimelockSlot {
                 slot_type,
                 chain_hash,
@@ -298,6 +307,14 @@ impl Superblock {
                 ))
             }
         };
+        match (protection_mode, &user_slots) {
+            (ProtectionMode::TwoFactorAnd, Some(_)) | (ProtectionMode::TimelockOnly, None) => {}
+            _ => {
+                return Err(RocinError::Format(
+                    "Superblock protection_mode inconsistent with user_slots".into(),
+                ));
+            }
+        }
 
         let root_count = u32::from_be_bytes(read_exact(&mut p, 4)?.try_into().unwrap()) as usize;
         if root_count == 0 || root_count > 10_000 {
@@ -345,7 +362,7 @@ impl Superblock {
             capsule_merkle_root,
         };
         let geom = sb.geometry()?;
-        if geom.super_stripe_count as usize != sb.super_stripe_roots.len() {
+        if geom.super_stripe_count != sb.super_stripe_roots.len() as u64 {
             return Err(RocinError::Format(
                 "super_stripe_roots count mismatch with geometry".into(),
             ));
@@ -469,7 +486,7 @@ impl Superblock {
             }
         }
 
-        let mut rs_used = false;
+        let mut rs_damaged = rec_ok.len() < SB_RS_M;
         let reconstructed = if orig_ok.len() == SB_RS_K {
             let mut v = Vec::with_capacity(data_capacity);
             for (_, sh) in orig_ok {
@@ -482,7 +499,7 @@ impl Superblock {
                     "Superblock inner RS(16,16) unrecoverable".into(),
                 ));
             }
-            rs_used = true;
+            rs_damaged = true;
             let restored = reed_solomon_simd::decode(
                 SB_RS_K,
                 SB_RS_M,
@@ -513,6 +530,11 @@ impl Superblock {
             ));
         }
         let sb = Self::deserialize_body(body)?;
+        if sb.tier != tier {
+            return Err(RocinError::Tampered(
+                "Superblock sync header tier mismatch with body".into(),
+            ));
+        }
         let geom = sb.geometry()?;
         let (sb_offsets, _, expected_total) = geom.layout_offsets()?;
         if copy_index > 2
@@ -524,7 +546,7 @@ impl Superblock {
             ));
         }
 
-        Ok((sb, copy_index, sb_offset, rtime_total_len, rs_used))
+        Ok((sb, copy_index, sb_offset, rtime_total_len, rs_damaged))
     }
 }
 
@@ -750,16 +772,18 @@ pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
     // Fast path: check offset 0 directly (normal raw capsule.rtime).
     if blob.len() >= SB_SYNC_HDR_LEN && blob[0..16] == SUPERBLOCK_MAGIC {
         if let Ok((sb, copy_idx, sb_off, total_len, rs_used)) = Superblock::decode_copy(blob) {
-            if sb_off == 0 && (total_len as usize) <= blob.len() {
-                let geometry = sb.geometry()?;
-                return Ok(LocatedContainer {
-                    superblock: sb,
-                    geometry,
-                    rtime_start: 0,
-                    rtime_len: total_len as usize,
-                    recovered_from_copy: copy_idx,
-                    superblock_rs_repaired: rs_used,
-                });
+            if let Ok(total_usize) = usize::try_from(total_len) {
+                if sb_off == 0 && total_usize <= blob.len() {
+                    let geometry = sb.geometry()?;
+                    return Ok(LocatedContainer {
+                        superblock: sb,
+                        geometry,
+                        rtime_start: 0,
+                        rtime_len: total_usize,
+                        recovered_from_copy: copy_idx,
+                        superblock_rs_repaired: rs_used,
+                    });
+                }
             }
         }
     }
@@ -772,20 +796,25 @@ pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
             if let Ok((sb, copy_idx, sb_off, total_len, rs_used)) =
                 Superblock::decode_copy(&blob[hit..])
             {
-                let sb_off_usize = sb_off as usize;
-                let total_usize = total_len as usize;
-                if hit >= sb_off_usize {
-                    let rtime_start = hit - sb_off_usize;
-                    if rtime_start + total_usize <= blob.len() {
-                        let geometry = sb.geometry()?;
-                        return Ok(LocatedContainer {
-                            superblock: sb,
-                            geometry,
-                            rtime_start,
-                            rtime_len: total_usize,
-                            recovered_from_copy: copy_idx,
-                            superblock_rs_repaired: rs_used,
-                        });
+                if let (Ok(sb_off_usize), Ok(total_usize)) =
+                    (usize::try_from(sb_off), usize::try_from(total_len))
+                {
+                    if hit >= sb_off_usize {
+                        let rtime_start = hit - sb_off_usize;
+                        if rtime_start
+                            .checked_add(total_usize)
+                            .is_some_and(|end| end <= blob.len())
+                        {
+                            let geometry = sb.geometry()?;
+                            return Ok(LocatedContainer {
+                                superblock: sb,
+                                geometry,
+                                rtime_start,
+                                rtime_len: total_usize,
+                                recovered_from_copy: copy_idx,
+                                superblock_rs_repaired: rs_used,
+                            });
+                        }
                     }
                 }
             }
@@ -906,10 +935,10 @@ pub fn scrub_and_repair_containers(blobs: &[&[u8]]) -> Result<(Vec<u8>, Superblo
             "no container copies provided".into(),
         ));
     }
-    let mut located: Vec<LocatedContainer> = Vec::new();
-    for blob in blobs {
+    let mut located: Vec<(&[u8], LocatedContainer)> = Vec::new();
+    for &blob in blobs {
         if let Ok(loc) = locate_or_carve_container(blob) {
-            located.push(loc);
+            located.push((blob, loc));
         }
     }
     if located.is_empty() {
@@ -917,16 +946,18 @@ pub fn scrub_and_repair_containers(blobs: &[&[u8]]) -> Result<(Vec<u8>, Superblo
             "none of the copies contained a valid Superblock".into(),
         ));
     }
-    let reference = located[0].clone();
-    let sb = reference.superblock.clone();
-    let geom = reference.geometry;
+    let sb = located[0].1.superblock.clone();
+    let geom = located[0].1.geometry;
     let (sb_offsets, ss_offsets, total_len) = geom.layout_offsets()?;
 
-    // Collect slices from all copies that share the exact same capsule_id & Merkle root.
+    // Collect slices from all copies that share the exact same capsule_id, Merkle root,
+    // geometry, and container length.
     let mut rtime_slices: Vec<&[u8]> = Vec::new();
-    for (blob, loc) in blobs.iter().zip(located.iter()) {
+    for (blob, loc) in &located {
         if loc.superblock.capsule_id == sb.capsule_id
             && loc.superblock.capsule_merkle_root == sb.capsule_merkle_root
+            && loc.geometry == geom
+            && loc.rtime_len as u64 == total_len
         {
             rtime_slices.push(&blob[loc.rtime_start..loc.rtime_start + loc.rtime_len]);
         }
@@ -1012,12 +1043,14 @@ pub fn unlock_and_decrypt_containers(
         &header_core_hash,
     )?;
 
-    let (_, ss_offsets, _) = geom.layout_offsets()?;
+    let (_, ss_offsets, total_len) = geom.layout_offsets()?;
     let rtime_slices: Vec<&[u8]> = located
         .iter()
         .filter(|(_, l)| {
             l.superblock.capsule_id == sb.capsule_id
                 && l.superblock.capsule_merkle_root == sb.capsule_merkle_root
+                && l.geometry == geom
+                && l.rtime_len as u64 == total_len
         })
         .map(|(b, l)| &b[l.rtime_start..l.rtime_start + l.rtime_len])
         .collect();

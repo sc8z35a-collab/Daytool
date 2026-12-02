@@ -169,6 +169,9 @@ fn need_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
 
 /// EXIF Orientation (tag 0x0112) from an APP1 payload that starts with "Exif\0\0".
 pub fn exif_orientation(app1: &[u8]) -> Option<u16> {
+    if !app1.starts_with(b"Exif\0\0") {
+        return None;
+    }
     let tiff = app1.get(6..)?;
     if tiff.len() < 8 {
         return None;
@@ -179,7 +182,8 @@ pub fn exif_orientation(app1: &[u8]) -> Option<u16> {
         _ => return None,
     };
     let u16_at = |o: usize| -> Option<u16> {
-        let b = tiff.get(o..o + 2)?;
+        let end = o.checked_add(2)?;
+        let b = tiff.get(o..end)?;
         Some(if le {
             u16::from_le_bytes([b[0], b[1]])
         } else {
@@ -187,7 +191,8 @@ pub fn exif_orientation(app1: &[u8]) -> Option<u16> {
         })
     };
     let u32_at = |o: usize| -> Option<u32> {
-        let b = tiff.get(o..o + 4)?;
+        let end = o.checked_add(4)?;
+        let b = tiff.get(o..end)?;
         Some(if le {
             u32::from_le_bytes([b[0], b[1], b[2], b[3]])
         } else {
@@ -197,12 +202,12 @@ pub fn exif_orientation(app1: &[u8]) -> Option<u16> {
     if u16_at(2)? != 42 {
         return None;
     }
-    let ifd = u32_at(4)? as usize;
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
     let count = u16_at(ifd)? as usize;
     for i in 0..count.min(512) {
-        let e = ifd + 2 + i * 12;
-        if u16_at(e)? == 0x0112 && u16_at(e + 2)? == 3 {
-            let v = u16_at(e + 8)?;
+        let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        if u16_at(e)? == 0x0112 && u16_at(e.checked_add(2)?)? == 3 {
+            let v = u16_at(e.checked_add(8)?)?;
             return if (1..=8).contains(&v) { Some(v) } else { None };
         }
     }
@@ -718,6 +723,11 @@ pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
     cancel: &dyn Fn() -> bool,
 ) -> Result<u64> {
     let file_len = r.seek(SeekFrom::End(0))?;
+    if from > file_len {
+        return Err(CommonError::MalformedMedia(
+            "ISOBMFF: start offset exceeds file length".into(),
+        ));
+    }
     r.seek(SeekFrom::Start(from))?;
     let mut buf = zeroize::Zeroizing::new(vec![0u8; 256 * 1024]);
     let mut pos = from;
@@ -725,11 +735,14 @@ pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
         if cancel() {
             return Err(CommonError::Cancelled);
         }
-        let n = ((file_len - pos) as usize).min(buf.len());
+        let n = (file_len - pos).min(buf.len() as u64) as usize;
         r.read_exact(&mut buf[..n])?;
         let block_end = pos + n as u64;
         for p in patches {
-            let (bs, be) = (p.offset, p.offset + p.size);
+            let Some(be) = p.offset.checked_add(p.size) else {
+                continue;
+            };
+            let bs = p.offset;
             if be <= pos || bs >= block_end {
                 continue;
             }
@@ -741,7 +754,7 @@ pub fn copy_with_patches<R: Read + Seek, S: Sink + ?Sized>(
                 }
             }
             // payload -> zeros
-            let zs = (bs + p.header_len).max(pos);
+            let zs = bs.saturating_add(p.header_len).max(pos);
             let ze = be.min(block_end);
             if zs < ze {
                 buf[(zs - pos) as usize..(ze - pos) as usize].fill(0);
