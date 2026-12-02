@@ -31,19 +31,22 @@ class ExportProgressOverlay extends StatelessWidget {
   final VoidCallback onCancel;
   final VoidCallback? onMinimizeToBackground;
 
+  double get _safeProgress =>
+      progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
+
   int get _bytePercent {
     if (totalEstimatedBytes > 0) {
       final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
       return (ratio * 100).round().clamp(0, 100);
     }
-    return (progress.clamp(0.0, 1.0) * 100).round().clamp(0, 100);
+    return (_safeProgress * 100).round().clamp(0, 100);
   }
 
   double get _barProgress {
     if (totalEstimatedBytes > 0 && processedBytes > 0) {
       return (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
     }
-    return progress.clamp(0.0, 1.0);
+    return _safeProgress;
   }
 
   String get _etaLabel {
@@ -63,12 +66,13 @@ class ExportProgressOverlay extends StatelessWidget {
       filter: ImageFilter.blur(sigmaX: 6, sigmaY: 6),
       child: ColoredBox(
         color: DaytoolColors.ink.withValues(alpha: 0.34),
-        child: Center(
-          // Scrolls when taller than the screen (landscape, large fonts) so that
-          // the cancel button stays reachable
-          child: SingleChildScrollView(
-            child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 320),
+        child: SafeArea(
+          child: Center(
+            // Scrolls when taller than the screen (landscape, large fonts) so that
+            // the cancel button stays reachable
+            child: SingleChildScrollView(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 320),
             child: Container(
               margin: const EdgeInsets.all(24),
               padding: const EdgeInsets.fromLTRB(24, 26, 24, 20),
@@ -170,6 +174,7 @@ class ExportProgressOverlay extends StatelessWidget {
           ),
           ),
         ),
+      ),
       ),
     );
   }

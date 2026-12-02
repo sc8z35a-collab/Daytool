@@ -29,7 +29,7 @@ class PassHomeScreen extends ConsumerWidget {
           key: const ValueKey('pass_lock_now'),
           tooltip: '今すぐロック',
           icon: const Icon(Icons.lock_outline_rounded, size: 20),
-          onPressed: () => unawaited(ref.read(passControllerProvider.notifier).lockNow('manual')),
+          onPressed: () => unawaited(ref.read(passControllerProvider.notifier).lockNow('manual').catchError((_) {})),
         ),
       ],
       body: ListView(

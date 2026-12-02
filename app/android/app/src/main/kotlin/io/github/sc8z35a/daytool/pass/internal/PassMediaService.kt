@@ -89,7 +89,6 @@ class PassMediaService(
     fun startBatch(paths: List<String>, strip: Boolean?, onDone: () -> Unit) {
         if (!runningFlag.compareAndSet(false, true)) {
             emit(mapOf("type" to "jobFailed", "name" to "", "code" to "busy", "message" to "別の取り込み処理が進行中です"))
-            onDone()
             return
         }
         batchCancelled.set(false)
@@ -115,47 +114,83 @@ class PassMediaService(
     }
 
     private fun importOne(path: String, strip: Boolean?, index: Int, count: Int) {
-        val file = try {
-            browser.resolve(path)
-        } catch (e: Throwable) {
-            emit(mapOf("type" to "jobFailed", "name" to File(path).name, "code" to "invalid_input", "message" to e.message))
-            return
-        }
-        val check = browser.verify(file.path)
-        if (check["ok"] != true) {
-            emit(mapOf("type" to "jobFailed", "name" to file.name, "code" to "unsupported", "message" to check["reason"]))
-            return
-        }
-        val kind = check["kind"] as String
-        if (freeBytes() < safeRequiredBytes(file.length())) {
-            emit(mapOf("type" to "jobFailed", "name" to file.name, "code" to "no_space", "message" to "空き容量が不足しています"))
-            return
-        }
-        val probe = PassThumbnailer.probe(file, kind)
-        val args = JSONObject()
-            .put("path", file.path)
-            .put("name", file.name)
-            .put("width", probe.width)
-            .put("height", probe.height)
-            .put("durationMs", probe.durationMs)
-        if (strip != null) args.put("strip", strip)
-        val prep = try {
-            PassNative.json("importPrepare", args, probe.thumbnail)
+        var displayName = File(path).name
+        var thumbBytes: ByteArray? = null
+        try {
+            val file = try {
+                browser.resolve(path)
+            } catch (e: Throwable) {
+                emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to "invalid_input", "message" to e.message))
+                return
+            }
+            displayName = file.name
+            val check = browser.verify(file.path)
+            if (check["ok"] != true) {
+                emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to "unsupported", "message" to check["reason"]))
+                return
+            }
+            val kind = check["kind"] as? String ?: run {
+                emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to "unsupported", "message" to "対応していない形式です"))
+                return
+            }
+            if (freeBytes() < safeRequiredBytes(file.length())) {
+                emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to "no_space", "message" to "空き容量が不足しています"))
+                return
+            }
+            if (batchCancelled.get() || !vault.unlocked) return
+            val probe = PassThumbnailer.probe(file, kind)
+            thumbBytes = probe.thumbnail
+            if (batchCancelled.get() || !vault.unlocked) return
+            val args = JSONObject()
+                .put("path", file.path)
+                .put("name", displayName)
+                .put("width", probe.width)
+                .put("height", probe.height)
+                .put("durationMs", probe.durationMs)
+            if (strip != null) args.put("strip", strip)
+            val prep = PassNative.json("importPrepare", args, thumbBytes)
+            run(prep.getString("jobId"), prep.getString("itemId"), displayName, prep.getLong("totalBytes"), index, count)
         } catch (e: PassNativeException) {
-            emit(mapOf("type" to "jobFailed", "name" to file.name, "code" to e.code, "message" to e.message))
-            return
+            emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to e.code, "message" to e.message))
+        } catch (t: Throwable) {
+            emit(mapOf("type" to "jobFailed", "name" to displayName, "code" to "failed", "message" to (t.message ?: t.javaClass.simpleName)))
+        } finally {
+            thumbBytes?.fill(0)
         }
-        run(prep.getString("jobId"), prep.getString("itemId"), file.name, prep.getLong("totalBytes"), index, count)
+    }
+
+    private fun discardPartialBlobSafely(itemId: String) {
+        if (PassNativeBridge.isAvailable && SAFE_ITEM_ID.matches(itemId)) {
+            try {
+                PassNative.unwrap(PassNativeBridge.nativeDiscardResumeCheckpoint(itemId)).fill(0)
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun run(jobId: String, itemId: String, name: String, total: Long, index: Int, count: Int) {
         val ckpFile = try {
             checkpointFile(itemId)
         } catch (e: Throwable) {
+            try {
+                PassNative.call("jobCancel", JSONObject().put("jobId", jobId)).fill(0)
+            } catch (_: Throwable) {}
             emit(mapOf("type" to "jobFailed", "itemId" to itemId, "name" to name, "code" to "invalid_input", "message" to e.message))
             return
         }
         currentJob = jobId
+        if (batchCancelled.get() || !vault.unlocked) {
+            try {
+                PassNative.call("jobCancel", JSONObject().put("jobId", jobId)).fill(0)
+            } catch (_: Throwable) {}
+            try {
+                if (PassNativeBridge.isAvailable) {
+                    PassNativeBridge.nativeEncryptMediaStream(jobId)?.fill(0)
+                }
+            } catch (_: Throwable) {}
+            currentJob = null
+            emit(mapOf("type" to "jobInterrupted", "itemId" to itemId, "name" to name))
+            return
+        }
         emit(mapOf("type" to "jobStarted", "jobId" to jobId, "itemId" to itemId, "name" to name, "totalBytes" to total, "index" to index, "count" to count))
         var knownSeq = 0L
         val ckpLock = Any()
@@ -228,7 +263,10 @@ class PassMediaService(
                         if (ckp.isNotEmpty() && ckp != "null") {
                             val ckpBytes = PassNative.hexToBytes(ckp)
                             try {
-                                PassSealedFile.write(ckpFile, ckpBytes, vault.keys)
+                                // Preserve previously sealed checkpoint if Keystore is transiently locked (e.g. screen off).
+                                try {
+                                    PassSealedFile.write(ckpFile, ckpBytes, vault.keys)
+                                } catch (_: Throwable) {}
                             } finally {
                                 ckpBytes.fill(0)
                             }
@@ -241,6 +279,7 @@ class PassMediaService(
             poll?.cancel(false)
             synchronized(ckpLock) {
                 jobFinalized = true
+                discardPartialBlobSafely(itemId)
                 ckpFile.delete()
             }
             emit(mapOf("type" to "jobFailed", "itemId" to itemId, "name" to name, "code" to e.code, "message" to e.message))
@@ -248,6 +287,7 @@ class PassMediaService(
             poll?.cancel(false)
             synchronized(ckpLock) {
                 jobFinalized = true
+                discardPartialBlobSafely(itemId)
                 ckpFile.delete()
             }
             emit(mapOf("type" to "jobFailed", "itemId" to itemId, "name" to name, "code" to "failed", "message" to (t.message ?: t.javaClass.simpleName)))
@@ -262,7 +302,7 @@ class PassMediaService(
         batchCancelled.set(true)
         currentJob?.let {
             try {
-                PassNative.call("jobCancel", JSONObject().put("jobId", it))
+                PassNative.call("jobCancel", JSONObject().put("jobId", it)).fill(0)
             } catch (_: Throwable) {}
         }
     }
@@ -277,19 +317,19 @@ class PassMediaService(
     private fun sealedCheckpoints(): List<Pair<File, ByteArray>> {
         val files = resumeDir.listFiles { f -> f.isFile && f.name.endsWith(".ckp") } ?: return emptyList()
         return files.mapNotNull { f ->
-            val body = PassSealedFile.read(f, vault.keys)
-            if (body == null) {
-                // Seal broken: never trust it; the partial ciphertext goes with it.
-                val id = f.name.removeSuffix(".ckp")
-                if (PassNativeBridge.isAvailable && SAFE_ITEM_ID.matches(id)) {
-                    try {
-                        PassNative.unwrap(PassNativeBridge.nativeDiscardResumeCheckpoint(id)).fill(0)
-                    } catch (_: Throwable) {}
+            val res = PassSealedFile.readDetailed(f, vault.keys)
+            when (res.status) {
+                PassSealedFile.SealReadStatus.OK -> res.body?.let { f to it }
+                PassSealedFile.SealReadStatus.KEYSTORE_UNAVAILABLE,
+                PassSealedFile.SealReadStatus.MISSING,
+                -> null // Never delete valid checkpoints during transient Keystore unavailability.
+                PassSealedFile.SealReadStatus.INVALID -> {
+                    // Seal broken: never trust it; the partial ciphertext goes with it.
+                    val id = f.name.removeSuffix(".ckp")
+                    discardPartialBlobSafely(id)
+                    f.delete()
+                    null
                 }
-                f.delete()
-                null
-            } else {
-                f to body
             }
         }
     }
@@ -313,7 +353,12 @@ class PassMediaService(
                 val o = out.getJSONObject(i)
                 val file = ckps.getOrNull(i)?.first
                 if (o.has("error")) {
-                    file?.delete()
+                    val errCode = o.optString("error", "")
+                    // Never delete valid checkpoints on transient lock/busy errors.
+                    if (errCode in setOf("tampered", "format", "invalid_input", "corrupt")) {
+                        file?.name?.removeSuffix(".ckp")?.let { discardPartialBlobSafely(it) }
+                        file?.delete()
+                    }
                     continue
                 }
                 val entry = mapOf(
@@ -328,8 +373,10 @@ class PassMediaService(
                     "expiresAtMs" to (if (o.isNull("expiresAtMs")) -1L else o.optLong("expiresAtMs")),
                 )
                 if (o.optBoolean("expired")) {
-                    file?.delete()
-                    pruned += entry
+                    if (o.optBoolean("discarded", false)) {
+                        file?.delete()
+                        pruned += entry
+                    }
                 } else {
                     jobs += entry
                 }
@@ -344,18 +391,31 @@ class PassMediaService(
 
     fun resume(itemId: String, onDone: () -> Unit) {
         requireNativeAvailable()
-        val f = checkpointFile(itemId)
-        val body = PassSealedFile.read(f, vault.keys) ?: throw PassNativeException("tampered", "checkpoint seal")
+        if (!runningFlag.compareAndSet(false, true)) {
+            throw PassNativeException("busy", "別の取り込み処理が進行中です")
+        }
+        var submittedToWorker = false
+        var body: ByteArray? = null
         var bodyCopy: ByteArray? = null
+        var thumbBytes: ByteArray? = null
         try {
+            val f = checkpointFile(itemId)
+            val readRes = PassSealedFile.readDetailed(f, vault.keys)
+            body = when (readRes.status) {
+                PassSealedFile.SealReadStatus.OK -> readRes.body ?: throw PassNativeException("tampered", "checkpoint seal")
+                PassSealedFile.SealReadStatus.KEYSTORE_UNAVAILABLE ->
+                    throw PassNativeException("keystore_unavailable", "Keystore が一時的に利用できません")
+                else -> throw PassNativeException("tampered", "checkpoint seal")
+            }
             bodyCopy = body.copyOf()
             val info = PassNative.json("resumeInspect", JSONObject(), bodyCopy)
             val remaining = (info.optLong("sourceSize") - info.optLong("doneBytes")).coerceAtLeast(0L)
             if (freeBytes() < safeRequiredBytes(remaining)) throw PassNativeException("no_space", "空き容量が不足しています")
             val src = browser.resolve(info.optString("sourcePath"))
             val probe = PassThumbnailer.probe(src, info.optString("kind"))
+            thumbBytes = probe.thumbnail
             val prepBytes = try {
-                PassNative.unwrap(PassNativeBridge.nativeResumeEncryptMediaStream(body, probe.thumbnail))
+                PassNative.unwrap(PassNativeBridge.nativeResumeEncryptMediaStream(body, thumbBytes))
             } catch (e: PassNativeException) {
                 if (e.code == "tampered" || e.code == "not_found") f.delete() // refused and cleaned (PQ6-B)
                 throw e
@@ -365,27 +425,36 @@ class PassMediaService(
             } finally {
                 prepBytes.fill(0)
             }
-            if (!runningFlag.compareAndSet(false, true)) {
-                throw PassNativeException("busy", "別の取り込み処理が進行中です")
-            }
+            val jobId = prep.getString("jobId")
+            val totalBytes = prep.getLong("totalBytes")
+            val displayName = info.optString("displayName")
             batchCancelled.set(false)
             try {
                 worker.execute {
                     try {
-                        run(prep.getString("jobId"), itemId, info.optString("displayName"), prep.getLong("totalBytes"), 0, 1)
+                        run(jobId, itemId, displayName, totalBytes, 0, 1)
                     } finally {
                         runningFlag.set(false)
+                        currentJob = null
                         emit(mapOf("type" to "batchFinished"))
                         onDone()
                     }
                 }
+                submittedToWorker = true
             } catch (t: Throwable) {
-                runningFlag.set(false)
+                try {
+                    PassNative.call("jobCancel", JSONObject().put("jobId", jobId)).fill(0)
+                    PassNativeBridge.nativeEncryptMediaStream(jobId)?.fill(0)
+                } catch (_: Throwable) {}
                 throw t
             }
         } finally {
-            body.fill(0)
+            if (!submittedToWorker) {
+                runningFlag.set(false)
+            }
+            body?.fill(0)
             bodyCopy?.fill(0)
+            thumbBytes?.fill(0)
         }
     }
 

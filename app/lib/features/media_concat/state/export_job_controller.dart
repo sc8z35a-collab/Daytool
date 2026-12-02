@@ -13,7 +13,9 @@ import '../../../core/providers.dart';
 import '../../auth/session_store.dart';
 import '../../device_info/device_info_screen.dart';
 import '../domain/export_preset.dart';
+import '../domain/file_size_predictor.dart';
 import '../domain/media_clip.dart';
+import '../domain/timeline_math.dart';
 import '../engine/batch_export_pipeline.dart';
 import '../engine/codec_selector.dart';
 import 'export_settings_controller.dart';
@@ -111,8 +113,16 @@ class ExportJobController extends Notifier<ExportJobState> {
   @override
   ExportJobState build() {
     ref.onDispose(() {
+      _cancelRequested = true;
       _elapsedTimer?.cancel();
-      _serviceEventSub?.cancel();
+      _elapsedTimer = null;
+      unawaited(_serviceEventSub?.cancel().catchError((_) {}));
+      _serviceEventSub = null;
+      final pipeline = _activePipeline;
+      _activePipeline = null;
+      if (pipeline != null) {
+        unawaited(pipeline.cancel().catchError((_) {}));
+      }
     });
     return const ExportJobState();
   }
@@ -155,7 +165,25 @@ class ExportJobController extends Notifier<ExportJobState> {
 
     // Marked running before the first await: until then a double tap on 書き出し
     // passed the `state.running` check twice and started two exports at once.
-    final initialPredBytes = ref.read(predictedFileSizeProvider).totalBytes;
+    final int initialPredBytes;
+    if (subsetClips == null) {
+      initialPredBytes = ref.read(predictedFileSizeProvider).totalBytes;
+    } else {
+      final subsetPlan = TimelineMath.buildPlan(
+        clips: initialClips,
+        fps: settings.fps,
+      );
+      initialPredBytes = FileSizePredictor.predictDetailed(
+        settings: settings,
+        dimensions: initialDims,
+        clips: initialClips,
+        totalDurationSec: subsetPlan.totalExactDurationSec,
+        totalFrames: subsetPlan.totalFrames,
+        encoder: ref.read(activePredictedEncoderProvider),
+        calibration: calibration,
+      ).totalBytes;
+    }
+
     state = ExportJobState(
       running: true,
       minimizedToBackground: false,
@@ -169,6 +197,12 @@ class ExportJobController extends Notifier<ExportJobState> {
       encoderLabel: '',
     );
 
+    Future<void> safeStage(String stage, [String detail = '']) async {
+      try {
+        await diagnostics.recordExportStage(stage, detail);
+      } catch (_) {}
+    }
+
     Future<ExportExecutionResult> finishPrePipelineCancelled(
       String stageDetail, {
       List<MediaClip>? clips,
@@ -179,7 +213,7 @@ class ExportJobController extends Notifier<ExportJobState> {
       final cancelledAtMs = DateTime.now().millisecondsSinceEpoch;
       final elapsed =
           cancelledAtMs >= startedAtMs ? cancelledAtMs - startedAtMs : 0;
-      await diagnostics.recordExportStage('cancelled', stageDetail);
+      await safeStage('cancelled', stageDetail);
       final cancelled = ExportExecutionResult(
         status: 'cancelled',
         encoder: CodecSelector.softwareFallbackFor(settings.format),
@@ -214,25 +248,24 @@ class ExportJobController extends Notifier<ExportJobState> {
       return cancelled;
     }
 
-    await diagnostics.resetExportStageLog(
-      'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
-      'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
-      'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
-    );
-
     var fgsActive = false;
 
     try {
+      try {
+        await diagnostics.resetExportStageLog(
+          'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
+          'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
+          'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
+        );
+      } catch (_) {}
+
       if (_cancelRequested) {
         return await finishPrePipelineCancelled('before notif_permission');
       }
 
-      await diagnostics.recordExportStage('notif_permission', 'requesting');
+      await safeStage('notif_permission', 'requesting');
       final notifGranted = await exportService.requestNotificationPermission();
-      await diagnostics.recordExportStage(
-        'notif_permission',
-        'granted=$notifGranted',
-      );
+      await safeStage('notif_permission', 'granted=$notifGranted');
       if (_cancelRequested) {
         return await finishPrePipelineCancelled('after notif_permission');
       }
@@ -240,7 +273,7 @@ class ExportJobController extends Notifier<ExportJobState> {
       // API 24-28: the public Movies folder needs WRITE_EXTERNAL_STORAGE. Ask now so a
       // denial does not throw away a finished encode at the very last step.
       final canSave = await exportService.ensureLegacyWritePermission();
-      await diagnostics.recordExportStage('storage_permission', 'granted=$canSave');
+      await safeStage('storage_permission', 'granted=$canSave');
       if (_cancelRequested) {
         return await finishPrePipelineCancelled('after storage_permission');
       }
@@ -282,14 +315,14 @@ class ExportJobController extends Notifier<ExportJobState> {
         return await finishPrePipelineCancelled('before fgs_start');
       }
 
-      await diagnostics.recordExportStage('fgs_start', 'requesting');
+      await safeStage('fgs_start', 'requesting');
       fgsActive = await exportService.startForegroundExport(
         title: 'DAYTOOL 処理中',
         subtitle: '処理中',
         progress: 0,
         elapsedSec: 0,
       );
-      await diagnostics.recordExportStage(
+      await safeStage(
         'fgs_start',
         fgsActive ? 'started' : 'fallback_foreground_only',
       );
@@ -304,12 +337,14 @@ class ExportJobController extends Notifier<ExportJobState> {
         state = state.copyWith(elapsedSeconds: nextSec);
         if (fgsActive) {
           unawaited(
-            exportService.updateForegroundExport(
-              title: 'DAYTOOL 処理中',
-              subtitle: _formatEtaSubtitle(state.estimatedRemainingSec),
-              progress: state.bytePercent,
-              elapsedSec: nextSec,
-            ),
+            exportService
+                .updateForegroundExport(
+                  title: 'DAYTOOL 処理中',
+                  subtitle: _formatEtaSubtitle(state.estimatedRemainingSec),
+                  progress: state.bytePercent,
+                  elapsedSec: nextSec,
+                )
+                .catchError((_) {}),
           );
         }
       });
@@ -334,10 +369,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         }
       }, onError: (_) {});
 
-      await diagnostics.recordExportStage(
-        'probe_clips',
-        'checking ${initialClips.length} clips',
-      );
+      await safeStage('probe_clips', 'checking ${initialClips.length} clips');
       final clips = await timelineCtrl.probeAllUnprobedBeforeExport(
         targetClips: initialClips,
         isCancelled: () => _cancelRequested,
@@ -346,7 +378,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         return await finishPrePipelineCancelled('after probe_clips', clips: clips);
       }
 
-      await diagnostics.recordExportStage('device_spec', 'reading');
+      await safeStage('device_spec', 'reading');
       DeviceSpec? spec;
       if (ref.mounted) {
         try {
@@ -360,9 +392,15 @@ class ExportJobController extends Notifier<ExportJobState> {
       }
 
       final codecCap = spec?.capabilityFor(settings.format.videoCodec);
-      final align = (codecCap != null && codecCap.widthAlignment >= 2)
-          ? (codecCap.widthAlignment <= 16 ? codecCap.widthAlignment : 2)
-          : 2;
+      final wAlign =
+          (codecCap != null && codecCap.widthAlignment >= 2 && codecCap.widthAlignment <= 16)
+              ? codecCap.widthAlignment
+              : 2;
+      final hAlign =
+          (codecCap != null && codecCap.heightAlignment >= 2 && codecCap.heightAlignment <= 16)
+              ? codecCap.heightAlignment
+              : 2;
+      final align = wAlign >= hAlign ? wAlign : hAlign;
       final dims = settings.resolveDimensionsForClips(clips, alignment: align);
 
       final result = await pipeline.execute(
@@ -372,8 +410,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         deviceSpec: spec,
         overrideFilenamePattern: overrideFilenamePattern,
         calibration: calibration,
-        onStage: (stage, detail) =>
-            diagnostics.recordExportStage(stage, detail),
+        onStage: (stage, detail) => safeStage(stage, detail),
         onProgress: (snap) {
           if (!ref.mounted) return;
           state = state.copyWith(
@@ -398,12 +435,14 @@ class ExportJobController extends Notifier<ExportJobState> {
                 elapsed >= const Duration(milliseconds: 500)) {
               _lastNotifUpdate = now;
               unawaited(
-                exportService.updateForegroundExport(
-                  title: 'DAYTOOL 処理中',
-                  subtitle: _formatEtaSubtitle(snap.estimatedRemainingSec),
-                  progress: state.bytePercent,
-                  elapsedSec: state.elapsedSeconds,
-                ),
+                exportService
+                    .updateForegroundExport(
+                      title: 'DAYTOOL 処理中',
+                      subtitle: _formatEtaSubtitle(snap.estimatedRemainingSec),
+                      progress: state.bytePercent,
+                      elapsedSec: state.elapsedSeconds,
+                    )
+                    .catchError((_) {}),
               );
             }
           }
@@ -421,29 +460,31 @@ class ExportJobController extends Notifier<ExportJobState> {
         finishedAtMs: finishedAtMs,
       );
 
-      if (result.status == 'success' && result.savedVideo != null) {
-        await exportService.notifyExportFinished(
-          title: 'DAYTOOL 書き出し完了',
-          body: result.savedVideo!.relativePath,
-        );
-      } else if (result.status == 'failed') {
-        await exportService.notifyExportFinished(
-          title: 'DAYTOOL 書き出しエラー',
-          body: result.errorMessage ?? '処理に失敗しました',
-        );
-      }
+      try {
+        if (result.status == 'success' && result.savedVideo != null) {
+          await exportService.notifyExportFinished(
+            title: 'DAYTOOL 書き出し完了',
+            body: result.savedVideo!.relativePath,
+          );
+        } else if (result.status == 'failed') {
+          await exportService.notifyExportFinished(
+            title: 'DAYTOOL 書き出しエラー',
+            body: result.errorMessage ?? '処理に失敗しました',
+          );
+        }
+      } catch (_) {}
 
       if (ref.mounted) {
+        final doneBytes = result.actualSizeBytes ?? state.totalEstimatedBytes;
         state = state.copyWith(
           running: false,
           cancelling: false,
           minimizedToBackground: false,
           progress: result.status == 'success' ? 1.0 : state.progress,
-          processedBytes: result.status == 'success'
-              ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
-              : state.processedBytes,
+          processedBytes:
+              result.status == 'success' ? doneBytes : state.processedBytes,
           totalEstimatedBytes: result.status == 'success'
-              ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
+              ? (doneBytes > 0 ? doneBytes : 1)
               : state.totalEstimatedBytes,
           estimatedRemainingSec: 0,
           lastResult: result,
@@ -452,12 +493,14 @@ class ExportJobController extends Notifier<ExportJobState> {
       }
       return result;
     } catch (e, st) {
-      await diagnostics.recordExportStage('unexpected_error', e.toString());
-      await diagnostics.recordDartFatal(
-        source: 'ExportJobController.startExport',
-        error: e.toString(),
-        stack: st.toString(),
-      );
+      await safeStage('unexpected_error', e.toString());
+      try {
+        await diagnostics.recordDartFatal(
+          source: 'ExportJobController.startExport',
+          error: e.toString(),
+          stack: st.toString(),
+        );
+      } catch (_) {}
 
       final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
       final totalMs = initialClips.fold<int>(
@@ -498,10 +541,21 @@ class ExportJobController extends Notifier<ExportJobState> {
     } finally {
       _elapsedTimer?.cancel();
       _elapsedTimer = null;
-      await _serviceEventSub?.cancel();
+      try {
+        await _serviceEventSub?.cancel();
+      } catch (_) {}
       _serviceEventSub = null;
       _activePipeline = null;
-      await exportService.stopForegroundExport();
+      try {
+        await exportService.stopForegroundExport();
+      } catch (_) {}
+      if (ref.mounted && state.running) {
+        state = state.copyWith(
+          running: false,
+          cancelling: false,
+          minimizedToBackground: false,
+        );
+      }
     }
   }
 
@@ -516,7 +570,9 @@ class ExportJobController extends Notifier<ExportJobState> {
     if (!ref.mounted || !state.running || state.cancelling) return;
     _cancelRequested = true;
     state = state.copyWith(cancelling: true, phaseLabel: '処理中');
-    await _activePipeline?.cancel();
+    try {
+      await _activePipeline?.cancel();
+    } catch (_) {}
   }
 
   void clearLastResult() {
@@ -575,7 +631,7 @@ class ExportJobController extends Notifier<ExportJobState> {
       );
 
       await sync.refreshPendingCount();
-      unawaited(sync.syncIfPossible(force: false));
+      unawaited(sync.syncIfPossible(force: false).catchError((_) => false));
     } catch (_) {}
   }
 }

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../domain/export_preset.dart';
 import '../domain/timeline_math.dart';
 import 'codec_selector.dart';
@@ -25,11 +27,17 @@ class FfmpegCommandBuilder {
     FitMode? overrideFitMode,
   }) {
     final clip = segment.clip;
-    final w = dimensions.width;
-    final h = dimensions.height;
-    final fps = settings.fps;
-    final exactDurStr = segment.exactDurationSec.toStringAsFixed(6);
-    final videoBps = settings.effectiveVideoBitrateBps(dimensions);
+    final w = math.max(2, dimensions.width);
+    final h = math.max(2, dimensions.height);
+    final fps = math.max(1, settings.fps);
+    final safeFrames = math.max(1, segment.allocatedFrames);
+    final safeAudioSamples = math.max(1, segment.exactAudioSamples);
+    final safeDurationSec =
+        segment.exactDurationSec.isFinite && segment.exactDurationSec > 0
+            ? segment.exactDurationSec
+            : (safeFrames / fps);
+    final exactDurStr = safeDurationSec.toStringAsFixed(6);
+    final videoBps = settings.effectiveVideoBitrateBps(OutputDimensions(w, h));
     final targetPixFmt = settings.format.isProRes ? 'yuv422p10le' : 'yuv420p';
 
     final args = <String>['-y', '-hide_banner', '-loglevel', 'error'];
@@ -81,10 +89,10 @@ class FfmpegCommandBuilder {
 
     // Audio filtergraph: sample-exact 48kHz stereo PCM synchronized to allocated video frames
     final audioGraph = needsSyntheticSilence
-        ? '[1:a]atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]'
+        ? '[1:a]atrim=end_sample=$safeAudioSamples,asetpts=PTS-STARTPTS[aout]'
         : '[0:a]aresample=$kAudioSampleRate:async=1,'
               'aformat=sample_rates=$kAudioSampleRate:channel_layouts=stereo,'
-              'apad,atrim=end_sample=${segment.exactAudioSamples},asetpts=PTS-STARTPTS[aout]';
+              'apad,atrim=end_sample=$safeAudioSamples,asetpts=PTS-STARTPTS[aout]';
 
     args.addAll([
       '-filter_complex',
@@ -94,7 +102,7 @@ class FfmpegCommandBuilder {
       '-map',
       '[aout]',
       '-frames:v',
-      '${segment.allocatedFrames}',
+      '$safeFrames',
       '-r',
       '$fps',
       '-metadata:s:v:0',
@@ -227,7 +235,8 @@ class FfmpegCommandBuilder {
       case TargetAudioCodec.mp3:
       case TargetAudioCodec.opus:
       case TargetAudioCodec.vorbis:
-        return ['-c:a', codec.ffmpegEncoder, '-b:a', '$audioBps', ...common];
+        final safeBps = audioBps > 0 ? audioBps : (codec.autoHighKbps * 1000);
+        return ['-c:a', codec.ffmpegEncoder, '-b:a', '$safeBps', ...common];
     }
   }
 
@@ -287,11 +296,14 @@ class FfmpegCommandBuilder {
             'crop=$width:$height,'
             'setsar=1,format=$targetPixFmt[vout]';
       case FitMode.blur:
+        final minSide = math.min(width, height);
+        final lumaRadius = math.min(20, math.max(1, minSide ~/ 4));
+        final chromaRadius = math.min(10, math.max(1, minSide ~/ 8));
         return '$preChain;'
             '[vpre]split=2[bg][fg];'
             '[bg]scale=$width:$height:force_original_aspect_ratio=increase:flags=bilinear,'
             'crop=$width:$height,'
-            'boxblur=luma_radius=20:luma_power=2:chroma_radius=10:chroma_power=2[bgb];'
+            'boxblur=luma_radius=$lumaRadius:luma_power=2:chroma_radius=$chromaRadius:chroma_power=2[bgb];'
             '[fg]scale=$width:$height:force_original_aspect_ratio=decrease:flags=lanczos[fgs];'
             '[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1,format=$targetPixFmt[vout]';
     }
@@ -304,6 +316,9 @@ class FfmpegCommandBuilder {
     required int fps,
     required String targetPixFmt,
   }) {
+    final safeFps = math.max(1, fps);
+    final safeBps = math.max(ExportSettings.minBitrateBps, videoBitrateBps);
+
     if (encoder.isHardware) {
       // Android MediaCodec FFmpeg encoders interpret `-bitrate_mode` (cbr/vbr) & `-b:v`
       return [
@@ -312,16 +327,16 @@ class FfmpegCommandBuilder {
         '-bitrate_mode',
         encoder.supportsCbr ? 'cbr' : 'vbr',
         '-b:v',
-        '$videoBitrateBps',
+        '$safeBps',
         '-g',
-        '$fps',
+        '$safeFps',
         '-pix_fmt',
         targetPixFmt,
       ];
     }
 
-    final kbps = (videoBitrateBps / 1000).round().clamp(100, 500000);
-    final bufSize = videoBitrateBps * 2;
+    final kbps = (safeBps / 1000).round().clamp(100, 500000);
+    final bufSize = safeBps * 2;
 
     switch (encoder.ffmpegEncoderName) {
       case 'libx264':
@@ -331,17 +346,17 @@ class FfmpegCommandBuilder {
           '-preset',
           'veryfast',
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-minrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-maxrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-bufsize',
           '$bufSize',
           '-x264-params',
-          'nal-hrd=cbr:force-cfr=1:keyint=$fps:min-keyint=$fps:scenecut=0',
+          'nal-hrd=cbr:force-cfr=1:keyint=$safeFps:min-keyint=$safeFps:scenecut=0',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];
@@ -352,17 +367,17 @@ class FfmpegCommandBuilder {
           '-preset',
           'veryfast',
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-minrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-maxrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-bufsize',
           '$bufSize',
           '-x265-params',
-          'vbv-maxrate=$kbps:vbv-bufsize=${kbps * 2}:strict-cbr=1:keyint=$fps:min-keyint=$fps:scenecut=0',
+          'vbv-maxrate=$kbps:vbv-bufsize=${kbps * 2}:strict-cbr=1:keyint=$safeFps:min-keyint=$safeFps:scenecut=0',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];
@@ -375,15 +390,15 @@ class FfmpegCommandBuilder {
           '-cpu-used',
           '5',
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-minrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-maxrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-bufsize',
           '$bufSize',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];
@@ -396,15 +411,15 @@ class FfmpegCommandBuilder {
           '-usage',
           'realtime',
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-minrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-maxrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-bufsize',
           '$bufSize',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];
@@ -413,15 +428,15 @@ class FfmpegCommandBuilder {
           '-c:v',
           'mpeg4',
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-minrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-maxrate',
-          '$videoBitrateBps',
+          '$safeBps',
           '-bufsize',
           '$bufSize',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];
@@ -443,9 +458,9 @@ class FfmpegCommandBuilder {
           '-c:v',
           encoder.ffmpegEncoderName,
           '-b:v',
-          '$videoBitrateBps',
+          '$safeBps',
           '-g',
-          '$fps',
+          '$safeFps',
           '-pix_fmt',
           targetPixFmt,
         ];

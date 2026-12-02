@@ -1,10 +1,14 @@
 package io.github.sc8z35a.daytool.radio
 
 import android.app.ActivityManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -17,7 +21,10 @@ import android.os.Parcel
 import android.os.PowerManager
 import android.os.Process
 import android.os.RemoteCallbackList
+import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -27,8 +34,8 @@ import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
-import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.radio.jni.RadioNativeBridge
 import org.json.JSONObject
@@ -57,7 +64,19 @@ class RadioMediaService : MediaSessionService() {
 
     companion object {
         const val ACTION_BIND_RADIO_AIDL = "io.github.sc8z35a.daytool.radio.BIND_ENGINE"
+        const val EXTRA_START_FOREGROUND = "io.github.sc8z35a.daytool.radio.START_FOREGROUND"
+        private const val BOOTSTRAP_CHANNEL_ID = "daytool_radio_playback_bootstrap"
+        private const val BOOTSTRAP_NOTIF_ID = 46091
         private const val TRANSIENT_HOLD_MAX_MS = 9L * 60L * 1000L + 30L * 1000L // < 10 min Android 17 limit
+        private const val THERMAL_HEADROOM_POLL_INTERVAL_MS = 15_000L
+        private val TRUSTED_MEDIA_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.android.bluetooth",
+            "com.google.android.bluetooth",
+            "com.android.car",
+            "com.google.android.projection.gearhead",
+            "com.google.android.wearable.app",
+        )
         private val STATION_NAMES = arrayOf(
             "Nocturne Piano & Strings",
             "Chamber Orchestra",
@@ -68,13 +87,19 @@ class RadioMediaService : MediaSessionService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "radio-control-io").apply { isDaemon = true }
+    }
     private val telemetryExecutor = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "radio-telemetry")
+        Thread(r, "radio-telemetry").apply { isDaemon = true }
     }
     private val callbacks = RemoteCallbackList<IRadioEngineCallback>()
     private val callbackLock = Any()
+    private val playbackLock = Any()
+    private val thermalLock = Any()
     private val nativeLock = java.util.concurrent.locks.ReentrantReadWriteLock()
     private val timeoutLock = Any()
+    private val shuttingDown = AtomicBoolean(false)
     private val destroyed = AtomicBoolean(false)
 
     private val engineHandle = AtomicLong(0L)
@@ -83,6 +108,9 @@ class RadioMediaService : MediaSessionService() {
     private val currentStationId = AtomicInteger(0)
     private val currentQualityTier = AtomicInteger(RadioGatePolicy.QUALITY_STANDARD)
     private val currentThermalTier = AtomicInteger(RadioGatePolicy.THERMAL_NORMAL)
+
+    @Volatile private var lastThermalHeadroomPollMs: Long = -THERMAL_HEADROOM_POLL_INTERVAL_MS
+    @Volatile private var cachedThermalHeadroom: Float = Float.NaN
 
     private lateinit var audioManager: AudioManager
     private lateinit var aircheckStore: RadioAircheckStore
@@ -113,38 +141,52 @@ class RadioMediaService : MediaSessionService() {
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && playing.get()) {
-                stopAndPurgeInternal("イヤホン / Bluetooth 切断により停止")
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && playing.get() && !shuttingDown.get()) {
+                runCatching {
+                    controlExecutor.execute {
+                        stopAndPurgeInternal("イヤホン / Bluetooth 切断により停止")
+                    }
+                }
             }
         }
     }
 
     private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        if (destroyed.get() || shuttingDown.get()) return@OnAudioFocusChangeListener
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN -> {
+                if (!playing.get()) return@OnAudioFocusChangeListener
                 cancelTransientTimeout()
                 withNativeHandle(Unit) { h ->
-                    RadioNativeBridge.nativeSetTransientHold(h, false)
-                    RadioNativeBridge.nativeSetDucking(h, 1.0f)
+                    runCatching {
+                        RadioNativeBridge.nativeSetTransientHold(h, false)
+                        RadioNativeBridge.nativeSetDucking(h, 1.0f)
+                    }
                 }
                 broadcastState("ライブ再生中")
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (!playing.get()) return@OnAudioFocusChangeListener
                 // Android 17 Background Audio Hardening: hold FGS smoothly muted (<10 min)
                 withNativeHandle(Unit) { h ->
-                    RadioNativeBridge.nativeSetTransientHold(h, true)
+                    runCatching { RadioNativeBridge.nativeSetTransientHold(h, true) }
                 }
                 scheduleTransientTimeout()
                 broadcastState("一時中断中（他アプリ音声）")
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (!playing.get()) return@OnAudioFocusChangeListener
                 withNativeHandle(Unit) { h ->
-                    RadioNativeBridge.nativeSetDucking(h, 0.25f)
+                    runCatching { RadioNativeBridge.nativeSetDucking(h, 0.25f) }
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
                 // Permanent loss: stop & purge ephemeral buffer, release FGS/MediaSession
-                stopAndPurgeInternal("オーディオフォーカス終了により停止")
+                runCatching {
+                    controlExecutor.execute {
+                        stopAndPurgeInternal("オーディオフォーカス終了により停止")
+                    }
+                }
             }
         }
     }
@@ -171,25 +213,27 @@ class RadioMediaService : MediaSessionService() {
             return stopAndPurgeInternal("停止・バッファ破棄完了")
         }
 
-        override fun selectStation(stationId: Int): Int {
+        override fun selectStation(stationId: Int): Int = synchronized(playbackLock) {
+            if (shuttingDown.get() || destroyed.get()) return -4
             val safeId = ((stationId % STATION_NAMES.size) + STATION_NAMES.size) % STATION_NAMES.size
             currentStationId.set(safeId)
             val rc = withNativeHandle(0) { h ->
-                RadioNativeBridge.nativeSelectStation(h, safeId)
+                runCatching { RadioNativeBridge.nativeSelectStation(h, safeId) }.getOrDefault(-1)
             }
             mainHandler.post { radioPlayer?.refreshLiveState() }
-            return rc
+            rc
         }
 
-        override fun setQualityTier(qualityTier: Int): Int {
+        override fun setQualityTier(qualityTier: Int): Int = synchronized(playbackLock) {
+            if (shuttingDown.get() || destroyed.get()) return -4
             val safeTier = if (qualityTier == RadioGatePolicy.QUALITY_ULTRA) {
                 RadioGatePolicy.QUALITY_ULTRA
             } else {
                 RadioGatePolicy.QUALITY_STANDARD
             }
             currentQualityTier.set(safeTier)
-            return withNativeHandle(0) { h ->
-                RadioNativeBridge.nativeSetQuality(h, safeTier)
+            withNativeHandle(0) { h ->
+                runCatching { RadioNativeBridge.nativeSetQuality(h, safeTier) }.getOrDefault(-1)
             }
         }
 
@@ -203,18 +247,18 @@ class RadioMediaService : MediaSessionService() {
 
         override fun notifyPacksChanged(): Int {
             return withNativeHandle(0) { h ->
-                RadioNativeBridge.nativeNotifyPacksChanged(h)
+                runCatching { RadioNativeBridge.nativeNotifyPacksChanged(h) }.getOrDefault(-1)
             }
         }
 
         override fun pollTelemetryJson(): String {
             return withNativeHandle("{}") { h ->
-                RadioNativeBridge.nativePollTelemetryJson(h)
+                runCatching { RadioNativeBridge.nativePollTelemetryJson(h) }.getOrNull() ?: "{}"
             }
         }
 
         override fun registerCallback(callback: IRadioEngineCallback?) {
-            if (callback != null) callbacks.register(callback)
+            if (callback != null && !destroyed.get()) callbacks.register(callback)
         }
 
         override fun unregisterCallback(callback: IRadioEngineCallback?) {
@@ -222,23 +266,48 @@ class RadioMediaService : MediaSessionService() {
         }
     }
 
+    private val sessionCallback = object : MediaSession.Callback {
+        override fun onConnect(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+        ): MediaSession.ConnectionResult {
+            val trusted = session.isMediaNotificationController(controller) ||
+                session.isAutoCompanionController(controller) ||
+                session.isAutomotiveController(controller) ||
+                controller.uid == Process.myUid() ||
+                controller.uid == Process.SYSTEM_UID ||
+                controller.packageName == applicationContext.packageName ||
+                controller.packageName in TRUSTED_MEDIA_PACKAGES
+            return if (trusted) {
+                super.onConnect(session, controller)
+            } else {
+                MediaSession.ConnectionResult.reject()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        shuttingDown.set(false)
         destroyed.set(false)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         aircheckStore = RadioAircheckStore(applicationContext)
 
         // Recover any orphaned IS_PENDING FLAC airchecks and pre-extract bundled .rdpk/.onnx
-        // assets asynchronously so first playback starts cleanly even with full studio packs.
-        telemetryExecutor.execute {
-            runCatching { aircheckStore.recoverOrphanedPendingRecordings() }
-            runCatching { RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext) }
+        // assets on dedicated I/O executor (never blocking 1Hz telemetry).
+        runCatching {
+            controlExecutor.execute {
+                val activeUri = synchronized(playbackLock) { activePendingAircheck?.uri }
+                runCatching { aircheckStore.recoverOrphanedPendingRecordings(excludeUri = activeUri) }
+                runCatching { RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext) }
+            }
         }
 
         val player = EphemeralRadioPlayer(Looper.getMainLooper())
         radioPlayer = player
         mediaSession = MediaSession.Builder(this, player)
             .setId("daytool_radio_live")
+            .setCallback(sessionCallback)
             .build()
 
         registerThermalMonitoring()
@@ -254,7 +323,48 @@ class RadioMediaService : MediaSessionService() {
         startTelemetryLoop()
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true && !playing.get()) {
+            // Immediately satisfy startForegroundService() 5-second FGS contract before AIDL startPlayback arrives.
+            runCatching {
+                ensureBootstrapChannel()
+                val notif = buildBootstrapNotification()
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    0
+                }
+                ServiceCompat.startForeground(this, BOOTSTRAP_NOTIF_ID, notif, fgsType)
+            }
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
+    private fun ensureBootstrapChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (nm.getNotificationChannel(BOOTSTRAP_CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    BOOTSTRAP_CHANNEL_ID,
+                    "DAYTOOL Radio ライブ再生",
+                    NotificationManager.IMPORTANCE_LOW,
+                )
+                nm.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun buildBootstrapNotification(): Notification =
+        NotificationCompat.Builder(this, BOOTSTRAP_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle("DAYTOOL Radio")
+            .setContentText("音響エンジンを準備しています...")
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+
     override fun onBind(intent: Intent?): IBinder? {
+        if (destroyed.get() || shuttingDown.get()) return null
         if (intent?.action == ACTION_BIND_RADIO_AIDL) {
             return aidlBinder
         }
@@ -273,15 +383,21 @@ class RadioMediaService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        shuttingDown.set(true)
+        // Finalize any active aircheck & stop native audio BEFORE marking destroyed=true
+        // so withNativeHandle() actually invokes nativeStopAircheck() and nativeStopAndPurge().
+        runCatching { stopAndPurgeInternal("サービス終了") }
         destroyed.set(true)
-        stopAndPurgeInternal("サービス終了")
+
         if (noisyReceiverRegistered) {
             runCatching { unregisterReceiver(noisyReceiver) }
             noisyReceiverRegistered = false
         }
-        unregisterThermalMonitoring()
-        telemetryFuture?.cancel(true)
-        telemetryExecutor.shutdownNow()
+        runCatching { unregisterThermalMonitoring() }
+        runCatching { telemetryFuture?.cancel(true) }
+        runCatching { telemetryExecutor.shutdownNow() }
+        runCatching { controlExecutor.shutdownNow() }
+        runCatching { mainHandler.removeCallbacksAndMessages(null) }
 
         val writeLock = nativeLock.writeLock()
         writeLock.lock()
@@ -294,42 +410,45 @@ class RadioMediaService : MediaSessionService() {
             writeLock.unlock()
         }
 
-        mediaSession?.release()
+        runCatching { mediaSession?.release() }
         mediaSession = null
         radioPlayer = null
         synchronized(callbackLock) {
-            callbacks.kill()
+            runCatching { callbacks.kill() }
         }
         super.onDestroy()
     }
 
     private fun ensureEngineCreated(qualityTier: Int): Long {
-        if (destroyed.get() || !RadioNativeBridge.isAvailable) return 0L
+        if (shuttingDown.get() || destroyed.get() || !RadioNativeBridge.isAvailable) return 0L
         val existing = engineHandle.get()
         if (existing != 0L) return existing
+
+        // Perform heavy asset extraction OUTSIDE nativeLock.writeLock() so AIDL/telemetry never stall.
+        val totalRamMb = queryDeviceTotalRamMb()
+        val budget = RadioGatePolicy.memoryBudgetFor(qualityTier, totalRamMb)
+        val packDir = RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext).absolutePath
 
         val writeLock = nativeLock.writeLock()
         writeLock.lock()
         return try {
-            if (destroyed.get()) return 0L
+            if (shuttingDown.get() || destroyed.get()) return 0L
             val doubleCheck = engineHandle.get()
             if (doubleCheck != 0L) return doubleCheck
 
-            val totalRamMb = queryDeviceTotalRamMb()
-            val budget = RadioGatePolicy.memoryBudgetFor(qualityTier, totalRamMb)
-            val packDir = RadioPackTransferService.ensureBundledAssetsExtracted(applicationContext).absolutePath
-
-            val created = RadioNativeBridge.nativeCreate(
-                packRootDir = packDir,
-                sampleRateHz = 48000,
-                maxAnonMb = budget.maxAnonMb,
-                maxMmapWsMb = budget.maxMmapWsMb,
-                initialQuality = qualityTier,
-                preferPcmOffload = true,
-            )
+            val created = runCatching {
+                RadioNativeBridge.nativeCreate(
+                    packRootDir = packDir,
+                    sampleRateHz = 48000,
+                    maxAnonMb = budget.maxAnonMb,
+                    maxMmapWsMb = budget.maxMmapWsMb,
+                    initialQuality = qualityTier,
+                    preferPcmOffload = true,
+                )
+            }.getOrDefault(0L)
             if (created != 0L) {
                 engineHandle.set(created)
-                RadioNativeBridge.nativeSetThermalTier(created, currentThermalTier.get())
+                runCatching { RadioNativeBridge.nativeSetThermalTier(created, currentThermalTier.get()) }
             }
             created
         } finally {
@@ -337,14 +456,30 @@ class RadioMediaService : MediaSessionService() {
         }
     }
 
-    @Synchronized
-    private fun startPlaybackInternal(stationId: Int, qualityTier: Int): Int {
-        if (destroyed.get()) return -4
+    private fun startPlaybackInternal(stationId: Int, qualityTier: Int): Int = synchronized(playbackLock) {
+        if (shuttingDown.get() || destroyed.get()) return -4
         cancelTransientTimeout()
-        if (!RadioNativeBridge.isAvailable) {
-            broadcastError("NATIVE_UNAVAILABLE", RadioNativeBridge.loadError ?: "libradio_core.so not loaded")
+
+        val is64Bit = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Process.is64Bit()
+        } else {
+            Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+        }
+        val gate = RadioGatePolicy.evaluate(
+            RadioGatePolicy.GateInput(
+                apiLevel = Build.VERSION.SDK_INT,
+                is64Bit = is64Bit,
+                nativeAvailable = RadioNativeBridge.isAvailable,
+                deviceTotalRamMb = queryDeviceTotalRamMb(),
+            ),
+        )
+        if (!gate.allowed) {
+            val msg = gate.reasons.firstOrNull() ?: RadioNativeBridge.loadError ?: "Radio 実行環境ゲート未充足"
+            broadcastError("GATE_BLOCKED", msg)
+            releaseBootstrapForegroundAndStopIfIdle()
             return -1
         }
+
         val safeStation = ((stationId % STATION_NAMES.size) + STATION_NAMES.size) % STATION_NAMES.size
         val safeQuality = if (qualityTier == RadioGatePolicy.QUALITY_ULTRA) {
             RadioGatePolicy.QUALITY_ULTRA
@@ -357,24 +492,29 @@ class RadioMediaService : MediaSessionService() {
         val handle = ensureEngineCreated(safeQuality)
         if (handle == 0L) {
             broadcastError("ENGINE_INIT_FAILED", "Radio ネイティブエンジンの初期化に失敗しました")
+            releaseBootstrapForegroundAndStopIfIdle()
             return -2
         }
 
         if (!requestAudioFocus()) {
             broadcastError("AUDIO_FOCUS_DENIED", "オーディオフォーカスを取得できませんでした")
+            releaseBootstrapForegroundAndStopIfIdle()
             return -3
         }
 
         val rc = withNativeHandle(-4) { h ->
-            RadioNativeBridge.nativeSetQuality(h, safeQuality)
-            RadioNativeBridge.nativeSelectStation(h, safeStation)
-            RadioNativeBridge.nativeSetTransientHold(h, false)
-            RadioNativeBridge.nativeSetDucking(h, 1.0f)
-            RadioNativeBridge.nativeStart(h)
+            runCatching {
+                RadioNativeBridge.nativeSetQuality(h, safeQuality)
+                RadioNativeBridge.nativeSelectStation(h, safeStation)
+                RadioNativeBridge.nativeSetTransientHold(h, false)
+                RadioNativeBridge.nativeSetDucking(h, 1.0f)
+                RadioNativeBridge.nativeStart(h)
+            }.getOrDefault(-4)
         }
         if (rc != 0) {
             abandonAudioFocus()
             broadcastError("STREAM_START_FAILED", "音声出力ストリームを開始できませんでした (rc=$rc)")
+            releaseBootstrapForegroundAndStopIfIdle()
             return rc
         }
 
@@ -384,8 +524,14 @@ class RadioMediaService : MediaSessionService() {
         return 0
     }
 
-    @Synchronized
-    private fun stopAndPurgeInternal(reason: String): Int {
+    private fun releaseBootstrapForegroundAndStopIfIdle() {
+        if (!playing.get() && !recording.get()) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf() }
+        }
+    }
+
+    private fun stopAndPurgeInternal(reason: String): Int = synchronized(playbackLock) {
         cancelTransientTimeout()
         if (recording.get()) {
             stopAircheckInternal()
@@ -395,14 +541,18 @@ class RadioMediaService : MediaSessionService() {
         }
         playing.set(false)
         abandonAudioFocus()
-        mainHandler.post { radioPlayer?.refreshLiveState() }
-        broadcastState(reason)
+        if (!destroyed.get()) {
+            mainHandler.post { radioPlayer?.refreshLiveState() }
+            broadcastState(reason)
+        }
+        if (!shuttingDown.get()) {
+            releaseBootstrapForegroundAndStopIfIdle()
+        }
         return 0
     }
 
-    @Synchronized
-    private fun startAircheckInternal(stationLabel: String?): Int {
-        if (destroyed.get()) return -4
+    private fun startAircheckInternal(stationLabel: String?): Int = synchronized(playbackLock) {
+        if (shuttingDown.get() || destroyed.get()) return -4
         if (!playing.get()) {
             broadcastError("NOT_PLAYING", "再生中のみエアチェック録音を開始できます")
             return -1
@@ -418,7 +568,7 @@ class RadioMediaService : MediaSessionService() {
             ?: STATION_NAMES[currentStationId.get().coerceIn(0, STATION_NAMES.lastIndex)]
         val pending = try {
             aircheckStore.createPendingFlac(label)
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             CrashRecorder.recordNonFatal(applicationContext, "radio_aircheck_create_failed", t)
             broadcastError("AIRCHECK_CREATE_FAILED", t.message ?: "FLAC 出力先の作成に失敗しました")
             return -3
@@ -428,7 +578,7 @@ class RadioMediaService : MediaSessionService() {
             withNativeHandle(-2) { h ->
                 RadioNativeBridge.nativeStartAircheckFd(h, pending.pfd.fd, label)
             }
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             aircheckStore.abortPending(pending)
             CrashRecorder.recordNonFatal(applicationContext, "radio_aircheck_start_failed", t)
             broadcastError("AIRCHECK_START_FAILED", t.message ?: "FLAC 録音開始に失敗しました")
@@ -446,20 +596,21 @@ class RadioMediaService : MediaSessionService() {
         return 0
     }
 
-    @Synchronized
-    private fun stopAircheckInternal(): Int {
+    private fun stopAircheckInternal(): Int = synchronized(playbackLock) {
         if (!recording.get()) return 0
         var durationSec = 0
         var chapterCount = 0
 
-        withNativeHandle(Unit) { h ->
+        val stopRc = withNativeHandle(-1) { h ->
             runCatching {
                 val snapJson = RadioNativeBridge.nativePollTelemetryJson(h)
-                val obj = JSONObject(snapJson)
-                durationSec = obj.optInt("recordedSeconds", 0)
-                chapterCount = obj.optInt("recordedChapters", 0)
+                if (!snapJson.isNullOrEmpty()) {
+                    val obj = JSONObject(snapJson)
+                    durationSec = obj.optInt("recordedSeconds", 0)
+                    chapterCount = obj.optInt("recordedChapters", 0)
+                }
             }
-            runCatching { RadioNativeBridge.nativeStopAircheck(h) }
+            runCatching { RadioNativeBridge.nativeStopAircheck(h) }.getOrDefault(-1)
         }
 
         val pending = activePendingAircheck
@@ -467,14 +618,39 @@ class RadioMediaService : MediaSessionService() {
         recording.set(false)
 
         if (pending != null) {
-            val uriStr = aircheckStore.finalizePending(pending)
-            broadcastAircheckFinalized(pending.displayName, uriStr, durationSec, chapterCount)
+            if (stopRc == 0) {
+                val uriStr = aircheckStore.finalizePending(pending)
+                if (uriStr.isNotEmpty()) {
+                    broadcastAircheckFinalized(pending.displayName, uriStr, durationSec, chapterCount)
+                } else {
+                    broadcastError("AIRCHECK_FINALIZE_FAILED", "FLAC 録音の保存確定に失敗しました")
+                }
+            } else {
+                aircheckStore.abortPending(pending)
+                broadcastError("AIRCHECK_STOP_FAILED", "FLAC 録音の終了処理に失敗しました (rc=$stopRc)")
+            }
         }
-        broadcastState(if (playing.get()) "ライブ再生中（録音保存完了）" else "停止")
-        return 0
+        if (!destroyed.get()) {
+            broadcastState(if (playing.get()) "ライブ再生中（録音保存完了）" else "停止")
+        }
+        return stopRc
+    }
+
+    private fun handleNativeRecordingAborted(): Unit = synchronized(playbackLock) {
+        if (!recording.get()) return
+        val pending = activePendingAircheck
+        activePendingAircheck = null
+        recording.set(false)
+        if (pending != null) {
+            aircheckStore.abortPending(pending)
+        }
+        broadcastError("AIRCHECK_ABORTED", "FLAC 録音がネイティブ側で中断されました")
+        broadcastState(if (playing.get()) "ライブ再生中（録音中断）" else "停止")
     }
 
     private fun requestAudioFocus(): Boolean {
+        if (!::audioManager.isInitialized) return false
+        abandonAudioFocus()
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -485,22 +661,27 @@ class RadioMediaService : MediaSessionService() {
                 .setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener(focusChangeListener, mainHandler)
                 .build()
-            val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val granted = runCatching {
+                audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }.getOrDefault(false)
             if (granted) {
                 audioFocusRequest = req
             }
             granted
         } else {
             @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(
-                focusChangeListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN,
-            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            runCatching {
+                audioManager.requestAudioFocus(
+                    focusChangeListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN,
+                ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }.getOrDefault(false)
         }
     }
 
     private fun abandonAudioFocus() {
+        if (!::audioManager.isInitialized) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             audioFocusRequest?.let { runCatching { audioManager.abandonAudioFocusRequest(it) } }
             audioFocusRequest = null
@@ -514,8 +695,12 @@ class RadioMediaService : MediaSessionService() {
         synchronized(timeoutLock) {
             transientTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             val r = Runnable {
-                if (playing.get()) {
-                    stopAndPurgeInternal("一時中断が10分に達したため停止しました")
+                if (playing.get() && !shuttingDown.get() && !destroyed.get()) {
+                    runCatching {
+                        controlExecutor.execute {
+                            stopAndPurgeInternal("一時中断が10分に達したため停止しました")
+                        }
+                    }
                 }
             }
             transientTimeoutRunnable = r
@@ -549,22 +734,30 @@ class RadioMediaService : MediaSessionService() {
         thermalListener = null
     }
 
-    private fun updateThermalTier(explicitStatus: Int? = null) {
+    private fun updateThermalTier(explicitStatus: Int? = null): Unit = synchronized(thermalLock) {
+        if (destroyed.get()) return
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         val status = explicitStatus ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             runCatching { pm.currentThermalStatus }.getOrDefault(0)
         } else {
             0
         }
-        val headroom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { pm.getThermalHeadroom(30) }.getOrDefault(Float.NaN)
-        } else {
-            Float.NaN
+        // Throttle getThermalHeadroom(30) to >= 15s (Android rate-limits < 10s calls by returning NaN)
+        val nowMs = SystemClock.elapsedRealtime()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            (nowMs - lastThermalHeadroomPollMs) >= THERMAL_HEADROOM_POLL_INTERVAL_MS
+        ) {
+            lastThermalHeadroomPollMs = nowMs
+            val polled = runCatching { pm.getThermalHeadroom(30) }.getOrDefault(Float.NaN)
+            if (polled.isFinite() && polled >= 0f) {
+                cachedThermalHeadroom = polled
+            }
         }
+        val headroom = cachedThermalHeadroom
         val next = RadioGatePolicy.evaluateThermalTier(currentThermalTier.get(), headroom, status)
         if (next != currentThermalTier.getAndSet(next)) {
             withNativeHandle(Unit) { h ->
-                RadioNativeBridge.nativeSetThermalTier(h, next)
+                runCatching { RadioNativeBridge.nativeSetThermalTier(h, next) }
             }
         }
     }
@@ -572,12 +765,22 @@ class RadioMediaService : MediaSessionService() {
     private fun startTelemetryLoop() {
         telemetryFuture = telemetryExecutor.scheduleAtFixedRate(
             {
+                if (destroyed.get() || shuttingDown.get()) return@scheduleAtFixedRate
                 runCatching { updateThermalTier() }
                 if (playing.get() || recording.get()) {
                     val json = withNativeHandle<String?>(null) { h ->
                         runCatching { RadioNativeBridge.nativePollTelemetryJson(h) }.getOrNull()
                     }
                     if (!json.isNullOrEmpty()) {
+                        if (recording.get()) {
+                            val stillRec = runCatching {
+                                val obj = JSONObject(json)
+                                if (obj.has("recording")) obj.optBoolean("recording", true) else true
+                            }.getOrDefault(true)
+                            if (!stillRec) {
+                                runCatching { controlExecutor.execute { handleNativeRecordingAborted() } }
+                            }
+                        }
                         broadcastTelemetry(json)
                     }
                 }
@@ -594,7 +797,7 @@ class RadioMediaService : MediaSessionService() {
             val mi = ActivityManager.MemoryInfo()
             am.getMemoryInfo(mi)
             (mi.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(2048)
-        }.getOrDefault(12288)
+        }.getOrDefault(2048) // Fail-closed conservative RAM budget when MemoryInfo is unreadable
     }
 
     private fun broadcastTelemetry(json: String) {
@@ -714,18 +917,40 @@ class RadioMediaService : MediaSessionService() {
         }
 
         override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-            if (playWhenReady) {
-                startPlaybackInternal(currentStationId.get(), currentQualityTier.get())
-            } else {
-                // Non-rewindable broadcast: pause/stop from lockscreen or headset stops & purges
-                stopAndPurgeInternal("メディア操作により停止")
+            val future = SettableFuture.create<Void>()
+            try {
+                controlExecutor.execute {
+                    try {
+                        if (playWhenReady) {
+                            startPlaybackInternal(currentStationId.get(), currentQualityTier.get())
+                        } else {
+                            // Non-rewindable broadcast: pause/stop from lockscreen or headset stops & purges
+                            stopAndPurgeInternal("メディア操作により停止")
+                        }
+                    } finally {
+                        future.set(null)
+                    }
+                }
+            } catch (_: Exception) {
+                future.set(null)
             }
-            return Futures.immediateVoidFuture()
+            return future
         }
 
         override fun handleStop(): ListenableFuture<*> {
-            stopAndPurgeInternal("停止")
-            return Futures.immediateVoidFuture()
+            val future = SettableFuture.create<Void>()
+            try {
+                controlExecutor.execute {
+                    try {
+                        stopAndPurgeInternal("停止")
+                    } finally {
+                        future.set(null)
+                    }
+                }
+            } catch (_: Exception) {
+                future.set(null)
+            }
+            return future
         }
     }
 }

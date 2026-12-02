@@ -58,10 +58,11 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
   }
 
   String _formatBitrate(int bps) {
-    if (bps >= 1000000) {
-      return '${(bps / 1000000).toStringAsFixed(bps >= 10000000 ? 1 : 2)} Mbps';
+    final safe = bps < 0 ? 0 : bps;
+    if (safe >= 1000000) {
+      return '${(safe / 1000000).toStringAsFixed(safe >= 10000000 ? 1 : 2)} Mbps';
     }
-    return '${(bps / 1000).round()} kbps';
+    return '${(safe / 1000).round()} kbps';
   }
 
   double _bpsToLogSlider(int bps, int minBps, int maxBps) {
@@ -75,14 +76,16 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
   }
 
   int _logSliderToBps(double t, int minBps, int maxBps) {
-    final safeMin = math.max(100000, minBps).toDouble();
-    final safeMax = math.max(safeMin + 100000, maxBps.toDouble());
+    final lo = math.min(minBps, maxBps);
+    final hi = math.max(minBps, maxBps);
+    final safeMin = math.max(100000, lo).toDouble();
+    final safeMax = math.max(safeMin + 100000, hi.toDouble());
     final raw = math.exp(
       math.log(safeMin) +
           t.clamp(0.0, 1.0) * (math.log(safeMax) - math.log(safeMin)),
     );
     final step = raw < 1000000 ? 50000 : 100000;
-    return ((raw / step).round() * step).clamp(minBps, maxBps);
+    return ((raw / step).round() * step).clamp(lo, hi);
   }
 
   /// Writes [pattern] to both the text field and the settings controller.
@@ -168,8 +171,13 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
     );
 
     final hwSupported = encoder.isHardware;
+    final hasHwBitrateCap = settings.preferHardwareEncoder &&
+        cap != null &&
+        cap.available &&
+        cap.hardwareAccelerated &&
+        cap.maxBitrateBps > 0;
     final maxBitrateSliderBps = () {
-      if (cap != null && cap.hardwareAccelerated && cap.maxBitrateBps > 0) {
+      if (hasHwBitrateCap) {
         return math.min(
           math.max(ExportSettings.minBitrateBps, cap.maxBitrateBps),
           settings.format.maxSwBitrateBps,
@@ -184,9 +192,11 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
       resolvedDims: dims,
     );
 
+    final safeMinFps = math.min(fpsRange.minFps, fpsRange.maxFps);
+    final safeMaxFps = math.max(fpsRange.minFps, fpsRange.maxFps);
     final clampedFps = fpsRange.clampFps(settings.fps);
-    final fpsCanSlide = fpsRange.maxFps > fpsRange.minFps;
-    final sliderDivisions = math.max(1, fpsRange.maxFps - fpsRange.minFps);
+    final fpsCanSlide = safeMaxFps > safeMinFps;
+    final sliderDivisions = math.max(1, safeMaxFps - safeMinFps);
 
     final audioCodec = settings.effectiveAudioCodec;
     final audioBps = settings.effectiveAudioBitrateBps(dims);
@@ -328,10 +338,13 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         const SizedBox(height: 16),
 
         // 1. Output Filename Customization
-        Row(
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 6,
+          runSpacing: 4,
           children: [
             const _SettingHeader('ファイル名カスタマイズ'),
-            const Spacer(),
             if (settings.outputFilenamePattern !=
                 ExportSettings.defaultFilenamePattern)
               _MiniActionButton(
@@ -503,28 +516,28 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         // 3. Aspect Ratio: Auto primary forced default ONLY + "カスタマイズ" button
         const _SettingHeader('アスペクト比'),
         const SizedBox(height: 6),
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             ChoiceChip(
               label: const Text('自動（元比率保持）'),
               selected: settings.aspectRatioPreset == AspectRatioPreset.auto,
               onSelected: (_) => ctrl.setAspectRatio(AspectRatioPreset.auto),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _CustomizeToggleButton(
-                key: const ValueKey('customize_aspect_btn'),
-                label: 'カスタマイズ',
-                activeBadge:
-                    settings.aspectRatioPreset != AspectRatioPreset.auto
-                    ? (settings.aspectRatioPreset == AspectRatioPreset.custom
-                          ? '${settings.customAspectW}:${settings.customAspectH}'
-                          : settings.aspectRatioPreset.label)
-                    : null,
-                expanded: _showCustomAspect,
-                onTap: () =>
-                    setState(() => _showCustomAspect = !_showCustomAspect),
-              ),
+            _CustomizeToggleButton(
+              key: const ValueKey('customize_aspect_btn'),
+              label: 'カスタマイズ',
+              activeBadge:
+                  settings.aspectRatioPreset != AspectRatioPreset.auto
+                  ? (settings.aspectRatioPreset == AspectRatioPreset.custom
+                        ? '${settings.customAspectW}:${settings.customAspectH}'
+                        : settings.aspectRatioPreset.label)
+                  : null,
+              expanded: _showCustomAspect,
+              onTap: () =>
+                  setState(() => _showCustomAspect = !_showCustomAspect),
             ),
           ],
         ),
@@ -551,38 +564,49 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
                 ),
                 if (settings.aspectRatioPreset == AspectRatioPreset.custom) ...[
                   const SizedBox(height: 8),
-                  Row(
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       SizedBox(
                         width: 72,
                         child: TextField(
                           controller: _customW,
                           keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(2),
+                          ],
                           decoration: const InputDecoration(labelText: '横 W'),
                         ),
                       ),
-                      const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 8),
-                        child: Text(':'),
-                      ),
+                      const Text(':'),
                       SizedBox(
                         width: 72,
                         child: TextField(
                           controller: _customH,
                           keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                            LengthLimitingTextInputFormatter(2),
+                          ],
                           decoration: const InputDecoration(labelText: '縦 H'),
                         ),
                       ),
-                      const SizedBox(width: 8),
                       OutlinedButton(
                         onPressed: () {
-                          final w =
+                          final rawW =
                               int.tryParse(_customW.text.trim()) ??
                               settings.customAspectW;
-                          final h =
+                          final rawH =
                               int.tryParse(_customH.text.trim()) ??
                               settings.customAspectH;
-                          ctrl.setCustomAspectRatio(w, h);
+                          final clampedW = rawW.clamp(1, 99);
+                          final clampedH = rawH.clamp(1, 99);
+                          _customW.text = '$clampedW';
+                          _customH.text = '$clampedH';
+                          ctrl.setCustomAspectRatio(clampedW, clampedH);
                         },
                         child: const Text('適用'),
                       ),
@@ -657,8 +681,8 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         // 5. Dynamic Codec Min-to-Max FPS Slider
         Row(
           children: [
-            const _SettingHeader('フレームレート (FPS)'),
-            const Spacer(),
+            const Expanded(child: _SettingHeader('フレームレート (FPS)')),
+            const SizedBox(width: 8),
             AnimatedMetricText(
               '$clampedFps fps',
               style: DaytoolTheme.monoNumeric.copyWith(
@@ -670,7 +694,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         ),
         const SizedBox(height: 2),
         Text(
-          '${fpsRange.sourceLabel}: ${fpsRange.minFps}〜${fpsRange.maxFps} fps',
+          '${fpsRange.sourceLabel}: $safeMinFps〜$safeMaxFps fps',
           style: DaytoolTheme.monoNumeric.copyWith(
             fontSize: 10,
             color: DaytoolColors.inkMuted,
@@ -678,12 +702,12 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         ),
         Slider(
           key: const ValueKey('fps_slider'),
-          min: fpsRange.minFps.toDouble(),
-          max: math.max(fpsRange.minFps + 1, fpsRange.maxFps).toDouble(),
+          min: safeMinFps.toDouble(),
+          max: math.max(safeMinFps + 1, safeMaxFps).toDouble(),
           divisions: sliderDivisions,
           value: clampedFps.toDouble().clamp(
-            fpsRange.minFps.toDouble(),
-            math.max(fpsRange.minFps + 1, fpsRange.maxFps).toDouble(),
+            safeMinFps.toDouble(),
+            math.max(safeMinFps + 1, safeMaxFps).toDouble(),
           ),
           label: '$clampedFps fps',
           onChanged: fpsCanSlide
@@ -702,7 +726,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
             Text(
-              '${fpsRange.minFps} fps',
+              '$safeMinFps fps',
               style: DaytoolTheme.monoNumeric.copyWith(
                 fontSize: 10,
                 color: DaytoolColors.inkMuted,
@@ -757,7 +781,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
               ),
             ),
             Text(
-              '${fpsRange.maxFps} fps',
+              '$safeMaxFps fps',
               style: DaytoolTheme.monoNumeric.copyWith(
                 fontSize: 10,
                 color: DaytoolColors.inkMuted,
@@ -833,9 +857,7 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
                   color: DaytoolColors.inkMuted,
                 ),
               ),
-              if (cap != null &&
-                  cap.hardwareAccelerated &&
-                  cap.maxBitrateBps > 0)
+              if (hasHwBitrateCap)
                 Flexible(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -866,13 +888,18 @@ class _ExportSettingsPanelState extends ConsumerState<ExportSettingsPanel> {
         // 7. Audio codec (container-compatible) & audio bitrate
         Row(
           children: [
-            const _SettingHeader('音声コーデック'),
-            const Spacer(),
-            Text(
-              _audioSummary(audioCodec, audioBps),
-              style: DaytoolTheme.monoNumeric.copyWith(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
+            const Expanded(child: _SettingHeader('音声コーデック')),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                _audioSummary(audioCodec, audioBps),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: DaytoolTheme.monoNumeric.copyWith(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
           ],
@@ -1152,13 +1179,19 @@ class _FormatCard extends StatelessWidget {
                 ],
               ),
             ),
-            Text(
-              audioLabel ?? format.defaultAudioCodec.label,
-              style: DaytoolTheme.monoNumeric.copyWith(
-                fontSize: 10,
-                color: selected
-                    ? DaytoolColors.background.withValues(alpha: 0.8)
-                    : DaytoolColors.inkMuted,
+            const SizedBox(width: 8),
+            Flexible(
+              flex: 0,
+              child: Text(
+                audioLabel ?? format.defaultAudioCodec.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: DaytoolTheme.monoNumeric.copyWith(
+                  fontSize: 10,
+                  color: selected
+                      ? DaytoolColors.background.withValues(alpha: 0.8)
+                      : DaytoolColors.inkMuted,
+                ),
               ),
             ),
           ],
@@ -1198,13 +1231,18 @@ class _CustomizeToggleButton extends StatelessWidget {
           ),
         ),
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              label,
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: DaytoolColors.ink,
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: DaytoolColors.ink,
+                ),
               ),
             ),
             if (activeBadge != null) ...[
@@ -1232,7 +1270,7 @@ class _CustomizeToggleButton extends StatelessWidget {
                 ),
               ),
             ],
-            const Spacer(),
+            const SizedBox(width: 6),
             AnimatedRotation(
               turns: expanded ? 0.5 : 0.0,
               duration: DaytoolMotion.fast,

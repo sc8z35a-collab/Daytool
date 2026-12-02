@@ -21,16 +21,19 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import io.github.sc8z35a.daytool.security.SecurityEngine
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
@@ -46,17 +49,30 @@ class ItizuGnssController(
     private val onEvent: (Map<String, Any?>) -> Unit,
 ) : SensorEventListener {
 
+    companion object {
+        private const val POSTURE_CACHE_TTL_MS = 5_000L
+        private const val THERMAL_HEADROOM_MIN_INTERVAL_MS = 15_000L
+    }
+
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as LocationManager
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "itizu-gnss-exec") }
-    private val watchdogExec = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "itizu-gnss-watchdog") }
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "itizu-gnss-exec").apply { isDaemon = true }
+    }
+    private val watchdogExec = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "itizu-gnss-watchdog").apply { isDaemon = true }
+    }
+    private var sensorThread: HandlerThread? = null
+    private var sensorHandler: Handler? = null
 
     private val running = AtomicBoolean(false)
     private val disposed = AtomicBoolean(false)
+    private val sessionGen = AtomicLong(0L)
+    private val unlockedTriggered = AtomicBoolean(false)
     private val stallRecoveries = AtomicInteger(0)
     private val gnssLock = Any()
     private val ekfLock = Any()
@@ -65,12 +81,16 @@ class ItizuGnssController(
     @Volatile private var thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE
     @Volatile private var thermalHeadroom: Float = 0f
     @Volatile private var thermalHeadroomSupported: Boolean = false
+    @Volatile private var lastThermalHeadroomPollMs: Long = 0L
     @Volatile private var fullTrackingEnabled: Boolean = false
     @Volatile private var currentTier: ItizuAdaptiveGnssTier = ItizuAdaptiveGnssTier.CRUISING_1HZ
     @Volatile private var lastGnssTickElapsedMs: Long = 0L
     @Volatile private var backoffSec: Long = 5L
     @Volatile private var nextRecoverAllowedMs: Long = 0L
     @Volatile private var fgsTrackingEnabled: Boolean = false
+    @Volatile private var secuaTamperLatched: Boolean = false
+    @Volatile private var cachedSecuaCritical: Boolean = false
+    @Volatile private var lastSecuaCheckMs: Long = -POSTURE_CACHE_TTL_MS
 
     @Volatile private var targetSpotName: String = ""
     @Volatile private var targetLat: Double = 0.0
@@ -87,8 +107,8 @@ class ItizuGnssController(
     @Volatile private var latestBaroHpa: Double? = null
     @Volatile private var latestStationaryMs: Long = 0L
     @Volatile private var latestImuHeadingRad: Double = 0.0
+    @Volatile private var latestRotationMatrix: FloatArray? = null
     @Volatile private var latestImuSpeedEst: Double = 0.0
-    @Volatile private var unlockedTriggered = false
     private var watchdogTask: ScheduledFuture<*>? = null
     private var thermalListener: Any? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -101,6 +121,12 @@ class ItizuGnssController(
             PackageManager.PERMISSION_GRANTED
 
     fun loadDemHorizonTable(bytes: ByteArray): Int = skyMask.loadBinaryTable(bytes)
+
+    fun markSecuaTamperCritical() {
+        secuaTamperLatched = true
+        cachedSecuaCritical = true
+        lastSecuaCheckMs = SystemClock.elapsedRealtime()
+    }
 
     fun probeCapabilities(): Map<String, Any?> {
         val caps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -180,18 +206,20 @@ class ItizuGnssController(
 
         synchronized(gnssLock) {
             if (disposed.get()) return false
+            val gen = sessionGen.incrementAndGet()
             this.targetSpotName = spotName
             this.targetLat = targetLat
             this.targetLon = targetLon
             this.targetElevationM = if (targetElevationM.isFinite()) targetElevationM else 0.0
             this.routePolyline = route
-            this.evaluator = ItizuRobustUnlockEvaluator(
+            val newEvaluator = ItizuRobustUnlockEvaluator(
                 targetLat = targetLat,
                 targetLon = targetLon,
                 skyMask = skyMask,
                 spotHorizon36 = spotHorizon36,
             )
             synchronized(ekfLock) {
+                this.evaluator = newEvaluator
                 this.ekf = ItizuEkf2D()
                 this.elevFilter = ItizuElevationFilter(hasBarometer = hasBarometer)
                 this.latestStationaryMs = 0L
@@ -200,11 +228,16 @@ class ItizuGnssController(
             this.maxSpeedKmh = 0.0
             this.latestSatellites = emptyList()
             this.adrValidSvid = emptySet()
-            this.unlockedTriggered = false
+            this.latestBaroHpa = null
+            this.latestImuHeadingRad = 0.0
+            this.latestRotationMatrix = null
+            this.unlockedTriggered.set(false)
             this.stallRecoveries.set(0)
             this.backoffSec = 5L
             this.nextRecoverAllowedMs = 0L
+            this.lastSecuaCheckMs = -POSTURE_CACHE_TTL_MS
             this.currentTier = ItizuAdaptiveGnssTier.CRUISING_1HZ
+            this.fullTrackingEnabled = false
             this.lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
             this.isOfflineNetwork = checkNetworkOfflineNow()
             this.fgsTrackingEnabled = startForegroundService
@@ -212,16 +245,27 @@ class ItizuGnssController(
 
             registerNetworkObserver()
             registerThermalObserver()
-            registerSensors()
-            registerGnssListenersLocked(minTimeMs = 1_000L, fullTracking = false)
-            startStallWatchdogLocked()
+            registerSensorsLocked()
+            val gnssRegistered = registerGnssListenersLocked(minTimeMs = 1_000L, fullTracking = false)
+            if (!gnssRegistered) {
+                running.set(false)
+                fgsTrackingEnabled = false
+                sessionGen.incrementAndGet()
+                unregisterGnssListenersLocked()
+                unregisterSensors()
+                unregisterThermalObserver()
+                unregisterNetworkObserver()
+                return false
+            }
+            startStallWatchdogLocked(gen)
 
             if (startForegroundService) {
-                ItizuLocationForegroundService.startOrUpdateSafely(
+                val started = ItizuLocationForegroundService.startOrUpdateSafely(
                     context = context,
                     title = "Country Itizu: $spotName",
                     subtitle = if (isOfflineNetwork) "OFFLINE GNSS 捕捉中..." else "ONLINE GNSS 捕捉中...",
                 )
+                fgsTrackingEnabled = started
             }
         }
         return true
@@ -229,46 +273,60 @@ class ItizuGnssController(
 
     fun stopTracking() {
         synchronized(gnssLock) {
+            sessionGen.incrementAndGet()
             running.set(false)
             fgsTrackingEnabled = false
+            fullTrackingEnabled = false
             watchdogTask?.cancel(true)
             watchdogTask = null
             unregisterGnssListenersLocked()
             unregisterSensors()
             unregisterThermalObserver()
             unregisterNetworkObserver()
+            ItizuLocationForegroundService.stopSafely(context)
         }
-        ItizuLocationForegroundService.stopSafely(context)
     }
 
     fun dispose() {
         disposed.set(true)
         stopTracking()
+        synchronized(gnssLock) {
+            sensorHandler?.removeCallbacksAndMessages(null)
+            sensorHandler = null
+            runCatching { sensorThread?.quitSafely() }
+            sensorThread = null
+        }
+        mainHandler.removeCallbacksAndMessages(null)
         watchdogExec.shutdownNow()
         executor.shutdownNow()
     }
 
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            if (!running.get()) return
-            handleLocation(location)
+            if (!running.get() || disposed.get()) return
+            val gen = sessionGen.get()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { executor.execute { handleLocation(location, gen) } }
+            } else {
+                handleLocation(location, gen)
+            }
         }
         @Deprecated("Deprecated in Android API")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
         override fun onProviderEnabled(provider: String) {}
         override fun onProviderDisabled(provider: String) {
+            if (!running.get() || disposed.get()) return
             emitEvent(mapOf("type" to "provider_disabled", "provider" to provider))
         }
     }
 
     private val gnssStatusCallback = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
-            if (!running.get()) return
-            lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
-            backoffSec = 5L
+            if (!running.get() || disposed.get()) return
             val adrSnapshot = adrValidSvid
             val count = status.satelliteCount
             val list = ArrayList<ItizuSatelliteSample>(count)
+            var usedCount = 0
             for (i in 0 until count) {
                 val cType = status.getConstellationType(i)
                 val svid = status.getSvid(i)
@@ -278,6 +336,8 @@ class ItizuGnssController(
                 val carrierHz = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && status.hasCarrierFrequencyHz(i)) {
                     status.getCarrierFrequencyHz(i).toDouble()
                 } else null
+                val used = status.usedInFix(i)
+                if (used) usedCount++
                 list.add(
                     ItizuSatelliteSample(
                         constellation = cType,
@@ -287,21 +347,29 @@ class ItizuGnssController(
                         cn0DbHz = status.getCn0DbHz(i).toDouble(),
                         basebandCn0DbHz = baseband,
                         carrierFrequencyHz = carrierHz,
-                        usedInFix = status.usedInFix(i),
+                        usedInFix = used,
                         adrValid = "$cType:$svid" in adrSnapshot,
                     ),
                 )
             }
             latestSatellites = list
+            // Only count as active GNSS progress when satellites are actually being used in a fix
+            if (usedCount > 0) {
+                lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
+                backoffSec = 5L
+            }
         }
     }
 
     private val gnssMeasurementsCallback = object : GnssMeasurementsEvent.Callback() {
         override fun onGnssMeasurementsReceived(eventArgs: GnssMeasurementsEvent) {
-            if (!running.get()) return
-            lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
+            if (!running.get() || disposed.get()) return
+            val measurements = eventArgs.measurements
+            if (measurements.isNotEmpty()) {
+                lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
+            }
             val validSet = HashSet<String>()
-            for (m in eventArgs.measurements) {
+            for (m in measurements) {
                 val state = m.accumulatedDeltaRangeState
                 val isValid = (state and GnssMeasurement.ADR_STATE_VALID) != 0 &&
                     (state and GnssMeasurement.ADR_STATE_RESET) == 0 &&
@@ -315,8 +383,8 @@ class ItizuGnssController(
     }
 
     @SuppressLint("MissingPermission")
-    private fun registerGnssListenersLocked(minTimeMs: Long, fullTracking: Boolean) {
-        if (!hasFineLocationPermission() || !running.get() || disposed.get()) return
+    private fun registerGnssListenersLocked(minTimeMs: Long, fullTracking: Boolean): Boolean {
+        if (!hasFineLocationPermission() || !running.get() || disposed.get()) return false
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 locationManager.requestLocationUpdates(
@@ -338,21 +406,37 @@ class ItizuGnssController(
                 @Suppress("DEPRECATION")
                 locationManager.registerGnssStatusCallback(gnssStatusCallback, mainHandler)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        } catch (_: Exception) {
+            unregisterGnssListenersLocked()
+            return false
+        }
+
+        // Optional GnssMeasurements registration isolated from core GPS updates with fullTracking fallback
+        var activeFullTracking = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val primaryOk = runCatching {
                 val req = GnssMeasurementRequest.Builder()
                     .setFullTracking(fullTracking)
                     .build()
                 locationManager.registerGnssMeasurementsCallback(req, executor, gnssMeasurementsCallback)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            }.getOrDefault(false)
+            if (primaryOk) {
+                activeFullTracking = fullTracking
+            } else if (fullTracking) {
+                runCatching {
+                    val fallbackReq = GnssMeasurementRequest.Builder()
+                        .setFullTracking(false)
+                        .build()
+                    locationManager.registerGnssMeasurementsCallback(fallbackReq, executor, gnssMeasurementsCallback)
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
                 locationManager.registerGnssMeasurementsCallback(executor, gnssMeasurementsCallback)
             }
-            fullTrackingEnabled = fullTracking
-        } catch (_: Throwable) {
-            // Avoid half-registered state if callback registration fails
-            if (!running.get()) {
-                unregisterGnssListenersLocked()
-            }
         }
+        fullTrackingEnabled = activeFullTracking
+        return true
     }
 
     private fun unregisterGnssListenersLocked() {
@@ -361,20 +445,33 @@ class ItizuGnssController(
         runCatching { locationManager.unregisterGnssMeasurementsCallback(gnssMeasurementsCallback) }
     }
 
-    private fun isSecuaTamperCritical(): Boolean {
-        return try {
+    private fun isSecuaTamperCritical(nowElapsedMs: Long): Boolean {
+        if (secuaTamperLatched) return true
+        if ((nowElapsedMs - lastSecuaCheckMs) in 0L until POSTURE_CACHE_TTL_MS) {
+            return cachedSecuaCritical
+        }
+        val critical = try {
             val posture = securityEngine.getSecurityPostureSummary()
-            val severity = (posture["overallSeverity"] as? String)?.lowercase()
-            val tier = (posture["trustTier"] as? String)?.lowercase()
+            val severity = (posture["overallSeverity"] as? String)?.lowercase(Locale.ROOT)
+            val tier = (posture["trustTier"] as? String)?.lowercase(Locale.ROOT)
             val blockSensitive = posture["shouldBlockSensitiveOps"] as? Boolean ?: false
-            severity == "critical" || tier == "tier_d" || blockSensitive
-        } catch (_: Throwable) {
+            val pinConfigured = posture["signingPinConfigured"] as? Boolean ?: false
+            val pinMatched = posture["signingPinMatched"] as? Boolean ?: true
+            severity == "critical" ||
+                tier == "tier_d" ||
+                blockSensitive ||
+                (pinConfigured && !pinMatched)
+        } catch (_: Exception) {
             // Fail-closed: treat unreadable security posture as tampered
             true
         }
+        cachedSecuaCritical = critical
+        lastSecuaCheckMs = nowElapsedMs
+        return critical
     }
 
-    private fun handleLocation(loc: Location) {
+    private fun handleLocation(loc: Location, expectedGen: Long) {
+        if (!running.get() || disposed.get() || expectedGen != sessionGen.get()) return
         val nowElapsedMs = SystemClock.elapsedRealtime()
         lastGnssTickElapsedMs = nowElapsedMs
         backoffSec = 5L
@@ -385,7 +482,7 @@ class ItizuGnssController(
             @Suppress("DEPRECATION")
             loc.isFromMockProvider
         }
-        val secuaCritical = isSecuaTamperCritical()
+        val secuaCritical = isSecuaTamperCritical(nowElapsedMs)
         val satSnapshot = latestSatellites
 
         val rawFix = ItizuRawGnssFix(
@@ -404,10 +501,11 @@ class ItizuGnssController(
             secuaTamperDetected = secuaCritical,
         )
 
-        val currentEvaluator = evaluator ?: return
-        val eval = synchronized(ekfLock) { currentEvaluator.evaluate(rawFix) }
-        val (ekfState, elev) = synchronized(ekfLock) {
-            val st = if (eval.accepted) {
+        val (eval, ekfState, elev) = synchronized(ekfLock) {
+            if (!running.get() || expectedGen != sessionGen.get()) return
+            val currentEvaluator = evaluator ?: return
+            val ev = currentEvaluator.evaluate(rawFix)
+            val st = if (ev.accepted) {
                 ekf.updateGnss(
                     lat = loc.latitude,
                     lon = loc.longitude,
@@ -419,13 +517,21 @@ class ItizuGnssController(
             } else {
                 ekf.predictImu(0.0, 0.0, nowElapsedMs)
             }
+            // Only supply destination elevation as DEM reference when actually near the destination.
+            val localDemM = if (ev.geodesicDistanceM.isFinite() && ev.geodesicDistanceM <= 300.0) {
+                targetElevationM
+            } else {
+                null
+            }
             val el = elevFilter.update(
                 gnssEllipsoidalAltM = rawFix.altitudeM,
-                demTerrainElevM = targetElevationM,
+                demTerrainElevM = localDemM,
                 barometerHpa = latestBaroHpa,
             )
-            st to el
+            Triple(ev, st, el)
         }
+
+        if (!running.get() || disposed.get() || expectedGen != sessionGen.get()) return
 
         val speedKmh = ((ekfState?.speedMps ?: rawFix.speedMps).takeIf { it.isFinite() } ?: 0.0) * 3.6
         if (speedKmh in 0.0..100.0 && speedKmh > maxSpeedKmh) maxSpeedKmh = speedKmh
@@ -446,7 +552,7 @@ class ItizuGnssController(
         )
         if (nextTier != currentTier) {
             synchronized(gnssLock) {
-                if (running.get() && nextTier != currentTier) {
+                if (running.get() && !disposed.get() && expectedGen == sessionGen.get() && nextTier != currentTier) {
                     currentTier = nextTier
                     val wantFull = nextTier == ItizuAdaptiveGnssTier.APPROACH_FULL_TRACKING
                     val minTimeMs = if (nextTier == ItizuAdaptiveGnssTier.STATIONARY_WARM) 15_000L else 1_000L
@@ -456,24 +562,28 @@ class ItizuGnssController(
             }
         }
 
+        if (!running.get() || disposed.get() || expectedGen != sessionGen.get()) return
+
         val modeLabel = if (isOfflineNetwork) "OFFLINE GNSS" else "ONLINE GNSS"
+        val spotSnapshot = targetSpotName
         if (fgsTrackingEnabled) {
             val safeDist = if (eval.geodesicDistanceM.isFinite() && eval.geodesicDistanceM >= 0.0) eval.geodesicDistanceM.toInt() else 0
             val safeAcc = if (eval.weightedAccuracyM.isFinite() && eval.weightedAccuracyM >= 0.0) eval.weightedAccuracyM.toInt() else 999
             ItizuLocationForegroundService.updateNotificationIfActive(
                 context = context,
-                title = "Country Itizu: $targetSpotName",
+                title = "Country Itizu: $spotSnapshot",
                 subtitle = "$modeLabel · 残 ${safeDist}m · ±${safeAcc}m · 衛星${eval.quality.satellitesUsed}",
             )
         }
 
         val skyplotPayload = satSnapshot.take(48).map { s ->
+            val rawCn0 = s.basebandCn0DbHz?.takeIf { it.isFinite() } ?: s.cn0DbHz
             mapOf(
                 "constellation" to s.constellation,
                 "svid" to s.svid,
-                "az" to s.azimuthDeg,
-                "el" to s.elevationDeg,
-                "cn0" to (s.basebandCn0DbHz ?: s.cn0DbHz),
+                "az" to (s.azimuthDeg.takeIf { it.isFinite() } ?: 0.0),
+                "el" to (s.elevationDeg.takeIf { it.isFinite() } ?: 0.0),
+                "cn0" to (rawCn0.takeIf { it.isFinite() } ?: 0.0),
                 "l5" to s.isDualFrequencyL5Band,
                 "used" to s.usedInFix,
                 "adr" to s.adrValid,
@@ -522,11 +632,10 @@ class ItizuGnssController(
             ),
         )
 
-        if (eval.unlocked && !unlockedTriggered) {
-            unlockedTriggered = true
+        if (eval.unlocked && expectedGen == sessionGen.get() && running.get() && unlockedTriggered.compareAndSet(false, true)) {
             ItizuLocationForegroundService.notifyArrivalUnlocked(
                 context = context,
-                spotName = targetSpotName,
+                spotName = spotSnapshot,
                 modeLabel = modeLabel,
                 distM = eval.geodesicDistanceM,
             )
@@ -536,61 +645,91 @@ class ItizuGnssController(
     /**
      * Q35:A: Native 15-second GNSS HAL stall watchdog with bounded exponential backoff (5s..60s).
      */
-    private fun startStallWatchdogLocked() {
+    private fun startStallWatchdogLocked(expectedGen: Long) {
         watchdogTask?.cancel(true)
         if (disposed.get()) return
         watchdogTask = runCatching {
             watchdogExec.scheduleAtFixedRate({
                 runCatching {
-                    if (!running.get() || disposed.get()) return@runCatching
+                    if (!running.get() || disposed.get() || expectedGen != sessionGen.get()) return@runCatching
                     val nowMs = SystemClock.elapsedRealtime()
+                    val thresholdMs = if (currentTier == ItizuAdaptiveGnssTier.STATIONARY_WARM) 35_000L else 15_000L
                     val silentMs = nowMs - lastGnssTickElapsedMs
-                    if (silentMs >= 15_000L && nowMs >= nextRecoverAllowedMs) {
+                    if (silentMs >= thresholdMs && nowMs >= nextRecoverAllowedMs) {
                         var recoveredCount = -1
+                        var measuredSilentMs = silentMs
                         synchronized(gnssLock) {
-                            if (running.get() && !disposed.get() && (nowMs - lastGnssTickElapsedMs) >= 15_000L && nowMs >= nextRecoverAllowedMs) {
+                            val insideNowMs = SystemClock.elapsedRealtime()
+                            val activeThresholdMs = if (currentTier == ItizuAdaptiveGnssTier.STATIONARY_WARM) 35_000L else 15_000L
+                            measuredSilentMs = insideNowMs - lastGnssTickElapsedMs
+                            if (running.get() &&
+                                !disposed.get() &&
+                                expectedGen == sessionGen.get() &&
+                                measuredSilentMs >= activeThresholdMs &&
+                                insideNowMs >= nextRecoverAllowedMs
+                            ) {
                                 recoveredCount = stallRecoveries.incrementAndGet()
-                                nextRecoverAllowedMs = nowMs + backoffSec * 1_000L
+                                nextRecoverAllowedMs = insideNowMs + backoffSec * 1_000L
                                 backoffSec = (backoffSec * 2L).coerceAtMost(60L)
                                 unregisterGnssListenersLocked()
                                 val minTimeMs = if (currentTier == ItizuAdaptiveGnssTier.STATIONARY_WARM) 15_000L else 1_000L
                                 registerGnssListenersLocked(minTimeMs = minTimeMs, fullTracking = fullTrackingEnabled)
                             }
                         }
-                        if (recoveredCount > 0) {
+                        if (recoveredCount > 0 && expectedGen == sessionGen.get()) {
                             emitEvent(
                                 mapOf(
                                     "type" to "gnss_stall_recovering",
-                                    "silentMs" to silentMs,
+                                    "silentMs" to measuredSilentMs,
                                     "stallRecoveries" to recoveredCount,
                                 ),
                             )
                         }
                     }
-                    // Refresh thermal headroom periodically on supported API 30+ devices
-                    val h = queryThermalHeadroom()
-                    if (h > 0f && h.isFinite()) {
-                        thermalHeadroomSupported = true
-                        thermalHeadroom = h
+                    // Refresh thermal headroom at >= 15s cadence to avoid Android's 10s rate-limit NaN
+                    if ((nowMs - lastThermalHeadroomPollMs) >= THERMAL_HEADROOM_MIN_INTERVAL_MS) {
+                        lastThermalHeadroomPollMs = nowMs
+                        val h = queryThermalHeadroom()
+                        if (h > 0f && h.isFinite()) {
+                            thermalHeadroomSupported = true
+                            thermalHeadroom = h
+                        }
                     }
                 }
             }, 5L, 5L, TimeUnit.SECONDS)
         }.getOrNull()
     }
 
-    private fun registerSensors() {
+    private fun ensureSensorHandlerLocked(): Handler? {
+        sensorHandler?.let { return it }
+        return runCatching {
+            val thread = HandlerThread("itizu-sensor-thread").apply {
+                isDaemon = true
+                start()
+            }
+            sensorThread = thread
+            Handler(thread.looper).also { sensorHandler = it }
+        }.getOrNull()
+    }
+
+    private fun registerSensorsLocked() {
+        val h = ensureSensorHandlerLocked()
         sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            if (h != null) sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, h)
+            else sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            if (h != null) sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, h)
+            else sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            if (h != null) sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, h)
+            else sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         // Null-safe: POCO F7 has no barometer; gracefully skipped without error.
         sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+            if (h != null) sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL, h)
+            else sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
         }
     }
 
@@ -599,7 +738,7 @@ class ItizuGnssController(
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (!running.get()) return
+        if (!running.get() || disposed.get()) return
         val vals = event.values ?: return
         val nowMs = SystemClock.elapsedRealtime()
         when (event.sensor.type) {
@@ -614,22 +753,38 @@ class ItizuGnssController(
             }
             Sensor.TYPE_ROTATION_VECTOR -> {
                 if (vals.size < 3) return
+                if (!vals[0].isFinite() || !vals[1].isFinite() || !vals[2].isFinite()) return
                 val r = FloatArray(9)
                 val orient = FloatArray(3)
                 runCatching {
                     SensorManager.getRotationMatrixFromVector(r, vals)
-                    SensorManager.getOrientation(r, orient)
-                    val heading = orient[0].toDouble()
-                    if (heading.isFinite()) latestImuHeadingRad = heading
+                    if (r.all { it.isFinite() }) {
+                        latestRotationMatrix = r
+                        SensorManager.getOrientation(r, orient)
+                        val heading = orient[0].toDouble()
+                        if (heading.isFinite()) latestImuHeadingRad = heading
+                    }
                 }
             }
             Sensor.TYPE_LINEAR_ACCELERATION -> {
-                if (vals.size < 2) return
-                val forward = vals[1].toDouble()
-                if (!forward.isFinite()) return
-                val heading = latestImuHeadingRad
-                val east = forward * sin(heading)
-                val north = forward * cos(heading)
+                if (vals.size < 3) return
+                val ax = vals[0].toDouble()
+                val ay = vals[1].toDouble()
+                val az = vals[2].toDouble()
+                if (!ax.isFinite() || !ay.isFinite() || !az.isFinite()) return
+                val r = latestRotationMatrix
+                val east: Double
+                val north: Double
+                if (r != null && r.size == 9) {
+                    // Full 3D device-to-world ENU projection (row 0 = East, row 1 = North)
+                    east = r[0].toDouble() * ax + r[1].toDouble() * ay + r[2].toDouble() * az
+                    north = r[3].toDouble() * ax + r[4].toDouble() * ay + r[5].toDouble() * az
+                } else {
+                    val heading = latestImuHeadingRad
+                    east = ay * sin(heading)
+                    north = ay * cos(heading)
+                }
+                if (!east.isFinite() || !north.isFinite()) return
                 val st = synchronized(ekfLock) { ekf.predictImu(east, north, nowMs) }
                 if (st != null && st.speedMps.isFinite()) {
                     latestImuSpeedEst = st.speedMps
@@ -650,6 +805,7 @@ class ItizuGnssController(
     private fun registerThermalObserver() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                if (!running.get() || disposed.get()) return@OnThermalStatusChangedListener
                 thermalStatus = status
                 emitEvent(
                     mapOf(
@@ -664,6 +820,7 @@ class ItizuGnssController(
                 thermalListener = listener
             }
             thermalStatus = queryCurrentThermalStatus()
+            lastThermalHeadroomPollMs = SystemClock.elapsedRealtime()
             val h = queryThermalHeadroom()
             if (h > 0f && h.isFinite()) {
                 thermalHeadroomSupported = true
@@ -689,7 +846,7 @@ class ItizuGnssController(
 
     private fun queryThermalHeadroom(): Float =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching { powerManager.getThermalHeadroom(0) }.getOrDefault(0f)
+            runCatching { powerManager.getThermalHeadroom(0) }.getOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
         } else {
             0f
         }
@@ -699,7 +856,7 @@ class ItizuGnssController(
             val active = connectivityManager.activeNetwork ?: return true
             val caps = connectivityManager.getNetworkCapabilities(active) ?: return true
             !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             true
         }
     }
@@ -710,10 +867,18 @@ class ItizuGnssController(
                 isOfflineNetwork = checkNetworkOfflineNow()
             }
             override fun onLost(network: Network) {
-                isOfflineNetwork = checkNetworkOfflineNow()
+                val active = runCatching { connectivityManager.activeNetwork }.getOrNull()
+                isOfflineNetwork = if (active == null || active == network) {
+                    true
+                } else {
+                    checkNetworkOfflineNow()
+                }
             }
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                isOfflineNetwork = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val active = runCatching { connectivityManager.activeNetwork }.getOrNull()
+                if (active == null || active == network) {
+                    isOfflineNetwork = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                }
             }
         }
         val added = runCatching { connectivityManager.registerDefaultNetworkCallback(cb) }.isSuccess
@@ -729,6 +894,11 @@ class ItizuGnssController(
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {
-        mainHandler.post { onEvent(payload) }
+        if (disposed.get()) return
+        mainHandler.post {
+            if (!disposed.get()) {
+                onEvent(payload)
+            }
+        }
     }
 }

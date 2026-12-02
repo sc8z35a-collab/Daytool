@@ -31,23 +31,47 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
   final Set<String> _selected = {};
   String? _error;
   bool _loading = true;
+  bool _disposing = false;
+  int _openSeq = 0;
+  late final PassController _ctrl = ref.read(passControllerProvider.notifier);
 
   @override
   void initState() {
     super.initState();
+    _ctrl.registerWiper(_wipe);
     unawaited(_loadVolumes());
   }
 
+  void _wipe() {
+    _openSeq++;
+    _volumes = null;
+    _listing = null;
+    _selected.clear();
+    if (!_disposing && mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _disposing = true;
+    _ctrl.unregisterWiper(_wipe);
+    super.dispose();
+  }
+
   Future<void> _loadVolumes() async {
+    final seq = ++_openSeq;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final v = await ref.read(passChannelProvider).browserVolumes();
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       setState(() {
         _volumes = v;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       setState(() {
         _error = passErrorMessage(e);
         _loading = false;
@@ -56,19 +80,20 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
   }
 
   Future<void> _open(String path) async {
+    final seq = ++_openSeq;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
       final l = await ref.read(passChannelProvider).browserList(path, kinds: widget.mode == PassBrowseMode.pickFolder ? {'none'} : widget.kinds);
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       setState(() {
         _listing = l;
         _loading = false;
       });
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || seq != _openSeq) return;
       setState(() {
         _error = passErrorMessage(e);
         _loading = false;
@@ -131,7 +156,14 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
   Widget _content() {
     final volumes = _volumes;
     if (_error != null && volumes == null) {
-      return Padding(padding: const EdgeInsets.all(16), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger));
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger),
+          const SizedBox(height: 12),
+          OutlinedButton(onPressed: _loadVolumes, child: const Text('再試行')),
+        ],
+      );
     }
     if (volumes != null && !volumes.allFilesAccess) {
       return ListView(
@@ -149,7 +181,16 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
           ),
           const SizedBox(height: 14),
           FilledButton(
-            onPressed: () => ref.read(passChannelProvider).browserRequestAccess(),
+            onPressed: () async {
+              try {
+                final opened = await ref.read(passChannelProvider).browserRequestAccess();
+                if (!opened && mounted) {
+                  showPassSnack(context, '設定画面を開けませんでした');
+                }
+              } catch (e) {
+                if (mounted) showPassSnack(context, passErrorMessage(e));
+              }
+            },
             child: const Text('設定で許可する'),
           ),
         ],
@@ -157,15 +198,28 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
     }
     final listing = _listing;
     if (listing == null) {
+      final vols = volumes?.volumes ?? const <PassVolume>[];
+      if (vols.isEmpty) {
+        return ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('利用できるストレージがありません', textAlign: TextAlign.center, style: TextStyle(fontSize: 12.5, color: DaytoolColors.inkMuted)),
+            ),
+            OutlinedButton(onPressed: _loadVolumes, child: const Text('再読み込み')),
+          ],
+        );
+      }
       return ListView(
         padding: const EdgeInsets.all(12),
         children: [
-          for (final v in volumes?.volumes ?? const <PassVolume>[])
+          for (final v in vols)
             ListTile(
               leading: Icon(v.removable ? Icons.sd_storage_outlined : Icons.smartphone_outlined),
               title: Text(v.label),
               subtitle: Text(v.path, style: const TextStyle(fontSize: 11)),
-              onTap: () => _open(v.path),
+              onTap: () => unawaited(_open(v.path)),
             ),
         ],
       );
@@ -188,7 +242,11 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
                 title: Text(listing.parent.isEmpty ? 'ストレージ一覧' : '上のフォルダ'),
                 onTap: () {
                   if (listing.parent.isEmpty) {
-                    setState(() => _listing = null);
+                    _openSeq++;
+                    setState(() {
+                      _listing = null;
+                      _error = null;
+                    });
                   } else {
                     unawaited(_open(listing.parent));
                   }

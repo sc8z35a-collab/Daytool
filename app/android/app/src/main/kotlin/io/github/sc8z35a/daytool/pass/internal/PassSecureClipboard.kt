@@ -19,8 +19,14 @@ object ClipboardClearPolicy {
     fun shouldClear(currentHash: ByteArray?, ourHash: ByteArray, changedSinceCopy: Boolean): Boolean =
         if (currentHash != null) MessageDigest.isEqual(currentHash, ourHash) else !changedSinceCopy
 
-    fun hash(text: CharSequence): ByteArray =
-        MessageDigest.getInstance("SHA-256").digest(text.toString().toByteArray(Charsets.UTF_8))
+    fun hash(text: CharSequence): ByteArray {
+        val bytes = text.toString().toByteArray(Charsets.UTF_8)
+        return try {
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+        } finally {
+            bytes.fill(0)
+        }
+    }
 }
 
 /**
@@ -41,7 +47,8 @@ class PassSecureClipboard(private val context: Context) {
     @Volatile
     private var changedSinceCopy = false
     private var listener: ClipboardManager.OnPrimaryClipChangedListener? = null
-    private var ignoreNextChange = false
+    private var pendingSelfChanges = 0
+    private var lastCopiedTimestampMs = 0L
 
     private val clipboard: ClipboardManager?
         get() = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -60,17 +67,36 @@ class PassSecureClipboard(private val context: Context) {
                 true,
             )
         }
+        try {
+            ensureListenerRegistered(cm)
+        } catch (_: Throwable) {
+            newHash.fill(0)
+            return false
+        }
         synchronized(lock) {
-            try {
-                ensureListenerLocked(cm)
-                changedSinceCopy = false
-                ignoreNextChange = true
-                cm.setPrimaryClip(clip)
-            } catch (_: Throwable) {
-                ignoreNextChange = false
-                newHash.fill(0)
-                return false
+            changedSinceCopy = false
+            pendingSelfChanges++
+        }
+        try {
+            cm.setPrimaryClip(clip)
+        } catch (_: Throwable) {
+            synchronized(lock) {
+                pendingSelfChanges = (pendingSelfChanges - 1).coerceAtLeast(0)
             }
+            newHash.fill(0)
+            return false
+        }
+        val descTs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                cm.primaryClipDescription?.timestamp ?: 0L
+            } catch (_: Throwable) {
+                0L
+            }
+        } else {
+            0L
+        }
+        synchronized(lock) {
+            lastCopiedTimestampMs = descTs
             ourHash?.fill(0)
             ourHash = newHash
             scheduleLocked()
@@ -78,19 +104,44 @@ class PassSecureClipboard(private val context: Context) {
         return true
     }
 
-    private fun ensureListenerLocked(cm: ClipboardManager) {
-        if (listener != null) return
-        val l = ClipboardManager.OnPrimaryClipChangedListener {
-            synchronized(lock) {
-                if (ignoreNextChange) {
-                    ignoreNextChange = false
+    private fun ensureListenerRegistered(cm: ClipboardManager) {
+        val toRegister: ClipboardManager.OnPrimaryClipChangedListener = synchronized(lock) {
+            if (listener != null) return
+            val created = ClipboardManager.OnPrimaryClipChangedListener {
+                val curTs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        cm.primaryClipDescription?.timestamp ?: 0L
+                    } catch (_: Throwable) {
+                        0L
+                    }
                 } else {
-                    changedSinceCopy = true
+                    0L
+                }
+                synchronized(lock) {
+                    if (pendingSelfChanges > 0) {
+                        pendingSelfChanges--
+                        if (curTs > 0L && lastCopiedTimestampMs > 0L && curTs > lastCopiedTimestampMs) {
+                            // Timestamp jumped ahead of our own copy: another app wrote after a suppressed self-event.
+                            changedSinceCopy = true
+                        }
+                    } else if (curTs > 0L && lastCopiedTimestampMs > 0L && curTs == lastCopiedTimestampMs) {
+                        // Duplicate callback for our own copy; do not mark changed.
+                    } else {
+                        changedSinceCopy = true
+                    }
                 }
             }
+            listener = created
+            created
         }
-        cm.addPrimaryClipChangedListener(l)
-        listener = l
+        try {
+            cm.addPrimaryClipChangedListener(toRegister)
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                if (listener === toRegister) listener = null
+            }
+            throw t
+        }
     }
 
     private fun scheduleLocked() {
@@ -112,6 +163,8 @@ class PassSecureClipboard(private val context: Context) {
             existing.fill(0)
             ourHash = null
             changed = changedSinceCopy
+            pendingSelfChanges = 0
+            lastCopiedTimestampMs = 0L
         }
         val cm = clipboard ?: run {
             hash.fill(0)
@@ -148,7 +201,8 @@ class PassSecureClipboard(private val context: Context) {
             pendingClear = null
             ourHash?.fill(0)
             ourHash = null
-            ignoreNextChange = false
+            pendingSelfChanges = 0
+            lastCopiedTimestampMs = 0L
             listener.also { listener = null }
         }
         oldListener?.let { l ->

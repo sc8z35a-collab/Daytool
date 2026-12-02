@@ -100,7 +100,14 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
       buckets = const []; // album filter unavailable; "all media" still works
     }
     if (!mounted) return;
-    setState(() => _buckets = _withAllBucket(buckets));
+    final nextBuckets = _withAllBucket(buckets);
+    setState(() {
+      _buckets = nextBuckets;
+      if (nextBuckets.isNotEmpty &&
+          !nextBuckets.any((b) => b.bucketId == _selectedBucketId)) {
+        _selectedBucketId = '__ALL__';
+      }
+    });
     await _reloadItems();
   }
 
@@ -118,12 +125,17 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
 
   Future<void> _reloadItems() async {
     final generation = ++_queryGeneration;
+    _stopAutoScroll();
     setState(() {
       _loading = true;
       _loadingMore = false;
       _items.clear();
       _hasMore = false;
       _lastTappedIndex = null;
+      _dragSelecting = false;
+      _dragAnchorIndex = null;
+      _dragCurrentIndex = null;
+      _dragBaselineSelection = const {};
     });
     try {
       final page = await ref.read(mediaPickerChannelProvider).queryMediaStorePage(
@@ -176,6 +188,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   }
 
   void _onScroll() {
+    if (!_scrollController.hasClients) return;
     if (_scrollController.position.pixels >=
         _scrollController.position.maxScrollExtent - 320) {
       _loadNextPage();
@@ -183,6 +196,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   }
 
   void _toggleItem(int index) {
+    if (index < 0 || index >= _items.length) return;
     final item = _items[index];
     HapticFeedback.selectionClick();
     setState(() {
@@ -231,7 +245,10 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
 
     // If user previously tapped another item and now long-presses a new item,
     // immediately sweep-select the contiguous range [lastTapped .. hitIdx] as well!
-    final rangeStart = (_lastTappedIndex != null && addMode && _lastTappedIndex != hitIdx)
+    final validLastTap = _lastTappedIndex != null &&
+        _lastTappedIndex! >= 0 &&
+        _lastTappedIndex! < _items.length;
+    final rangeStart = (validLastTap && addMode && _lastTappedIndex != hitIdx)
         ? _lastTappedIndex!
         : hitIdx;
 
@@ -282,7 +299,8 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   }
 
   void _applyDragRange(int anchor, int current) {
-    final start = anchor < current ? anchor : current;
+    final rawStart = anchor < current ? anchor : current;
+    final start = rawStart < 0 ? 0 : rawStart;
     final end = anchor > current ? anchor : current;
     final next = Map<String, NativeMediaItem>.from(_dragBaselineSelection);
     for (var i = start; i <= end && i < _items.length; i++) {
@@ -303,7 +321,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   void _ensureAutoScrollRunning() {
     if (_autoScrollTimer != null) return;
     _autoScrollTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
-      if (!_dragSelecting || !_scrollController.hasClients) {
+      if (!mounted || !_dragSelecting || !_scrollController.hasClients) {
         _stopAutoScroll();
         return;
       }
@@ -341,11 +359,17 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   @override
   Widget build(BuildContext context) {
     final screenH = MediaQuery.of(context).size.height;
+    final effectiveBucketId =
+        _buckets.any((b) => b.bucketId == _selectedBucketId)
+            ? _selectedBucketId
+            : null;
 
-    return SizedBox(
-      height: screenH * 0.85,
-      child: Column(
-        children: [
+    return SafeArea(
+      top: false,
+      child: SizedBox(
+        height: screenH * 0.85,
+        child: Column(
+          children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
             // The buttons move below the title where they do not fit beside it (the row
@@ -384,9 +408,13 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                     FilledButton(
                       onPressed: _selectedByUri.isEmpty
                           ? null
-                          : () => Navigator.of(context).pop(
-                                _selectedByUri.values.toList(),
-                              ),
+                          : () {
+                              if (ModalRoute.of(context)?.isCurrent ?? false) {
+                                Navigator.of(context).pop(
+                                  _selectedByUri.values.toList(),
+                                );
+                              }
+                            },
                       child: Text('追加 (${_selectedByUri.length})'),
                     ),
                   ],
@@ -401,7 +429,8 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
               children: [
                 Expanded(
                   child: DropdownButtonFormField<String>(
-                    initialValue: _selectedBucketId,
+                    key: ValueKey('bucket_dd_$effectiveBucketId'),
+                    initialValue: effectiveBucketId,
                     isDense: true,
                     // Fill the width and ellipsize: a long album name otherwise pushed the
                     // dropdown past the screen edge
@@ -421,11 +450,13 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                           ),
                         )
                         .toList(),
-                    onChanged: (v) {
-                      if (v == null) return;
-                      setState(() => _selectedBucketId = v);
-                      _reloadItems();
-                    },
+                    onChanged: _buckets.isEmpty
+                        ? null
+                        : (v) {
+                            if (v == null) return;
+                            setState(() => _selectedBucketId = v);
+                            _reloadItems();
+                          },
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -442,6 +473,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                   ],
                   selected: {_mediaFilter},
                   onSelectionChanged: (sel) {
+                    if (sel.isEmpty) return;
                     setState(() => _mediaFilter = sel.first);
                     _reloadItems();
                   },
@@ -514,6 +546,8 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                                     }
                                     final item = _items[index];
                                     final selected = _selectedByUri.containsKey(item.uri);
+                                    final safeDurationMs =
+                                        item.durationMs > 0 ? item.durationMs : 0;
                                     return GestureDetector(
                                       onTap: () => _toggleItem(index),
                                       child: AnimatedScale(
@@ -546,7 +580,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                                                     borderRadius: BorderRadius.circular(3),
                                                   ),
                                                   child: Text(
-                                                    '${(item.durationMs / 1000).toStringAsFixed(1)}s',
+                                                    '${(safeDurationMs / 1000).toStringAsFixed(1)}s',
                                                     style: const TextStyle(
                                                       fontSize: 9,
                                                       color: DaytoolColors.background,
@@ -601,6 +635,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

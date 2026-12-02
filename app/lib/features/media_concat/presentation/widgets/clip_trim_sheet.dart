@@ -103,7 +103,9 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                     icon: const Icon(Icons.delete_outline, size: 19, color: DaytoolColors.danger),
                     onPressed: () {
                       ctrl.removeClip(clip.id);
-                      Navigator.of(context).pop();
+                      if (ModalRoute.of(context)?.isCurrent ?? false) {
+                        Navigator.of(context).pop();
+                      }
                     },
                   ),
                 ],
@@ -160,21 +162,25 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                 ),
                 if (clip.sourceTotalTicks > kMinClipTicks) ...[
                   const SizedBox(height: 6),
-                  RangeSlider(
-                    min: 0,
-                    max: clip.sourceTotalTicks.toDouble(),
-                    divisions: clip.sourceTotalTicks.clamp(1, 2000),
-                    values: RangeValues(
-                      clip.trimStartTicks.toDouble().clamp(0, clip.sourceTotalTicks.toDouble()),
-                      clip.trimEndTicks.toDouble().clamp(0, clip.sourceTotalTicks.toDouble()),
-                    ),
-                    onChangeStart: (_) => ctrl.beginEditGesture(),
-                    onChangeEnd: (_) => ctrl.endEditGesture(),
-                    onChanged: (range) {
-                      final s = range.start.round();
-                      var e = range.end.round();
-                      if (e <= s) e = s + kMinClipTicks;
-                      ctrl.updateVideoTrimTicks(clip.id, s, e);
+                  Builder(
+                    builder: (_) {
+                      final maxD = clip.sourceTotalTicks.toDouble();
+                      final startD = clip.trimStartTicks.toDouble().clamp(0.0, maxD);
+                      final endD = clip.trimEndTicks.toDouble().clamp(startD, maxD);
+                      return RangeSlider(
+                        min: 0,
+                        max: maxD,
+                        divisions: clip.sourceTotalTicks.clamp(1, 2000),
+                        values: RangeValues(startD, endD),
+                        onChangeStart: (_) => ctrl.beginEditGesture(),
+                        onChangeEnd: (_) => ctrl.endEditGesture(),
+                        onChanged: (range) {
+                          final s = range.start.round();
+                          var e = range.end.round();
+                          if (e <= s) e = s + kMinClipTicks;
+                          ctrl.updateVideoTrimTicks(clip.id, s, e);
+                        },
+                      );
                     },
                   ),
                 ],
@@ -225,7 +231,7 @@ class _ClipTrimSheetState extends ConsumerState<ClipTrimSheet> {
                     OutlinedButton.icon(
                       onPressed: () async {
                         await ctrl.applyDurationTicksToAllImages(clip.effectiveTicks);
-                        if (context.mounted) {
+                        if (mounted && context.mounted) {
                           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                             SnackBar(
                               content: Text(
@@ -341,6 +347,9 @@ class _StepperRow extends StatelessWidget {
         }
         // Small phones / large fonts: the label goes above, and the buttons shrink to the
         // width instead of being pushed off screen (or the value wrapping onto two lines).
+        final boundedWidth = constraints.maxWidth.isFinite
+            ? math.max(stepperWidth, constraints.maxWidth)
+            : stepperWidth;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -350,7 +359,7 @@ class _StepperRow extends StatelessWidget {
               fit: BoxFit.scaleDown,
               alignment: Alignment.centerLeft,
               child: SizedBox(
-                width: math.max(stepperWidth, constraints.maxWidth),
+                width: boundedWidth,
                 child: stepper,
               ),
             ),

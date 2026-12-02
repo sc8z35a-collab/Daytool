@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -44,11 +43,18 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   List<PassMediaItem> _items = const [];
   List<PassResumeJob> _resume = const [];
   bool _loading = true;
+  bool _startingImport = false;
+  bool _disposing = false;
+  int _reloadSeq = 0;
+  int _batchFinishSeq = 0;
   String? _error;
   _ImportProgress? _progress;
   final List<String> _messages = [];
   StreamSubscription<Map<Object?, Object?>>? _events;
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
+
+  static int _safeInt(Object? v, [int fallback = 0]) =>
+      v is num && v.isFinite ? v.toInt() : fallback;
 
   @override
   void initState() {
@@ -60,13 +66,18 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   }
 
   void _wipe() {
+    _reloadSeq++;
+    _startingImport = false;
     _items = const [];
     _resume = const [];
     _progress = null;
+    _messages.clear();
+    if (!_disposing && mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _disposing = true;
     _ctrl.unregisterWiper(_wipe);
     _events?.cancel();
     super.dispose();
@@ -79,43 +90,52 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
       case 'progress':
         setState(() => _progress = _ImportProgress(
               name: '${e['name'] ?? ''}',
-              done: (e['doneBytes'] as num?)?.toInt() ?? 0,
-              total: (e['totalBytes'] as num?)?.toInt() ?? 0,
-              etaMs: (e['etaMs'] as num?)?.toInt() ?? 0,
-              index: (e['index'] as num?)?.toInt() ?? 0,
-              count: (e['count'] as num?)?.toInt() ?? 1,
+              done: _safeInt(e['doneBytes']).clamp(0, 1 << 62),
+              total: _safeInt(e['totalBytes']).clamp(0, 1 << 62),
+              etaMs: _safeInt(e['etaMs']).clamp(0, 1 << 62),
+              index: _safeInt(e['index']).clamp(0, 1 << 30),
+              count: _safeInt(e['count'], 1).clamp(1, 1 << 30),
             ));
       case 'jobFinished':
-        final removed = (e['removed'] as List?)?.length ?? 0;
-        _messages.add('${e['name']}: 暗号化しました${removed > 0 ? '（メタデータ $removed 種を除去）' : ''}');
+        final rawRemoved = e['removed'];
+        final removed = rawRemoved is List ? rawRemoved.length : 0;
+        _messages.add('${e['name'] ?? ''}: 暗号化しました${removed > 0 ? '（メタデータ $removed 種を除去）' : ''}');
       case 'jobFailed':
-        _messages.add('${e['name']}: ${e['message'] ?? e['code']}');
+        final detail = '${e['message'] ?? e['code'] ?? '取り込みに失敗しました'}';
+        _messages.add('${e['name'] ?? ''}: $detail');
       case 'jobInterrupted':
-        _messages.add('${e['name']}: 中断しました（暗号化済みの部分だけ保持・再開できます）');
+        _messages.add('${e['name'] ?? ''}: 中断しました（暗号化済みの部分だけ保持・再開できます）');
       case 'batchFinished':
+        _batchFinishSeq++;
         setState(() => _progress = null);
         if (_messages.isNotEmpty) showPassSnack(context, _messages.join('\n'));
         _messages.clear();
         unawaited(_reload());
       case 'resumePruned':
-        showPassSnack(context, '期限切れの未完了ジョブ ${e['count']} 件（${formatBytes((e['bytes'] as num?)?.toInt() ?? 0)}）を削除しました');
+        final count = _safeInt(e['count']).clamp(0, 1 << 30);
+        final bytes = _safeInt(e['bytes']).clamp(0, 1 << 62);
+        if (count > 0) {
+          showPassSnack(context, '期限切れの未完了ジョブ $count 件（${formatBytes(bytes)}）を削除しました');
+        }
     }
   }
 
   Future<void> _reload({bool pruneNotice = false}) async {
+    final seq = ++_reloadSeq;
     final ch = ref.read(passChannelProvider);
     try {
       final items = await ch.mediaList();
       final resume = await ch.resumeList();
-      if (!mounted) return;
+      if (!mounted || seq != _reloadSeq) return;
+      final sorted = List<PassMediaItem>.of(items)..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
       setState(() {
-        _items = items..sort((a, b) => b.createdAtMs.compareTo(a.createdAtMs));
+        _items = sorted;
         _resume = resume.jobs;
         _loading = false;
         _error = null;
       });
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _reloadSeq) {
         setState(() {
           _loading = false;
           _error = passErrorMessage(e);
@@ -125,12 +145,14 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   }
 
   Future<void> _import() async {
-    final paths = await Navigator.of(context).push<List<String>>(
-      DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFiles, kinds: {'jpeg', 'png', 'mp4', 'mov', 'text'})),
-    );
-    if (paths == null || paths.isEmpty || !mounted) return;
-    final ch = ref.read(passChannelProvider);
+    if (_startingImport || _progress != null) return;
+    setState(() => _startingImport = true);
     try {
+      final paths = await Navigator.of(context).push<List<String>>(
+        DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFiles, kinds: {'jpeg', 'png', 'mp4', 'mov', 'text'})),
+      );
+      if (paths == null || paths.isEmpty || !mounted) return;
+      final ch = ref.read(passChannelProvider);
       final est = await ch.importEstimate(paths);
       final settings = await ch.settingsGet();
       if (!mounted) return;
@@ -139,11 +161,16 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
         builder: (dlg) => _ImportConfirmDialog(estimate: est, count: paths.length, settings: settings),
       );
       if (strip == null || !mounted) return;
+      final batchSeqBefore = _batchFinishSeq;
       await ch.importStart(paths, strip: strip ? null : false);
       if (!mounted) return;
-      setState(() => _progress = _ImportProgress(name: '', done: 0, total: est.totalBytes, etaMs: est.etaMs, index: 0, count: paths.length));
+      if (_progress == null && _batchFinishSeq == batchSeqBefore) {
+        setState(() => _progress = _ImportProgress(name: '', done: 0, total: est.totalBytes, etaMs: est.etaMs, index: 0, count: paths.length));
+      }
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _startingImport = false);
     }
   }
 
@@ -158,9 +185,10 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
       ),
     );
     if (n == null || n.isEmpty || !mounted) return;
-    final fileName = n.endsWith('.txt') || n.endsWith('.md') ? n : '$n.md';
+    final lower = n.toLowerCase();
+    final fileName = lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.markdown') ? n : '$n.md';
     try {
-      await ref.read(passChannelProvider).mediaAddText(fileName, Uint8List.fromList(utf8.encode('')));
+      await ref.read(passChannelProvider).mediaAddText(fileName, Uint8List(0));
       if (mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
@@ -171,16 +199,18 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
     final action = await showModalBottomSheet<String>(
       context: context,
       builder: (sheet) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text('${formatBytes(item.size)}${item.stripped ? '・メタデータ除去済み' : ''}')),
-            const Divider(),
-            ListTile(leading: const Icon(Icons.download_outlined), title: const Text('書き出し（復号してフォルダへ保存）'), onTap: () => Navigator.of(sheet).pop('export')),
-            ListTile(leading: const Icon(Icons.enhanced_encryption_outlined), title: const Text('暗号化カプセルで共有（.bpass26）'), onTap: () => Navigator.of(sheet).pop('share')),
-            ListTile(leading: const Icon(Icons.drive_file_rename_outline), title: const Text('名前を変更'), onTap: () => Navigator.of(sheet).pop('rename')),
-            ListTile(leading: const Icon(Icons.delete_outline, color: DaytoolColors.danger), title: const Text('削除'), onTap: () => Navigator.of(sheet).pop('delete')),
-          ],
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text('${formatBytes(item.size)}${item.stripped ? '・メタデータ除去済み' : ''}')),
+              const Divider(),
+              ListTile(leading: const Icon(Icons.download_outlined), title: const Text('書き出し（復号してフォルダへ保存）'), onTap: () => Navigator.of(sheet).pop('export')),
+              ListTile(leading: const Icon(Icons.enhanced_encryption_outlined), title: const Text('暗号化カプセルで共有（.bpass26）'), onTap: () => Navigator.of(sheet).pop('share')),
+              ListTile(leading: const Icon(Icons.drive_file_rename_outline), title: const Text('名前を変更'), onTap: () => Navigator.of(sheet).pop('rename')),
+              ListTile(leading: const Icon(Icons.delete_outline, color: DaytoolColors.danger), title: const Text('削除'), onTap: () => Navigator.of(sheet).pop('delete')),
+            ],
+          ),
         ),
       ),
     );
@@ -238,27 +268,46 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
           key: const ValueKey('pass_media_import'),
           tooltip: '取り込む',
           icon: const Icon(Icons.add_photo_alternate_outlined, size: 20),
-          onPressed: progress == null ? _import : null,
+          onPressed: progress == null && !_startingImport ? _import : null,
         ),
       ],
       body: Column(
         children: [
-          for (final job in _resume) _ResumeBanner(job: job, onChanged: _reload, busy: progress != null),
+          if (_resume.isNotEmpty)
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final job in _resume)
+                      _ResumeBanner(job: job, onChanged: _reload, busy: progress != null || _startingImport),
+                  ],
+                ),
+              ),
+            ),
           if (progress != null)
-            _ProgressPanel(progress: progress, onCancel: () => ref.read(passChannelProvider).importCancel()),
+            _ProgressPanel(
+              progress: progress,
+              onCancel: () => unawaited(ref.read(passChannelProvider).importCancel().catchError((_) {})),
+            ),
           if (_error != null) Padding(padding: const EdgeInsets.all(12), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger)),
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink))
                 : _items.isEmpty
                     ? const Center(
-                        child: Text('写真・動画・メモを取り込むと、ここに暗号化して保存されます', style: TextStyle(fontSize: 12.5, color: DaytoolColors.inkMuted)),
+                        child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Text('写真・動画・メモを取り込むと、ここに暗号化して保存されます', textAlign: TextAlign.center, style: TextStyle(fontSize: 12.5, color: DaytoolColors.inkMuted)),
+                        ),
                       )
                     : LayoutBuilder(
                         builder: (context, c) {
                           final cols = (c.maxWidth / 120).floor().clamp(2, 6);
                           final dpr = MediaQuery.devicePixelRatioOf(context);
                           final cell = c.maxWidth / cols;
+                          final thumbPx = (cell * dpr).round();
                           return GridView.builder(
                             padding: const EdgeInsets.all(8),
                             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: cols, mainAxisSpacing: 6, crossAxisSpacing: 6, childAspectRatio: 0.82),
@@ -282,7 +331,7 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
                                             ? PassSecureImage(
                                                 key: ValueKey('pass_thumb_${item.id}'),
                                                 load: () => ref.read(passChannelProvider).mediaThumb(item.id),
-                                                targetWidth: (cell * dpr).round(),
+                                                targetWidth: thumbPx > 0 ? thumbPx : null,
                                               )
                                             : Container(
                                                 color: DaytoolColors.surfaceElevated,
@@ -297,6 +346,8 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
                                     Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
                                     Text(
                                       '${item.isVideo ? '動画' : item.isText ? 'テキスト' : '画像'}・${formatBytes(item.size)}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(fontSize: 10, color: DaytoolColors.inkMuted),
                                     ),
                                   ],
@@ -313,7 +364,7 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   }
 }
 
-class _PassNameInputDialog extends StatefulWidget {
+class _PassNameInputDialog extends ConsumerStatefulWidget {
   const _PassNameInputDialog({
     required this.title,
     required this.label,
@@ -327,14 +378,22 @@ class _PassNameInputDialog extends StatefulWidget {
   final String confirmLabel;
 
   @override
-  State<_PassNameInputDialog> createState() => _PassNameInputDialogState();
+  ConsumerState<_PassNameInputDialog> createState() => _PassNameInputDialogState();
 }
 
-class _PassNameInputDialogState extends State<_PassNameInputDialog> {
+class _PassNameInputDialogState extends ConsumerState<_PassNameInputDialog> {
   late final TextEditingController _ctrl = TextEditingController(text: widget.initialText);
+  late final PassController _passCtrl = ref.read(passControllerProvider.notifier);
+
+  @override
+  void initState() {
+    super.initState();
+    _passCtrl.registerWiper(_ctrl.clear);
+  }
 
   @override
   void dispose() {
+    _passCtrl.unregisterWiper(_ctrl.clear);
     _ctrl.clear();
     _ctrl.dispose();
     super.dispose();
@@ -343,6 +402,7 @@ class _PassNameInputDialogState extends State<_PassNameInputDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      scrollable: true,
       title: Text(widget.title, style: const TextStyle(fontSize: 15)),
       content: PassSecureTextField(controller: _ctrl, label: widget.label),
       actions: [
@@ -433,12 +493,21 @@ class _ProgressPanel extends StatelessWidget {
           const SizedBox(height: 6),
           LinearProgressIndicator(value: progress.fraction, minHeight: 4, color: DaytoolColors.ink, backgroundColor: DaytoolColors.border),
           const SizedBox(height: 4),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
             children: [
               Text('${formatBytes(progress.done)} / ${formatBytes(progress.total)}', style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11)),
-              const Spacer(),
-              Text(progress.etaMs > 0 ? '残り約${formatDuration(progress.etaMs)}' : '', style: const TextStyle(fontSize: 11)),
-              TextButton(onPressed: onCancel, child: const Text('中止')),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (progress.etaMs > 0)
+                    Text('残り約${formatDuration(progress.etaMs)}', style: const TextStyle(fontSize: 11)),
+                  TextButton(onPressed: onCancel, child: const Text('中止')),
+                ],
+              ),
             ],
           ),
         ],
@@ -447,7 +516,7 @@ class _ProgressPanel extends StatelessWidget {
   }
 }
 
-class _ResumeBanner extends ConsumerWidget {
+class _ResumeBanner extends ConsumerStatefulWidget {
   const _ResumeBanner({required this.job, required this.onChanged, required this.busy});
 
   final PassResumeJob job;
@@ -455,8 +524,19 @@ class _ResumeBanner extends ConsumerWidget {
   final bool busy;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final expires = job.expiresAtMs > 0 ? DateTime.fromMillisecondsSinceEpoch(job.expiresAtMs) : null;
+  ConsumerState<_ResumeBanner> createState() => _ResumeBannerState();
+}
+
+class _ResumeBannerState extends ConsumerState<_ResumeBanner> {
+  bool _acting = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final job = widget.job;
+    final expires = job.expiresAtMs > 0 && job.expiresAtMs <= 8640000000000000
+        ? DateTime.fromMillisecondsSinceEpoch(job.expiresAtMs)
+        : null;
+    final disabled = widget.busy || _acting;
     return Container(
       key: ValueKey('pass_resume_${job.itemId}'),
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -469,38 +549,47 @@ class _ResumeBanner extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('未完了のジョブ: ${job.name}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          Text('未完了のジョブ: ${job.name}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
           const SizedBox(height: 2),
           Text(
             '${(job.progress * 100).toStringAsFixed(0)}% 完了・保持中 ${formatBytes(job.partialBytes)}'
             '${expires != null ? '・${expires.month}/${expires.day} ${expires.hour.toString().padLeft(2, '0')}:${expires.minute.toString().padLeft(2, '0')} に自動削除' : '・手動で削除'}',
             style: const TextStyle(fontSize: 11, color: DaytoolColors.inkSecondary),
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          const SizedBox(height: 4),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 8,
+            runSpacing: 4,
             children: [
               TextButton(
-                onPressed: busy
+                onPressed: disabled
                     ? null
                     : () async {
+                        setState(() => _acting = true);
                         try {
                           await ref.read(passChannelProvider).discardJob(job.itemId);
                         } catch (e) {
                           if (context.mounted) showPassSnack(context, passErrorMessage(e));
+                        } finally {
+                          await widget.onChanged();
+                          if (mounted) setState(() => _acting = false);
                         }
-                        await onChanged();
                       },
                 child: const Text('今すぐ破棄'),
               ),
               FilledButton(
-                onPressed: busy
+                onPressed: disabled
                     ? null
                     : () async {
+                        setState(() => _acting = true);
                         try {
                           await ref.read(passChannelProvider).resumeJob(job.itemId);
                         } catch (e) {
                           if (context.mounted) showPassSnack(context, passErrorMessage(e));
-                          await onChanged();
+                          await widget.onChanged();
+                        } finally {
+                          if (mounted) setState(() => _acting = false);
                         }
                       },
                 child: const Text('再開'),
@@ -526,8 +615,9 @@ Future<void> sharePassCapsule(BuildContext context, WidgetRef ref, List<String> 
   );
   if (!ok || !context.mounted) return;
   final secrets = await collectPassCapsuleSecrets(context, passphraseLabel: '共有用パスフレーズ');
-  if (secrets == null || !context.mounted) return;
+  if (secrets == null) return;
   try {
+    if (!context.mounted) return;
     await runWithPassProgress(context, '暗号化カプセルを作成中…', () => ref.read(passChannelProvider).shareCapsule(
           mediaIds: mediaIds,
           masterPassword: secrets.master,

@@ -82,8 +82,10 @@ class MediaClip {
 
   int get effectiveDurationMs => effectiveTicks * kTickDurationMs;
   double get effectiveDurationSec => effectiveDurationMs / 1000.0;
-  double get trimStartSec => (trimStartTicks * kTickDurationMs) / 1000.0;
-  double get trimEndSec => (trimEndTicks * kTickDurationMs) / 1000.0;
+  double get trimStartSec =>
+      ((trimStartTicks < 0 ? 0 : trimStartTicks) * kTickDurationMs) / 1000.0;
+  double get trimEndSec =>
+      ((trimEndTicks < 0 ? 0 : trimEndTicks) * kTickDurationMs) / 1000.0;
 
   MediaClip copyWith({
     String? id,
@@ -130,15 +132,17 @@ class MediaClip {
   /// Merges freshly probed native metadata while preserving any user trims.
   MediaClip applyProbedMetadata(NativeMediaItem probed) {
     final nextSourceMs = probed.durationMs;
-    var nextTrimStart = trimStartTicks;
+    var nextTrimStart = trimStartTicks < 0 ? 0 : trimStartTicks;
     var nextTrimEnd = trimEndTicks;
 
     if (isVideo && nextSourceMs > 0) {
       final totalTicks =
           ((nextSourceMs + kTickDurationMs ~/ 2) ~/ kTickDurationMs)
               .clamp(kMinClipTicks, 720000);
-      final wasUntrimmed = sourceDurationMs <= 0 ||
-          (trimStartTicks == 0 && trimEndTicks == sourceTotalTicks);
+      final wasUntrimmed = (sourceDurationMs <= 0 &&
+              nextTrimStart == 0 &&
+              nextTrimEnd == durationTicks) ||
+          (nextTrimStart == 0 && nextTrimEnd == sourceTotalTicks);
       if (wasUntrimmed) {
         nextTrimStart = 0;
         nextTrimEnd = totalTicks;
@@ -176,10 +180,12 @@ class MediaClip {
     int defaultImageTicks = kDefaultImageTicks,
     String? id,
   }) {
-    final totalVideoTicks = item.isVideo && item.durationMs > 0
-        ? ((item.durationMs + kTickDurationMs ~/ 2) ~/ kTickDurationMs)
+    final safeDefaultTicks = defaultImageTicks.clamp(kMinClipTicks, kMaxImageTicks);
+    final safeDurationMs = item.durationMs > 0 ? item.durationMs : 0;
+    final totalVideoTicks = item.isVideo && safeDurationMs > 0
+        ? ((safeDurationMs + kTickDurationMs ~/ 2) ~/ kTickDurationMs)
             .clamp(kMinClipTicks, 720000)
-        : defaultImageTicks;
+        : safeDefaultTicks;
 
     return MediaClip(
       id: id ?? const Uuid().v4(),
@@ -187,11 +193,11 @@ class MediaClip {
       displayName: item.displayName,
       mimeType: item.mimeType,
       isVideo: item.isVideo,
-      width: item.width,
-      height: item.height,
-      sizeBytes: item.sizeBytes,
-      sourceDurationMs: item.durationMs,
-      durationTicks: item.isVideo ? totalVideoTicks : defaultImageTicks,
+      width: item.width > 0 ? item.width : 0,
+      height: item.height > 0 ? item.height : 0,
+      sizeBytes: item.sizeBytes > 0 ? item.sizeBytes : 0,
+      sourceDurationMs: safeDurationMs,
+      durationTicks: item.isVideo ? totalVideoTicks : safeDefaultTicks,
       trimStartTicks: 0,
       trimEndTicks: totalVideoTicks,
       hasAudio: item.isVideo && item.hasAudio,
@@ -224,26 +230,67 @@ class MediaClip {
         'metadataProbed': metadataProbed,
       };
 
+  static int _safeInt(Object? raw, int fallback, {int? min, int? max}) {
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is double && raw.isFinite) {
+      parsed = raw.toInt();
+    } else {
+      parsed = null;
+    }
+    var out = parsed ?? fallback;
+    if (min != null && out < min) out = min;
+    if (max != null && out > max) out = max;
+    return out;
+  }
+
   factory MediaClip.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'];
+    final rawUri = json['uri'];
+    if (rawId is! String || rawId.trim().isEmpty || rawUri is! String || rawUri.trim().isEmpty) {
+      throw const FormatException('MediaClip requires non-empty id and uri');
+    }
+    final isVideo = json['isVideo'] == true;
+    final durationTicks = _safeInt(
+      json['durationTicks'],
+      kDefaultImageTicks,
+      min: kMinClipTicks,
+      max: isVideo ? 720000 : kMaxImageTicks,
+    );
+    final trimStart = _safeInt(json['trimStartTicks'], 0, min: 0, max: 720000 - kMinClipTicks);
+    final rawTrimEnd = _safeInt(
+      json['trimEndTicks'],
+      isVideo ? durationTicks : kDefaultImageTicks,
+      min: kMinClipTicks,
+      max: 720000,
+    );
+    final trimEnd = rawTrimEnd >= trimStart + kMinClipTicks
+        ? rawTrimEnd
+        : (trimStart + kMinClipTicks).clamp(kMinClipTicks, 720000);
+    final rawName = json['displayName'];
+    final rawMime = json['mimeType'];
     return MediaClip(
-      id: json['id'] as String,
-      uri: json['uri'] as String,
-      displayName: (json['displayName'] as String?) ?? 'media',
-      mimeType: (json['mimeType'] as String?) ?? 'application/octet-stream',
-      isVideo: (json['isVideo'] as bool?) ?? false,
-      width: (json['width'] as num?)?.toInt() ?? 0,
-      height: (json['height'] as num?)?.toInt() ?? 0,
-      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
-      sourceDurationMs: (json['sourceDurationMs'] as num?)?.toInt() ?? 0,
-      durationTicks: (json['durationTicks'] as num?)?.toInt() ?? kDefaultImageTicks,
-      trimStartTicks: (json['trimStartTicks'] as num?)?.toInt() ?? 0,
-      trimEndTicks: (json['trimEndTicks'] as num?)?.toInt() ?? kDefaultImageTicks,
-      hasAudio: (json['hasAudio'] as bool?) ?? false,
-      rotationDegrees: (json['rotationDegrees'] as num?)?.toInt() ?? 0,
-      exifOrientation: (json['exifOrientation'] as num?)?.toInt() ?? 1,
-      isHdr: (json['isHdr'] as bool?) ?? false,
-      requiresImagePredecode: (json['requiresImagePredecode'] as bool?) ?? false,
-      metadataProbed: (json['metadataProbed'] as bool?) ?? false,
+      id: rawId,
+      uri: rawUri,
+      displayName: rawName is String && rawName.isNotEmpty ? rawName : 'media',
+      mimeType: rawMime is String && rawMime.isNotEmpty
+          ? rawMime
+          : 'application/octet-stream',
+      isVideo: isVideo,
+      width: _safeInt(json['width'], 0, min: 0),
+      height: _safeInt(json['height'], 0, min: 0),
+      sizeBytes: _safeInt(json['sizeBytes'], 0, min: 0),
+      sourceDurationMs: _safeInt(json['sourceDurationMs'], 0, min: 0),
+      durationTicks: durationTicks,
+      trimStartTicks: trimStart,
+      trimEndTicks: trimEnd,
+      hasAudio: isVideo && json['hasAudio'] == true,
+      rotationDegrees: _safeInt(json['rotationDegrees'], 0),
+      exifOrientation: _safeInt(json['exifOrientation'], 1, min: 0, max: 8),
+      isHdr: json['isHdr'] == true,
+      requiresImagePredecode: json['requiresImagePredecode'] == true,
+      metadataProbed: json['metadataProbed'] == true,
     );
   }
 

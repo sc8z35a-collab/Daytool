@@ -8,19 +8,19 @@ import '../../core/theme/daytool_theme.dart';
 /// headings, paragraphs, bullet / numbered lists, tables, block quotes, fenced code,
 /// horizontal rules, **bold** and `inline code`. Links are shown as plain text (offline viewer).
 class MarkdownLite extends StatelessWidget {
-  const MarkdownLite(this.source, {super.key});
+  const MarkdownLite(this.source, {super.key, this.selectable = true});
 
   final String source;
+  final bool selectable;
 
   @override
   Widget build(BuildContext context) {
     final blocks = parseMarkdownLite(source);
-    return SelectionArea(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [for (final b in blocks) _BlockView(block: b)],
-      ),
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [for (final b in blocks) _BlockView(block: b)],
     );
+    return selectable ? SelectionArea(child: content) : content;
   }
 }
 

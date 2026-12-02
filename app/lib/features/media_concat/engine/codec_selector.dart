@@ -92,7 +92,7 @@ class CodecSelector {
     }
 
     final cap = deviceSpec?.capabilityFor(format.videoCodec);
-    if (cap == null || !cap.hardwareAccelerated) {
+    if (cap == null || !cap.available || !cap.hardwareAccelerated) {
       return SelectedEncoder(
         backend: EncoderBackend.swFfmpeg,
         ffmpegEncoderName: swName,
