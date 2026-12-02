@@ -7,14 +7,15 @@ import android.security.keystore.KeyProperties
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 /**
  * Hardware-backed encrypted store (`StrongBox` preferred, TEE fallback) for SimBench v1.0:
@@ -35,11 +36,13 @@ class SimBenchVaultStore(private val context: Context) {
         private const val PCACHE_FILE = "vk_pipeline_cache.sealed"
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
-        private val VALID_EXPORT_FORMATS = setOf("mp4", "webm", "apng", "png", "csv")
-        private val VALID_EXPORT_FPS = setOf(24, 30, 60, 120)
+        private const val MAX_CONFIG_FILE_BYTES = 1024 * 1024
+        private const val MAX_BLUEPRINT_FILE_BYTES = 4 * 1024 * 1024
+        private const val MAX_PCACHE_FILE_BYTES = 34 * 1024 * 1024
+        private val ALLOWED_EXPORT_FORMATS = setOf("mp4", "webm", "apng", "png", "csv")
+        private val ALLOWED_EXPORT_FPS = setOf(24, 30, 60, 120)
+        private val storeLock = Any()
     }
-
-    private val ioLock = Any()
 
     data class Config(
         val qualityTierId: String = SimBenchGatePolicy.QualityTier.BALANCED_60.id,
@@ -64,16 +67,35 @@ class SimBenchVaultStore(private val context: Context) {
     }
 
     private val rootDir: File
-        get() = File(context.filesDir, ROOT_DIR).apply { mkdirs() }
+        get() = File(context.applicationContext.filesDir, ROOT_DIR).apply { mkdirs() }
 
     private val vaultDir: File
         get() = File(rootDir, VAULT_DIR).apply { mkdirs() }
 
-    fun readConfig(): Config {
+    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
+        val len = file.length()
+        if (len <= 0L || len > maxBytes.toLong()) {
+            throw SecurityException("Encrypted store file out of bounds: ${file.name}")
+        }
+        return file.readBytes()
+    }
+
+    private fun resolveVaultFile(id: String): Pair<String, File> {
+        val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64).ifEmpty { "scene" }
+        val base = vaultDir.canonicalFile
+        val target = File(base, "$safeId.sbvt1").canonicalFile
+        val basePath = base.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+        if (!target.path.startsWith(basePath)) {
+            throw SecurityException("Blueprint path escapes vault directory")
+        }
+        return safeId to target
+    }
+
+    fun readConfig(): Config = synchronized(storeLock) {
         val file = File(rootDir, CONFIG_FILE)
-        if (!file.exists()) return Config()
+        if (!file.isFile) return Config()
         return runCatching {
-            val plaintext = decryptAesGcm(file.readBytes(), aad = "SIMBENCH_CFG_V1")
+            val plaintext = decryptAesGcm(readBoundedFile(file, MAX_CONFIG_FILE_BYTES), aad = "SIMBENCH_CFG_V1")
             val json = try {
                 JSONObject(String(plaintext, Charsets.UTF_8))
             } finally {
@@ -93,19 +115,19 @@ class SimBenchVaultStore(private val context: Context) {
                 slowMotionScale = safeScale,
                 lastPresetId = preset,
                 exportFormat = json.optString("exportFormat", "mp4").let {
-                    if (it in VALID_EXPORT_FORMATS) it else "mp4"
+                    if (it in ALLOWED_EXPORT_FORMATS) it else "mp4"
                 },
                 exportFps = json.optInt("exportFps", 24).let {
-                    if (it in VALID_EXPORT_FPS) it else 24
+                    if (it in ALLOWED_EXPORT_FPS) it else 24
                 },
             )
         }.getOrElse { Config() }
     }
 
-    fun saveConfig(config: Config) {
+    fun saveConfig(config: Config) = synchronized(storeLock) {
         val safeScale = if (config.slowMotionScale.isFinite()) config.slowMotionScale.coerceIn(0.1, 2.0) else 1.0
-        val safeFormat = if (config.exportFormat in VALID_EXPORT_FORMATS) config.exportFormat else "mp4"
-        val safeFps = if (config.exportFps in VALID_EXPORT_FPS) config.exportFps else 24
+        val safeFormat = if (config.exportFormat in ALLOWED_EXPORT_FORMATS) config.exportFormat else "mp4"
+        val safeFps = if (config.exportFps in ALLOWED_EXPORT_FPS) config.exportFps else 24
         val json = JSONObject()
             .put("qualityTierId", SimBenchGatePolicy.QualityTier.fromId(config.qualityTierId).id)
             .put("optoThermalEnabled", config.optoThermalEnabled)
@@ -119,65 +141,72 @@ class SimBenchVaultStore(private val context: Context) {
             .put("exportFormat", safeFormat)
             .put("exportFps", safeFps)
         val raw = json.toString().toByteArray(Charsets.UTF_8)
-        val sealed = try {
-            encryptAesGcm(raw, aad = "SIMBENCH_CFG_V1")
+        try {
+            val sealed = encryptAesGcm(raw, aad = "SIMBENCH_CFG_V1")
+            atomicWrite(File(rootDir, CONFIG_FILE), sealed)
         } finally {
             raw.fill(0)
         }
-        atomicWrite(File(rootDir, CONFIG_FILE), sealed)
     }
 
     /** Stores a quarantined blueprint atomically with AES-256-GCM bound to its SHA-256 ID. */
-    fun saveQuarantinedBlueprint(id: String, sbirOrJsonBytes: ByteArray): String {
-        val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64).ifEmpty { "scene" }
+    fun saveQuarantinedBlueprint(id: String, sbirOrJsonBytes: ByteArray): String = synchronized(storeLock) {
+        if (sbirOrJsonBytes.size > MAX_BLUEPRINT_FILE_BYTES) {
+            throw SecurityException("Blueprint exceeds maximum vault size")
+        }
+        val (safeId, target) = resolveVaultFile(id)
         val sealed = encryptAesGcm(sbirOrJsonBytes, aad = "SIMBENCH_BP:$safeId")
-        val target = File(vaultDir, "$safeId.sbvt1")
         atomicWrite(target, sealed)
-        return safeId
+        safeId
     }
 
-    fun readQuarantinedBlueprint(id: String): ByteArray? {
-        val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
-        if (safeId.isEmpty()) return null
-        val target = File(vaultDir, "$safeId.sbvt1")
-        if (!target.exists()) return null
+    fun readQuarantinedBlueprint(id: String): ByteArray? = synchronized(storeLock) {
+        if (id.isBlank()) return null
+        val (safeId, target) = runCatching { resolveVaultFile(id) }.getOrNull() ?: return null
+        if (!target.isFile) return null
         return runCatching {
-            decryptAesGcm(target.readBytes(), aad = "SIMBENCH_BP:$safeId")
+            decryptAesGcm(readBoundedFile(target, MAX_BLUEPRINT_FILE_BYTES), aad = "SIMBENCH_BP:$safeId")
         }.getOrNull()
     }
 
     /** Seals a Vulkan `VkPipelineCache` blob with Keystore HMAC-SHA256 bound to driver fingerprint. */
-    fun sealPipelineCache(driverFingerprint: String, rawCache: ByteArray): Boolean {
-        if (rawCache.size > 32 * 1024 * 1024) return false
+    fun sealPipelineCache(driverFingerprint: String, rawCache: ByteArray): Boolean = synchronized(storeLock) {
+        if (driverFingerprint.isEmpty() || rawCache.size > 32 * 1024 * 1024) return false
         return runCatching {
             val fpBytes = driverFingerprint.toByteArray(Charsets.UTF_8)
+            if (fpBytes.isEmpty() || fpBytes.size > 512) return false
             val mac = Mac.getInstance("HmacSHA256")
             mac.init(getOrCreateHmacKey())
             mac.update(fpBytes)
             mac.update(rawCache)
             val tag = mac.doFinal()
-
-            val buf = ByteBuffer.allocate(4 + fpBytes.size + 4 + rawCache.size + tag.size)
-            buf.putInt(fpBytes.size)
-            buf.put(fpBytes)
-            buf.putInt(rawCache.size)
-            buf.put(rawCache)
-            buf.put(tag)
-            atomicWrite(File(rootDir, PCACHE_FILE), buf.array())
-            true
+            try {
+                val buf = ByteBuffer.allocate(4 + fpBytes.size + 4 + rawCache.size + tag.size)
+                buf.putInt(fpBytes.size)
+                buf.put(fpBytes)
+                buf.putInt(rawCache.size)
+                buf.put(rawCache)
+                buf.put(tag)
+                atomicWrite(File(rootDir, PCACHE_FILE), buf.array())
+                true
+            } finally {
+                tag.fill(0)
+            }
         }.getOrDefault(false)
     }
 
     /** Verifies `VkPipelineCache` HMAC & driver fingerprint; deletes stale/tampered cache automatically. */
-    fun loadVerifiedPipelineCache(expectedDriverFingerprint: String): ByteArray? {
+    fun loadVerifiedPipelineCache(expectedDriverFingerprint: String): ByteArray? = synchronized(storeLock) {
         val file = File(rootDir, PCACHE_FILE)
-        if (!file.exists()) return null
+        if (!file.isFile) return null
         return runCatching {
-            val all = file.readBytes()
+            val all = readBoundedFile(file, MAX_PCACHE_FILE_BYTES)
             if (all.size < 40) throw SecurityException("short cache")
             val bb = ByteBuffer.wrap(all)
             val fpLen = bb.int
-            if (fpLen <= 0 || fpLen > 512) throw SecurityException("bad fpLen")
+            if (fpLen <= 0 || fpLen > 512 || bb.remaining() < fpLen + 4 + 32) {
+                throw SecurityException("bad fpLen")
+            }
             val fpBytes = ByteArray(fpLen)
             bb.get(fpBytes)
             val rawLen = bb.int
@@ -197,7 +226,12 @@ class SimBenchVaultStore(private val context: Context) {
             mac.update(fpBytes)
             mac.update(raw)
             val actualTag = mac.doFinal()
-            if (!java.security.MessageDigest.isEqual(storedTag, actualTag)) {
+            val eq = try {
+                java.security.MessageDigest.isEqual(storedTag, actualTag)
+            } finally {
+                actualTag.fill(0)
+            }
+            if (!eq) {
                 throw SecurityException("HMAC mismatch")
             }
             raw
@@ -208,7 +242,7 @@ class SimBenchVaultStore(private val context: Context) {
     }
 
     /** Startup orphan sweep (`Q27:A`): removes half-written `.tmp` files across SimBench storage. */
-    fun sweepOrphanTempFiles(): Int = synchronized(ioLock) {
+    fun sweepOrphanTempFiles(): Int = synchronized(storeLock) {
         var removed = 0
         fun sweep(dir: File) {
             dir.listFiles()?.forEach { child ->
@@ -224,20 +258,32 @@ class SimBenchVaultStore(private val context: Context) {
     }
 
     /** Full crypto-shred wipe: destroys encrypted data and removes hardware Keystore keys. */
-    fun wipeAllData() = synchronized(ioLock) {
+    fun wipeAllData() = synchronized(storeLock) {
+        val zeroChunk = ByteArray(16_384)
         runCatching {
             fun shred(f: File) {
+                val isSymlink = runCatching {
+                    java.nio.file.Files.isSymbolicLink(f.toPath())
+                }.getOrDefault(false)
+                if (isSymlink) {
+                    f.delete()
+                    return
+                }
                 if (f.isDirectory) {
                     f.listFiles()?.forEach { shred(it) }
                     f.delete()
                 } else {
                     runCatching {
-                        val len = f.length().coerceAtMost(4 * 1024 * 1024).toInt()
-                        if (len > 0) {
-                            val zeros = ByteArray(len)
-                            FileOutputStream(f).use { fos ->
-                                fos.write(zeros)
-                                fos.fd.sync()
+                        var remaining = f.length().coerceAtLeast(0L)
+                        if (remaining > 0L) {
+                            FileOutputStream(f, false).use { fos ->
+                                while (remaining > 0L) {
+                                    val toWrite = minOf(remaining, zeroChunk.size.toLong()).toInt()
+                                    fos.write(zeroChunk, 0, toWrite)
+                                    remaining -= toWrite
+                                }
+                                fos.flush()
+                                runCatching { fos.fd.sync() }
                             }
                         }
                     }
@@ -253,30 +299,29 @@ class SimBenchVaultStore(private val context: Context) {
         }
     }
 
-    private fun atomicWrite(target: File, data: ByteArray) = synchronized(ioLock) {
-        target.parentFile?.mkdirs()
-        val nonce = System.nanoTime()
-        val tmp = File(target.parentFile, "${target.name}.$nonce.tmp")
+    private fun atomicWrite(target: File, data: ByteArray) {
+        val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
+        parent.mkdirs()
+        val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
         try {
-            FileOutputStream(tmp).use { fos ->
+            FileOutputStream(tmp, false).use { fos ->
                 fos.write(data)
                 fos.flush()
-                fos.fd.sync()
+                runCatching { fos.fd.sync() }
             }
-            if (tmp.renameTo(target)) return@synchronized
-            val backup = File(target.parentFile, "${target.name}.$nonce.bak")
-            val backedUp = target.exists() && target.renameTo(backup)
-            if (tmp.renameTo(target)) {
-                if (backedUp) backup.delete()
-                return@synchronized
+            if (tmp.renameTo(target)) return
+            val backup = File(parent, "${target.name}.${System.nanoTime()}.bak")
+            val hadTarget = target.exists()
+            if (hadTarget && !target.renameTo(backup)) {
+                throw IllegalStateException("atomic backup failed for ${target.name}")
             }
-            if (backedUp) {
-                backup.renameTo(target)
+            if (!tmp.renameTo(target)) {
+                if (hadTarget) runCatching { backup.renameTo(target) }
+                throw IllegalStateException("atomic rename failed for ${target.name}")
             }
-            throw IOException("atomic rename failed for ${target.name}")
-        } catch (t: Throwable) {
-            tmp.delete()
-            throw t
+            if (hadTarget) runCatching { backup.delete() }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 
@@ -303,7 +348,6 @@ class SimBenchVaultStore(private val context: Context) {
         return cipher.doFinal(ct)
     }
 
-    @Synchronized
     private fun getOrCreateAesKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -326,12 +370,11 @@ class SimBenchVaultStore(private val context: Context) {
 
         return runCatching { generate(useStrongBox = true) }
             .recoverCatching { generate(useStrongBox = false) }
-            .getOrElse { err ->
-                throw SecurityException("AndroidKeyStore AES key unavailable", err)
+            .getOrElse { cause ->
+                throw SecurityException("AndroidKeyStore AES wrap key unavailable (Fail-Close)", cause)
             }
     }
 
-    @Synchronized
     private fun getOrCreateHmacKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (ks.getKey(HMAC_KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -344,8 +387,8 @@ class SimBenchVaultStore(private val context: Context) {
             ).setKeySize(256).build()
             kg.init(spec)
             kg.generateKey()
-        }.getOrElse { err ->
-            throw SecurityException("AndroidKeyStore HMAC key unavailable", err)
+        }.getOrElse { cause ->
+            throw SecurityException("AndroidKeyStore HMAC key unavailable (Fail-Close)", cause)
         }
     }
 }

@@ -46,29 +46,26 @@ class DaytoolApplication : Application() {
 
         fun currentProcessName(context: Context): String {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val p = try {
-                    getProcessName()
-                } catch (_: Throwable) {
-                    null
-                }
-                if (!p.isNullOrBlank()) return p.trim()
+                val p = getProcessName()
+                if (!p.isNullOrBlank()) return p
             }
-            return try {
-                val buf = ByteArray(512)
-                val read = File("/proc/self/cmdline").inputStream().use { it.read(buf) }
-                if (read <= 0) {
-                    context.packageName
-                } else {
-                    var end = 0
-                    while (end < read && buf[end] != 0.toByte()) end++
-                    String(buf, 0, end, Charsets.UTF_8)
-                        .filter { it.code >= 0x20 }
-                        .trim()
-                        .ifEmpty { context.packageName }
-                }
+            val cmdline = try {
+                File("/proc/self/cmdline").readText(Charsets.UTF_8)
+                    .substringBefore('\u0000')
+                    .trim()
             } catch (_: Throwable) {
-                context.packageName
+                ""
             }
+            if (cmdline.isNotEmpty()) return cmdline
+            val fromAm = try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val pid = android.os.Process.myPid()
+                am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            // Fail closed: never misidentify an unknown/isolated worker process as the main process.
+            return fromAm
         }
     }
 
@@ -79,16 +76,14 @@ class DaytoolApplication : Application() {
         val isSsManganProcess = procName == "$packageName$SS_MANGAN_PROCESS_SUFFIX"
         val isSimWorkerProcess = procName == "$packageName$SIM_WORKER_PROCESS_SUFFIX"
 
-        runCatching {
-            if (isMainProcess) {
-                CrashRecorder.installUncaughtExceptionHandler(this)
-            } else if (isCashDriveProcess) {
-                CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
-            } else if (isSsManganProcess) {
-                CrashRecorder.installSsManganUncaughtExceptionHandler(this)
-            } else if (isSimWorkerProcess) {
-                CrashRecorder.installSimWorkerUncaughtExceptionHandler(this)
-            }
+        if (isMainProcess) {
+            CrashRecorder.installUncaughtExceptionHandler(this)
+        } else if (isCashDriveProcess) {
+            CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
+        } else if (isSsManganProcess) {
+            CrashRecorder.installSsManganUncaughtExceptionHandler(this)
+        } else if (isSimWorkerProcess) {
+            CrashRecorder.installSimWorkerUncaughtExceptionHandler(this)
         }
         super.onCreate()
 
@@ -141,8 +136,8 @@ class DaytoolApplication : Application() {
             }
         }
         if (isMainProcess) {
-            runCatching { CrashRecorder.pruneExpiredDiagnostics(this) }
-            runCatching { CrashRecorder.captureHistoricalExitIfNeeded(this) }
+            CrashRecorder.pruneExpiredDiagnostics(this)
+            CrashRecorder.captureHistoricalExitIfNeeded(this)
         }
     }
 }

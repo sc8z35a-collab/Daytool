@@ -18,7 +18,7 @@ object SsManganNativeBridge {
         isAvailable = try {
             System.loadLibrary("mangan_core")
             true
-        } catch (_: UnsatisfiedLinkError) {
+        } catch (_: Throwable) {
             false
         }
     }

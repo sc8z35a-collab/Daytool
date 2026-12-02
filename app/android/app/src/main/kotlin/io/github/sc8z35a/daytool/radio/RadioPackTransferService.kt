@@ -39,12 +39,26 @@ class RadioPackTransferService : JobService() {
         private const val CHANNEL_ID = "daytool_radio_pack_transfer"
         private const val NOTIF_ID = 46199
         private const val MAX_REDIRECTS = 3
+        private const val MAX_PACK_DOWNLOAD_BYTES = 2L * 1024L * 1024L * 1024L // 2 GiB hard ceiling
         private val DEFAULT_BUNDLED_ASSETS = arrayOf(
             "radio_standard_int8.onnx",
             "radio_ultra_int8.onnx",
             "daytool_radio_starter_40inst_16bit.rdpk",
         )
         private val extractLock = Any()
+
+        private fun atomicReplacePreservingTarget(tmp: File, dest: File): Boolean {
+            if (tmp.renameTo(dest)) return true
+            val backup = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.bak")
+            val movedOld = dest.exists() && dest.renameTo(backup)
+            if (tmp.renameTo(dest)) {
+                if (movedOld) runCatching { backup.delete() }
+                return true
+            }
+            if (movedOld) runCatching { backup.renameTo(dest) }
+            runCatching { tmp.delete() }
+            return false
+        }
 
         fun packDirectory(context: Context): File =
             File(context.applicationContext.filesDir, "radio_packs").apply { mkdirs() }
@@ -106,17 +120,17 @@ class RadioPackTransferService : JobService() {
                 if (dest.isFile && dest.length() > 0L) {
                     if (expectedLen <= 0L || dest.length() == expectedLen) continue
                 }
-                val tmp = File(dir, "$name.extract.tmp")
+                val tmp = File(dir, "$name.${System.nanoTime()}.extract.tmp")
                 runCatching {
                     assets.open("radio/$name").use { input ->
                         FileOutputStream(tmp).use { output ->
                             input.copyTo(output, bufferSize = 256 * 1024)
                             output.flush()
+                            runCatching { output.fd.sync() }
                         }
                     }
                     if (tmp.length() > 0L && (expectedLen <= 0L || tmp.length() == expectedLen)) {
-                        if (dest.exists()) dest.delete()
-                        tmp.renameTo(dest)
+                        atomicReplacePreservingTarget(tmp, dest)
                     } else {
                         tmp.delete()
                     }
@@ -178,11 +192,10 @@ class RadioPackTransferService : JobService() {
     }
 
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "radio-pack-uidt") }
-    private val cancelled = AtomicBoolean(false)
+    private val activeCancellations = java.util.concurrent.ConcurrentHashMap<Int, AtomicBoolean>()
 
     override fun onStartJob(params: JobParameters?): Boolean {
         if (params == null) return false
-        cancelled.set(false)
 
         val url = params.extras.getString(EXTRA_URL) ?: return false
         val fileName = params.extras.getString(EXTRA_FILENAME) ?: return false
@@ -195,73 +208,89 @@ class RadioPackTransferService : JobService() {
             return false
         }
 
+        val cancelToken = AtomicBoolean(false)
+        activeCancellations.put(params.jobId, cancelToken)?.set(true)
+
         ensureNotificationChannel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            setNotification(
-                params,
-                NOTIF_ID,
-                buildTransferNotification("DAYTOOL Radio パック取得中", fileName, 0),
-                JOB_END_NOTIFICATION_POLICY_DETACH,
-            )
+            runCatching {
+                setNotification(
+                    params,
+                    NOTIF_ID,
+                    buildTransferNotification("DAYTOOL Radio パック取得中", fileName, 0),
+                    JOB_END_NOTIFICATION_POLICY_DETACH,
+                )
+            }
         }
 
-        try {
+        return try {
             executor.execute {
-                var success = false
                 try {
-                    success = downloadAndVerify(params, url, fileName, expectedSha256)
+                    val success = downloadAndVerify(params, url, fileName, expectedSha256, cancelToken)
+                    jobFinished(params, !success && !cancelToken.get())
                 } finally {
-                    jobFinished(params, !success && !cancelled.get())
+                    activeCancellations.remove(params.jobId, cancelToken)
                 }
             }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            return false
+            true
+        } catch (_: Throwable) {
+            activeCancellations.remove(params.jobId, cancelToken)
+            false
         }
-        return true
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
-        cancelled.set(true)
+        if (params != null) {
+            activeCancellations[params.jobId]?.set(true)
+        } else {
+            activeCancellations.values.forEach { it.set(true) }
+        }
         return true
     }
 
     override fun onDestroy() {
-        cancelled.set(true)
+        activeCancellations.values.forEach { it.set(true) }
+        activeCancellations.clear()
         executor.shutdownNow()
         super.onDestroy()
     }
 
-    private fun openWithSafeRedirects(initialUrl: String): javax.net.ssl.HttpsURLConnection? {
+    private fun openWithSafeRedirects(initialUrl: String): HttpURLConnection? {
         var currentUrl = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
             if (!RadioGatePolicy.isAllowedPackUrl(currentUrl)) return null
             val parsed = URL(currentUrl)
-            if (!RadioGatePolicy.isAllowedRedirectHost(parsed.host)) return null
-            val conn = (parsed.openConnection() as? javax.net.ssl.HttpsURLConnection ?: return null).apply {
-                instanceFollowRedirects = false
-                connectTimeout = 20_000
-                readTimeout = 30_000
-                requestMethod = "GET"
-            }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                return conn
-            }
-            if (code in setOf(301, 302, 303, 307, 308) && hop < MAX_REDIRECTS) {
-                val loc = conn.getHeaderField("Location")?.trim()
+            val conn = (parsed.openConnection() as? javax.net.ssl.HttpsURLConnection) ?: return null
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 20_000
+            conn.readTimeout = 30_000
+            conn.requestMethod = "GET"
+            try {
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    return conn
+                }
+                if (code in setOf(301, 302, 303, 307, 308) && hop < MAX_REDIRECTS) {
+                    val rawLoc = conn.getHeaderField("Location")?.trim()
+                    conn.disconnect()
+                    if (rawLoc.isNullOrEmpty()) return null
+                    val resolved = runCatching { URL(parsed, rawLoc).toString() }.getOrNull() ?: return null
+                    if (!RadioGatePolicy.isAllowedPackUrl(resolved)) {
+                        return null
+                    }
+                    val nextHost = runCatching { URL(resolved).host }.getOrDefault("")
+                    if (!RadioGatePolicy.isAllowedRedirectHost(nextHost)) {
+                        return null
+                    }
+                    currentUrl = resolved
+                    continue
+                }
                 conn.disconnect()
-                if (loc.isNullOrEmpty() || !RadioGatePolicy.isAllowedPackUrl(loc)) {
-                    return null
-                }
-                val nextHost = runCatching { URL(loc).host }.getOrDefault("")
-                if (!RadioGatePolicy.isAllowedRedirectHost(nextHost)) {
-                    return null
-                }
-                currentUrl = loc
-                continue
+                return null
+            } catch (t: Throwable) {
+                conn.disconnect()
+                throw t
             }
-            conn.disconnect()
-            return null
         }
         return null
     }
@@ -271,17 +300,18 @@ class RadioPackTransferService : JobService() {
         urlString: String,
         fileName: String,
         expectedSha256: String,
+        cancelToken: AtomicBoolean,
     ): Boolean {
-        val maxPackDownloadBytes = 1024L * 1024L * 1024L // 1 GiB ceiling against disk exhaustion
         val dir = packDirectory(this)
         val tmpFile = File(dir, "$fileName.${System.nanoTime()}.part")
         val targetFile = File(dir, fileName)
         var conn: HttpURLConnection? = null
         try {
             conn = openWithSafeRedirects(urlString) ?: return false
-            val rawLen = conn.contentLengthLong
-            if (rawLen > maxPackDownloadBytes) return false
-            val totalLen = rawLen.coerceAtLeast(1L)
+            val rawTotalLen = conn.contentLengthLong
+            if (rawTotalLen > MAX_PACK_DOWNLOAD_BYTES) {
+                return false
+            }
             val digest = MessageDigest.getInstance("SHA-256")
             var written = 0L
             var lastPct = -1
@@ -289,16 +319,20 @@ class RadioPackTransferService : JobService() {
             conn.inputStream.use { input ->
                 FileOutputStream(tmpFile).use { output ->
                     val buf = ByteArray(64 * 1024)
-                    while (!cancelled.get()) {
+                    while (!cancelToken.get()) {
                         val n = input.read(buf)
                         if (n <= 0) break
                         written += n
-                        if (written > maxPackDownloadBytes) {
+                        if (written > MAX_PACK_DOWNLOAD_BYTES) {
                             throw IllegalStateException("Pack download exceeded size limit")
                         }
                         digest.update(buf, 0, n)
                         output.write(buf, 0, n)
-                        val pct = ((written * 100L) / totalLen).toInt().coerceIn(0, 100)
+                        val pct = if (rawTotalLen > 0L) {
+                            ((written.toDouble() / rawTotalLen.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                        } else {
+                            0
+                        }
                         if (pct != lastPct && pct % 5 == 0 &&
                             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
                         ) {
@@ -318,34 +352,28 @@ class RadioPackTransferService : JobService() {
                 }
             }
 
-            if (cancelled.get() || written <= 0L) {
+            if (cancelToken.get() || written <= 0L) {
                 runCatching { tmpFile.delete() }
                 return false
             }
 
             val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
-            val expectedLower = expectedSha256.trim().lowercase()
+            val expectedNormalized = expectedSha256.trim().lowercase()
             if (!MessageDigest.isEqual(
                     actualHex.toByteArray(Charsets.US_ASCII),
-                    expectedLower.toByteArray(Charsets.US_ASCII),
+                    expectedNormalized.toByteArray(Charsets.US_ASCII),
                 )
             ) {
                 runCatching { tmpFile.delete() }
                 return false
             }
 
-            if (targetFile.exists()) targetFile.delete()
-            if (!tmpFile.renameTo(targetFile)) {
-                runCatching { tmpFile.delete() }
-                return false
-            }
-            return true
+            return atomicReplacePreservingTarget(tmpFile, targetFile)
         } catch (_: Throwable) {
             runCatching { tmpFile.delete() }
             return false
         } finally {
             conn?.disconnect()
-            if (tmpFile.exists()) runCatching { tmpFile.delete() }
         }
     }
 

@@ -73,19 +73,25 @@ class CashDriveRunnerActivity : Activity() {
     private var failureCapsuleEnabled: Boolean = false
     private var entryDefaultFps: Int = 60
     private var pacingMode = CashDriveFrameGovernor.PacingMode.AUTO
+    @Volatile
     private var effectiveFps: Int = 60
     private var startedAtMs: Long = 0L
     private var deterministicSeedHex: String = ""
 
+    @Volatile
     private var brokerMessenger: Messenger? = null
-    private var brokerBound = false
+    private var brokerBindAttempted = false
     private var webRunner: SandboxedWebRunner? = null
     private var contentContainer: FrameLayout? = null
     private var statusBadge: TextView? = null
     private var backCallback: OnBackInvokedCallback? = null
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    private var pauseDialog: AlertDialog? = null
+    @Volatile
+    private var pendingKillProcess: Boolean = false
 
     // Novel Idea #1: opt-in zero-PII ring buffer (normalized pointer coords + relative ms only)
+    private val ringLock = Any()
     private val ringEvents = ArrayDeque<CashDriveFailureCapsulePolicy.PointerTickSample>(
         CashDriveFailureCapsulePolicy.MAX_RING_EVENTS,
     )
@@ -93,17 +99,17 @@ class CashDriveRunnerActivity : Activity() {
     private val clientMessenger = Messenger(
         object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
+                val payload = msg.peekData() ?: Bundle()
                 when (msg.what) {
                     CashDriveBrokerService.MSG_HANDSHAKE -> {
-                        val ok = msg.data.getBoolean(CashDriveBrokerService.KEY_OK, false)
+                        val ok = payload.getBoolean(CashDriveBrokerService.KEY_OK, false)
                         if (!ok) {
                             finishWithExit(abnormal = true, reason = "HANDSHAKE_REJECTED")
                         }
                     }
                     CashDriveBrokerService.MSG_FORCE_TERMINATE -> {
-                        val reason = msg.data.getString(CashDriveBrokerService.KEY_REASON, "security_lockdown")
-                        finishWithExit(abnormal = true, reason = "L21_KILL:$reason")
-                        Process.killProcess(Process.myPid())
+                        val reason = payload.getString(CashDriveBrokerService.KEY_REASON, "security_lockdown")
+                        finishWithExit(abnormal = true, reason = "L21_KILL:$reason", killProcessAfter = true)
                     }
                 }
             }
@@ -112,7 +118,12 @@ class CashDriveRunnerActivity : Activity() {
 
     private val brokerConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            brokerMessenger = service?.let { Messenger(it) }
+            val messenger = service?.let { Messenger(it) }
+            brokerMessenger = messenger
+            if (messenger == null) {
+                finishWithExit(abnormal = true, reason = "BROKER_NULL_BINDER")
+                return
+            }
             val handshake = Message.obtain(null, CashDriveBrokerService.MSG_HANDSHAKE).apply {
                 data = Bundle().apply {
                     putString(CashDriveBrokerService.KEY_NONCE, sessionNonce)
@@ -120,11 +131,23 @@ class CashDriveRunnerActivity : Activity() {
                 }
                 replyTo = clientMessenger
             }
-            runCatching { brokerMessenger?.send(handshake) }
+            runCatching { messenger.send(handshake) }.onFailure {
+                finishWithExit(abnormal = true, reason = "HANDSHAKE_SEND_FAILED")
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             brokerMessenger = null
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            brokerMessenger = null
+            finishWithExit(abnormal = true, reason = "BROKER_BINDING_DIED")
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            brokerMessenger = null
+            finishWithExit(abnormal = true, reason = "BROKER_NULL_BINDING")
         }
     }
 
@@ -154,6 +177,7 @@ class CashDriveRunnerActivity : Activity() {
         startedAtMs = System.currentTimeMillis()
         val seedBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
         deterministicSeedHex = seedBytes.joinToString("") { "%02x".format(it) }
+        seedBytes.fill(0)
 
         // Tag process state summary so Android 11+/17 ApplicationExitInfo maps kills to this entryId
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -163,12 +187,19 @@ class CashDriveRunnerActivity : Activity() {
             }
         }
 
-        // Bind to main-process Broker Service
-        brokerBound = bindService(
-            Intent(this, CashDriveBrokerService::class.java),
-            brokerConn,
-            Context.BIND_AUTO_CREATE,
-        )
+        // Bind to main-process Broker Service (Fail-Close if bind fails)
+        brokerBindAttempted = true
+        val bound = runCatching {
+            bindService(
+                Intent(this, CashDriveBrokerService::class.java),
+                brokerConn,
+                Context.BIND_AUTO_CREATE,
+            )
+        }.getOrDefault(false)
+        if (!bound) {
+            finishWithExit(abnormal = true, reason = "BROKER_BIND_FAILED")
+            return
+        }
 
         setupThermalAndFrameGovernor()
         buildRunnerChrome()
@@ -191,10 +222,12 @@ class CashDriveRunnerActivity : Activity() {
                 if (status >= PowerManager.THERMAL_STATUS_MODERATE) {
                     thermalHits.incrementAndGet()
                 }
-                effectiveFps = CashDriveFrameGovernor.resolveEffectiveFps(pacingMode, entryDefaultFps, status)
+                val nextFps = CashDriveFrameGovernor.resolveEffectiveFps(pacingMode, entryDefaultFps, status)
+                effectiveFps = nextFps
                 mainHandler.post {
-                    CashDriveFrameGovernor.applyNativeFrameRateHint(this, null, effectiveFps)
-                    statusBadge?.text = "$entryTitle · ${effectiveFps}Hz · :cash_drive"
+                    if (isFinishing || isDestroyed) return@post
+                    CashDriveFrameGovernor.applyNativeFrameRateHint(this, null, nextFps)
+                    statusBadge?.text = "$entryTitle · ${nextFps}Hz · :cash_drive"
                 }
             }
             thermalListener = listener
@@ -231,8 +264,7 @@ class CashDriveRunnerActivity : Activity() {
             text = "緊急終了"
             textSize = 11f
             setOnClickListener {
-                finishWithExit(abnormal = false, reason = "USER_KILL_SWITCH")
-                Process.killProcess(Process.myPid())
+                finishWithExit(abnormal = false, reason = "USER_KILL_SWITCH", killProcessAfter = true)
             }
         }
         topBar.addView(titleView)
@@ -338,12 +370,13 @@ class CashDriveRunnerActivity : Activity() {
                 val oneShotReply = Messenger(
                     object : Handler(Looper.getMainLooper()) {
                         override fun handleMessage(resp: Message) {
-                            val ok = resp.data.getBoolean(CashDriveBrokerService.KEY_OK, false)
+                            val payload = resp.peekData() ?: Bundle()
+                            val ok = payload.getBoolean(CashDriveBrokerService.KEY_OK, false)
                             val obj = JSONObject().put("ok", ok)
                             if (ok && method == "kv.get") {
-                                obj.put("value", resp.data.getString(CashDriveBrokerService.KEY_KV_VALUE))
+                                obj.put("value", payload.getString(CashDriveBrokerService.KEY_KV_VALUE))
                             } else if (!ok) {
-                                obj.put("error", resp.data.getString(CashDriveBrokerService.KEY_ERROR, "ERR"))
+                                obj.put("error", payload.getString(CashDriveBrokerService.KEY_ERROR, "ERR"))
                             }
                             reply(obj.toString())
                         }
@@ -377,7 +410,9 @@ class CashDriveRunnerActivity : Activity() {
     }
 
     private fun showPauseExitDialog() {
-        AlertDialog.Builder(this)
+        if (isFinishing || isDestroyed) return
+        if (pauseDialog?.isShowing == true) return
+        pauseDialog = AlertDialog.Builder(this)
             .setTitle("$entryTitle — 一時停止")
             .setMessage("作品実行を終了して Cash Drive カタログへ戻りますか？")
             .setNegativeButton("続行", null)
@@ -408,10 +443,12 @@ class CashDriveRunnerActivity : Activity() {
                     ),
                 )
                 if (sample != null) {
-                    if (ringEvents.size >= CashDriveFailureCapsulePolicy.MAX_RING_EVENTS) {
-                        ringEvents.removeFirst()
+                    synchronized(ringLock) {
+                        if (ringEvents.size >= CashDriveFailureCapsulePolicy.MAX_RING_EVENTS) {
+                            ringEvents.removeFirst()
+                        }
+                        ringEvents.addLast(sample)
                     }
-                    ringEvents.addLast(sample)
                 }
             }
         }
@@ -429,9 +466,10 @@ class CashDriveRunnerActivity : Activity() {
         webRunner?.onResume()
     }
 
-    private fun finishWithExit(abnormal: Boolean, reason: String) {
+    private fun finishWithExit(abnormal: Boolean, reason: String, killProcessAfter: Boolean = false) {
         if (exitReported.compareAndSet(false, true)) {
-            if (abnormal && failureCapsuleEnabled && ringEvents.isNotEmpty()) {
+            val capturedEvents = synchronized(ringLock) { ringEvents.toList() }
+            if (abnormal && failureCapsuleEnabled && capturedEvents.isNotEmpty()) {
                 val capBytes = CashDriveFailureCapsulePolicy.serializeCappedJson(
                     CashDriveFailureCapsulePolicy.CapsuleRecord(
                         capsuleId = "cap_${System.currentTimeMillis()}",
@@ -440,7 +478,7 @@ class CashDriveRunnerActivity : Activity() {
                         seedHex = deterministicSeedHex,
                         exitReason = reason,
                         effectiveFps = effectiveFps,
-                        events = ringEvents.toList(),
+                        events = capturedEvents,
                     ),
                     failureCapsuleEnabled = true,
                 )
@@ -458,7 +496,7 @@ class CashDriveRunnerActivity : Activity() {
             }
             val survivalMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
             val memInfo = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
-            val pssKb = memInfo.totalPss.toLong()
+            val pssKb = memInfo.totalPss.toLong().coerceAtLeast(0L)
             runCatching {
                 val report = Message.obtain(null, CashDriveBrokerService.MSG_REPORT_EXIT).apply {
                     data = Bundle().apply {
@@ -473,25 +511,51 @@ class CashDriveRunnerActivity : Activity() {
                 brokerMessenger?.send(report)
             }
         }
-        webRunner?.destroy()
-        webRunner = null
-        finish()
+        if (killProcessAfter) {
+            pendingKillProcess = true
+        }
+        val cleanup: () -> Unit = {
+            runCatching { pauseDialog?.dismiss() }
+            pauseDialog = null
+            webRunner?.destroy()
+            webRunner = null
+            if (killProcessAfter) {
+                finishAndRemoveTask()
+                mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)
+            } else {
+                finish()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            cleanup()
+        } else {
+            mainHandler.post(cleanup)
+        }
     }
 
     override fun onDestroy() {
+        runCatching { pauseDialog?.dismiss() }
+        pauseDialog = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backCallback?.let { runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) } }
+            backCallback = null
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             thermalListener?.let { runCatching { pm?.removeThermalStatusListener(it) } }
+            thermalListener = null
         }
         if (!exitReported.get()) {
             finishWithExit(abnormal = false, reason = "ACTIVITY_DESTROYED")
         }
-        if (brokerBound) {
+        if (brokerBindAttempted) {
             runCatching { unbindService(brokerConn) }
-            brokerBound = false
+            brokerBindAttempted = false
+        }
+        brokerMessenger = null
+        mainHandler.removeCallbacksAndMessages(null)
+        if (pendingKillProcess) {
+            mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)
         }
         super.onDestroy()
     }

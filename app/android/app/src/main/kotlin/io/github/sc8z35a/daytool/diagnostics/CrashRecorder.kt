@@ -6,7 +6,6 @@ import android.content.Context
 import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.PrintWriter
@@ -14,7 +13,6 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -33,12 +31,13 @@ object CrashRecorder {
     private const val NON_FATAL_FILE = "non_fatal_log.txt"
     private const val LAST_EXIT_TS_FILE = "last_exit_info_ts.txt"
     private const val CASH_DRIVE_CRASH_DIR = "cash_drive/runtime_crash"
-    private const val SIMBENCH_CRASH_DIR = "simbench/runtime_crash"
+    private const val SIM_WORKER_CRASH_DIR = "simbench/runtime_crash"
     private const val CASH_DRIVE_PENDING_EXITS_FILE = "pending_exits.jsonl"
     private const val MAX_EXIT_TRACE_BYTES = 8192
-    private const val MAX_EXPORT_STAGE_CHARS = 65_536
-    private const val MAX_NON_FATAL_CHARS = 32_768
+    private const val MAX_EXPORT_STAGE_BYTES = 64 * 1024
+    private const val MAX_NON_FATAL_ENTRY_CHARS = 16 * 1024
     private const val MAX_READ_SAFE_BYTES = 256 * 1024
+    private const val MAX_PENDING_EXIT_LINES = 256
 
     /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
     const val REASON_MEMORY_LIMITER_API37 = 16
@@ -133,16 +132,18 @@ object CrashRecorder {
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                val crashDir = File(appContext.filesDir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
-                val outFile = File(crashDir, "uncaught_${System.currentTimeMillis()}.txt")
-                val report = buildString {
-                    appendLine("=== CASH DRIVE RUNNER CRASH (:cash_drive) ===")
-                    appendLine("Time: ${timestamp()}")
-                    appendLine("Thread: ${thread.name} (id=${thread.id})")
-                    appendLine("Exception: ${throwable::class.java.name}: ${throwable.message}")
-                    appendLine(stackTraceOf(throwable))
+                synchronized(fileLock) {
+                    val crashDir = File(appContext.filesDir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
+                    val outFile = File(crashDir, "uncaught_${System.currentTimeMillis()}_${System.nanoTime()}.txt")
+                    val report = buildString {
+                        appendLine("=== CASH DRIVE RUNNER CRASH (:cash_drive) ===")
+                        appendLine("Time: ${timestamp()}")
+                        appendLine("Thread: ${thread.name} (id=${thread.id})")
+                        appendLine("Exception: ${throwable::class.java.name}: ${throwable.message}")
+                        appendLine(stackTraceOf(throwable))
+                    }
+                    writeSync(outFile, report, append = false)
                 }
-                writeSync(outFile, report, append = false)
             } catch (_: Throwable) {
                 // Never interfere with default crash propagation
             } finally {
@@ -175,10 +176,12 @@ object CrashRecorder {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                val dir = File(appContext.filesDir, "simbench/runtime_crash").apply { mkdirs() }
-                val outFile = File(dir, "worker_crash_${System.currentTimeMillis()}.txt")
-                val report = "SIM_WORKER_CRASH|${timestamp()}|${throwable::class.java.simpleName}\n"
-                writeSync(outFile, report, append = false)
+                synchronized(fileLock) {
+                    val dir = File(appContext.filesDir, SIM_WORKER_CRASH_DIR).apply { mkdirs() }
+                    val outFile = File(dir, "worker_crash_${System.currentTimeMillis()}_${System.nanoTime()}.txt")
+                    val report = "SIM_WORKER_CRASH|${timestamp()}|${throwable::class.java.simpleName}\n"
+                    writeSync(outFile, report, append = false)
+                }
             } catch (_: Throwable) {
                 // Never interfere with default crash propagation
             } finally {
@@ -209,9 +212,7 @@ object CrashRecorder {
                 val maxTs = reasons.maxOf { it.timestamp }
 
                 val unseen = reasons.filter { it.timestamp > lastRecordedTs }
-                if (maxTs > lastRecordedTs) {
-                    writeSync(tsFile, maxTs.toString(), append = false)
-                }
+                if (unseen.isEmpty()) return
 
                 // Route `:cash_drive` exits to Cash Drive's isolated intake file (zero main-app false alarms).
                 val cashDriveExits = unseen.mapNotNull { info ->
@@ -240,7 +241,7 @@ object CrashRecorder {
                             }
                             val json = org.json.JSONObject()
                                 .put("timestampMs", info.timestamp)
-                                .put("entryId", entryTag)
+                                .put("entryId", CrashRedactor.redact(entryTag))
                                 .put("reason", cls.reasonLabel)
                                 .put("reasonCode", info.reason)
                                 .put("isMemoryLimiter", cls.isMemoryLimiter)
@@ -252,7 +253,7 @@ object CrashRecorder {
                             appendLine(json.toString())
                         }
                     }
-                    writeSync(queueFile, lines, append = true)
+                    writeSync(queueFile, lines, append = true, redact = false)
                 }
 
                 val newestAbnormal = unseen
@@ -267,63 +268,68 @@ object CrashRecorder {
                         if (cls.bucket == ProcessExitBucket.MAIN_APP && cls.abnormal) info to cls else null
                     }
                     .maxByOrNull { it.first.timestamp }
-                    ?: return
 
-                val abnormalInfo = newestAbnormal.first
-                val abnormalCls = newestAbnormal.second
+                if (newestAbnormal != null) {
+                    val abnormalInfo = newestAbnormal.first
+                    val abnormalCls = newestAbnormal.second
 
-                val crashFile = File(dir, CRASH_FILE)
-                val unreadFile = File(dir, CRASH_UNREAD_FLAG)
+                    val crashFile = File(dir, CRASH_FILE)
+                    val unreadFile = File(dir, CRASH_UNREAD_FLAG)
 
-                // Preserve richer JVM/Dart stack trace if UncaughtExceptionHandler already recorded this JVM crash
-                if (abnormalInfo.reason == ApplicationExitInfo.REASON_CRASH &&
-                    unreadFile.exists() &&
-                    crashFile.exists() &&
-                    crashFile.length() > 0L
-                ) {
-                    return
+                    // Preserve richer JVM/Dart stack trace if UncaughtExceptionHandler already recorded this JVM crash
+                    val keepExistingJvmCrash = abnormalInfo.reason == ApplicationExitInfo.REASON_CRASH &&
+                        unreadFile.exists() &&
+                        crashFile.exists() &&
+                        crashFile.length() > 0L
+
+                    if (!keepExistingJvmCrash) {
+                        val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
+                        val nonFatalText = readSafe(File(dir, NON_FATAL_FILE))
+                        val traceSnippet = try {
+                            abnormalInfo.traceInputStream?.use { readTraceSnippetSafe(it) } ?: ""
+                        } catch (_: Throwable) {
+                            ""
+                        }
+
+                        val report = buildString {
+                            appendLine("=== DAYTOOL PROCESS EXIT REPORT (ApplicationExitInfo) ===")
+                            appendLine("ExitTime: ${formatTimestamp(abnormalInfo.timestamp)}")
+                            appendLine("DetectedAt: ${timestamp()}")
+                            appendLine("Process: ${abnormalInfo.processName.ifEmpty { appContext.packageName }}")
+                            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
+                            appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
+                            appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+                            appendLine("Reason: ${abnormalCls.reasonLabel} (${abnormalInfo.reason})")
+                            appendLine("Status/Signal: ${formatExitStatus(abnormalInfo.reason, abnormalInfo.status)}")
+                            appendLine("Importance: ${abnormalInfo.importance}")
+                            appendLine("Memory: PSS=${abnormalInfo.pss} KB, RSS=${abnormalInfo.rss} KB")
+                            appendLine("Description: ${abnormalInfo.description ?: "(none)"}")
+                            if (traceSnippet.isNotBlank()) {
+                                appendLine()
+                                appendLine("--- Trace Snippet ---")
+                                appendLine(traceSnippet)
+                            }
+                            if (stageText.isNotBlank()) {
+                                appendLine()
+                                appendLine("--- Last Export Stages ---")
+                                appendLine(stageText)
+                            }
+                            if (nonFatalText.isNotBlank()) {
+                                appendLine()
+                                appendLine("--- Non-Fatal Warnings ---")
+                                appendLine(nonFatalText)
+                            }
+                        }
+
+                        writeSync(crashFile, report, append = false)
+                        writeSync(unreadFile, "1", append = false)
+                    }
                 }
 
-                val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
-                val nonFatalText = readSafe(File(dir, NON_FATAL_FILE))
-                val traceSnippet = try {
-                    abnormalInfo.traceInputStream?.use { readTraceSnippetSafe(it) } ?: ""
-                } catch (_: Throwable) {
-                    ""
+                // Only advance the high-water mark after all exit reports are durably written.
+                if (maxTs > lastRecordedTs) {
+                    writeSync(tsFile, maxTs.toString(), append = false)
                 }
-
-                val report = buildString {
-                    appendLine("=== DAYTOOL PROCESS EXIT REPORT (ApplicationExitInfo) ===")
-                    appendLine("ExitTime: ${formatTimestamp(abnormalInfo.timestamp)}")
-                    appendLine("DetectedAt: ${timestamp()}")
-                    appendLine("Process: ${abnormalInfo.processName.ifEmpty { appContext.packageName }}")
-                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
-                    appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                    appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
-                    appendLine("Reason: ${abnormalCls.reasonLabel} (${abnormalInfo.reason})")
-                    appendLine("Status/Signal: ${formatExitStatus(abnormalInfo.reason, abnormalInfo.status)}")
-                    appendLine("Importance: ${abnormalInfo.importance}")
-                    appendLine("Memory: PSS=${abnormalInfo.pss} KB, RSS=${abnormalInfo.rss} KB")
-                    appendLine("Description: ${abnormalInfo.description ?: "(none)"}")
-                    if (traceSnippet.isNotBlank()) {
-                        appendLine()
-                        appendLine("--- Trace Snippet ---")
-                        appendLine(traceSnippet)
-                    }
-                    if (stageText.isNotBlank()) {
-                        appendLine()
-                        appendLine("--- Last Export Stages ---")
-                        appendLine(stageText)
-                    }
-                    if (nonFatalText.isNotBlank()) {
-                        appendLine()
-                        appendLine("--- Non-Fatal Warnings ---")
-                        appendLine(nonFatalText)
-                    }
-                }
-
-                writeSync(crashFile, report, append = false)
-                writeSync(unreadFile, "1", append = false)
             } catch (_: Throwable) {
                 // Never break app startup if OEM ActivityManager throws
             }
@@ -337,14 +343,22 @@ object CrashRecorder {
             if (!f.exists()) return emptyList()
             val out = mutableListOf<org.json.JSONObject>()
             try {
-                f.readLines(Charsets.UTF_8).forEach { line ->
-                    val trimmed = line.trim()
-                    if (trimmed.isNotEmpty()) {
-                        runCatching { org.json.JSONObject(trimmed) }.getOrNull()?.let(out::add)
+                f.bufferedReader(Charsets.UTF_8).use { reader ->
+                    var linesRead = 0
+                    while (linesRead < MAX_PENDING_EXIT_LINES) {
+                        val line = reader.readLine() ?: break
+                        linesRead++
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) {
+                            runCatching { org.json.JSONObject(trimmed) }.getOrNull()?.let(out::add)
+                        }
                     }
                 }
-                f.delete()
-            } catch (_: Throwable) {}
+            } catch (_: Throwable) {
+                // Fall through to remove corrupt/oversized queue file so it cannot stall future drains.
+            } finally {
+                runCatching { f.delete() }
+            }
             return out
         }
     }
@@ -370,14 +384,9 @@ object CrashRecorder {
                 } else {
                     "[$ts] $stage\n"
                 }
-                if (f.exists() && f.length() >= MAX_EXPORT_STAGE_CHARS) {
-                    val combined = readSafe(f) + line
-                    val trimmed = if (combined.length > MAX_EXPORT_STAGE_CHARS) {
-                        combined.takeLast(MAX_EXPORT_STAGE_CHARS)
-                    } else {
-                        combined
-                    }
-                    writeSync(f, trimmed, append = false)
+                if (f.exists() && f.length() >= MAX_EXPORT_STAGE_BYTES) {
+                    val tail = readSafe(f, MAX_EXPORT_STAGE_BYTES / 2)
+                    writeSync(f, tail + line, append = false)
                 } else {
                     writeSync(f, line, append = true)
                 }
@@ -388,20 +397,28 @@ object CrashRecorder {
     fun recordNonFatal(context: Context, tag: String, throwable: Throwable) {
         synchronized(fileLock) {
             try {
-                val f = File(context.applicationContext.filesDir, NON_FATAL_FILE)
+                val dir = context.applicationContext.filesDir
+                val f = File(dir, NON_FATAL_FILE)
+                val lockFile = File(dir, "$NON_FATAL_FILE.lock")
                 val ts = timestamp()
-                val sb = StringBuilder()
-                sb.append("[$ts] [$tag] ${throwable::class.java.name}: ${throwable.message}\n")
-                sb.append(stackTraceOf(throwable)).append("\n---\n")
-                // Keep log bounded to recent entries without discarding recent tail
-                val existing = readSafe(f)
-                val combined = existing + sb.toString()
-                val bounded = if (combined.length > MAX_NON_FATAL_CHARS) {
-                    combined.takeLast(MAX_NON_FATAL_CHARS)
-                } else {
-                    combined
+                val entry = buildString {
+                    append("[$ts] [$tag] ${throwable::class.java.name}: ${throwable.message}\n")
+                    append(stackTraceOf(throwable)).append("\n---\n")
+                }.take(MAX_NON_FATAL_ENTRY_CHARS)
+                val doUpdate = {
+                    // Keep log bounded to recent entries
+                    val existing = if (f.exists() && f.length() < 32768) readSafe(f, 32768) else ""
+                    writeSync(f, existing + entry, append = false)
                 }
-                writeSync(f, bounded, append = false)
+                try {
+                    java.io.RandomAccessFile(lockFile, "rw").use { raf ->
+                        raf.channel.lock().use {
+                            doUpdate()
+                        }
+                    }
+                } catch (_: Throwable) {
+                    doUpdate()
+                }
             } catch (_: Throwable) {}
         }
     }
@@ -560,7 +577,10 @@ object CrashRecorder {
             }
         }
         if (cur.length >= 6 && totalChars < 3500) {
-            extracted.add(cur.toString().trim())
+            val token = cur.toString().trim()
+            if (token.length >= 6) {
+                extracted.add(token)
+            }
         }
         if (extracted.isEmpty()) {
             return "(Binary native tombstone: ${bytes.size} bytes read)"
@@ -627,12 +647,14 @@ object CrashRecorder {
                     }
                 } catch (_: Throwable) {}
             }
-            listOf(CASH_DRIVE_CRASH_DIR, SIMBENCH_CRASH_DIR).forEach { relDir ->
+            listOf(CASH_DRIVE_CRASH_DIR, SIM_WORKER_CRASH_DIR).forEach { sub ->
                 try {
-                    val subDir = File(dir, relDir)
-                    subDir.listFiles()?.forEach { f ->
-                        if (f.isFile && f.name != CASH_DRIVE_PENDING_EXITS_FILE && f.lastModified() in 1 until cutoff) {
-                            f.delete()
+                    val subDir = File(dir, sub)
+                    if (subDir.isDirectory) {
+                        subDir.listFiles()?.forEach { f ->
+                            if (f.isFile && f.lastModified() in 1 until cutoff) {
+                                f.delete()
+                            }
                         }
                     }
                 } catch (_: Throwable) {}
@@ -640,43 +662,75 @@ object CrashRecorder {
         }
     }
 
-    private fun writeSync(file: File, content: String, append: Boolean) {
+    private fun writeSync(file: File, content: String, append: Boolean, redact: Boolean = true) {
         file.parentFile?.mkdirs()
-        val sanitized = CrashRedactor.redact(content)
-        FileOutputStream(file, append).use { fos ->
-            fos.write(sanitized.toByteArray(Charsets.UTF_8))
-            fos.flush()
-            try {
-                fos.fd.sync()
-            } catch (_: Throwable) {}
+        val sanitized = if (redact) CrashRedactor.redact(content) else content
+        val payload = sanitized.toByteArray(Charsets.UTF_8)
+        if (append) {
+            FileOutputStream(file, true).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Throwable) {}
+            }
+            return
+        }
+        val pid = try {
+            android.os.Process.myPid()
+        } catch (_: Throwable) {
+            0
+        }
+        val tmp = File(file.parentFile, "${file.name}.$pid.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(payload)
+                fos.flush()
+                try {
+                    fos.fd.sync()
+                } catch (_: Throwable) {}
+            }
+            if (!tmp.renameTo(file)) {
+                FileOutputStream(file, false).use { fos ->
+                    fos.write(payload)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {}
+                }
+                tmp.delete()
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
     }
 
-    private fun readSafe(file: File): String {
+    private fun readSafe(file: File, maxBytes: Int = MAX_READ_SAFE_BYTES): String {
         return try {
             if (!file.exists() || !file.isFile) return ""
-            val len = file.length()
-            if (len <= 0L) return ""
-            val toRead = minOf(len, MAX_READ_SAFE_BYTES.toLong()).toInt()
-            FileInputStream(file).use { fis ->
-                if (len > MAX_READ_SAFE_BYTES) {
-                    var skipRemaining = len - MAX_READ_SAFE_BYTES
-                    while (skipRemaining > 0L) {
-                        val skipped = fis.skip(skipRemaining)
-                        if (skipped <= 0L) break
-                        skipRemaining -= skipped
+            java.io.RandomAccessFile(file, "r").use { raf ->
+                val actualLen = raf.length()
+                if (actualLen <= 0L) return ""
+                val startPos = (actualLen - maxBytes.toLong()).coerceAtLeast(0L)
+                val toRead = (actualLen - startPos).toInt().coerceIn(0, maxBytes)
+                if (toRead <= 0) return ""
+                raf.seek(startPos)
+                val buf = ByteArray(toRead)
+                var offset = 0
+                while (offset < toRead) {
+                    val n = raf.read(buf, offset, toRead - offset)
+                    if (n <= 0) break
+                    offset += n
+                }
+                var start = 0
+                if (startPos > 0L) {
+                    // Advance past any partial multi-byte UTF-8 continuation bytes (10xxxxxx).
+                    while (start < offset && (buf[start].toInt() and 0xC0) == 0x80) {
+                        start++
                     }
                 }
-                val out = ByteArrayOutputStream(toRead)
-                val buf = ByteArray(4096)
-                var remaining = toRead
-                while (remaining > 0) {
-                    val n = fis.read(buf, 0, minOf(buf.size, remaining))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                    remaining -= n
-                }
-                String(out.toByteArray(), Charsets.UTF_8)
+                String(buf, start, (offset - start).coerceAtLeast(0), Charsets.UTF_8)
             }
         } catch (_: Throwable) {
             ""
@@ -692,8 +746,6 @@ object CrashRecorder {
     private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())
 
     private fun formatTimestamp(epochMs: Long): String {
-        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS 'UTC'", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date(epochMs))
+        return SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(epochMs))
     }
 }

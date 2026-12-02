@@ -55,17 +55,33 @@ class RocinTimeBeaconClient {
         val verifiedRelays: List<String>,
     )
 
-    private fun buildRelayList(customRelay: String?): List<String> {
-        val out = LinkedHashSet<String>()
+    internal fun normalizeRelayOrigin(relayUrl: String): String {
+        val uri = java.net.URI(relayUrl.trim())
+        val host = uri.host?.lowercase() ?: relayUrl.trim().lowercase()
+        val port = if (uri.port > 0 && uri.port != 443) ":${uri.port}" else ""
+        return "https://$host$port"
+    }
+
+    internal fun buildRelayList(customRelay: String?): List<String> {
+        val seenOrigins = LinkedHashSet<String>()
+        val out = ArrayList<String>()
         if (!customRelay.isNullOrBlank()) {
             val trimmed = customRelay.trim().trimEnd('/')
             require(RocinTimeGatePolicy.isAllowedRelayUrl(trimmed)) {
                 "カスタムリレーは https:// のみ許可されます"
             }
-            out.add(trimmed)
+            val origin = normalizeRelayOrigin(trimmed)
+            if (seenOrigins.add(origin)) {
+                out.add(trimmed)
+            }
         }
-        out.addAll(DEFAULT_RELAYS)
-        return out.toList()
+        for (relay in DEFAULT_RELAYS) {
+            val origin = normalizeRelayOrigin(relay)
+            if (seenOrigins.add(origin)) {
+                out.add(relay)
+            }
+        }
+        return out
     }
 
     /**
@@ -81,14 +97,12 @@ class RocinTimeBeaconClient {
                     runCatching { fetchSingle(relay, "latest") }.getOrNull()
                 }
             }
-            val futures = try {
-                pool.invokeAll(tasks, 12L, TimeUnit.SECONDS)
-            } catch (ie: InterruptedException) {
-                Thread.currentThread().interrupt()
-                throw IllegalStateException("drand クォーラム取得が中断されました", ie)
-            }
+            val futures = pool.invokeAll(tasks, 12L, TimeUnit.SECONDS)
+            val seenOrigins = LinkedHashSet<String>()
             val obs = futures.mapNotNull { f ->
                 if (f.isDone && !f.isCancelled) runCatching { f.get() }.getOrNull() else null
+            }.filter { o ->
+                seenOrigins.add(normalizeRelayOrigin(o.relay))
             }
             if (obs.size < 2) {
                 throw IllegalStateException(
@@ -119,11 +133,17 @@ class RocinTimeBeaconClient {
         val relays = buildRelayList(customRelay)
         var lastError: Throwable? = null
         for (relay in relays) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("Beacon signature fetch interrupted")
+            }
             try {
                 val obs = fetchSingle(relay, round.toString())
                 if (obs.round == round) {
                     return obs
                 }
+            } catch (ie: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw ie
             } catch (t: Throwable) {
                 lastError = t
             }
@@ -134,12 +154,12 @@ class RocinTimeBeaconClient {
     }
 
     private fun fetchSingle(relayBase: String, pathSuffix: String): BeaconObservation {
-        require(RocinTimeGatePolicy.isAllowedRelayUrl(relayBase)) { "invalid relay URL" }
         val endpoint = "$relayBase/$CHAIN_HASH/public/$pathSuffix"
         val url = URL(endpoint)
         require(url.protocol.equals("https", ignoreCase = true)) { "HTTPS required" }
-        val conn = (url.openConnection() as? HttpsURLConnection
-            ?: throw IllegalStateException("HTTPS connection required")).apply {
+        val conn = (url.openConnection() as? HttpsURLConnection)
+            ?: throw IllegalStateException("Expected HttpsURLConnection")
+        conn.apply {
             requestMethod = "GET"
             connectTimeout = CONNECT_TIMEOUT_MS
             readTimeout = READ_TIMEOUT_MS
@@ -152,9 +172,6 @@ class RocinTimeBeaconClient {
             val code = conn.responseCode
             if (code != 200) {
                 throw IllegalStateException("HTTP $code from $relayBase")
-            }
-            if (conn.contentLengthLong > MAX_RESPONSE_BYTES.toLong()) {
-                throw IllegalStateException("beacon response exceeded size cap")
             }
             val bytes = BufferedInputStream(conn.inputStream).use { input ->
                 val buf = ByteArray(MAX_RESPONSE_BYTES + 1)
@@ -171,7 +188,7 @@ class RocinTimeBeaconClient {
             }
             val json = JSONObject(String(bytes, Charsets.UTF_8))
             val round = json.getLong("round")
-            require(round >= 1L) { "invalid drand round" }
+            require(round >= 1L) { "invalid beacon round: $round" }
             val sig = json.getString("signature").trim().lowercase()
             require(HEX_96.matches(sig)) { "invalid 48-byte quicknet signature hex" }
             return BeaconObservation(relay = relayBase, round = round, signatureHex = sig)

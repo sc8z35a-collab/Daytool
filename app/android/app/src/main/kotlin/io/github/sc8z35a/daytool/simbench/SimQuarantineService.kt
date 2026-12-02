@@ -52,12 +52,17 @@ class SimQuarantineService : Service() {
                     if (msg.what != MSG_QUARANTINE_BLUEPRINT) return
                     val reply = msg.replyTo ?: return
                     val out = Bundle()
-                    msg.data.classLoader = ParcelFileDescriptor::class.java.classLoader
-                    val pfd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        msg.data.getParcelable(EXTRA_INPUT_FD, ParcelFileDescriptor::class.java)
+                    val reqData = msg.peekData()
+                    val pfd = if (reqData != null) {
+                        reqData.classLoader = ParcelFileDescriptor::class.java.classLoader
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            reqData.getParcelable(EXTRA_INPUT_FD, ParcelFileDescriptor::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            reqData.getParcelable(EXTRA_INPUT_FD)
+                        }
                     } else {
-                        @Suppress("DEPRECATION")
-                        msg.data.getParcelable(EXTRA_INPUT_FD)
+                        null
                     }
 
                     if (pfd == null) {
@@ -84,15 +89,20 @@ class SimQuarantineService : Service() {
                                         val signed = packed[0].toInt() != 0
                                         val rustSha = String(packed, 1, 64, Charsets.US_ASCII)
                                         val sbir = packed.copyOfRange(65, packed.size)
-                                        out.putBoolean(RESULT_VALID, true)
-                                        out.putBoolean(RESULT_SIGNED_VERIFIED, signed)
-                                        out.putString(RESULT_SHA256, rustSha)
-                                        out.putInt(RESULT_SIZE_BYTES, pre.sizeBytes)
-                                        // Keep binder parcel well below 512 KiB limit
-                                        if (sbir.size <= 450 * 1024) {
+                                        // Fail closed if compiled SBIR exceeds safe Binder parcel budget
+                                        if (sbir.isEmpty() || sbir.size > 450 * 1024) {
+                                            out.putBoolean(RESULT_VALID, false)
+                                            out.putString(RESULT_SHA256, rustSha)
+                                            out.putInt(RESULT_SIZE_BYTES, pre.sizeBytes)
+                                            out.putString(RESULT_ERROR, "SBIR_EXCEEDS_BINDER_LIMIT")
+                                        } else {
+                                            out.putBoolean(RESULT_VALID, true)
+                                            out.putBoolean(RESULT_SIGNED_VERIFIED, signed)
+                                            out.putString(RESULT_SHA256, rustSha)
+                                            out.putInt(RESULT_SIZE_BYTES, pre.sizeBytes)
                                             out.putByteArray(RESULT_SBIR_BYTES, sbir)
+                                            out.putString(RESULT_ERROR, "")
                                         }
-                                        out.putString(RESULT_ERROR, "")
                                     }
                                 } else {
                                     out.putBoolean(RESULT_VALID, true)
@@ -158,14 +168,8 @@ object SimQuarantineCoordinator {
         rawBytes: ByteArray,
         timeoutMs: Long = 5_000L,
     ): Verdict {
+        val safeTimeout = timeoutMs.coerceIn(1_000L, 60_000L)
         val localSha = SimBenchGatePolicy.sha256Hex(rawBytes)
-        if (rawBytes.isEmpty()) {
-            return Verdict(false, sha256 = localSha, sizeBytes = 0, error = "EMPTY_BLUEPRINT")
-        }
-        if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
-            return Verdict(false, sha256 = localSha, sizeBytes = rawBytes.size, error = "BLUEPRINT_EXCEEDS_2MIB")
-        }
-        val safeTimeoutMs = timeoutMs.coerceAtLeast(200L)
         val appContext = context.applicationContext
         val replyThread = HandlerThread("simbench-quarantine-reply").apply { start() }
         val connectedLatch = CountDownLatch(1)
@@ -176,7 +180,8 @@ object SimQuarantineCoordinator {
         val replyMessenger = Messenger(
             object : Handler(replyThread.looper) {
                 override fun handleMessage(msg: Message) {
-                    resultRef.set(Bundle(msg.data))
+                    val payload = msg.peekData()
+                    resultRef.set(if (payload != null) Bundle(payload) else Bundle())
                     replyLatch.countDown()
                 }
             },
@@ -204,13 +209,14 @@ object SimQuarantineCoordinator {
             }
         }
 
-        var bound = false
+        var bindAttempted = false
         var pipe: Array<ParcelFileDescriptor>? = null
-        var writerThread: Thread? = null
+        var writer: Thread? = null
         return try {
             val intent = Intent(appContext, SimQuarantineService::class.java)
-            bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (!bound || !connectedLatch.await(safeTimeoutMs / 2, TimeUnit.MILLISECONDS)) {
+            bindAttempted = true
+            val bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            if (!bound || !connectedLatch.await(safeTimeout / 2, TimeUnit.MILLISECONDS)) {
                 return Verdict(false, error = "QUARANTINE_BIND_FAILED")
             }
             val remote = serviceRef.get() ?: return Verdict(false, error = "QUARANTINE_NO_BINDER")
@@ -218,17 +224,16 @@ object SimQuarantineCoordinator {
             val readEnd = pipe[0]
             val writeEnd = pipe[1]
 
-            writerThread = Thread({
+            val writerThread = Thread({
                 runCatching {
                     ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { os ->
                         os.write(rawBytes)
                         os.flush()
                     }
                 }
-            }, "simbench-quarantine-pipe-writer").apply {
-                isDaemon = true
-                start()
-            }
+            }, "simbench-quarantine-pipe-writer")
+            writer = writerThread
+            writerThread.start()
 
             val msg = Message.obtain(null, SimQuarantineService.MSG_QUARANTINE_BLUEPRINT).apply {
                 data = Bundle().apply {
@@ -239,7 +244,7 @@ object SimQuarantineCoordinator {
             remote.send(msg)
             runCatching { readEnd.close() }
 
-            if (!replyLatch.await(safeTimeoutMs, TimeUnit.MILLISECONDS)) {
+            if (!replyLatch.await(safeTimeout, TimeUnit.MILLISECONDS)) {
                 return Verdict(false, error = "QUARANTINE_TIMEOUT")
             }
             val res = resultRef.get() ?: return Verdict(false, error = "QUARANTINE_EMPTY_REPLY")
@@ -270,10 +275,11 @@ object SimQuarantineCoordinator {
             Verdict(false, error = "QUARANTINE_IPC_ERROR")
         } finally {
             pipe?.forEach { runCatching { it.close() } }
-            if (writerThread?.isAlive == true) {
-                writerThread.interrupt()
+            writer?.let { t ->
+                t.interrupt()
+                runCatching { t.join(500L) }
             }
-            if (bound) runCatching { appContext.unbindService(conn) }
+            if (bindAttempted) runCatching { appContext.unbindService(conn) }
             replyThread.quitSafely()
         }
     }

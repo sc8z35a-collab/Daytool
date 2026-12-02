@@ -73,7 +73,7 @@ object SimBenchIsolationVerifier {
         }.getOrNull()
         val exportNotExported = exportInfo != null && !exportInfo.exported
 
-        val requestedPerms = runCatching {
+        val requestedPerms: Set<String>? = runCatching {
             val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
             } else {
@@ -81,14 +81,14 @@ object SimBenchIsolationVerifier {
                 pm.getPackageInfo(pkg, PackageManager.GET_PERMISSIONS)
             }
             pi.requestedPermissions?.toSet() ?: emptySet()
-        }.getOrDefault(emptySet())
+        }.getOrNull()
 
         val forbidden = setOf(
             "android.permission.CAMERA",
             "android.permission.RECORD_AUDIO",
             "android.permission.QUERY_ALL_PACKAGES",
         )
-        val zeroDangerous = requestedPerms.none { it in forbidden }
+        val zeroDangerous = requestedPerms != null && requestedPerms.none { it in forbidden }
 
         return IsolationPosture(
             mainWebViewDisabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.P ||

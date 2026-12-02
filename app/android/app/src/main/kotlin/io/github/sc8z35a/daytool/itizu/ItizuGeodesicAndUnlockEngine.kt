@@ -20,10 +20,14 @@ object ItizuGeodesic {
     )
 
     fun inverse(lat1: Double, lon1: Double, lat2: Double, lon2: Double): GeodesicResult {
+        if (!lat1.isFinite() || !lon1.isFinite() || !lat2.isFinite() || !lon2.isFinite()) {
+            return GeodesicResult(distanceMeters = Double.MAX_VALUE, initialBearingDeg = 0.0)
+        }
         val g = Geodesic.WGS84.Inverse(lat1, lon1, lat2, lon2)
-        val bearing = ((g.azi1 % 360.0) + 360.0) % 360.0
+        val dist = if (g.s12.isFinite() && g.s12 >= 0.0) g.s12 else Double.MAX_VALUE
+        val bearing = if (g.azi1.isFinite()) ((g.azi1 % 360.0) + 360.0) % 360.0 else 0.0
         return GeodesicResult(
-            distanceMeters = g.s12,
+            distanceMeters = dist,
             initialBearingDeg = bearing,
         )
     }
@@ -70,9 +74,14 @@ data class ItizuSatelliteSample(
 class ItizuDemSkyMask(
     private val defaultHorizon36: DoubleArray = DoubleArray(36) { 10.0 },
 ) {
+    companion object {
+        private const val MAX_GRID_ENTRIES = 500_000
+    }
+
     data class HorizonGridEntry(val latE4: Int, val lonE4: Int, val horizon36: DoubleArray)
 
-    private val entries = mutableListOf<HorizonGridEntry>()
+    @Volatile
+    private var entries: List<HorizonGridEntry> = emptyList()
 
     fun loadBinaryTable(bytes: ByteArray): Int {
         if (bytes.size < 12) return 0
@@ -80,34 +89,41 @@ class ItizuDemSkyMask(
         require(magic == "ITZH0001") { "Invalid horizon binary magic: $magic" }
         val buf = ByteBuffer.wrap(bytes, 8, bytes.size - 8)
         val count = buf.int
-        require(count >= 0 && bytes.size == 12 + count * 44) { "Corrupt horizon table length" }
-        entries.clear()
+        val expectedBytes = 12L + count.toLong() * 44L
+        require(count in 0..MAX_GRID_ENTRIES && bytes.size.toLong() == expectedBytes) {
+            "Corrupt horizon table length"
+        }
+        val parsed = ArrayList<HorizonGridEntry>(count)
         repeat(count) {
             val latE4 = buf.int
             val lonE4 = buf.int
             val angles = DoubleArray(36) { (buf.get().toInt() and 0xFF) / 2.0 }
-            entries.add(HorizonGridEntry(latE4, lonE4, angles))
+            parsed.add(HorizonGridEntry(latE4, lonE4, angles))
         }
+        entries = parsed
         return count
     }
 
     fun horizonAngleDeg(lat: Double, lon: Double, azimuthDeg: Double, spotHorizon36: DoubleArray? = null): Double {
+        if (!azimuthDeg.isFinite()) return 10.0
         val bin = (((azimuthDeg % 360.0) + 360.0) % 360.0 / 10.0).toInt().coerceIn(0, 35)
         val nearest = findNearestGrid(lat, lon)
         if (nearest != null) return nearest.horizon36[bin]
-        if (spotHorizon36 != null && spotHorizon36.size == 36) return spotHorizon36[bin]
+        if (spotHorizon36 != null && spotHorizon36.size == 36 && spotHorizon36[bin].isFinite()) return spotHorizon36[bin]
         return defaultHorizon36[bin]
     }
 
     private fun findNearestGrid(lat: Double, lon: Double): HorizonGridEntry? {
-        if (entries.isEmpty()) return null
+        val snap = entries
+        if (snap.isEmpty() || !lat.isFinite() || !lon.isFinite()) return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
         val latE4 = (lat * 10_000.0).roundToInt()
         val lonE4 = (lon * 10_000.0).roundToInt()
         var best: HorizonGridEntry? = null
         var bestDistSq = Long.MAX_VALUE
-        for (e in entries) {
-            val dLat = (e.latE4 - latE4).toLong()
-            val dLon = (e.lonE4 - lonE4).toLong()
+        for (e in snap) {
+            val dLat = (e.latE4.toLong() - latE4.toLong())
+            val dLon = (e.lonE4.toLong() - lonE4.toLong())
             val dSq = dLat * dLat + dLon * dLon
             if (dSq < bestDistSq) {
                 bestDistSq = dSq
@@ -137,7 +153,7 @@ class ItizuDemSkyMask(
         satellites: List<ItizuSatelliteSample>,
         spotHorizon36: DoubleArray? = null,
     ): QualityEvaluation {
-        if (satellites.isEmpty()) {
+        if (satellites.isEmpty() || !lat.isFinite() || !lon.isFinite()) {
             return QualityEvaluation(0.0, 0, 0, 0, 0, 0.0)
         }
         var used = 0
@@ -150,6 +166,9 @@ class ItizuDemSkyMask(
 
         for (sat in satellites) {
             if (!sat.usedInFix) continue
+            if (!sat.azimuthDeg.isFinite() || !sat.elevationDeg.isFinite()) continue
+            val sigCn0 = sat.basebandCn0DbHz?.takeIf { it.isFinite() } ?: sat.cn0DbHz
+            if (!sigCn0.isFinite()) continue
             val horizon = horizonAngleDeg(lat, lon, sat.azimuthDeg, spotHorizon36)
             val effectiveMask = max(10.0, horizon - 2.0)
             if (sat.elevationDeg < effectiveMask) {
@@ -158,7 +177,6 @@ class ItizuDemSkyMask(
                 continue
             }
             used++
-            val sigCn0 = sat.basebandCn0DbHz ?: sat.cn0DbHz
             cn0Sum += sigCn0
             cn0Count++
 
@@ -272,8 +290,16 @@ class ItizuRobustUnlockEvaluator(
     private var imuMismatchStreak: Int = 0
 
     fun evaluate(fix: ItizuRawGnssFix): ItizuUnlockEvaluation {
-        val rawDist = ItizuGeodesic.inverse(fix.lat, fix.lon, targetLat, targetLon).distanceMeters
-        val quality = skyMask.evaluateSatellites(fix.lat, fix.lon, fix.satellites, spotHorizon36)
+        val validCoords = fix.lat.isFinite() && fix.lon.isFinite() &&
+            fix.lat in -90.0..90.0 && fix.lon in -180.0..180.0
+        val safeLat = if (validCoords) fix.lat else 0.0
+        val safeLon = if (validCoords) fix.lon else 0.0
+        val rawDist = if (validCoords) {
+            ItizuGeodesic.inverse(fix.lat, fix.lon, targetLat, targetLon).distanceMeters
+        } else {
+            Double.MAX_VALUE
+        }
+        val quality = skyMask.evaluateSatellites(safeLat, safeLon, fix.satellites, spotHorizon36)
 
         fun reject(reason: ItizuFixRejectionReason, spoofScore: Double): ItizuUnlockEvaluation {
             if (reason == ItizuFixRejectionReason.MOCK_LOCATION ||
@@ -291,17 +317,22 @@ class ItizuRobustUnlockEvaluator(
                 unlocked = false,
                 consecutiveInsideCount = consecutiveInside,
                 geodesicDistanceM = rawDist,
-                weightedAccuracyM = fix.accuracyM,
+                weightedAccuracyM = if (fix.accuracyM.isFinite()) fix.accuracyM else 999.0,
                 quality = quality,
                 spoofCheckScore = spoofScore,
-                estimatedLat = fix.lat,
-                estimatedLon = fix.lon,
+                estimatedLat = safeLat,
+                estimatedLon = safeLon,
             )
         }
 
         // Layer 1: Mock Location & Secua Z2 tamper fail-close
         if (fix.isMock) return reject(ItizuFixRejectionReason.MOCK_LOCATION, 0.0)
         if (fix.secuaTamperDetected) return reject(ItizuFixRejectionReason.SECUA_TAMPER, 0.0)
+
+        // Reject NaN/Infinity/out-of-range coordinates or non-finite accuracy fail-closed
+        if (!validCoords || !rawDist.isFinite()) {
+            return reject(ItizuFixRejectionReason.ACCURACY_TOO_POOR, 0.0)
+        }
 
         // Layer 2: Monotonic elapsedRealtimeNanos check
         if (lastElapsedNanos >= 0L && fix.elapsedRealtimeNanos <= lastElapsedNanos) {
@@ -313,8 +344,8 @@ class ItizuRobustUnlockEvaluator(
             return reject(ItizuFixRejectionReason.INSUFFICIENT_SATELLITES, 0.30)
         }
 
-        // Layer 4: Horizontal accuracy ceiling (Q9:A: accuracy <= 50m)
-        if (fix.accuracyM <= 0.0 || fix.accuracyM > maxAccuracyMeters) {
+        // Layer 4: Horizontal accuracy ceiling (Q9:A: accuracy <= 50m; rejects NaN/Inf/<=0)
+        if (!fix.accuracyM.isFinite() || fix.accuracyM <= 0.0 || fix.accuracyM > maxAccuracyMeters) {
             return reject(ItizuFixRejectionReason.ACCURACY_TOO_POOR, 0.65)
         }
 
@@ -325,15 +356,17 @@ class ItizuRobustUnlockEvaluator(
             if (dtSec > 0.2) {
                 val stepDist = ItizuGeodesic.inverse(prev.lat, prev.lon, fix.lat, fix.lon).distanceMeters
                 val impliedSpeed = stepDist / dtSec
-                if (impliedSpeed > 30.0 && stepDist > 60.0) {
+                if (!impliedSpeed.isFinite() || (impliedSpeed > 30.0 && stepDist > 60.0)) {
                     return reject(ItizuFixRejectionReason.IMPLAUSIBLE_SPEED_JUMP, 0.10)
                 }
             }
         }
 
         // Layer 6: IMU vs GNSS velocity coherence check (flags stationary spoofing playback)
-        val imuSpeed = fix.imuSpeedEstimateMps
-        if (imuSpeed != null && fix.speedMps > 5.0 && abs(fix.speedMps - imuSpeed) > 8.0) {
+        val safeSpeedMps = if (fix.speedMps.isFinite() && fix.speedMps >= 0.0) fix.speedMps else 0.0
+        val safeBearingDeg = if (fix.bearingDeg.isFinite()) fix.bearingDeg else 0.0
+        val imuSpeed = fix.imuSpeedEstimateMps?.takeIf { it.isFinite() }
+        if (imuSpeed != null && safeSpeedMps > 5.0 && abs(safeSpeedMps - imuSpeed) > 8.0) {
             imuMismatchStreak++
             if (imuMismatchStreak >= 3) {
                 return reject(ItizuFixRejectionReason.IMU_VELOCITY_MISMATCH, 0.15)
@@ -342,18 +375,23 @@ class ItizuRobustUnlockEvaluator(
             imuMismatchStreak = 0
         }
 
-        lastElapsedNanos = fix.elapsedRealtimeNanos
-        lastAcceptedFix = fix
+        val cleanFix = if (safeSpeedMps == fix.speedMps && safeBearingDeg == fix.bearingDeg) {
+            fix
+        } else {
+            fix.copy(speedMps = safeSpeedMps, bearingDeg = safeBearingDeg)
+        }
+        lastElapsedNanos = cleanFix.elapsedRealtimeNanos
+        lastAcceptedFix = cleanFix
 
         // Rolling 5-7s window pruning
-        val nowMs = fix.elapsedRealtimeNanos / 1_000_000L
+        val nowMs = cleanFix.elapsedRealtimeNanos / 1_000_000L
         while (window.isNotEmpty() && (nowMs - (window.first().fix.elapsedRealtimeNanos / 1_000_000L)) > windowDurationMs) {
             window.removeFirst()
         }
 
-        val sigma = max(fix.accuracyM, 3.0)
+        val sigma = max(cleanFix.accuracyM, 3.0)
         val invVarWeight = quality.qualityWeight / (sigma * sigma)
-        window.addLast(WeightedFix(fix = fix, weight = invVarWeight, distanceM = rawDist))
+        window.addLast(WeightedFix(fix = cleanFix, weight = invVarWeight, distanceM = rawDist))
 
         // Robust trimmed inverse-variance centroid with velocity compensation to `nowMs`
         val sortedByDist = window.sortedBy { it.distanceM }
@@ -389,9 +427,9 @@ class ItizuRobustUnlockEvaluator(
             sumInvVar += 1.0 / (s * s)
         }
 
-        val estLat = if (sumW > 0.0) sumLat / sumW else fix.lat
-        val estLon = if (sumW > 0.0) sumLon / sumW else fix.lon
-        val combinedSigmaM = if (sumInvVar > 0.0) sqrt(1.0 / sumInvVar) else fix.accuracyM
+        val estLat = if (sumW > 0.0) sumLat / sumW else cleanFix.lat
+        val estLon = if (sumW > 0.0) sumLon / sumW else cleanFix.lon
+        val combinedSigmaM = if (sumInvVar > 0.0) sqrt(1.0 / sumInvVar) else cleanFix.accuracyM
         val estDistM = ItizuGeodesic.inverse(estLat, estLon, targetLat, targetLon).distanceMeters
 
         // Spoofing cleanliness score (0.0..1.0)
@@ -400,7 +438,7 @@ class ItizuRobustUnlockEvaluator(
         val spoofScore = (0.85 + l5Bonus + qzssBonus).coerceAtMost(1.0)
 
         // Check unlock condition: estimated center <= 300.0m and raw sample <= 300.0m + 0.5*sigma
-        if (estDistM <= unlockRadiusMeters && rawDist <= unlockRadiusMeters + min(15.0, fix.accuracyM * 0.5)) {
+        if (estDistM <= unlockRadiusMeters && rawDist <= unlockRadiusMeters + min(15.0, cleanFix.accuracyM * 0.5)) {
             if (lastInsideEpochElapsedMs < 0L || (nowMs - lastInsideEpochElapsedMs) >= minEpochSpacingMs) {
                 consecutiveInside++
                 lastInsideEpochElapsedMs = nowMs

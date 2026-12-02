@@ -74,10 +74,11 @@ class ItizuEkf2D {
     private var stationarySinceMs = -1L
 
     fun observeAccelerometerMagnitude(accelMagMps2: Double, nowMs: Long): Long {
+        if (!accelMagMps2.isFinite()) return 0L
         val dev = abs(accelMagMps2 - 9.80665)
         if (dev < 0.35 && hypot(vx, vy) < 0.4) {
             if (stationarySinceMs < 0L) stationarySinceMs = nowMs
-            return nowMs - stationarySinceMs
+            return (nowMs - stationarySinceMs).coerceAtLeast(0L)
         }
         stationarySinceMs = -1L
         return 0L
@@ -85,6 +86,7 @@ class ItizuEkf2D {
 
     fun predictImu(accelEastMps2: Double, accelNorthMps2: Double, nowMs: Long): State2D? {
         if (!initialized) return null
+        if (!accelEastMps2.isFinite() || !accelNorthMps2.isFinite()) return currentState(nowMs)
         val dt = ((nowMs - lastUpdateMs).coerceIn(0L, 2_000L)) / 1000.0
         if (dt <= 0.0) return currentState(nowMs)
 
@@ -99,16 +101,18 @@ class ItizuEkf2D {
 
         val prevX = xEast
         val prevY = yNorth
-        xEast += vx * dt + 0.5 * accelEastMps2 * dt * dt
-        yNorth += vy * dt + 0.5 * accelNorthMps2 * dt * dt
-        vx = (vx + accelEastMps2 * dt).coerceIn(-25.0, 25.0)
-        vy = (vy + accelNorthMps2 * dt).coerceIn(-25.0, 25.0)
-        posVar += 1.5 * dt + velVar * dt * dt
-        velVar += 0.8 * dt
+        val clampedAe = accelEastMps2.coerceIn(-20.0, 20.0)
+        val clampedAn = accelNorthMps2.coerceIn(-20.0, 20.0)
+        xEast += vx * dt + 0.5 * clampedAe * dt * dt
+        yNorth += vy * dt + 0.5 * clampedAn * dt * dt
+        vx = (vx + clampedAe * dt).coerceIn(-25.0, 25.0)
+        vy = (vy + clampedAn * dt).coerceIn(-25.0, 25.0)
+        posVar = (posVar + 1.5 * dt + velVar * dt * dt).coerceAtMost(1e8)
+        velVar = (velVar + 0.8 * dt).coerceAtMost(1e6)
         lastUpdateMs = nowMs
 
         val step = hypot(xEast - prevX, yNorth - prevY)
-        if (step in 0.2..40.0) cumulativeDistanceM += step
+        if (step.isFinite() && step in 0.2..40.0) cumulativeDistanceM += step
         return currentState(nowMs)
     }
 
@@ -120,16 +124,23 @@ class ItizuEkf2D {
         bearingDeg: Double,
         nowMs: Long,
     ): State2D {
+        if (!lat.isFinite() || !lon.isFinite() || lat !in -90.0..90.0 || lon !in -180.0..180.0) {
+            return if (initialized) currentState(nowMs) else State2D(refLat, refLon, 0.0, 0.0, 0.0, false, 0.0)
+        }
+        val safeAcc = if (accuracyM.isFinite() && accuracyM > 0.0) accuracyM else 50.0
+        val safeSpeed = if (speedMps.isFinite() && speedMps >= 0.0) speedMps.coerceAtMost(50.0) else 0.0
+        val safeBearing = if (bearingDeg.isFinite()) bearingDeg else 0.0
+
         if (!initialized) {
             initialized = true
             refLat = lat
             refLon = lon
             xEast = 0.0
             yNorth = 0.0
-            val rad = Math.toRadians(bearingDeg)
-            vx = speedMps * sin(rad)
-            vy = speedMps * cos(rad)
-            posVar = max(accuracyM * accuracyM, 9.0)
+            val rad = Math.toRadians(safeBearing)
+            vx = safeSpeed * sin(rad)
+            vy = safeSpeed * cos(rad)
+            posVar = max(safeAcc * safeAcc, 9.0)
             velVar = 4.0
             lastUpdateMs = nowMs
             lastGnssMs = nowMs
@@ -141,35 +152,36 @@ class ItizuEkf2D {
         val prevY = yNorth
         xEast += vx * dt
         yNorth += vy * dt
-        posVar += 2.0 * dt + velVar * dt * dt
-        velVar += 1.0 * dt
+        posVar = (posVar + 2.0 * dt + velVar * dt * dt).coerceAtMost(1e8)
+        velVar = (velVar + 1.0 * dt).coerceAtMost(1e6)
 
         val (measX, measY) = toLocalMeters(lat, lon)
-        val measVar = max(accuracyM * accuracyM, 9.0)
+        val measVar = max(safeAcc * safeAcc, 9.0)
 
         // Innovation gating: attenuate sudden >60m single-epoch multipath spikes
         val innov = hypot(measX - xEast, measY - yNorth)
-        val effectiveMeasVar = if (innov > max(45.0, accuracyM * 3.0) && dt < 3.0) {
+        val effectiveMeasVar = if (innov > max(45.0, safeAcc * 3.0) && dt < 3.0) {
             measVar * 9.0
         } else {
             measVar
         }
 
-        val kPos = posVar / (posVar + effectiveMeasVar)
+        val denomPos = posVar + effectiveMeasVar
+        val kPos = if (denomPos > 0.0 && denomPos.isFinite()) posVar / denomPos else 0.0
         xEast += kPos * (measX - xEast)
         yNorth += kPos * (measY - yNorth)
-        posVar = (1.0 - kPos) * posVar
+        posVar = ((1.0 - kPos) * posVar).coerceAtLeast(1.0)
 
-        val rad = Math.toRadians(bearingDeg)
-        val measVx = speedMps * sin(rad)
-        val measVy = speedMps * cos(rad)
+        val rad = Math.toRadians(safeBearing)
+        val measVx = safeSpeed * sin(rad)
+        val measVy = safeSpeed * cos(rad)
         val kVel = velVar / (velVar + 2.25)
-        vx += kVel * (measVx - vx)
-        vy += kVel * (measVy - vy)
-        velVar = (1.0 - kVel) * velVar
+        vx = (vx + kVel * (measVx - vx)).coerceIn(-50.0, 50.0)
+        vy = (vy + kVel * (measVy - vy)).coerceIn(-50.0, 50.0)
+        velVar = ((1.0 - kVel) * velVar).coerceAtLeast(0.25)
 
         val step = hypot(xEast - prevX, yNorth - prevY)
-        if (step in 0.5..350.0) {
+        if (step.isFinite() && step in 0.5..350.0) {
             cumulativeDistanceM += step
         }
         lastUpdateMs = nowMs
@@ -229,17 +241,21 @@ class ItizuElevationFilter(
         demTerrainElevM: Double?,
         barometerHpa: Double?,
     ): ElevationState {
-        val gnssOrthometric = gnssEllipsoidalAltM?.minus(aichiGeoidUndulationM)
+        val safeGnss = gnssEllipsoidalAltM?.takeIf { it.isFinite() }
+        val safeDem = demTerrainElevM?.takeIf { it.isFinite() }
+        val safeBaro = barometerHpa?.takeIf { it.isFinite() && it in 700.0..1100.0 }
+
+        val gnssOrthometric = safeGnss?.minus(aichiGeoidUndulationM)
         val referenceElev = when {
-            demTerrainElevM != null && gnssOrthometric != null -> 0.75 * demTerrainElevM + 0.25 * gnssOrthometric
-            demTerrainElevM != null -> demTerrainElevM
+            safeDem != null && gnssOrthometric != null -> 0.75 * safeDem + 0.25 * gnssOrthometric
+            safeDem != null -> safeDem
             gnssOrthometric != null -> gnssOrthometric
             else -> currentElevM
         }
 
-        val anomaly = demTerrainElevM != null &&
+        val anomaly = safeDem != null &&
             gnssOrthometric != null &&
-            abs(gnssOrthometric - demTerrainElevM) > 120.0
+            abs(gnssOrthometric - safeDem) > 120.0
 
         val prevElev = currentElevM
         val mode: String
@@ -247,19 +263,19 @@ class ItizuElevationFilter(
         if (!initialized) {
             initialized = true
             currentElevM = referenceElev
-            lastBaroHpa = barometerHpa
-            mode = if (hasBarometer && barometerHpa != null) "BARO_DEM_GNSS" else "DEM_GNSS"
+            lastBaroHpa = safeBaro
+            mode = if (hasBarometer && safeBaro != null) "BARO_DEM_GNSS" else "DEM_GNSS"
             return ElevationState(currentElevM, 0.0, 0.0, anomaly, mode)
         }
 
-        if (hasBarometer && barometerHpa != null && barometerHpa in 700.0..1100.0) {
+        if (hasBarometer && safeBaro != null) {
             val prevHpa = lastBaroHpa
-            lastBaroHpa = barometerHpa
-            val baroDeltaM = if (prevHpa != null && prevHpa > 0.0) {
+            lastBaroHpa = safeBaro
+            val baroDeltaM = if (prevHpa != null && prevHpa in 700.0..1100.0) {
                 // Hypsometric differential: dH ≈ 44330 * ((P0/P_ref)^0.1903 - (P1/P_ref)^0.1903)
                 44330.0 * (
                     (prevHpa / 1013.25).pow(0.19029495) -
-                        (barometerHpa / 1013.25).pow(0.19029495)
+                        (safeBaro / 1013.25).pow(0.19029495)
                     )
             } else {
                 0.0
@@ -273,8 +289,10 @@ class ItizuElevationFilter(
         }
 
         val delta = currentElevM - prevElev
-        if (delta > 1.5) totalGainM += delta
-        else if (delta < -1.5) totalLossM += -delta
+        if (delta.isFinite()) {
+            if (delta > 1.5) totalGainM += delta
+            else if (delta < -1.5) totalLossM += -delta
+        }
 
         return ElevationState(
             elevationM = currentElevM,
@@ -307,8 +325,10 @@ object ItizuHmmMapMatcher {
         route: List<LatLon>,
         offRouteThresholdM: Double = 45.0,
     ): MatchResult {
-        if (route.size < 2) {
-            return MatchResult(rawLat, rawLon, 0.0, false, -1)
+        if (route.size < 2 || !rawLat.isFinite() || !rawLon.isFinite()) {
+            val safeLat = if (rawLat.isFinite()) rawLat else 0.0
+            val safeLon = if (rawLon.isFinite()) rawLon else 0.0
+            return MatchResult(safeLat, safeLon, 0.0, false, -1)
         }
         val earthR = 6_371_008.8
         val cosLat = max(0.1, cos(Math.toRadians(rawLat)))
@@ -316,11 +336,12 @@ object ItizuHmmMapMatcher {
         var bestDistM = Double.MAX_VALUE
         var bestLat = rawLat
         var bestLon = rawLon
-        var bestIdx = 0
+        var bestIdx = -1
 
         for (i in 0 until route.size - 1) {
             val a = route[i]
             val b = route[i + 1]
+            if (!a.lat.isFinite() || !a.lon.isFinite() || !b.lat.isFinite() || !b.lon.isFinite()) continue
             val ax = Math.toRadians(a.lon - rawLon) * earthR * cosLat
             val ay = Math.toRadians(a.lat - rawLat) * earthR
             val bx = Math.toRadians(b.lon - rawLon) * earthR * cosLat
@@ -332,12 +353,16 @@ object ItizuHmmMapMatcher {
             val px = ax + t * abx
             val py = ay + t * aby
             val d = hypot(px, py)
-            if (d < bestDistM) {
+            if (d.isFinite() && d < bestDistM) {
                 bestDistM = d
                 bestLat = a.lat + t * (b.lat - a.lat)
                 bestLon = a.lon + t * (b.lon - a.lon)
                 bestIdx = i
             }
+        }
+
+        if (bestIdx < 0) {
+            return MatchResult(rawLat, rawLon, 0.0, false, -1)
         }
 
         val offRoute = bestDistM > offRouteThresholdM

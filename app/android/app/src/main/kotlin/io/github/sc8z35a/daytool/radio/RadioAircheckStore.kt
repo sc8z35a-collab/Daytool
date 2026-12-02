@@ -23,7 +23,6 @@ class RadioAircheckStore(private val context: Context) {
     companion object {
         const val RELATIVE_SUBDIR = "DAYTOOL Radio"
         const val MIME_FLAC = "audio/flac"
-        private val aircheckSeq = java.util.concurrent.atomic.AtomicInteger(0)
     }
 
     data class PendingAircheck(
@@ -47,11 +46,8 @@ class RadioAircheckStore(private val context: Context) {
             .replace(Regex("\\s+"), "_")
             .take(28)
             .ifEmpty { "Radio" }
-        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }.format(Date())
-        val seq = aircheckSeq.incrementAndGet() and 0xFFFF
-        val displayName = "DAYTOOL_Radio_${safeStation}_${ts}_${seq}.flac"
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val displayName = "DAYTOOL_Radio_${safeStation}_${ts}.flac"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -67,7 +63,12 @@ class RadioAircheckStore(private val context: Context) {
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                val pfd = resolver.openFileDescriptor(uri, "rw")
+                val pfd = try {
+                    resolver.openFileDescriptor(uri, "rw")
+                } catch (_: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    null
+                }
                 if (pfd != null) {
                     return PendingAircheck(
                         displayName = displayName,
@@ -85,7 +86,14 @@ class RadioAircheckStore(private val context: Context) {
             context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir,
             RELATIVE_SUBDIR,
         ).apply { mkdirs() }
-        val file = File(dir, displayName)
+        var file = File(dir, displayName)
+        var uniqueName = displayName
+        var attempt = 1
+        while (file.exists() && attempt < 1_000) {
+            uniqueName = "DAYTOOL_Radio_${safeStation}_${ts}_${attempt}.flac"
+            file = File(dir, uniqueName)
+            attempt++
+        }
         val pfd = ParcelFileDescriptor.open(
             file,
             ParcelFileDescriptor.MODE_CREATE or
@@ -93,7 +101,7 @@ class RadioAircheckStore(private val context: Context) {
                 ParcelFileDescriptor.MODE_TRUNCATE,
         )
         return PendingAircheck(
-            displayName = displayName,
+            displayName = uniqueName,
             uri = Uri.fromFile(file),
             fallbackFile = file,
             pfd = pfd,
@@ -141,20 +149,23 @@ class RadioAircheckStore(private val context: Context) {
         val args = arrayOf("DAYTOOL_Radio_%.flac")
 
         runCatching {
-            val queryUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val baseUri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            val queryUri = MediaStore.setIncludePending(baseUri)
             resolver.query(queryUri, projection, selection, args, null)?.use { cursor ->
-                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
+                val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                if (idIdx < 0 || sizeIdx < 0) return@use
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idIdx)
-                    val size = cursor.getLong(sizeIdx)
-                    val itemUri = ContentUris.withAppendedId(queryUri, id)
+                    val size = if (cursor.isNull(sizeIdx)) 0L else cursor.getLong(sizeIdx)
+                    val itemUri = ContentUris.withAppendedId(baseUri, id)
                     if (size > 4096L) {
                         val cv = ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }
-                        resolver.update(itemUri, cv, null, null)
-                        recovered++
+                        if (runCatching { resolver.update(itemUri, cv, null, null) }.getOrDefault(0) > 0) {
+                            recovered++
+                        }
                     } else {
-                        resolver.delete(itemUri, null, null)
+                        runCatching { resolver.delete(itemUri, null, null) }
                     }
                 }
             }
@@ -163,9 +174,9 @@ class RadioAircheckStore(private val context: Context) {
     }
 
     fun listSavedAirchecks(limit: Int = 25): List<SavedAircheckInfo> {
-        val safeLimit = limit.coerceAtLeast(1)
+        val safeLimit = limit.coerceIn(0, 500)
+        if (safeLimit == 0) return emptyList()
         val out = mutableListOf<SavedAircheckInfo>()
-        val seenNames = HashSet<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val projection = arrayOf(
@@ -186,55 +197,29 @@ class RadioAircheckStore(private val context: Context) {
                     args,
                     sort,
                 )?.use { cursor ->
-                    val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                    val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.SIZE)
-                    val dateIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
+                    val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                    val dateIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DATE_ADDED)
+                    if (idIdx < 0 || nameIdx < 0 || sizeIdx < 0 || dateIdx < 0) return@use
                     while (cursor.moveToNext() && out.size < safeLimit) {
                         val id = cursor.getLong(idIdx)
                         val uri = ContentUris.withAppendedId(
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
                             id,
                         )
-                        val name = cursor.getString(nameIdx) ?: "aircheck.flac"
-                        seenNames.add(name)
                         out.add(
                             SavedAircheckInfo(
-                                displayName = name,
+                                displayName = cursor.getString(nameIdx) ?: "aircheck.flac",
                                 uriString = uri.toString(),
-                                sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L),
-                                dateAddedSec = cursor.getLong(dateIdx).coerceAtLeast(0L),
+                                sizeBytes = cursor.getLong(sizeIdx),
+                                dateAddedSec = cursor.getLong(dateIdx),
                             ),
                         )
                     }
                 }
             }
         }
-        // Also include fallback app-scoped music directory recordings if present.
-        runCatching {
-            val fallbackDir = File(
-                context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: context.filesDir,
-                RELATIVE_SUBDIR,
-            )
-            fallbackDir.listFiles()
-                ?.filter {
-                    it.isFile &&
-                        it.name.startsWith("DAYTOOL_Radio_") &&
-                        it.name.endsWith(".flac") &&
-                        it.length() > 0L &&
-                        it.name !in seenNames
-                }
-                ?.forEach { file ->
-                    out.add(
-                        SavedAircheckInfo(
-                            displayName = file.name,
-                            uriString = Uri.fromFile(file).toString(),
-                            sizeBytes = file.length().coerceAtLeast(0L),
-                            dateAddedSec = (file.lastModified() / 1000L).coerceAtLeast(0L),
-                        ),
-                    )
-                }
-        }
-        return out.sortedByDescending { it.dateAddedSec }.take(safeLimit)
+        return out
     }
 }

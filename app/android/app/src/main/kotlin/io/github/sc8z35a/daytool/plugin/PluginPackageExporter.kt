@@ -35,19 +35,14 @@ class PluginPackageExporter(private val context: Context) {
         const val MIME_MARKDOWN = "text/markdown"
         private const val MAX_BYTES = 32 * 1024 * 1024
         private const val STALE_EXPORT_MS = 24L * 60 * 60 * 1000
-        private val SAFE_NAME = Regex("^[A-Za-z0-9._-]{1,120}\\.(zip|md)$")
+        private val SAFE_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.(zip|md)$")
 
         fun authority(context: Context): String = "${context.packageName}.fileprovider"
 
         /** Pure sanitizer for plugin export file names (.zip / .md allowlist, no path traversal). */
         fun sanitizeFileName(fileName: String): String {
             val trimmed = fileName.trim()
-            if (trimmed.startsWith('.') ||
-                trimmed.contains('/') ||
-                trimmed.contains('\\') ||
-                trimmed.contains("..") ||
-                !SAFE_NAME.matches(trimmed)
-            ) {
+            if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || !SAFE_NAME.matches(trimmed)) {
                 return "android-play-forge.zip"
             }
             return trimmed
@@ -84,14 +79,25 @@ class PluginPackageExporter(private val context: Context) {
                 resolver.openOutputStream(itemUri)?.use { it.write(bytes) }
                     ?: throw IllegalStateException("Download フォルダへの書き込みを開始できませんでした。")
                 resolver.update(itemUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
-                throw e
+                throw t
             }
+            val finalName = try {
+                resolver.query(
+                    itemUri,
+                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                    null,
+                    null,
+                    null,
+                )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            } catch (_: Exception) {
+                null
+            } ?: name
             return mapOf(
                 "uri" to itemUri.toString(),
-                "displayName" to name,
-                "relativePath" to "Download/DAYTOOL/$name",
+                "displayName" to finalName,
+                "relativePath" to "Download/DAYTOOL/$finalName",
                 "sizeBytes" to bytes.size.toLong(),
             )
         }
@@ -109,8 +115,9 @@ class PluginPackageExporter(private val context: Context) {
                     throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
                 }
             }
-        } finally {
-            if (partial.exists()) partial.delete()
+        } catch (t: Throwable) {
+            runCatching { partial.delete() }
+            throw t
         }
         MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
         return mapOf(
@@ -138,10 +145,14 @@ class PluginPackageExporter(private val context: Context) {
         try {
             tmp.writeBytes(bytes)
             if (!tmp.renameTo(file)) {
-                file.writeBytes(bytes)
+                file.delete()
+                if (!tmp.renameTo(file)) {
+                    throw IllegalStateException("共有用一時ファイルの保存に失敗しました。")
+                }
             }
-        } finally {
-            if (tmp.exists()) tmp.delete()
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
         }
 
         val uri = FileProvider.getUriForFile(context, authority(context), file)

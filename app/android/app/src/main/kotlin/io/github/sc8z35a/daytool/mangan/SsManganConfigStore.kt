@@ -40,6 +40,10 @@ class SsManganConfigStore(
         private const val CONFIG_FILE = "mangan_config.enc"
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
+        private const val GCM_MIN_LEN = GCM_IV_LEN + 16 + 1
+        private const val MAX_SEED_FILE_BYTES = 4096
+        private const val MAX_CONFIG_FILE_BYTES = 1024 * 1024
+        private val storeLock = Any()
 
         val DEFAULT_UBLACKLIST_RULES = """
             # uBlacklist-compatible rules (Idea #3: on-device noise reduction)
@@ -93,11 +97,18 @@ class SsManganConfigStore(
         )
     }
 
-    private val lock = Any()
     private val rng = SecureRandom()
 
     val rootDir: File
         get() = File(context.applicationContext.filesDir, "ss_mangan").apply { mkdirs() }
+
+    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
+        val len = file.length()
+        if (len <= 0L || len > maxBytes.toLong()) {
+            throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+        }
+        return file.readBytes()
+    }
 
     private fun getOrCreateWrapKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -131,30 +142,34 @@ class SsManganConfigStore(
             listOf(rootDir),
         )
         val wrapKey = getOrCreateWrapKey()
-        if (seedFile.isFile && seedFile.length() > GCM_IV_LEN) {
-            val raw = seedFile.readBytes()
+        if (seedFile.isFile && seedFile.length() >= GCM_MIN_LEN) {
+            val raw = readBoundedFile(seedFile, MAX_SEED_FILE_BYTES)
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plain = cipher.doFinal(ct)
-            val hex = bytesToHex(plain)
-            plain.fill(0)
-            return hex
+            return try {
+                bytesToHex(plain)
+            } finally {
+                plain.fill(0)
+            }
         }
         val seed = ByteArray(32)
         rng.nextBytes(seed)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(seed)
-        val packed = ByteArray(iv.size + ct.size)
-        System.arraycopy(iv, 0, packed, 0, iv.size)
-        System.arraycopy(ct, 0, packed, iv.size, ct.size)
-        writeAtomic(seedFile, packed)
-        val hex = bytesToHex(seed)
-        seed.fill(0)
-        return hex
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(seed)
+            val packed = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, packed, 0, iv.size)
+            System.arraycopy(ct, 0, packed, iv.size, ct.size)
+            writeAtomic(seedFile, packed)
+            bytesToHex(seed)
+        } finally {
+            seed.fill(0)
+        }
     }
 
     private fun deriveConfigKey(): SecretKey {
@@ -193,19 +208,22 @@ class SsManganConfigStore(
         return out
     }
 
-    fun readConfig(): Config = synchronized(lock) {
+    fun readConfig(): Config = synchronized(storeLock) {
         val f = MediaPathPolicy.requireContainedWithin(File(rootDir, CONFIG_FILE), listOf(rootDir))
-        if (!f.isFile || f.length() <= GCM_IV_LEN) return Config()
+        if (!f.isFile || f.length() < GCM_MIN_LEN) return Config()
         return try {
-            val raw = f.readBytes()
+            val raw = readBoundedFile(f, MAX_CONFIG_FILE_BYTES)
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, deriveConfigKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD("ss_mangan:config:v1".toByteArray(Charsets.UTF_8))
             val plain = cipher.doFinal(ct)
-            val json = JSONObject(String(plain, Charsets.UTF_8))
-            plain.fill(0)
+            val json = try {
+                JSONObject(String(plain, Charsets.UTF_8))
+            } finally {
+                plain.fill(0)
+            }
             Config(
                 webSearchPresetId = json.optString("webSearchPresetId", SsManganGatePolicy.WebSearchPreset.STARTPAGE.id),
                 dohResolverId = json.optString("dohResolverId", SsManganGatePolicy.DohResolverPreset.CLOUDFLARE_ODOH.id),
@@ -223,7 +241,11 @@ class SsManganConfigStore(
         }
     }
 
-    fun saveConfig(config: Config) = synchronized(lock) {
+    fun saveConfig(config: Config) = synchronized(storeLock) {
+        val trimmedKey = config.braveApiKey.trim()
+        require(trimmedKey.length <= 512 && trimmedKey.none { it.code < 0x20 || it.code == 0x7F }) {
+            "Brave API キーに不正な文字が含まれています"
+        }
         require(SsManganGatePolicy.isValidCustomSearxngUrl(config.customSearxngUrl)) {
             "SearXNG URL はパブリック HTTPS URL のみ設定できます"
         }
@@ -239,7 +261,7 @@ class SsManganConfigStore(
         val json = JSONObject()
             .put("webSearchPresetId", SsManganGatePolicy.WebSearchPreset.fromId(config.webSearchPresetId).id)
             .put("dohResolverId", SsManganGatePolicy.DohResolverPreset.fromId(config.dohResolverId).id)
-            .put("braveApiKey", config.braveApiKey.trim())
+            .put("braveApiKey", trimmedKey)
             .put("customSearxngUrl", config.customSearxngUrl.trim())
             .put("externalProxyType", config.externalProxyType)
             .put("externalProxyHost", config.externalProxyHost.trim())
@@ -266,7 +288,7 @@ class SsManganConfigStore(
     }
 
     /** Crypto-shreds stored BYOK keys and config completely. */
-    fun wipeAllStoredConfig() = synchronized(lock) {
+    fun wipeAllStoredConfig() = synchronized(storeLock) {
         runCatching { rootDir.deleteRecursively() }
         runCatching {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -277,16 +299,28 @@ class SsManganConfigStore(
     }
 
     private fun writeAtomic(target: File, data: ByteArray) {
-        target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(data)
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(data)
-            tmp.delete()
+        val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
+        parent.mkdirs()
+        val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(data)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (tmp.renameTo(target)) return
+            val backup = File(parent, "${target.name}.${System.nanoTime()}.bak")
+            val hadTarget = target.exists()
+            if (hadTarget && !target.renameTo(backup)) {
+                throw IllegalStateException("atomic backup failed for ${target.name}")
+            }
+            if (!tmp.renameTo(target)) {
+                if (hadTarget) runCatching { backup.renameTo(target) }
+                throw IllegalStateException("atomic replace failed for ${target.name}")
+            }
+            if (hadTarget) runCatching { backup.delete() }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 }

@@ -48,9 +48,11 @@ class CashDriveBrokerService : Service() {
         const val KEY_CAPSULE_ENABLED = "capsule_enabled"
         const val KEY_CAPSULE_JSON = "capsule_json"
 
+        private const val MAX_PENDING_NONCES = 64
+
         private data class PendingSession(
             val entryId: String,
-            val expiresAtMs: Long,
+            val expiresAtElapsedMs: Long,
             val failureCapsuleEnabled: Boolean,
         )
 
@@ -58,6 +60,7 @@ class CashDriveBrokerService : Service() {
             val entryId: String,
             val failureCapsuleEnabled: Boolean,
             val clientMessenger: Messenger,
+            val deathRecipient: IBinder.DeathRecipient?,
         )
 
         private val rng = SecureRandom()
@@ -68,16 +71,25 @@ class CashDriveBrokerService : Service() {
         /** Issues a single-use 128-bit session nonce valid for 15 seconds. */
         fun issueLaunchNonce(entryId: String, failureCapsuleEnabled: Boolean): String {
             require(CashDriveGatePolicy.isValidEntryId(entryId))
-            val now = System.currentTimeMillis()
-            pendingNonces.entries.removeIf { it.value.expiresAtMs < now }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
+            if (pendingNonces.size >= MAX_PENDING_NONCES) {
+                pendingNonces.clear()
+            }
             val bytes = ByteArray(16).also(rng::nextBytes)
             val nonce = bytes.joinToString("") { "%02x".format(it) }
+            bytes.fill(0)
             pendingNonces[nonce] = PendingSession(
                 entryId = entryId,
-                expiresAtMs = now + CashDriveGatePolicy.SESSION_NONCE_TTL_MS,
+                expiresAtElapsedMs = nowElapsed + CashDriveGatePolicy.SESSION_NONCE_TTL_MS,
                 failureCapsuleEnabled = failureCapsuleEnabled,
             )
             return nonce
+        }
+
+        private fun unlinkSessionDeath(session: ActiveSession) {
+            val dr = session.deathRecipient ?: return
+            runCatching { session.clientMessenger.binder.unlinkToDeath(dr, 0) }
         }
 
         /** Secua Z2 L21 active kill-switch: instructs all connected `:cash_drive` runners to exit immediately. */
@@ -90,7 +102,7 @@ class CashDriveBrokerService : Service() {
                     }
                     session.clientMessenger.send(killMsg)
                 }
-                activeSessions.remove(nonce)
+                activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
             }
         }
 
@@ -127,7 +139,8 @@ class CashDriveBrokerService : Service() {
     }
 
     private fun handleBrokerMessage(msg: Message) {
-        val data = msg.data ?: return
+        if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
+        val data = msg.peekData() ?: return
         val replyTo = msg.replyTo
         val nonce = data.getString(KEY_NONCE, "").orEmpty()
 
@@ -135,14 +148,42 @@ class CashDriveBrokerService : Service() {
             MSG_HANDSHAKE -> {
                 val entryId = data.getString(KEY_ENTRY_ID, "").orEmpty()
                 val pending = pendingNonces.remove(nonce)
-                val now = System.currentTimeMillis()
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                val nowWall = System.currentTimeMillis()
                 if (pending != null &&
                     replyTo != null &&
                     pending.entryId == entryId &&
-                    pending.expiresAtMs >= now
+                    pending.expiresAtElapsedMs >= nowElapsed
                 ) {
-                    activeSessions[nonce] = ActiveSession(entryId, pending.failureCapsuleEnabled, replyTo)
-                    vaultStore.recordLaunchStart(entryId, now)
+                    val deathRecipient = IBinder.DeathRecipient {
+                        activeSessions.remove(nonce)
+                        notifyStateChanged()
+                    }
+                    val linked = runCatching {
+                        replyTo.binder.linkToDeath(deathRecipient, 0)
+                        true
+                    }.getOrDefault(false)
+                    val active = ActiveSession(
+                        entryId = entryId,
+                        failureCapsuleEnabled = pending.failureCapsuleEnabled,
+                        clientMessenger = replyTo,
+                        deathRecipient = if (linked) deathRecipient else null,
+                    )
+                    activeSessions[nonce] = active
+                    try {
+                        vaultStore.recordLaunchStart(entryId, nowWall)
+                    } catch (t: Throwable) {
+                        activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+                        sendReply(
+                            replyTo,
+                            MSG_HANDSHAKE,
+                            Bundle().apply {
+                                putBoolean(KEY_OK, false)
+                                putString(KEY_ERROR, "BROKER_STORAGE_ERROR")
+                            },
+                        )
+                        return
+                    }
                     runCatching {
                         securityEngine.appendSecuaAuditEvent(
                             eventCode = "CASH_DRIVE_ENTRY_LAUNCHED",
@@ -227,7 +268,8 @@ class CashDriveBrokerService : Service() {
                     val obj = org.json.JSONObject(rawJson)
                     val arr = obj.optJSONArray("events") ?: org.json.JSONArray()
                     val samples = mutableListOf<CashDriveFailureCapsulePolicy.PointerTickSample>()
-                    for (i in 0 until arr.length()) {
+                    val capCount = minOf(arr.length(), CashDriveFailureCapsulePolicy.MAX_RING_EVENTS)
+                    for (i in 0 until capCount) {
                         val e = arr.optJSONObject(i) ?: continue
                         samples.add(
                             CashDriveFailureCapsulePolicy.PointerTickSample(
@@ -256,20 +298,23 @@ class CashDriveBrokerService : Service() {
 
             MSG_REPORT_EXIT -> {
                 val session = activeSessions.remove(nonce) ?: return
-                val survivalMs = data.getLong(KEY_SURVIVAL_MS, 0L)
+                unlinkSessionDeath(session)
+                val survivalMs = data.getLong(KEY_SURVIVAL_MS, 0L).coerceAtLeast(0L)
                 val abnormal = data.getBoolean(KEY_ABNORMAL, false)
                 val reason = data.getString(KEY_REASON, "normal").orEmpty()
-                val peakRssKb = data.getLong(KEY_PEAK_RSS_KB, 0L)
-                val thermalHits = data.getInt(KEY_THERMAL_HITS, 0)
-                val newlyQuarantined = vaultStore.recordExitTelemetry(
-                    entryId = session.entryId,
-                    survivalMs = survivalMs,
-                    abnormal = abnormal,
-                    reason = reason,
-                    isMemoryLimiter = false,
-                    peakRssKb = peakRssKb,
-                    thermalHitsDelta = thermalHits,
-                )
+                val peakRssKb = data.getLong(KEY_PEAK_RSS_KB, 0L).coerceAtLeast(0L)
+                val thermalHits = data.getInt(KEY_THERMAL_HITS, 0).coerceAtLeast(0)
+                val newlyQuarantined = runCatching {
+                    vaultStore.recordExitTelemetry(
+                        entryId = session.entryId,
+                        survivalMs = survivalMs,
+                        abnormal = abnormal,
+                        reason = reason,
+                        isMemoryLimiter = false,
+                        peakRssKb = peakRssKb,
+                        thermalHitsDelta = thermalHits,
+                    )
+                }.getOrDefault(false)
                 if (newlyQuarantined) {
                     runCatching {
                         securityEngine.appendSecuaAuditEvent(

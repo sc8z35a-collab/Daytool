@@ -35,6 +35,12 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
+        if (dataSpec.position < 0L) {
+            throw androidx.media3.datasource.DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length < 0L) {
+            throw IOException("Invalid negative DataSpec length: ${dataSpec.length}")
+        }
         uri = dataSpec.uri
         transferInitializing(dataSpec)
         val size = PassNativeBridge.nativeMediaStreamSize(handle)
@@ -54,6 +60,10 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (!opened) throw IOException("PASS media data source is not open")
+        if (offset < 0 || length < 0 || offset > buffer.size - length) {
+            throw IndexOutOfBoundsException("Invalid read range: offset=$offset length=$length size=${buffer.size}")
+        }
         if (length == 0) return 0
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
         val toRead = minOf(length.toLong(), bytesRemaining).toInt()
@@ -101,6 +111,7 @@ class PassVideoPlayer(
         val closeStream: (Long) -> Unit,
     )
 
+    private val entriesLock = Any()
     private val entries = HashMap<Long, Entry>()
 
     fun open(streamHandle: Long, softwareOnly: Boolean, startMuted: Boolean, closeStream: (Long) -> Unit): Map<String, Any> {
@@ -121,79 +132,100 @@ class PassVideoPlayer(
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
             .setAllowedCapturePolicy(C.ALLOW_CAPTURE_BY_NONE)
             .build()
-        val player = ExoPlayer.Builder(context, renderers)
-            .setAudioAttributes(attrs, /* handleAudioFocus = */ false)
-            .setHandleAudioBecomingNoisy(true)
-            .build()
-        val texture = textures.createSurfaceTexture()
-        val surface = Surface(texture.surfaceTexture())
-        val id = texture.id()
-        player.setVideoSurface(surface)
-        player.volume = if (startMuted) 0f else 1f
-        val source = ProgressiveMediaSource.Factory(DataSource.Factory { PassEncryptedMediaDataSource(streamHandle) })
-            .createMediaSource(MediaItem.fromUri(Uri.parse("passvault://media/$streamHandle")))
-        player.setMediaSource(source)
-        player.addListener(object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                texture.surfaceTexture().setDefaultBufferSize(videoSize.width.coerceAtLeast(1), videoSize.height.coerceAtLeast(1))
-                emit(
-                    mapOf(
-                        "type" to "videoSize",
-                        "textureId" to id,
-                        "width" to videoSize.width,
-                        "height" to videoSize.height,
-                        "rotation" to videoSize.unappliedRotationDegrees,
-                    ),
-                )
-            }
+        var player: ExoPlayer? = null
+        var texture: TextureRegistry.SurfaceTextureEntry? = null
+        var surface: Surface? = null
+        try {
+            val p = ExoPlayer.Builder(context, renderers)
+                .setAudioAttributes(attrs, /* handleAudioFocus = */ false)
+                .setHandleAudioBecomingNoisy(true)
+                .build()
+            player = p
+            val tex = textures.createSurfaceTexture()
+            texture = tex
+            val surf = Surface(tex.surfaceTexture())
+            surface = surf
+            val id = tex.id()
+            p.setVideoSurface(surf)
+            p.volume = if (startMuted) 0f else 1f
+            val source = ProgressiveMediaSource.Factory(DataSource.Factory { PassEncryptedMediaDataSource(streamHandle) })
+                .createMediaSource(MediaItem.fromUri(Uri.parse("passvault://media/$streamHandle")))
+            p.setMediaSource(source)
+            p.addListener(object : Player.Listener {
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    tex.surfaceTexture().setDefaultBufferSize(videoSize.width.coerceAtLeast(1), videoSize.height.coerceAtLeast(1))
+                    emit(
+                        mapOf(
+                            "type" to "videoSize",
+                            "textureId" to id,
+                            "width" to videoSize.width,
+                            "height" to videoSize.height,
+                            "rotation" to videoSize.unappliedRotationDegrees,
+                        ),
+                    )
+                }
 
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                emit(
-                    mapOf(
-                        "type" to "videoState",
-                        "textureId" to id,
-                        "state" to when (playbackState) {
-                            Player.STATE_READY -> "ready"
-                            Player.STATE_BUFFERING -> "buffering"
-                            Player.STATE_ENDED -> "ended"
-                            else -> "idle"
-                        },
-                        "durationMs" to player.duration.coerceAtLeast(0),
-                    ),
-                )
-            }
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    emit(
+                        mapOf(
+                            "type" to "videoState",
+                            "textureId" to id,
+                            "state" to when (playbackState) {
+                                Player.STATE_READY -> "ready"
+                                Player.STATE_BUFFERING -> "buffering"
+                                Player.STATE_ENDED -> "ended"
+                                else -> "idle"
+                            },
+                            "durationMs" to p.duration.coerceAtLeast(0),
+                        ),
+                    )
+                }
 
-            override fun onPlayerError(error: PlaybackException) {
-                emit(mapOf("type" to "videoError", "textureId" to id, "message" to (error.errorCodeName)))
-            }
+                override fun onPlayerError(error: PlaybackException) {
+                    emit(mapOf("type" to "videoError", "textureId" to id, "message" to (error.errorCodeName)))
+                }
 
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                emit(mapOf("type" to "videoPlaying", "textureId" to id, "playing" to isPlaying))
+                override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    emit(mapOf("type" to "videoPlaying", "textureId" to id, "playing" to isPlaying))
+                }
+            })
+            p.prepare()
+            synchronized(entriesLock) {
+                entries[id] = Entry(p, tex, surf, streamHandle, closeStream)
             }
-        })
-        player.prepare()
-        entries[id] = Entry(player, texture, surface, streamHandle, closeStream)
-        return mapOf("textureId" to id, "muted" to startMuted)
+            return mapOf("textureId" to id, "muted" to startMuted)
+        } catch (t: Throwable) {
+            try {
+                player?.release()
+            } catch (_: Throwable) {}
+            try {
+                surface?.release()
+            } catch (_: Throwable) {}
+            try {
+                texture?.release()
+            } catch (_: Throwable) {}
+            throw t
+        }
     }
 
     fun play(id: Long) {
-        entries[id]?.player?.play()
+        synchronized(entriesLock) { entries[id]?.player }?.play()
     }
 
     fun pause(id: Long) {
-        entries[id]?.player?.pause()
+        synchronized(entriesLock) { entries[id]?.player }?.pause()
     }
 
     fun seekTo(id: Long, ms: Long) {
-        entries[id]?.player?.seekTo(ms.coerceAtLeast(0))
+        synchronized(entriesLock) { entries[id]?.player }?.seekTo(ms.coerceAtLeast(0))
     }
 
     fun setMuted(id: Long, muted: Boolean) {
-        entries[id]?.player?.volume = if (muted) 0f else 1f
+        synchronized(entriesLock) { entries[id]?.player }?.volume = if (muted) 0f else 1f
     }
 
     fun status(id: Long): Map<String, Any> {
-        val p = entries[id]?.player ?: return mapOf("open" to false)
+        val p = synchronized(entriesLock) { entries[id]?.player } ?: return mapOf("open" to false)
         return mapOf(
             "open" to true,
             "positionMs" to p.currentPosition.coerceAtLeast(0),
@@ -205,25 +237,27 @@ class PassVideoPlayer(
 
     /** Audio leak risk (headset removed / becoming noisy): pause and mute everything. */
     fun pauseAndMuteAll() {
-        for (e in entries.values) {
+        val snapshot = synchronized(entriesLock) { entries.values.toList() }
+        for (e in snapshot) {
             e.player.pause()
             e.player.volume = 0f
         }
     }
 
     fun dispose(id: Long) {
-        val e = entries.remove(id) ?: return
+        val e = synchronized(entriesLock) { entries.remove(id) } ?: return
         release(e)
     }
 
     /** Synchronous release used by the instant lock. */
     fun disposeAll() {
-        val all = entries.values.toList()
-        entries.clear()
+        val all = synchronized(entriesLock) {
+            entries.values.toList().also { entries.clear() }
+        }
         all.forEach { release(it) }
     }
 
-    fun isOpen(): Boolean = entries.isNotEmpty()
+    fun isOpen(): Boolean = synchronized(entriesLock) { entries.isNotEmpty() }
 
     private fun release(e: Entry) {
         try {

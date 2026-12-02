@@ -31,10 +31,10 @@ class ThumbnailLoader(private val context: Context) {
         override fun sizeOf(key: String, value: ByteArray): Int = value.size
     }
 
-    private val diskCacheDir: File by lazy {
-        File(context.cacheDir, "daytool_thumbs").apply { mkdirs() }
-    }
+    private val diskCacheDir: File
+        get() = File(context.cacheDir, "daytool_thumbs").apply { mkdirs() }
 
+    private val diskLock = Any()
     private val maxDiskCacheBytes = 48L * 1024L * 1024L
 
     fun loadThumbnail(uriString: String, isVideo: Boolean, sizePx: Int): ByteArray? {
@@ -45,26 +45,36 @@ class ThumbnailLoader(private val context: Context) {
         memoryCache.get(cacheKey)?.let { return it }
 
         val diskFile = File(diskCacheDir, "$cacheKey.jpg")
-        if (diskFile.exists() && diskFile.length() > 0) {
-            try {
-                val bytes = diskFile.readBytes()
-                diskFile.setLastModified(System.currentTimeMillis())
-                memoryCache.put(cacheKey, bytes)
-                return bytes
-            } catch (_: Exception) {
-                diskFile.delete()
+        val cachedDisk = synchronized(diskLock) {
+            if (diskFile.exists() && diskFile.length() > 0) {
+                try {
+                    val bytes = diskFile.readBytes()
+                    diskFile.setLastModified(System.currentTimeMillis())
+                    bytes
+                } catch (_: Exception) {
+                    diskFile.delete()
+                    null
+                }
+            } else {
+                null
             }
+        }
+        if (cachedDisk != null && cachedDisk.isNotEmpty()) {
+            memoryCache.put(cacheKey, cachedDisk)
+            return cachedDisk
         }
 
         val bitmap = decodeThumbnailBitmap(uriString, isVideo, clampedSize) ?: return null
         val bytes = try {
             ByteArrayOutputStream().use { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                if (!ok) return null
                 out.toByteArray()
             }
         } finally {
             bitmap.recycle()
         }
+        if (bytes.isEmpty()) return null
 
         memoryCache.put(cacheKey, bytes)
         writeDiskCache(diskFile, bytes)
@@ -73,7 +83,23 @@ class ThumbnailLoader(private val context: Context) {
 
     fun clearCache() {
         memoryCache.evictAll()
-        diskCacheDir.listFiles()?.forEach { it.delete() }
+        synchronized(diskLock) {
+            diskCacheDir.listFiles()?.forEach { it.delete() }
+        }
+    }
+
+    private fun resolveSafeLocalFile(uriString: String, uri: Uri): File {
+        val scheme = uri.scheme
+        val rawPath = when {
+            scheme == null -> uriString
+            scheme.equals("file", ignoreCase = true) -> uri.path ?: throw SecurityException("無効な file URI です")
+            else -> throw SecurityException("許可されていない URI スキームです: $scheme")
+        }
+        return MediaPathPolicy.requireSafeLocalInput(
+            candidate = File(rawPath),
+            appPrivateDataRoot = File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = listOfNotNull(context.cacheDir, context.externalCacheDir),
+        )
     }
 
     private fun decodeThumbnailBitmap(uriString: String, isVideo: Boolean, sizePx: Int): Bitmap? {
@@ -89,28 +115,19 @@ class ThumbnailLoader(private val context: Context) {
         }
 
         return if (isVideo) {
-            decodeVideoFrame(uri, isContentUri, sizePx)
+            decodeVideoFrame(uriString, uri, isContentUri, sizePx)
         } else {
-            decodeImageThumbnail(uri, isContentUri, sizePx)
+            decodeImageThumbnail(uriString, uri, isContentUri, sizePx)
         }
     }
 
-    private val diskLock = Any()
-
-    private fun requireSafeLocalFile(rawPath: String): File =
-        MediaPathPolicy.requireSafeLocalInput(
-            candidate = File(rawPath),
-            appPrivateDataRoot = File(context.applicationInfo.dataDir),
-            allowedPrivateSubdirs = listOfNotNull(context.cacheDir, context.externalCacheDir),
-        )
-
-    private fun decodeVideoFrame(uri: Uri, isContentUri: Boolean, sizePx: Int): Bitmap? {
+    private fun decodeVideoFrame(uriString: String, uri: Uri, isContentUri: Boolean, sizePx: Int): Bitmap? {
         val retriever = MediaMetadataRetriever()
         return try {
             if (isContentUri) {
                 retriever.setDataSource(context, uri)
             } else {
-                val safeFile = requireSafeLocalFile(uri.path ?: uri.toString())
+                val safeFile = resolveSafeLocalFile(uriString, uri)
                 retriever.setDataSource(safeFile.absolutePath)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -122,7 +139,14 @@ class ThumbnailLoader(private val context: Context) {
                 )
             } else {
                 val raw = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                raw?.let { scaleDownBitmap(it, sizePx) }
+                raw?.let {
+                    try {
+                        scaleDownBitmap(it, sizePx)
+                    } catch (t: Throwable) {
+                        if (!it.isRecycled) it.recycle()
+                        throw t
+                    }
+                }
             }
         } catch (_: Exception) {
             null
@@ -133,18 +157,18 @@ class ThumbnailLoader(private val context: Context) {
         }
     }
 
-    private fun decodeImageThumbnail(uri: Uri, isContentUri: Boolean, sizePx: Int): Bitmap? {
-        var decoded: Bitmap? = null
-        var oriented: Bitmap? = null
+    private fun decodeImageThumbnail(uriString: String, uri: Uri, isContentUri: Boolean, sizePx: Int): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openStream(uri, isContentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            openStream(uriString, uri, isContentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
 
             val srcW = bounds.outWidth
             val srcH = bounds.outHeight
             var sampleSize = 1
             if (srcW > 0 && srcH > 0) {
-                while ((srcW / sampleSize) > sizePx * 2 && (srcH / sampleSize) > sizePx * 2) {
+                while (((srcW / sampleSize) > sizePx * 2 || (srcH / sampleSize) > sizePx * 2) &&
+                    sampleSize < (1 shl 20)
+                ) {
                     sampleSize *= 2
                 }
             }
@@ -153,41 +177,43 @@ class ThumbnailLoader(private val context: Context) {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.RGB_565
             }
-            decoded = openStream(uri, isContentUri)?.use {
+            val decoded = openStream(uriString, uri, isContentUri)?.use {
                 BitmapFactory.decodeStream(it, null, opts)
             } ?: return null
 
-            val orientation = try {
-                openStream(uri, isContentUri)?.use { stream ->
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL,
-                    )
-                } ?: ExifInterface.ORIENTATION_NORMAL
-            } catch (_: Exception) {
-                ExifInterface.ORIENTATION_NORMAL
+            val oriented = try {
+                val orientation = try {
+                    openStream(uriString, uri, isContentUri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                } catch (_: Exception) {
+                    ExifInterface.ORIENTATION_NORMAL
+                }
+                applyExifTransform(decoded, orientation).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            } catch (t: Throwable) {
+                if (!decoded.isRecycled) decoded.recycle()
+                throw t
             }
-
-            oriented = applyExifTransform(decoded, orientation)
-            if (oriented !== decoded) {
-                decoded.recycle()
-                decoded = null
+            try {
+                scaleDownBitmap(oriented, sizePx)
+            } catch (t: Throwable) {
+                if (!oriented.isRecycled) oriented.recycle()
+                throw t
             }
-            val result = scaleDownBitmap(oriented, sizePx)
-            oriented = null
-            decoded = null
-            result
         } catch (_: Exception) {
-            if (oriented != null && !oriented.isRecycled) oriented.recycle()
-            if (decoded != null && decoded !== oriented && !decoded.isRecycled) decoded.recycle()
             null
         }
     }
 
-    private fun openStream(uri: Uri, isContentUri: Boolean) = if (isContentUri) {
+    private fun openStream(uriString: String, uri: Uri, isContentUri: Boolean) = if (isContentUri) {
         context.contentResolver.openInputStream(uri)
     } else {
-        requireSafeLocalFile(uri.path ?: uri.toString()).takeIf { it.exists() && it.isFile }?.inputStream()
+        resolveSafeLocalFile(uriString, uri).takeIf { it.exists() }?.inputStream()
     }
 
     private fun scaleDownBitmap(bitmap: Bitmap, maxDim: Int): Bitmap {
@@ -226,31 +252,36 @@ class ThumbnailLoader(private val context: Context) {
     }
 
     private fun writeDiskCache(target: File, bytes: ByteArray) {
-        val tmp = File(diskCacheDir, "${target.name}.${System.nanoTime()}.tmp")
-        try {
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(target)) {
-                tmp.delete()
-            } else {
+        synchronized(diskLock) {
+            val dir = target.parentFile?.apply { mkdirs() } ?: return
+            val tmp = File(dir, "${target.name}.${System.nanoTime()}.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(target)) {
+                    target.delete()
+                    if (!tmp.renameTo(target)) {
+                        tmp.delete()
+                    }
+                }
                 trimDiskCacheIfNeeded()
+            } catch (_: Exception) {
+                runCatching { tmp.delete() }
             }
-        } catch (_: Exception) {
-            tmp.delete()
         }
     }
 
     private fun trimDiskCacheIfNeeded() {
-        synchronized(diskLock) {
-            val files = diskCacheDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") } ?: return
-            var total = files.sumOf { it.length() }
-            if (total <= maxDiskCacheBytes) return
-            val sorted = files.sortedBy { it.lastModified() }
-            for (file in sorted) {
-                if (total <= maxDiskCacheBytes * 3 / 4) break
-                val len = file.length()
-                if (file.delete()) {
-                    total -= len
-                }
+        val files = diskCacheDir.listFiles() ?: return
+        val entries = files
+            .filter { it.isFile && !it.name.endsWith(".tmp") }
+            .map { Triple(it, it.lastModified(), it.length()) }
+        var total = entries.sumOf { it.third }
+        if (total <= maxDiskCacheBytes) return
+        val sorted = entries.sortedBy { it.second }
+        for ((file, _, len) in sorted) {
+            if (total <= maxDiskCacheBytes * 3 / 4) break
+            if (file.delete()) {
+                total -= len
             }
         }
     }

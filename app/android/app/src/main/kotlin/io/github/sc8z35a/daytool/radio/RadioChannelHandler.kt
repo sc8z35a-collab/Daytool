@@ -114,10 +114,18 @@ class RadioChannelHandler(
 
         override fun onBindingDied(name: ComponentName?) {
             engineService = null
-            bound = false
+            unbindSafely()
+            emitEvent(mapOf("type" to "engine_disconnected"))
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            engineService = null
+            unbindSafely()
             emitEvent(mapOf("type" to "engine_disconnected"))
         }
     }
+
+    private val bindLock = Any()
 
     init {
         MethodChannel(messenger, CH_METHODS).setMethodCallHandler(this)
@@ -138,23 +146,37 @@ class RadioChannelHandler(
         if (svc != null) {
             runCatching { svc.unregisterCallback(engineCallback) }
         }
-        if (bound) {
-            runCatching { context.unbindService(serviceConnection) }
-            bound = false
-        }
+        unbindSafely()
         engineService = null
         eventSink = null
         ioExecutor.shutdownNow()
     }
 
-    private fun bindEngineIfNeeded() {
-        if (bound) return
-        val intent = Intent(context, RadioMediaService::class.java).apply {
-            action = RadioMediaService.ACTION_BIND_RADIO_AIDL
+    private fun unbindSafely() {
+        synchronized(bindLock) {
+            if (bound) {
+                bound = false
+                runCatching { context.unbindService(serviceConnection) }
+            }
         }
-        bound = runCatching {
-            context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        }.getOrDefault(false)
+    }
+
+    private fun bindEngineIfNeeded() {
+        synchronized(bindLock) {
+            if (bound) return
+            val intent = Intent(context, RadioMediaService::class.java).apply {
+                action = RadioMediaService.ACTION_BIND_RADIO_AIDL
+            }
+            val ok = runCatching {
+                context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+            }.getOrDefault(false)
+            if (ok) {
+                bound = true
+            } else {
+                runCatching { context.unbindService(serviceConnection) }
+                bound = false
+            }
+        }
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {
@@ -167,14 +189,14 @@ class RadioChannelHandler(
         try {
             ioExecutor.execute {
                 try {
-                    val out = block()
-                    mainHandler.post { result.success(out) }
+                    val value = block()
+                    mainHandler.post { result.success(value) }
                 } catch (t: Throwable) {
                     mainHandler.post { result.error("RADIO_ERROR", t.message ?: t.javaClass.simpleName, null) }
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            mainHandler.post { result.error("DISPOSED", "Radio チャンネルは終了しています", null) }
+            mainHandler.post { result.error("DISPOSED", "Radio handler disposed", null) }
         }
     }
 
@@ -286,13 +308,13 @@ class RadioChannelHandler(
     }
 
     private fun waitForService(): IRadioEngineService? {
-        val deadline = android.os.SystemClock.elapsedRealtime() + 2500L
-        while (engineService == null && android.os.SystemClock.elapsedRealtime() < deadline) {
+        val deadlineNs = System.nanoTime() + 2_500_000_000L
+        while (engineService == null && System.nanoTime() < deadlineNs) {
             try {
                 Thread.sleep(40L)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
-                break
+                return null
             }
         }
         return engineService
@@ -349,6 +371,7 @@ class RadioChannelHandler(
     }
 
     private fun openBatteryOptimizationSettings(): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
         return runCatching {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)

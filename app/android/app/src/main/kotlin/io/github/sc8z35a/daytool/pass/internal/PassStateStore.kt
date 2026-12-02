@@ -27,6 +27,10 @@ data class PassState(
  */
 class PassStateStore(private val dir: File, private val keys: PassKeystoreManager) {
 
+    companion object {
+        private const val MAX_STATE_BYTES = 1024 * 1024 // 1 MiB
+    }
+
     enum class ReadStatus { OK, MISSING, INVALID }
 
     private val file get() = File(dir, "pass_state.seal")
@@ -38,10 +42,12 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
         val f = file
         if (!f.exists()) return ReadStatus.MISSING to PassState()
         return try {
+            val fileLen = f.length()
+            if (fileLen < 37L || fileLen > MAX_STATE_BYTES) return ReadStatus.INVALID to PassState()
             val raw = f.readBytes()
-            if (raw.size < 37) return ReadStatus.INVALID to PassState()
+            if (raw.size < 37 || raw.size > MAX_STATE_BYTES) return ReadStatus.INVALID to PassState()
             val len = ByteBuffer.wrap(raw, 0, 4).int
-            require(len in 1..(raw.size - 36) && 4 + len + 32 == raw.size)
+            require(len in 1..(raw.size - 36))
             val body = raw.copyOfRange(4, 4 + len)
             val mac = raw.copyOfRange(4 + len, raw.size)
             if (mac.size != 32 || !keys.verifySeal(body, mac)) {
@@ -65,20 +71,15 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
                 out.write(ByteBuffer.allocate(4).putInt(body.size).array())
                 out.write(body)
                 out.write(mac)
-                out.flush()
                 out.fd.sync()
             }
-            if (!tmp.renameTo(file)) {
-                val backup = File(dir, "pass_state.seal.${System.nanoTime()}.bak")
-                val movedOld = file.exists() && file.renameTo(backup)
-                if (!tmp.renameTo(file)) {
-                    if (movedOld) backup.renameTo(file)
-                    throw java.io.IOException("pass_state.seal の原子的更新に失敗しました")
-                }
-                if (movedOld) backup.delete()
-            }
+            PassSealedFile.atomicReplace(tmp, file)
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         } finally {
-            if (tmp.exists()) tmp.delete()
+            body.fill(0)
+            mac.fill(0)
         }
     }
 
@@ -128,6 +129,21 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
 
 /** Small files sealed with the hardware HMAC (vault header, resume checkpoints). */
 object PassSealedFile {
+    private const val MAX_SEALED_FILE_BYTES = 4 * 1024 * 1024 // 4 MiB
+
+    internal fun atomicReplace(tmp: File, dest: File) {
+        if (tmp.renameTo(dest)) return
+        val backup = File(dest.parentFile, "${dest.name}.${System.nanoTime()}.bak")
+        val movedOld = dest.exists() && dest.renameTo(backup)
+        if (tmp.renameTo(dest)) {
+            if (movedOld) backup.delete()
+            return
+        }
+        if (movedOld) backup.renameTo(dest)
+        tmp.delete()
+        throw java.io.IOException("Failed to atomically replace ${dest.name}")
+    }
+
     fun write(file: File, body: ByteArray, keys: PassKeystoreManager) {
         file.parentFile?.mkdirs()
         val mac = keys.seal(body)
@@ -136,30 +152,43 @@ object PassSealedFile {
             FileOutputStream(tmp).use { out ->
                 out.write(body)
                 out.write(mac)
-                out.flush()
                 out.fd.sync()
             }
-            if (!tmp.renameTo(file)) {
-                val backup = File(file.parentFile, "${file.name}.${System.nanoTime()}.bak")
-                val movedOld = file.exists() && file.renameTo(backup)
-                if (!tmp.renameTo(file)) {
-                    if (movedOld) backup.renameTo(file)
-                    throw java.io.IOException("${file.name} の原子的更新に失敗しました")
-                }
-                if (movedOld) backup.delete()
-            }
+            atomicReplace(tmp, file)
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         } finally {
-            if (tmp.exists()) tmp.delete()
+            mac.fill(0)
         }
     }
 
     /** Body without the MAC, or null when the file is missing or the MAC does not match. */
     fun read(file: File, keys: PassKeystoreManager): ByteArray? {
         if (!file.exists()) return null
-        val raw = file.readBytes()
-        if (raw.size < 33) return null
+        val len = file.length()
+        if (len < 33L || len > MAX_SEALED_FILE_BYTES) return null
+        val raw = try {
+            file.readBytes()
+        } catch (_: Throwable) {
+            return null
+        }
+        if (raw.size < 33 || raw.size > MAX_SEALED_FILE_BYTES) {
+            raw.fill(0)
+            return null
+        }
         val body = raw.copyOfRange(0, raw.size - 32)
         val mac = raw.copyOfRange(raw.size - 32, raw.size)
-        return if (keys.verifySeal(body, mac)) body else null
+        raw.fill(0)
+        return try {
+            if (keys.verifySeal(body, mac)) {
+                body
+            } else {
+                body.fill(0)
+                null
+            }
+        } finally {
+            mac.fill(0)
+        }
     }
 }

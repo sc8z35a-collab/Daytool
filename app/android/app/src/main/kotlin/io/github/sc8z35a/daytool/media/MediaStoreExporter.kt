@@ -9,7 +9,6 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.util.UUID
 
 /**
  * Exports finalized video files into Android's public Movies/DAYTOOL/ directory
@@ -18,17 +17,23 @@ import java.util.UUID
 class MediaStoreExporter(private val context: Context) {
 
     companion object {
-        fun sanitizeDisplayName(raw: String): String {
-            val cleaned = raw.trim()
-                .replace('/', '_')
-                .replace('\\', '_')
-                .replace("\u0000", "")
-                .filter { it.code >= 0x20 && it.code != 0x7F }
-                .trimStart('.')
-            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
+        internal fun sanitizeDisplayName(rawName: String): String {
+            val leaf = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+            if (leaf.isEmpty() || leaf == "." || leaf == "..") {
                 return "DAYTOOL_export.mp4"
             }
-            return cleaned.take(180)
+            val cleaned = leaf
+                .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+                .replace("..", "_")
+                .replace(Regex("[<>:\"|?*]"), "_")
+                .trimStart('.')
+                .trim()
+                .take(180)
+            return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+                "DAYTOOL_export.mp4"
+            } else {
+                cleaned
+            }
         }
     }
 
@@ -40,23 +45,22 @@ class MediaStoreExporter(private val context: Context) {
         displayName: String,
         mimeType: String,
     ): Map<String, Any> {
-        val allowedRoots = listOfNotNull(context.cacheDir, context.externalCacheDir)
+        val safeName = sanitizeDisplayName(displayName)
         val sourceFile = MediaPathPolicy.requireSafeLocalInput(
             candidate = File(sourceFilePath),
             appPrivateDataRoot = File(context.applicationInfo.dataDir),
-            allowedPrivateSubdirs = allowedRoots,
+            allowedPrivateSubdirs = listOfNotNull(context.cacheDir, context.externalCacheDir),
         )
         require(sourceFile.exists() && sourceFile.isFile) {
-            "出力ファイルが見つかりません: $sourceFilePath"
+            "出力ファイルが見つかりません"
         }
-        val safeDisplayName = sanitizeDisplayName(displayName)
 
         val sizeBytes = sourceFile.length()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, safeDisplayName)
+                put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/DAYTOOL")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -89,7 +93,7 @@ class MediaStoreExporter(private val context: Context) {
                     )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
                 } catch (_: Exception) {
                     null
-                } ?: safeDisplayName
+                } ?: safeName
 
                 return mapOf(
                     "uri" to itemUri.toString(),
@@ -97,11 +101,11 @@ class MediaStoreExporter(private val context: Context) {
                     "relativePath" to "Movies/DAYTOOL/$finalName",
                     "sizeBytes" to sizeBytes,
                 )
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 try {
                     resolver.delete(itemUri, null, null)
-                } catch (_: Exception) {}
-                throw e
+                } catch (_: Throwable) {}
+                throw t
             }
         } else {
             @Suppress("DEPRECATION")
@@ -110,19 +114,24 @@ class MediaStoreExporter(private val context: Context) {
             // Never overwrite an earlier export that has the same name (custom patterns
             // without {time} repeat): add " (n)" like MediaStore does on API 29+.
             val destFile = MediaPathPolicy.requireContainedWithin(
-                target = uniqueFile(targetDir, safeDisplayName),
+                target = uniqueFile(targetDir, safeName),
                 allowedRoots = listOf(targetDir),
             )
+            val tmpFile = File(targetDir, "${destFile.name}.${System.nanoTime()}.part")
 
             try {
                 FileInputStream(sourceFile).use { input ->
-                    FileOutputStream(destFile).use { out ->
+                    FileOutputStream(tmpFile).use { out ->
                         input.copyTo(out, bufferSize = 256 * 1024)
+                        out.flush()
                     }
                 }
-            } catch (e: Exception) {
-                destFile.delete()
-                throw e
+                if (!tmpFile.renameTo(destFile)) {
+                    throw IllegalStateException("Movies/DAYTOOL への動画保存に失敗しました。")
+                }
+            } catch (t: Throwable) {
+                runCatching { tmpFile.delete() }
+                throw t
             }
 
             MediaScannerConnection.scanFile(
@@ -153,7 +162,7 @@ class MediaStoreExporter(private val context: Context) {
             n++
         }
         if (candidate.exists()) {
-            candidate = File(dir, "${base}_${UUID.randomUUID().toString().take(8)}$ext")
+            candidate = File(dir, "${base}_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(8)}$ext")
         }
         return candidate
     }

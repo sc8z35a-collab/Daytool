@@ -36,7 +36,9 @@ object PassThumbnailer {
         val h = bounds.outHeight
         if (w <= 0 || h <= 0) return Probe(null, 0, 0, 0)
         var sample = 1
-        while (w / (sample * 2) >= MAX_EDGE && h / (sample * 2) >= MAX_EDGE) sample *= 2
+        while (sample <= (Int.MAX_VALUE / 2) && (w / (sample * 2) >= MAX_EDGE || h / (sample * 2) >= MAX_EDGE)) {
+            sample *= 2
+        }
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         val decoded = BitmapFactory.decodeFile(file.path, opts) ?: return Probe(null, w, h, 0)
         val rotation = try {
@@ -76,17 +78,23 @@ object PassThumbnailer {
         }
     }
 
-    private fun encode(src: Bitmap, rotation: Float): ByteArray {
-        val scale = minOf(1f, MAX_EDGE.toFloat() / maxOf(src.width, src.height))
-        val m = Matrix().apply {
-            postScale(scale, scale)
-            if (rotation != 0f) postRotate(rotation)
+    private fun encode(src: Bitmap, rotation: Float): ByteArray? {
+        var out: Bitmap? = null
+        try {
+            val maxDim = maxOf(src.width, src.height)
+            if (src.width <= 0 || src.height <= 0 || maxDim <= 0) return null
+            val scale = minOf(1f, MAX_EDGE.toFloat() / maxDim)
+            val m = Matrix().apply {
+                postScale(scale, scale)
+                if (rotation != 0f) postRotate(rotation)
+            }
+            out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+            val buf = ByteArrayOutputStream()
+            if (!out.compress(Bitmap.CompressFormat.JPEG, 80, buf)) return null
+            return buf.toByteArray()
+        } finally {
+            if (out != null && out !== src && !out.isRecycled) out.recycle()
+            if (!src.isRecycled) src.recycle()
         }
-        val out = Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
-        val buf = ByteArrayOutputStream()
-        out.compress(Bitmap.CompressFormat.JPEG, 80, buf)
-        if (out !== src) out.recycle()
-        src.recycle()
-        return buf.toByteArray()
     }
 }

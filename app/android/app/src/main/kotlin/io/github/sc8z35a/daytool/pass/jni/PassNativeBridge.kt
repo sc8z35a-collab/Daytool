@@ -120,15 +120,21 @@ object PassNative {
 
     fun unwrap(framed: ByteArray?): ByteArray {
         if (framed == null || framed.isEmpty()) throw PassNativeException("native", "no result")
-        val payload = framed.copyOfRange(1, framed.size)
-        if (framed[0].toInt() == 0) {
+        val status = framed[0].toInt()
+        val payload = try {
+            framed.copyOfRange(1, framed.size)
+        } finally {
             framed.fill(0)
+        }
+        if (status == 0) {
             return payload
         }
         val err = try {
             JSONObject(String(payload, Charsets.UTF_8))
         } catch (_: Throwable) {
             JSONObject()
+        } finally {
+            payload.fill(0)
         }
         throw PassNativeException(err.optString("code", "native"), err.optString("message", "error"))
     }
@@ -143,18 +149,30 @@ object PassNative {
 
     fun json(method: String, args: JSONObject = JSONObject(), vararg bins: ByteArray?): JSONObject {
         val out = call(method, args, *bins)
-        return JSONObject(String(out, Charsets.UTF_8))
+        return try {
+            JSONObject(String(out, Charsets.UTF_8))
+        } finally {
+            out.fill(0)
+        }
     }
 
     fun array(method: String, args: JSONObject = JSONObject(), vararg bins: ByteArray?): JSONArray {
         val out = call(method, args, *bins)
-        return JSONArray(String(out, Charsets.UTF_8))
+        return try {
+            JSONArray(String(out, Charsets.UTF_8))
+        } finally {
+            out.fill(0)
+        }
     }
 
     fun hexToBytes(hex: String): ByteArray {
+        require(hex.length % 2 == 0) { "Odd-length hex string" }
         val out = ByteArray(hex.length / 2)
         for (i in out.indices) {
-            out[i] = ((Character.digit(hex[2 * i], 16) shl 4) or Character.digit(hex[2 * i + 1], 16)).toByte()
+            val hi = Character.digit(hex[2 * i], 16)
+            val lo = Character.digit(hex[2 * i + 1], 16)
+            require(hi >= 0 && lo >= 0) { "Invalid hex character at index ${2 * i}" }
+            out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
     }

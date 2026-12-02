@@ -4,11 +4,6 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.webkit.CookieManager
-import android.webkit.GeolocationPermissions
-import android.webkit.JsPromptResult
-import android.webkit.JsResult
-import android.webkit.PermissionRequest
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -22,10 +17,8 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.zip.ZipInputStream
 
 /**
@@ -56,84 +49,106 @@ class SandboxedWebRunner(
     private val onRendererTerminated: (didCrash: Boolean) -> Unit,
 ) {
     companion object {
-        private const val MAX_CDPAK_ENTRIES = 1024
-        private const val MAX_CDPAK_TOTAL_UNCOMPRESSED_BYTES = 128L * 1024L * 1024L
+        private const val MAX_CDPAK_ARCHIVE_BYTES = 64 * 1024 * 1024 // 64 MiB
+        private const val MAX_CDPAK_UNCOMPRESSED_BYTES = 128 * 1024 * 1024 // 128 MiB
+        private const val MAX_CDPAK_ENTRY_BYTES = 32 * 1024 * 1024 // 32 MiB
+        private const val MAX_CDPAK_ENTRIES = 4096
     }
 
     private var webView: WebView? = null
     private var ephemeralProfileName: String? = null
-    private val verifiedFiles = linkedMapOf<String, ByteArray>()
+    @Volatile
+    private var verifiedFiles: Map<String, ByteArray> = emptyMap()
 
-    private fun validateAssetPath(path: String) {
-        if (path.isBlank() ||
-            path.startsWith("/") ||
-            path.contains("\\") ||
-            path.any { it.code <= 0x1F || it.code == 0x7F } ||
-            path.split("/").any { it.isEmpty() || it == "." || it == ".." }
-        ) {
-            throw SecurityException("CDPAK_UNSAFE_ASSET_PATH")
+    private fun readBoundedStream(input: InputStream, maxBytes: Int, errCode: String): ByteArray {
+        val bos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16_384)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes.toLong()) {
+                throw SecurityException(errCode)
+            }
+            bos.write(buf, 0, n)
         }
+        return bos.toByteArray()
+    }
+
+    private fun isSafeRelativeAssetPath(path: String): Boolean {
+        if (path.isEmpty() || path.length > 512) return false
+        if (path.startsWith("/") || path.contains("..") || path.contains("\\") || path.contains('\u0000')) {
+            return false
+        }
+        return true
     }
 
     /** Loads and SHA-256 verifies the single `.cdpak` archive into read-only memory map. */
     private fun loadAndVerifyCdpak() {
-        validateAssetPath(cdpakAssetPath)
-        val normExpectedPkgSha = expectedCdpakSha256.trim().lowercase(Locale.US)
-        if (normExpectedPkgSha.length != 64) {
-            throw SecurityException("CDPAK_SHA256_MISMATCH")
+        if (!CashDriveGatePolicy.isValidEntryId(entryId)) {
+            throw SecurityException("CDPAK_INVALID_ENTRY_ID")
         }
-        val raw = context.assets.open("flutter_assets/$cdpakAssetPath").use(InputStream::readBytes)
+        if (!isSafeRelativeAssetPath(cdpakAssetPath) || !isSafeRelativeAssetPath(entrypoint)) {
+            throw SecurityException("CDPAK_UNSAFE_ASSET_PATH")
+        }
+        val expectedArchiveSha = expectedCdpakSha256.trim().lowercase()
+        if (expectedArchiveSha.length != 64 || !expectedArchiveSha.all { it in '0'..'9' || it in 'a'..'f' }) {
+            throw SecurityException("CDPAK_INVALID_EXPECTED_SHA256")
+        }
+        val raw = context.assets.open("flutter_assets/$cdpakAssetPath").use { stream ->
+            readBoundedStream(stream, MAX_CDPAK_ARCHIVE_BYTES, "CDPAK_ARCHIVE_TOO_LARGE")
+        }
         val actualSha = sha256Hex(raw)
         if (!MessageDigest.isEqual(
                 actualSha.toByteArray(Charsets.US_ASCII),
-                normExpectedPkgSha.toByteArray(Charsets.US_ASCII),
+                expectedArchiveSha.toByteArray(Charsets.US_ASCII),
             )
         ) {
             throw SecurityException("CDPAK_SHA256_MISMATCH")
         }
         val indexDigests = mutableMapOf<String, String>()
         val rawEntries = linkedMapOf<String, ByteArray>()
+        var totalUncompressed = 0L
         var entryCount = 0
-        var totalUncompressedBytes = 0L
-        val readBuf = ByteArray(16 * 1024)
         ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
+                entryCount++
+                if (entryCount > MAX_CDPAK_ENTRIES) {
+                    throw SecurityException("CDPAK_TOO_MANY_ENTRIES")
+                }
                 if (!entry.isDirectory) {
-                    entryCount += 1
-                    if (entryCount > MAX_CDPAK_ENTRIES) {
-                        throw SecurityException("CDPAK_TOO_MANY_ENTRIES")
-                    }
                     val name = entry.name
-                    if (name.isEmpty() ||
-                        name.startsWith("/") ||
-                        name.contains("\\") ||
-                        name.split("/").any { it.isEmpty() || it == "." || it == ".." }
-                    ) {
+                    if (!isSafeRelativeAssetPath(name)) {
                         throw SecurityException("CDPAK_UNSAFE_PATH")
                     }
-                    val bos = ByteArrayOutputStream()
-                    while (true) {
-                        val n = zis.read(readBuf)
-                        if (n <= 0) break
-                        totalUncompressedBytes += n
-                        if (totalUncompressedBytes > MAX_CDPAK_TOTAL_UNCOMPRESSED_BYTES) {
-                            throw SecurityException("CDPAK_SIZE_BOMB_REJECTED")
-                        }
-                        bos.write(readBuf, 0, n)
+                    val remaining = (MAX_CDPAK_UNCOMPRESSED_BYTES.toLong() - totalUncompressed)
+                        .coerceAtMost(MAX_CDPAK_ENTRY_BYTES.toLong())
+                        .toInt()
+                    if (remaining < 0) {
+                        throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
                     }
-                    val bytes = bos.toByteArray()
+                    val bytes = readBoundedStream(zis, remaining, "CDPAK_ENTRY_TOO_LARGE")
+                    totalUncompressed += bytes.size.toLong()
+                    if (totalUncompressed > MAX_CDPAK_UNCOMPRESSED_BYTES.toLong()) {
+                        throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
+                    }
                     if (name == "__cdpak_index.json") {
                         val idx = JSONObject(String(bytes, Charsets.UTF_8))
                         val arr = idx.optJSONArray("files")
                         if (arr != null) {
                             for (i in 0 until arr.length()) {
                                 val f = arr.getJSONObject(i)
-                                indexDigests[f.getString("path")] = f.getString("sha256").trim().lowercase(Locale.US)
+                                val p = f.getString("path")
+                                if (!isSafeRelativeAssetPath(p)) {
+                                    throw SecurityException("CDPAK_INDEX_UNSAFE_PATH")
+                                }
+                                indexDigests[p] = f.getString("sha256").trim().lowercase()
                             }
                         }
                     } else {
-                        if (name in rawEntries) {
+                        if (rawEntries.containsKey(name)) {
                             throw SecurityException("CDPAK_DUPLICATE_ENTRY:$name")
                         }
                         rawEntries[name] = bytes
@@ -143,26 +158,27 @@ class SandboxedWebRunner(
                 entry = zis.nextEntry
             }
         }
-        if (indexDigests.isEmpty() || rawEntries.keys != indexDigests.keys) {
-            throw SecurityException("CDPAK_INDEX_MISMATCH")
+        if (indexDigests.isEmpty()) {
+            throw SecurityException("CDPAK_INDEX_MISSING")
         }
-        verifiedFiles.clear()
+        val verified = linkedMapOf<String, ByteArray>()
         for ((path, data) in rawEntries) {
             val expected = indexDigests[path]
                 ?: throw SecurityException("CDPAK_UNINDEXED_FILE:$path")
-            val actual = sha256Hex(data)
+            val actualFileSha = sha256Hex(data)
             if (expected.length != 64 || !MessageDigest.isEqual(
-                    actual.toByteArray(Charsets.US_ASCII),
+                    actualFileSha.toByteArray(Charsets.US_ASCII),
                     expected.toByteArray(Charsets.US_ASCII),
                 )
             ) {
                 throw SecurityException("CDPAK_FILE_DIGEST_MISMATCH:$path")
             }
-            verifiedFiles[path] = data
+            verified[path] = data
         }
-        if (!verifiedFiles.containsKey(entrypoint)) {
+        if (!verified.containsKey(entrypoint)) {
             throw SecurityException("CDPAK_ENTRYPOINT_MISSING:$entrypoint")
         }
+        verifiedFiles = verified
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -172,188 +188,164 @@ class SandboxedWebRunner(
         val wv = WebView(context)
         webView = wv
 
-        // Novel Idea #2 (Q26:A): Ephemeral ProfileStore profile when supported; fallback wipe otherwise.
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            runCatching {
-                val profName = "cd_ephemeral_${entryId}_${System.nanoTime()}"
-                WebViewCompat.setProfile(wv, profName)
-                ephemeralProfileName = profName
-            }
-        } else {
-            wipeSingleProfileState(wv)
-        }
-
-        // Strict hardened WebSettings (OWASP MASTG-KNOW-0018 / Q16:A)
-        wv.settings.apply {
-            javaScriptEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            @Suppress("DEPRECATION")
-            allowFileAccessFromFileURLs = false
-            @Suppress("DEPRECATION")
-            allowUniversalAccessFromFileURLs = false
-            blockNetworkLoads = true
-            blockNetworkImage = true
-            domStorageEnabled = false
-            @Suppress("DEPRECATION")
-            databaseEnabled = false
-            javaScriptCanOpenWindowsAutomatically = false
-            setSupportMultipleWindows(false)
-            cacheMode = WebSettings.LOAD_NO_CACHE
-            mediaPlaybackRequiresUserGesture = false
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                safeBrowsingEnabled = false
-            }
-        }
-        CookieManager.getInstance().setAcceptCookie(false)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
-
-        val origin = CashDriveGatePolicy.virtualOriginFor(entryId)
-        val host = CashDriveGatePolicy.virtualHostFor(entryId)
-        val csp = CashDriveGatePolicy.buildStrictCsp(needsWasm)
-
-        val assetLoader = WebViewAssetLoader.Builder()
-            .setDomain(host)
-            .setHttpAllowed(false)
-            .addPathHandler("/") { relPath ->
-                val clean = relPath.trimStart('/').ifEmpty { entrypoint }
-                val bytes = verifiedFiles[clean] ?: return@addPathHandler forbiddenResponse()
-                val headers = mutableMapOf(
-                    "Content-Security-Policy" to csp,
-                    "X-Content-Type-Options" to "nosniff",
-                    "Referrer-Policy" to "no-referrer",
-                    "Cache-Control" to "no-store",
-                )
-                if (needsWasm) {
-                    headers["Cross-Origin-Opener-Policy"] = "same-origin"
-                    headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+        try {
+            // Novel Idea #2 (Q26:A): Ephemeral ProfileStore profile when supported; fallback wipe otherwise.
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+                runCatching {
+                    val profName = "cd_ephemeral_${entryId}_${System.nanoTime()}"
+                    WebViewCompat.setProfile(wv, profName)
+                    ephemeralProfileName = profName
                 }
-                WebResourceResponse(
-                    mimeTypeFor(clean),
-                    if (isTextMime(clean)) "UTF-8" else null,
-                    200,
-                    "OK",
-                    headers,
-                    ByteArrayInputStream(bytes),
-                )
             }
-            .build()
+            if (ephemeralProfileName == null) {
+                wipeSingleProfileState(wv)
+            }
 
-        // Origin-pinned WebMessageListener JSON-RPC broker (Q16:A)
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(
-                wv,
-                "cashDriveBridge",
-                setOf(origin),
-            ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
-                val raw = message.data ?: return@addWebMessageListener
-                val validation = CashDriveGatePolicy.validateWebMessageRpc(
-                    entryId = entryId,
-                    sourceOrigin = sourceOrigin.toString(),
-                    isMainFrame = isMainFrame,
-                    rawJson = raw,
-                )
-                if (!validation.allowed) {
-                    runCatching {
-                        replyProxy.postMessage(
-                            JSONObject().put("ok", false).put("error", validation.errorCode).toString(),
-                        )
+            // Strict hardened WebSettings (OWASP MASTG-KNOW-0018 / Q16:A)
+            wv.settings.apply {
+                javaScriptEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                @Suppress("DEPRECATION")
+                allowFileAccessFromFileURLs = false
+                @Suppress("DEPRECATION")
+                allowUniversalAccessFromFileURLs = false
+                blockNetworkLoads = true
+                blockNetworkImage = true
+                domStorageEnabled = false
+                @Suppress("DEPRECATION")
+                databaseEnabled = false
+                setGeolocationEnabled(false)
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
+                cacheMode = WebSettings.LOAD_NO_CACHE
+                mediaPlaybackRequiresUserGesture = false
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    safeBrowsingEnabled = false
+                }
+            }
+            CookieManager.getInstance().setAcceptCookie(false)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+
+            val origin = CashDriveGatePolicy.virtualOriginFor(entryId)
+            val host = CashDriveGatePolicy.virtualHostFor(entryId)
+            val csp = CashDriveGatePolicy.buildStrictCsp(needsWasm)
+
+            val assetLoader = WebViewAssetLoader.Builder()
+                .setDomain(host)
+                .setHttpAllowed(false)
+                .addPathHandler("/") { relPath ->
+                    val clean = relPath.trimStart('/').ifEmpty { entrypoint }
+                    val bytes = verifiedFiles[clean] ?: return@addPathHandler forbiddenResponse()
+                    val headers = mutableMapOf(
+                        "Content-Security-Policy" to csp,
+                        "X-Content-Type-Options" to "nosniff",
+                        "Referrer-Policy" to "no-referrer",
+                        "Cache-Control" to "no-store",
+                    )
+                    if (needsWasm) {
+                        headers["Cross-Origin-Opener-Policy"] = "same-origin"
+                        headers["Cross-Origin-Embedder-Policy"] = "require-corp"
                     }
-                    return@addWebMessageListener
+                    WebResourceResponse(
+                        mimeTypeFor(clean),
+                        if (isTextMime(clean)) "UTF-8" else null,
+                        200,
+                        "OK",
+                        headers,
+                        ByteArrayInputStream(bytes),
+                    )
                 }
-                val value = try {
-                    JSONObject(raw).optString("value", "")
-                } catch (_: Throwable) {
-                    runCatching {
-                        replyProxy.postMessage(
-                            JSONObject().put("ok", false).put("error", "INVALID_JSON").toString(),
-                        )
+                .build()
+
+            // Origin-pinned WebMessageListener JSON-RPC broker (Q16:A)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                WebViewCompat.addWebMessageListener(
+                    wv,
+                    "cashDriveBridge",
+                    setOf(origin),
+                ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                    val raw = message.data ?: return@addWebMessageListener
+                    val validation = CashDriveGatePolicy.validateWebMessageRpc(
+                        entryId = entryId,
+                        sourceOrigin = sourceOrigin.toString(),
+                        isMainFrame = isMainFrame,
+                        rawJson = raw,
+                    )
+                    if (!validation.allowed) {
+                        runCatching {
+                            replyProxy.postMessage(
+                                JSONObject().put("ok", false).put("error", validation.errorCode).toString(),
+                            )
+                        }
+                        return@addWebMessageListener
                     }
-                    return@addWebMessageListener
+                    val value = runCatching {
+                        val parsed = CashDriveJson.parseObject(raw)
+                        parsed["value"] as? String ?: ""
+                    }.getOrNull()
+                    if (value == null) {
+                        runCatching {
+                            replyProxy.postMessage(
+                                JSONObject().put("ok", false).put("error", "INVALID_JSON").toString(),
+                            )
+                        }
+                        return@addWebMessageListener
+                    }
+                    onRpcRequest(validation.method, validation.key, value) { responseJson ->
+                        runCatching { replyProxy.postMessage(responseJson) }
+                    }
                 }
-                onRpcRequest(validation.method, validation.key, value) { responseJson ->
-                    runCatching { replyProxy.postMessage(responseJson) }
+            }
+
+            // Novel Idea #4 (Q27:A): Origin-pinned document-start rAF pacing shim (keeps strict CSP)
+            val pacingScript = CashDriveFrameGovernor.buildDocumentStartPacingScript(effectiveFps)
+            if (pacingScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                WebViewCompat.addDocumentStartJavaScript(wv, pacingScript, setOf(origin))
+            }
+
+            wv.webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): WebResourceResponse {
+                    val url = request.url?.toString().orEmpty()
+                    if (!CashDriveGatePolicy.isAllowedVirtualRequest(entryId, url)) {
+                        return forbiddenResponse()
+                    }
+                    return assetLoader.shouldInterceptRequest(request.url) ?: forbiddenResponse()
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView,
+                    request: WebResourceRequest,
+                ): Boolean {
+                    return !CashDriveGatePolicy.isAllowedVirtualRequest(entryId, request.url?.toString().orEmpty())
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView,
+                    detail: RenderProcessGoneDetail,
+                ): Boolean {
+                    // Mandatory safe teardown returning true without infinite auto-reload.
+                    val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        detail.didCrash()
+                    } else {
+                        true
+                    }
+                    destroy()
+                    onRendererTerminated(didCrash)
+                    return true
                 }
             }
+
+            wv.loadUrl("$origin/$entrypoint")
+            return wv
+        } catch (t: Throwable) {
+            destroy()
+            throw t
         }
-
-        // Novel Idea #4 (Q27:A): Origin-pinned document-start rAF pacing shim (keeps strict CSP)
-        val pacingScript = CashDriveFrameGovernor.buildDocumentStartPacingScript(effectiveFps)
-        if (pacingScript != null && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
-            WebViewCompat.addDocumentStartJavaScript(wv, pacingScript, setOf(origin))
-        }
-
-        wv.webChromeClient = object : WebChromeClient() {
-            override fun onPermissionRequest(request: PermissionRequest?) {
-                runCatching { request?.deny() }
-            }
-
-            override fun onGeolocationPermissionsShowPrompt(
-                origin: String?,
-                callback: GeolocationPermissions.Callback?,
-            ) {
-                runCatching { callback?.invoke(origin, false, false) }
-            }
-
-            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.cancel()
-                return true
-            }
-
-            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.cancel()
-                return true
-            }
-
-            override fun onJsPrompt(
-                view: WebView?,
-                url: String?,
-                message: String?,
-                defaultValue: String?,
-                result: JsPromptResult?,
-            ): Boolean {
-                result?.cancel()
-                return true
-            }
-        }
-
-        wv.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(
-                view: WebView,
-                request: WebResourceRequest,
-            ): WebResourceResponse {
-                val url = request.url.toString()
-                if (!CashDriveGatePolicy.isAllowedVirtualRequest(entryId, url)) {
-                    return forbiddenResponse()
-                }
-                return assetLoader.shouldInterceptRequest(request.url) ?: forbiddenResponse()
-            }
-
-            override fun shouldOverrideUrlLoading(
-                view: WebView,
-                request: WebResourceRequest,
-            ): Boolean {
-                return !CashDriveGatePolicy.isAllowedVirtualRequest(entryId, request.url.toString())
-            }
-
-            override fun onRenderProcessGone(
-                view: WebView,
-                detail: RenderProcessGoneDetail,
-            ): Boolean {
-                // Mandatory safe teardown returning true without infinite auto-reload.
-                val didCrash = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                    detail.didCrash()
-                } else {
-                    true
-                }
-                destroy()
-                onRendererTerminated(didCrash)
-                return true
-            }
-        }
-
-        wv.loadUrl("$origin/$entrypoint")
-        return wv
     }
 
     fun onPause() {
@@ -370,14 +362,13 @@ class SandboxedWebRunner(
         val wv = webView
         webView = null
         if (wv != null) {
-            runCatching {
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                wv.clearHistory()
-                wv.clearCache(true)
-                wv.removeAllViews()
-                wv.destroy()
-            }
+            runCatching { wv.stopLoading() }
+            runCatching { wv.loadUrl("about:blank") }
+            runCatching { wv.clearHistory() }
+            runCatching { wv.clearCache(true) }
+            runCatching { (wv.parent as? android.view.ViewGroup)?.removeView(wv) }
+            runCatching { wv.removeAllViews() }
+            runCatching { wv.destroy() }
         }
         val prof = ephemeralProfileName
         ephemeralProfileName = null
@@ -389,7 +380,7 @@ class SandboxedWebRunner(
                 CookieManager.getInstance().removeAllCookies(null)
             }
         }
-        verifiedFiles.clear()
+        verifiedFiles = emptyMap()
     }
 
     private fun wipeSingleProfileState(wv: WebView) {

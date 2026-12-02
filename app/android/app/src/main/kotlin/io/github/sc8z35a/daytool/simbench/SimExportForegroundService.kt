@@ -16,11 +16,8 @@ import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -58,72 +55,62 @@ class SimExportForegroundService : Service() {
     }
 
     private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "simbench-cinema-export") }
-    private val cancelled = AtomicBoolean(false)
+    private val activeJobs = java.util.concurrent.ConcurrentHashMap<Int, AtomicBoolean>()
+    private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun safeEmitEvent(payload: Map<String, Any>) {
-        runCatching { onExportEvent?.invoke(payload) }
-    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         val notif = buildNotification("24 Hz Cinema Ultra オフスクリーン書き出し準備中...")
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIF_ID, notif)
-            }
-        } catch (t: Throwable) {
-            SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_START_ERR", t.javaClass.simpleName)
-            safeEmitEvent(
-                mapOf(
-                    "type" to "export_failed",
-                    "error" to (t.message ?: "START_FOREGROUND_FAILED"),
-                ),
-            )
-            stopSelf(startId)
-            return START_NOT_STICKY
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
         }
 
         val presetId = intent?.getStringExtra(EXTRA_PRESET_ID).orEmpty()
             .let { if (SimBenchGatePolicy.isKnownPresetId(it)) it else "cpl_solar_steam_turbine" }
-        val format = intent?.getStringExtra(EXTRA_FORMAT).orEmpty().ifBlank { "png" }
+        val rawFormat = intent?.getStringExtra(EXTRA_FORMAT).orEmpty().ifBlank { "png" }
+        val format = if (rawFormat in setOf("png", "csv", "mp4", "webm", "apng")) rawFormat else "png"
         val fps = intent?.getIntExtra(EXTRA_FPS, 24)?.coerceIn(24, 120) ?: 24
         val lockPhysics = intent?.getBooleanExtra(EXTRA_LOCK_PHYSICS, false) ?: false
 
-        cancelled.set(false)
+        val jobCancelled = AtomicBoolean(false)
+        activeJobs[startId] = jobCancelled
+        activeCount.incrementAndGet()
         try {
             executor.execute {
-                runDualGearExport(presetId, format, fps, lockPhysics, startId)
+                runDualGearExport(presetId, format, fps, lockPhysics, startId, jobCancelled)
             }
-        } catch (_: RejectedExecutionException) {
-            safeEmitEvent(
-                mapOf(
-                    "type" to "export_failed",
-                    "error" to "EXPORT_EXECUTOR_SHUTDOWN",
-                ),
-            )
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            activeJobs.remove(startId)
+            if (activeCount.decrementAndGet() <= 0) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            }
             stopSelf(startId)
         }
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        cancelled.set(true)
-        SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_TIMEOUT", "checkpoint_stop")
-        safeEmitEvent(
-            mapOf(
-                "type" to "export_timeout",
-                "message" to "OS時間制限により安全に中断しました",
-            ),
-        )
-        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-        stopSelf(startId)
+        activeJobs.values.forEach { it.set(true) }
+        try {
+            SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_TIMEOUT", "checkpoint_stop")
+            runCatching {
+                onExportEvent?.invoke(
+                    mapOf(
+                        "type" to "export_timeout",
+                        "message" to "OS時間制限により安全に中断しました",
+                    ),
+                )
+            }
+        } finally {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
+        }
     }
 
     private fun runDualGearExport(
@@ -132,6 +119,7 @@ class SimExportForegroundService : Service() {
         fps: Int,
         lockPhysics: Boolean,
         startId: Int,
+        jobCancelled: AtomicBoolean,
     ) {
         try {
             emitProgress(presetId, 15, "24 Hz Cinema Ultra シーン昇格中")
@@ -142,7 +130,8 @@ class SimExportForegroundService : Service() {
             var extension = "png"
 
             if (format == "csv") {
-                val csv = buildTelemetryCsv(presetId, fps)
+                val csv = buildTelemetryCsv(presetId, fps, jobCancelled)
+                if (jobCancelled.get()) return
                 exportedBytes = csv.toByteArray(Charsets.UTF_8)
                 mimeType = "text/csv"
                 extension = "csv"
@@ -158,7 +147,7 @@ class SimExportForegroundService : Service() {
                         try {
                             SimNativeBridge.nativeLoadPreset(handle, presetId)
                             emitProgress(presetId, 45, "6段 2D GI + ACES HDR レンダリング中")
-                            if (!cancelled.get()) {
+                            if (!jobCancelled.get()) {
                                 rgba = SimNativeBridge.nativeExportDualGearCinemaFrame(
                                     handle,
                                     width,
@@ -172,9 +161,7 @@ class SimExportForegroundService : Service() {
                         }
                     }
                 }
-                if (cancelled.get()) {
-                    return
-                }
+                if (jobCancelled.get()) return
                 emitProgress(presetId, 80, "メタデータ無し PNG エンコード中")
                 exportedBytes = if (rgba != null && SimNativeBridge.isCodecAvailable) {
                     SimNativeBridge.nativeEncodePngRgba(width, height, rgba)
@@ -192,31 +179,38 @@ class SimExportForegroundService : Service() {
             val fileName = "DAYTOOL_SimBench_${presetId}_24Hz_${System.currentTimeMillis()}.$extension"
             val savedPath = writeToMediaStoreOrAppExport(fileName, mimeType, exportedBytes)
             SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_OK", "$format:${exportedBytes.size}B")
-            safeEmitEvent(
-                mapOf(
-                    "type" to "export_completed",
-                    "presetId" to presetId,
-                    "format" to extension,
-                    "fps" to fps,
-                    "bytes" to exportedBytes.size,
-                    "displayPath" to savedPath,
-                ),
-            )
+            runCatching {
+                onExportEvent?.invoke(
+                    mapOf(
+                        "type" to "export_completed",
+                        "presetId" to presetId,
+                        "format" to extension,
+                        "fps" to fps,
+                        "bytes" to exportedBytes.size,
+                        "displayPath" to savedPath,
+                    ),
+                )
+            }
         } catch (t: Throwable) {
             SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_ERR", t.javaClass.simpleName)
-            safeEmitEvent(
-                mapOf(
-                    "type" to "export_failed",
-                    "error" to (t.message ?: "EXPORT_FAILED"),
-                ),
-            )
+            runCatching {
+                onExportEvent?.invoke(
+                    mapOf(
+                        "type" to "export_failed",
+                        "error" to (t.message ?: "EXPORT_FAILED"),
+                    ),
+                )
+            }
         } finally {
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            activeJobs.remove(startId)
+            if (activeCount.decrementAndGet() <= 0) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            }
             stopSelf(startId)
         }
     }
 
-    private fun buildTelemetryCsv(presetId: String, fps: Int): String {
+    private fun buildTelemetryCsv(presetId: String, fps: Int, jobCancelled: AtomicBoolean): String {
         val sb = StringBuilder()
         sb.appendLine("preset_id,frame_index,sim_time_s,quality_tier,target_fps,opto_thermal_mode")
         if (SimNativeBridge.isCoreAvailable) {
@@ -225,14 +219,14 @@ class SimExportForegroundService : Service() {
                 try {
                     SimNativeBridge.nativeLoadPreset(h, presetId)
                     for (f in 1..60) {
-                        if (cancelled.get()) break
+                        if (jobCancelled.get()) break
                         SimNativeBridge.nativeStep(h, 1.0f / fps.toFloat())
                         val t = SimNativeBridge.nativeGetTelemetry(h)
                         if (t != null && t.size >= 12) {
-                            val simTime = if (t[1].isFinite()) t[1] else 0f
-                            val optoTemp = if (t[11].isFinite()) t[11] else 0f
+                            val simT = if (t[1].isFinite()) t[1] else 0.0
+                            val maxT = if (t[11].isFinite()) t[11] else 0.0
                             sb.appendLine(
-                                "$presetId,$f,${String.format(Locale.US, "%.4f", simTime)},cinema_ultra_24,$fps,${String.format(Locale.US, "%.2f", optoTemp)}",
+                                "$presetId,$f,${"%.4f".format(java.util.Locale.US, simT)},cinema_ultra_24,$fps,${"%.2f".format(java.util.Locale.US, maxT)}",
                             )
                         }
                     }
@@ -242,8 +236,9 @@ class SimExportForegroundService : Service() {
             }
         } else {
             for (f in 1..24) {
+                if (jobCancelled.get()) break
                 sb.appendLine(
-                    "$presetId,$f,${String.format(Locale.US, "%.4f", f.toDouble() / fps)},cinema_ultra_24,$fps,293.15",
+                    "$presetId,$f,${"%.4f".format(java.util.Locale.US, f.toDouble() / fps)},cinema_ultra_24,$fps,293.15",
                 )
             }
         }
@@ -251,16 +246,16 @@ class SimExportForegroundService : Service() {
     }
 
     private fun encodeBitmapPngFallback(width: Int, height: Int, rgba: ByteArray): ByteArray {
-        val expectedBytes = width.toLong() * height.toLong() * 4L
-        if (width <= 0 || height <= 0 || rgba.size.toLong() != expectedBytes) {
-            throw IllegalArgumentException("INVALID_RGBA_BUFFER")
+        val expected = width * height * 4
+        if (width <= 0 || height <= 0 || rgba.size < expected) {
+            throw IllegalArgumentException("RGBA_BUFFER_TOO_SHORT")
         }
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         return try {
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
             val out = ByteArrayOutputStream()
             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
-                throw IOException("PNG_COMPRESS_FAILED")
+                throw IllegalStateException("PNG_COMPRESS_FAILED")
             }
             out.toByteArray()
         } finally {
@@ -274,7 +269,7 @@ class SimExportForegroundService : Service() {
             bmp.eraseColor(0xFF0E1420.toInt())
             val out = ByteArrayOutputStream()
             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
-                throw IOException("PNG_COMPRESS_FAILED")
+                throw IllegalStateException("PNG_COMPRESS_FAILED")
             }
             out.toByteArray()
         } finally {
@@ -305,7 +300,7 @@ class SimExportForegroundService : Service() {
             if (uri != null) {
                 try {
                     val os = resolver.openOutputStream(uri)
-                        ?: throw IOException("MEDIASTORE_OUTPUT_STREAM_NULL")
+                        ?: throw IllegalStateException("MEDIASTORE_OPEN_OUTPUT_NULL")
                     os.use { stream ->
                         stream.write(bytes)
                         stream.flush()
@@ -324,30 +319,31 @@ class SimExportForegroundService : Service() {
         val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
         val target = File(dir, fileName)
         try {
-            FileOutputStream(tmp).use { fos ->
+            FileOutputStream(tmp, false).use { fos ->
                 fos.write(bytes)
                 fos.flush()
-                fos.fd.sync()
+                runCatching { fos.fd.sync() }
             }
             if (!tmp.renameTo(target)) {
-                throw IOException("EXPORT_RENAME_FAILED")
+                throw IllegalStateException("EXPORT_ATOMIC_RENAME_FAILED")
             }
             return "app_private/simbench/exports/$fileName"
-        } catch (t: Throwable) {
-            tmp.delete()
-            throw t
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 
     private fun emitProgress(presetId: String, percent: Int, stage: String) {
-        safeEmitEvent(
-            mapOf(
-                "type" to "export_progress",
-                "presetId" to presetId,
-                "percent" to percent,
-                "stage" to stage,
-            ),
-        )
+        runCatching {
+            onExportEvent?.invoke(
+                mapOf(
+                    "type" to "export_progress",
+                    "presetId" to presetId,
+                    "percent" to percent,
+                    "stage" to stage,
+                ),
+            )
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -378,7 +374,8 @@ class SimExportForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        cancelled.set(true)
+        activeJobs.values.forEach { it.set(true) }
+        activeJobs.clear()
         executor.shutdownNow()
         super.onDestroy()
     }

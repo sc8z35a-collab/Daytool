@@ -107,7 +107,7 @@ class ExportForegroundService : Service() {
 
             val mins = (elapsedSec.coerceAtLeast(0)) / 60
             val secs = (elapsedSec.coerceAtLeast(0)) % 60
-            val elapsedStr = java.util.Locale.US.let { loc -> String.format(loc, "%02d:%02d", mins, secs) }
+            val elapsedStr = "%02d:%02d".format(mins, secs)
             val clamped = progress.coerceIn(0, 100)
             val detail = if (subtitle.isNotBlank()) {
                 "$subtitle  •  $clamped%  •  $elapsedStr"
@@ -161,8 +161,11 @@ class ExportForegroundService : Service() {
                     putExtra(EXTRA_PROGRESS, progress)
                     putExtra(EXTRA_ELAPSED_SEC, elapsedSec)
                 }
-                context.startService(intent)
-                true
+                val started = context.startService(intent) != null
+                if (!started) {
+                    isForegroundActive = false
+                }
+                started
             } catch (t: Throwable) {
                 isForegroundActive = false
                 CrashRecorder.recordNonFatal(context, "fgs_start_service_fallback", t)
@@ -180,7 +183,18 @@ class ExportForegroundService : Service() {
          * even if the service has already stopped or the app is backgrounded.
          */
         fun dispatchCancelRequested(context: Context) {
-            runCatching { onEventCallback?.invoke(mapOf("type" to "cancel_requested")) }
+            val callback = onEventCallback
+            if (callback == null) {
+                if (isForegroundActive) {
+                    stopSafely(context)
+                }
+                return
+            }
+            try {
+                callback.invoke(mapOf("type" to "cancel_requested"))
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(context, "fgs_cancel_callback_error", t)
+            }
             if (!isForegroundActive) return
             try {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -326,6 +340,9 @@ class ExportForegroundService : Service() {
             }
             ACTION_CANCEL_REQUESTED -> {
                 dispatchCancelRequested(this)
+                if (!isForegroundActive) {
+                    stopSelf(startId)
+                }
             }
             else -> {
                 // System null intent or unexpected action: stop safely without throwing
@@ -339,15 +356,18 @@ class ExportForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 (API 35+) enforces a runtime ceiling on mediaProcessing FGS.
-        runCatching {
+        try {
             onEventCallback?.invoke(
                 mapOf(
                     "type" to "fgs_timeout",
                     "fgsType" to fgsType,
                 ),
             )
+        } catch (t: Throwable) {
+            CrashRecorder.recordNonFatal(this, "fgs_timeout_callback_error", t)
+        } finally {
+            stopForegroundAndCleanup()
         }
-        stopForegroundAndCleanup()
     }
 
     override fun onDestroy() {
@@ -464,7 +484,12 @@ class ExportForegroundService : Service() {
     private fun acquireWakeLock() {
         synchronized(wakeLockMonitor) {
             try {
-                if (wakeLock?.isHeld == true) return
+                val existing = wakeLock
+                if (existing != null) {
+                    // Renew the 6-hour safety ceiling on chained exports (non-reference-counted).
+                    existing.acquire(6L * 60L * 60L * 1000L)
+                    return
+                }
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:ExportWakeLock").apply {
                     setReferenceCounted(false)

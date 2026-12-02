@@ -16,9 +16,7 @@ import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 
 /**
  * Flutter MethodChannel (`io.github.sc8z35a.daytool/cash_drive`) and EventChannel
@@ -52,7 +50,6 @@ class CashDriveChannelHandler(
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "cashdrive-main-worker") }
     private val vaultStore = CashDriveVaultStore(context, securityEngine)
 
-    @Volatile
     private var eventSink: EventChannel.EventSink? = null
     private var pendingExport: PendingSnapshotOp? = null
     private var pendingImport: PendingSnapshotOp? = null
@@ -79,25 +76,9 @@ class CashDriveChannelHandler(
             }
         })
         CashDriveBrokerService.registerStateChangeListener(stateListener)
-        runCatching {
-            worker.execute {
-                runCatching { vaultStore.sweepStagingCache() }
-                runCatching { ingestQueuedCashDriveExits() }
-            }
-        }
-    }
-
-    private fun runWorker(result: MethodChannel.Result, errCode: String, block: () -> Unit) {
-        try {
-            worker.execute {
-                try {
-                    block()
-                } catch (t: Throwable) {
-                    main.post { result.error(errCode, t.message ?: errCode, null) }
-                }
-            }
-        } catch (_: RejectedExecutionException) {
-            result.error("DISPOSED", "Cash Drive channel disposed", null)
+        worker.execute {
+            runCatching { vaultStore.sweepStagingCache() }
+            runCatching { ingestQueuedCashDriveExits() }
         }
     }
 
@@ -105,22 +86,44 @@ class CashDriveChannelHandler(
         main.post { runCatching { eventSink?.success(payload) } }
     }
 
+    private fun runWorker(
+        result: MethodChannel.Result,
+        errorCode: String,
+        onReject: (() -> Unit)? = null,
+        block: () -> Unit,
+    ) {
+        try {
+            worker.execute {
+                try {
+                    block()
+                } catch (t: Throwable) {
+                    main.post { result.error(errorCode, t.message, null) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            onReject?.invoke()
+            main.post { result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null) }
+        }
+    }
+
     fun forceTerminateForSecurityLockdown(reason: String) {
         CashDriveBrokerService.terminateAllActiveRunners(reason)
     }
 
     fun dispose() {
-        eventSink = null
         CashDriveBrokerService.unregisterStateChangeListener(stateListener)
-        pendingExport?.let { op ->
-            pendingExport = null
-            op.passphraseBytes.fill(0)
-            runCatching { op.result.error("DISPOSED", "Cash Drive channel disposed", null) }
+        eventSink = null
+        val exp = pendingExport
+        pendingExport = null
+        if (exp != null) {
+            exp.passphraseBytes.fill(0)
+            main.post { runCatching { exp.result.error("CANCELLED", "Activity disposed", null) } }
         }
-        pendingImport?.let { op ->
-            pendingImport = null
-            op.passphraseBytes.fill(0)
-            runCatching { op.result.error("DISPOSED", "Cash Drive channel disposed", null) }
+        val imp = pendingImport
+        pendingImport = null
+        if (imp != null) {
+            imp.passphraseBytes.fill(0)
+            main.post { runCatching { imp.result.error("CANCELLED", "Activity disposed", null) } }
         }
         worker.shutdownNow()
     }
@@ -207,13 +210,13 @@ class CashDriveChannelHandler(
         }
     }
 
-    private fun verifyManifestPinConstantTime(expectedPin: String, actualSha: String?): Boolean {
-        val normExpected = expectedPin.trim().lowercase(Locale.US)
-        val normActual = actualSha?.trim()?.lowercase(Locale.US) ?: return false
-        if (normExpected.length != 64 || normActual.length != 64) return false
+    private fun isManifestPinMatch(expectedManifestSha256: String, actualManifestSha: String?): Boolean {
+        if (expectedManifestSha256.length != 64 || actualManifestSha == null || actualManifestSha.length != 64) {
+            return false
+        }
         return MessageDigest.isEqual(
-            normExpected.toByteArray(Charsets.US_ASCII),
-            normActual.toByteArray(Charsets.US_ASCII),
+            expectedManifestSha256.lowercase().toByteArray(Charsets.US_ASCII),
+            actualManifestSha.lowercase().toByteArray(Charsets.US_ASCII),
         )
     }
 
@@ -221,7 +224,7 @@ class CashDriveChannelHandler(
         val posture = CashDriveIsolationVerifier.verify(context)
         val is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
         val actualManifestSha = computeBundledManifestSha256()
-        val pinOk = verifyManifestPinConstantTime(expectedManifestSha256, actualManifestSha)
+        val pinOk = isManifestPinMatch(expectedManifestSha256, actualManifestSha)
         val gate = CashDriveGatePolicy.evaluate(
             CashDriveGatePolicy.GateInput(
                 apiLevel = Build.VERSION.SDK_INT,
@@ -275,7 +278,7 @@ class CashDriveChannelHandler(
             }
             val posture = CashDriveIsolationVerifier.verify(context)
             val actualSha = computeBundledManifestSha256()
-            val pinOk = verifyManifestPinConstantTime(expectedPin, actualSha)
+            val pinOk = isManifestPinMatch(expectedPin, actualSha)
             val quarantined = vaultStore.isEntryQuarantined(entryId)
             val gate = CashDriveGatePolicy.evaluate(
                 CashDriveGatePolicy.GateInput(
@@ -297,44 +300,44 @@ class CashDriveChannelHandler(
                 return@runWorker
             }
 
-            val nonce = CashDriveBrokerService.issueLaunchNonce(entryId, failureCapsule)
             val pacingMode = vaultStore.getPacingMode(entryId)
-            val launchIntent = Intent(activity, CashDriveRunnerActivity::class.java).apply {
-                putExtra(CashDriveRunnerActivity.EXTRA_ENTRY_ID, entryId)
-                putExtra(CashDriveRunnerActivity.EXTRA_TITLE, title)
-                putExtra(CashDriveRunnerActivity.EXTRA_RUNTIME, runtime)
-                putExtra(CashDriveRunnerActivity.EXTRA_ENTRYPOINT, entrypoint)
-                putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_ASSET, cdpakAsset)
-                putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_SHA256, cdpakSha)
-                putExtra(CashDriveRunnerActivity.EXTRA_NEEDS_WASM, needsWasm)
-                putExtra(CashDriveRunnerActivity.EXTRA_FAILURE_CAPSULE, failureCapsule)
-                putExtra(CashDriveRunnerActivity.EXTRA_TARGET_FPS, targetFps)
-                putExtra(CashDriveRunnerActivity.EXTRA_PACING_MODE, pacingMode.id)
-                putExtra(CashDriveRunnerActivity.EXTRA_SESSION_NONCE, nonce)
-            }
             main.post {
                 if (activity.isFinishing || activity.isDestroyed) {
-                    result.error("ACTIVITY_UNAVAILABLE", "Activity is not active", null)
+                    result.error("LAUNCH_FAILED", "Activity is no longer active", null)
                     return@post
                 }
                 try {
+                    val nonce = CashDriveBrokerService.issueLaunchNonce(entryId, failureCapsule)
+                    val launchIntent = Intent(activity, CashDriveRunnerActivity::class.java).apply {
+                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRY_ID, entryId)
+                        putExtra(CashDriveRunnerActivity.EXTRA_TITLE, title)
+                        putExtra(CashDriveRunnerActivity.EXTRA_RUNTIME, runtime)
+                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRYPOINT, entrypoint)
+                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_ASSET, cdpakAsset)
+                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_SHA256, cdpakSha)
+                        putExtra(CashDriveRunnerActivity.EXTRA_NEEDS_WASM, needsWasm)
+                        putExtra(CashDriveRunnerActivity.EXTRA_FAILURE_CAPSULE, failureCapsule)
+                        putExtra(CashDriveRunnerActivity.EXTRA_TARGET_FPS, targetFps)
+                        putExtra(CashDriveRunnerActivity.EXTRA_PACING_MODE, pacingMode.id)
+                        putExtra(CashDriveRunnerActivity.EXTRA_SESSION_NONCE, nonce)
+                    }
                     activity.startActivity(launchIntent)
                     result.success(true)
                 } catch (t: Throwable) {
-                    result.error("LAUNCH_FAILED", t.message ?: "Unable to launch runner", null)
+                    result.error("LAUNCH_FAILED", t.message, null)
                 }
             }
         }
     }
 
     private fun handleStartExportSaf(call: MethodCall, result: MethodChannel.Result) {
-        val entryId = call.argument<String>("entryId").orEmpty()
         val passphrase = call.argument<ByteArray>("passphrase") ?: ByteArray(0)
         if (pendingExport != null) {
             passphrase.fill(0)
             result.error("EXPORT_BUSY", "エクスポート処理が進行中です", null)
             return
         }
+        val entryId = call.argument<String>("entryId").orEmpty()
         if (!CashDriveGatePolicy.isValidEntryId(entryId) || passphrase.size < CashDriveSnapshotCodec.MIN_PASSPHRASE_CHARS) {
             passphrase.fill(0)
             result.error("INVALID_ARGS", "作品 ID またはパスフレーズ（8文字以上）が不正です", null)
@@ -342,10 +345,12 @@ class CashDriveChannelHandler(
         }
         if (activity.isFinishing || activity.isDestroyed) {
             passphrase.fill(0)
-            result.error("ACTIVITY_UNAVAILABLE", "Activity is not active", null)
+            result.error("EXPORT_FAILED", "Activity is no longer active", null)
             return
         }
-        pendingExport = PendingSnapshotOp(entryId, passphrase, result)
+        val copy = passphrase.copyOf()
+        passphrase.fill(0)
+        pendingExport = PendingSnapshotOp(entryId, copy, result)
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/octet-stream"
@@ -356,19 +361,19 @@ class CashDriveChannelHandler(
             activity.startActivityForResult(intent, REQ_EXPORT_CDSAVE)
         } catch (t: Throwable) {
             pendingExport = null
-            passphrase.fill(0)
-            result.error("SAF_LAUNCH_FAILED", t.message ?: "Failed to open SAF export picker", null)
+            copy.fill(0)
+            result.error("EXPORT_FAILED", t.message ?: "SAF ピッカーを起動できませんでした", null)
         }
     }
 
     private fun handleStartImportSaf(call: MethodCall, result: MethodChannel.Result) {
-        val entryId = call.argument<String>("entryId").orEmpty()
         val passphrase = call.argument<ByteArray>("passphrase") ?: ByteArray(0)
         if (pendingImport != null) {
             passphrase.fill(0)
             result.error("IMPORT_BUSY", "インポート処理が進行中です", null)
             return
         }
+        val entryId = call.argument<String>("entryId").orEmpty()
         if (passphrase.isEmpty() || (entryId.isNotEmpty() && !CashDriveGatePolicy.isValidEntryId(entryId))) {
             passphrase.fill(0)
             result.error("INVALID_ARGS", "パスフレーズまたは作品 ID が不正です", null)
@@ -376,10 +381,12 @@ class CashDriveChannelHandler(
         }
         if (activity.isFinishing || activity.isDestroyed) {
             passphrase.fill(0)
-            result.error("ACTIVITY_UNAVAILABLE", "Activity is not active", null)
+            result.error("IMPORT_FAILED", "Activity is no longer active", null)
             return
         }
-        pendingImport = PendingSnapshotOp(entryId, passphrase, result)
+        val copy = passphrase.copyOf()
+        passphrase.fill(0)
+        pendingImport = PendingSnapshotOp(entryId, copy, result)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
@@ -389,8 +396,8 @@ class CashDriveChannelHandler(
             activity.startActivityForResult(intent, REQ_IMPORT_CDSAVE)
         } catch (t: Throwable) {
             pendingImport = null
-            passphrase.fill(0)
-            result.error("SAF_LAUNCH_FAILED", t.message ?: "Failed to open SAF import picker", null)
+            copy.fill(0)
+            result.error("IMPORT_FAILED", t.message ?: "SAF ピッカーを起動できませんでした", null)
         }
     }
 
@@ -425,96 +432,87 @@ class CashDriveChannelHandler(
     }
 
     private fun executeSafExport(op: PendingSnapshotOp, uri: Uri) {
-        try {
-            worker.execute {
-                try {
-                    val kv = vaultStore.readEntryKv(op.entryId)
-                    val sealed = CashDriveSnapshotCodec.sealWithNativeCore(
-                        entryId = op.entryId,
-                        passphrase = op.passphraseBytes,
-                        kv = kv,
-                    )
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(sealed) }
-                        ?: throw IllegalStateException("SAF 出力先を開けませんでした")
-                    securityEngine.appendSecuaAuditEvent(
-                        eventCode = "CASH_DRIVE_SNAPSHOT_EXPORTED",
-                        severity = "safe",
-                        layer = "L22",
-                        detail = "entry=${op.entryId};bytes=${sealed.size}",
-                    )
-                    main.post {
-                        op.result.success(mapOf("cancelled" to false, "bytes" to sealed.size, "entryId" to op.entryId))
-                    }
-                } catch (t: Throwable) {
-                    main.post { op.result.error("EXPORT_FAILED", t.message, null) }
-                } finally {
-                    op.passphraseBytes.fill(0)
+        runWorker(op.result, "EXPORT_FAILED", onReject = { op.passphraseBytes.fill(0) }) {
+            try {
+                val kv = vaultStore.readEntryKv(op.entryId)
+                val sealed = CashDriveSnapshotCodec.sealWithNativeCore(
+                    entryId = op.entryId,
+                    passphrase = op.passphraseBytes,
+                    kv = kv,
+                )
+                val outStream = runCatching { context.contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+                    ?: context.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("SAF 出力先を開けませんでした")
+                outStream.use { os ->
+                    os.write(sealed)
+                    os.flush()
                 }
+                securityEngine.appendSecuaAuditEvent(
+                    eventCode = "CASH_DRIVE_SNAPSHOT_EXPORTED",
+                    severity = "safe",
+                    layer = "L22",
+                    detail = "entry=${op.entryId};bytes=${sealed.size}",
+                )
+                main.post {
+                    op.result.success(mapOf("cancelled" to false, "bytes" to sealed.size, "entryId" to op.entryId))
+                }
+            } finally {
+                op.passphraseBytes.fill(0)
             }
-        } catch (_: RejectedExecutionException) {
-            op.passphraseBytes.fill(0)
-            op.result.error("DISPOSED", "Cash Drive channel disposed", null)
         }
     }
 
     private fun executeSafImportWithQuarantine(op: PendingSnapshotOp, uri: Uri) {
-        try {
-            worker.execute {
-                try {
-                    // Novel Idea #2 (Q26:A): Mandatory Fail-Close pre-quarantine in zero-privilege isolatedProcess
-                    val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                        ?: throw SecurityException("SAF 入力 FD を開けませんでした")
-                    val verdict = pfd.use {
-                        CashDriveQuarantineCoordinator.inspectViaIsolatedProcess(context, it)
-                    }
-                    if (!verdict.allowed) {
-                        throw SecurityException("isolatedProcess プレ検疫で拒否されました: ${verdict.error}")
-                    }
-                    if (op.entryId.isNotEmpty() && verdict.entryId != op.entryId) {
-                        throw SecurityException("スナップショット対象作品 ID が一致しません (${verdict.entryId})")
-                    }
-                    val bytes = readUriBounded(uri, CashDriveSnapshotCodec.MAX_CONTAINER_BYTES)
-                    val mainSha = MessageDigest.getInstance("SHA-256")
-                        .digest(bytes)
-                        .joinToString("") { String.format(Locale.US, "%02x", it) }
-                    if (verdict.sha256.length != 64 || !MessageDigest.isEqual(
-                            mainSha.toByteArray(Charsets.US_ASCII),
-                            verdict.sha256.lowercase(Locale.US).toByteArray(Charsets.US_ASCII),
-                        )
-                    ) {
-                        throw SecurityException("スナップショット入力の検疫後改変（TOCTOU）を検知しました")
-                    }
-                    val kv = CashDriveSnapshotCodec.openWithNativeCore(
-                        expectedEntryId = verdict.entryId,
-                        passphrase = op.passphraseBytes,
-                        container = bytes,
-                    )
-                    vaultStore.writeEntryKv(verdict.entryId, kv)
-                    securityEngine.appendSecuaAuditEvent(
-                        eventCode = "CASH_DRIVE_SNAPSHOT_IMPORTED",
-                        severity = "safe",
-                        layer = "L22",
-                        detail = "entry=${verdict.entryId};keys=${kv.size}",
-                    )
-                    main.post {
-                        op.result.success(
-                            mapOf(
-                                "cancelled" to false,
-                                "entryId" to verdict.entryId,
-                                "restoredKeys" to kv.size,
-                                "quarantineVerified" to true,
-                            ),
-                        )
-                    }
-                } catch (t: Throwable) {
-                    main.post { op.result.error("IMPORT_FAILED", t.message, null) }
-                } finally {
-                    op.passphraseBytes.fill(0)
+        runWorker(op.result, "IMPORT_FAILED", onReject = { op.passphraseBytes.fill(0) }) {
+            try {
+                // Novel Idea #2 (Q26:A): Mandatory Fail-Close pre-quarantine in zero-privilege isolatedProcess
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                    ?: throw SecurityException("SAF 入力 FD を開けませんでした")
+                val verdict = pfd.use {
+                    CashDriveQuarantineCoordinator.inspectViaIsolatedProcess(context, it)
                 }
+                if (!verdict.allowed) {
+                    throw SecurityException("isolatedProcess プレ検疫で拒否されました: ${verdict.error}")
+                }
+                if (op.entryId.isNotEmpty() && verdict.entryId != op.entryId) {
+                    throw SecurityException("スナップショット対象作品 ID が一致しません (${verdict.entryId})")
+                }
+                val bytes = readUriBounded(uri, CashDriveSnapshotCodec.MAX_CONTAINER_BYTES)
+                val mainSha = MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(it) }
+                if (verdict.sha256.length != 64 || !MessageDigest.isEqual(
+                        mainSha.toByteArray(Charsets.US_ASCII),
+                        verdict.sha256.toByteArray(Charsets.US_ASCII),
+                    )
+                ) {
+                    throw SecurityException("スナップショット入力の検疫後改変（TOCTOU）を検知しました")
+                }
+                val kv = CashDriveSnapshotCodec.openWithNativeCore(
+                    expectedEntryId = verdict.entryId,
+                    passphrase = op.passphraseBytes,
+                    container = bytes,
+                )
+                vaultStore.writeEntryKv(verdict.entryId, kv)
+                securityEngine.appendSecuaAuditEvent(
+                    eventCode = "CASH_DRIVE_SNAPSHOT_IMPORTED",
+                    severity = "safe",
+                    layer = "L22",
+                    detail = "entry=${verdict.entryId};keys=${kv.size}",
+                )
+                main.post {
+                    op.result.success(
+                        mapOf(
+                            "cancelled" to false,
+                            "entryId" to verdict.entryId,
+                            "restoredKeys" to kv.size,
+                            "quarantineVerified" to true,
+                        ),
+                    )
+                }
+            } finally {
+                op.passphraseBytes.fill(0)
             }
-        } catch (_: RejectedExecutionException) {
-            op.passphraseBytes.fill(0)
-            op.result.error("DISPOSED", "Cash Drive channel disposed", null)
         }
     }
 
@@ -553,8 +551,18 @@ class CashDriveChannelHandler(
 
     private fun computeBundledManifestSha256(): String? = try {
         context.assets.open("flutter_assets/assets/cash_drive/manifest.json").use { stream ->
-            val bytes = stream.readBytes()
-            MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { String.format(Locale.US, "%02x", it) }
+            val maxManifestBytes = 4 * 1024 * 1024
+            val md = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(8192)
+            var total = 0L
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxManifestBytes) return null
+                md.update(buf, 0, n)
+            }
+            md.digest().joinToString("") { "%02x".format(it) }
         }
     } catch (_: Throwable) {
         null
@@ -563,13 +571,13 @@ class CashDriveChannelHandler(
     private fun readUriBounded(uri: Uri, maxBytes: Int): ByteArray {
         val bos = ByteArrayOutputStream()
         val buf = ByteArray(8192)
-        var total = 0
+        var total = 0L
         context.contentResolver.openInputStream(uri)?.use { input ->
             while (true) {
                 val n = input.read(buf)
                 if (n <= 0) break
                 total += n
-                if (total > maxBytes) throw SecurityException("ファイルサイズが 64 MiB 上限を超過しました")
+                if (total > maxBytes.toLong()) throw SecurityException("ファイルサイズが 64 MiB 上限を超過しました")
                 bos.write(buf, 0, n)
             }
         } ?: throw SecurityException("SAF 入力ストリームを開けませんでした")

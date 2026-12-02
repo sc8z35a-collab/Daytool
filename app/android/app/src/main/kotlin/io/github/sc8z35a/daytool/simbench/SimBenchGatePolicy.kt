@@ -1,10 +1,7 @@
 package io.github.sc8z35a.daytool.simbench
 
-import java.nio.ByteBuffer
-import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.ArrayDeque
-import java.util.Locale
 
 /**
  * Pure JVM-testable security, quality-tier, thermal-downgrade, memory-cap,
@@ -21,8 +18,6 @@ object SimBenchGatePolicy {
     const val MAX_BLUEPRINT_JSON_BYTES = 2 * 1024 * 1024 // 2 MiB
     const val MAX_JSON_NESTING_DEPTH = 24
     const val SESSION_NONCE_TTL_MS = 15_000L
-
-    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
 
     enum class QualityTier(
         val code: Int,
@@ -181,10 +176,10 @@ object SimBenchGatePolicy {
         if (!is64Bit) {
             reasons += "REQUIRES_64BIT_ABI"
         }
-        val normalizedTier = trustTier.trim().lowercase(Locale.US)
+        val normalizedTier = trustTier.trim().lowercase(java.util.Locale.US)
         if (normalizedTier == "tier_d") {
             reasons += "SECUA_Z2_TIER_D_LOCKDOWN"
-        } else if (normalizedTier !in ALLOWED_TRUST_TIERS) {
+        } else if (normalizedTier != "tier_a" && normalizedTier != "tier_b" && normalizedTier != "tier_c") {
             reasons += "SECUA_Z2_UNKNOWN_TIER"
         }
         if (!debugBuild && !deviceSecure) {
@@ -233,9 +228,9 @@ object SimBenchGatePolicy {
         }
         val text = try {
             Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(rawBytes))
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(rawBytes))
                 .toString()
         } catch (_: Throwable) {
             return QuarantineInspection(false, sha, rawBytes.size, "INVALID_UTF8")
@@ -248,13 +243,12 @@ object SimBenchGatePolicy {
         var depth = 0
         var inString = false
         var escaped = false
-        val bareIdent = StringBuilder()
-        fun checkBareIdent(): Boolean {
-            if (bareIdent.isEmpty()) return true
-            val token = bareIdent.toString()
-            bareIdent.setLength(0)
-            return !token.equals("NaN", ignoreCase = true) &&
-                !token.equals("Infinity", ignoreCase = true)
+        val bareToken = StringBuilder()
+        fun isForbiddenBareToken(): Boolean {
+            if (bareToken.isEmpty()) return false
+            val tok = bareToken.toString()
+            bareToken.setLength(0)
+            return tok.equals("NaN", ignoreCase = true) || tok.equals("Infinity", ignoreCase = true)
         }
         for (ch in trimmed) {
             if (inString) {
@@ -267,10 +261,9 @@ object SimBenchGatePolicy {
                 }
                 continue
             }
-            if (ch in 'A'..'Z' || ch in 'a'..'z') {
-                bareIdent.append(ch)
-                continue
-            } else if (!checkBareIdent()) {
+            if (ch.isLetter()) {
+                bareToken.append(ch)
+            } else if (isForbiddenBareToken()) {
                 return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
             }
             when (ch) {
@@ -289,7 +282,7 @@ object SimBenchGatePolicy {
                 }
             }
         }
-        if (!checkBareIdent()) {
+        if (isForbiddenBareToken()) {
             return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
         }
         if (depth != 0 || inString) {
@@ -308,14 +301,14 @@ object SimBenchGatePolicy {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
-            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
+            sb.append(String.format(java.util.Locale.US, "%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
     }
 
     fun constantTimeSha256Equals(a: String, b: String): Boolean {
-        val la = a.trim().lowercase(Locale.US)
-        val lb = b.trim().lowercase(Locale.US)
+        val la = a.trim().lowercase()
+        val lb = b.trim().lowercase()
         if (la.length != 64 || lb.length != 64) return false
         var diff = 0
         for (i in 0 until 64) {

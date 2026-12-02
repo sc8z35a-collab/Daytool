@@ -44,11 +44,9 @@ class DeviceSpecProber(private val context: Context) {
         var totalRam = 0L
         var availRam = 0L
         if (am != null) {
-            try {
-                am.getMemoryInfo(memInfo)
-                totalRam = memInfo.totalMem.coerceAtLeast(0L)
-                availRam = memInfo.availMem.coerceAtLeast(0L)
-            } catch (_: Throwable) {}
+            am.getMemoryInfo(memInfo)
+            totalRam = memInfo.totalMem
+            availRam = memInfo.availMem
         }
 
         val manufacturer = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: UNAVAILABLE
@@ -130,128 +128,6 @@ class DeviceSpecProber(private val context: Context) {
         } ?: UNAVAILABLE
     }
 
-    private fun selectBestEncoder(
-        candidates: List<MediaCodecInfo>,
-        mime: String,
-    ): Pair<MediaCodecInfo, MediaCodecInfo.CodecCapabilities>? {
-        var bestInfo: MediaCodecInfo? = null
-        var bestCaps: MediaCodecInfo.CodecCapabilities? = null
-        var bestScore = -1L
-
-        for (info in candidates) {
-            val caps = try {
-                info.getCapabilitiesForType(mime)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            val vCaps = caps.videoCapabilities ?: continue
-            val area = vCaps.supportedWidths.upper.toLong().coerceAtLeast(0L) *
-                vCaps.supportedHeights.upper.toLong().coerceAtLeast(0L)
-            val bitrate = vCaps.bitrateRange.upper.toLong().coerceAtLeast(0L)
-            val score = area + (bitrate / 1000L)
-            if (score > bestScore) {
-                bestScore = score
-                bestInfo = info
-                bestCaps = caps
-            }
-        }
-        return if (bestInfo != null && bestCaps != null) bestInfo to bestCaps else null
-    }
-
-    private fun probeCodecs(): Map<String, Map<String, Any?>> {
-        val allEncoders = try {
-            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.filter { it.isEncoder }
-        } catch (_: Throwable) {
-            emptyList()
-        }
-        val result = LinkedHashMap<String, Map<String, Any?>>()
-
-        for ((codecKey, mime) in TARGET_CODECS) {
-            val matching = allEncoders.filter { info ->
-                try {
-                    info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
-                } catch (_: Throwable) {
-                    false
-                }
-            }
-
-            if (matching.isEmpty()) {
-                result[codecKey] = unavailableCodecMap(codecKey, mime)
-                continue
-            }
-
-            // Prefer true hardware encoders, but fall back to software encoders if HW HAL capabilities fail.
-            val hwEncoders = matching.filter { isHardwareEncoder(it) }
-            val selected = (if (hwEncoders.isNotEmpty()) selectBestEncoder(hwEncoders, mime) else null)
-                ?: selectBestEncoder(matching, mime)
-
-            if (selected == null || selected.second.videoCapabilities == null) {
-                result[codecKey] = unavailableCodecMap(codecKey, mime)
-                continue
-            }
-
-            val bestInfo = selected.first
-            val bestCaps = selected.second
-            val vCaps = bestCaps.videoCapabilities!!
-            val eCaps = bestCaps.encoderCapabilities
-            val isHw = isHardwareEncoder(bestInfo)
-            val codecMinFps = vCaps.supportedFrameRates.lower.coerceAtLeast(1)
-            val codecMaxFps = vCaps.supportedFrameRates.upper.coerceAtLeast(codecMinFps)
-
-            val matrix = LinkedHashMap<String, List<Int>>()
-            val fpsRanges = LinkedHashMap<String, List<Int>>()
-            for ((label, dims) in STANDARD_RESOLUTIONS) {
-                val (w, h) = dims
-                val supportedFpsList = STANDARD_FPS.filter { fps ->
-                    try {
-                        vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
-                    } catch (_: Exception) {
-                        false
-                    }
-                }
-                matrix[label] = supportedFpsList
-                try {
-                    if (vCaps.isSizeSupported(w, h)) {
-                        val range = vCaps.getSupportedFrameRatesFor(w, h)
-                        val rawLower = range.lower
-                        val rawUpper = range.upper
-                        if (rawLower.isFinite() && rawUpper.isFinite()) {
-                            val minR = rawLower.toInt().coerceIn(1, 1000)
-                            val maxR = rawUpper.toInt().coerceIn(minR, 1000)
-                            fpsRanges[label] = listOf(minR, maxR)
-                        }
-                    }
-                } catch (_: Exception) {}
-            }
-
-            result[codecKey] = mapOf(
-                "codecKey" to codecKey,
-                "mimeType" to mime,
-                "hardwareAccelerated" to isHw,
-                "available" to true,
-                "encoderName" to bestInfo.name,
-                "maxWidth" to vCaps.supportedWidths.upper.coerceAtLeast(0),
-                "maxHeight" to vCaps.supportedHeights.upper.coerceAtLeast(0),
-                "widthAlignment" to vCaps.widthAlignment.coerceAtLeast(2),
-                "heightAlignment" to vCaps.heightAlignment.coerceAtLeast(2),
-                "minFrameRate" to codecMinFps,
-                "maxFrameRate" to codecMaxFps,
-                "minBitrateBps" to vCaps.bitrateRange.lower.coerceAtLeast(0),
-                "maxBitrateBps" to vCaps.bitrateRange.upper.coerceAtLeast(0),
-                "supportsCbr" to (eCaps?.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                ) ?: false),
-                "supportsVbr" to (eCaps?.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                ) ?: false),
-                "supportedMatrix" to matrix,
-                "fpsRangeByResolution" to fpsRanges,
-            )
-        }
-
-        return result
-    }
-
     private fun unavailableCodecMap(codecKey: String, mime: String): Map<String, Any?> = mapOf(
         "codecKey" to codecKey,
         "mimeType" to mime,
@@ -271,6 +147,119 @@ class DeviceSpecProber(private val context: Context) {
         "supportedMatrix" to emptyMap<String, List<Int>>(),
         "fpsRangeByResolution" to emptyMap<String, List<Int>>(),
     )
+
+    private fun probeCodecs(): Map<String, Map<String, Any?>> {
+        val allEncoders = try {
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.filter { it.isEncoder }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val result = LinkedHashMap<String, Map<String, Any?>>()
+
+        for ((codecKey, mime) in TARGET_CODECS) {
+            val matching = allEncoders.mapNotNull { info ->
+                val exactMime = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) }
+                if (exactMime != null) info to exactMime else null
+            }
+
+            if (matching.isEmpty()) {
+                result[codecKey] = unavailableCodecMap(codecKey, mime)
+                continue
+            }
+
+            // Prefer true hardware encoders over software encoders, but fall back to software
+            // encoders if all hardware encoders fail capability probing on quirky OEM HALs.
+            val (hwEncoders, swEncoders) = matching.partition { isHardwareEncoder(it.first) }
+            val orderedGroups = if (hwEncoders.isNotEmpty()) listOf(hwEncoders, swEncoders) else listOf(swEncoders)
+
+            var bestInfo: MediaCodecInfo? = null
+            var bestCaps: MediaCodecInfo.CodecCapabilities? = null
+
+            for (group in orderedGroups) {
+                var bestScore = -1L
+                for ((info, exactMime) in group) {
+                    val caps = try {
+                        info.getCapabilitiesForType(exactMime)
+                    } catch (_: Throwable) {
+                        null
+                    } ?: continue
+                    val vCaps = caps.videoCapabilities ?: continue
+                    val area = vCaps.supportedWidths.upper.toLong() * vCaps.supportedHeights.upper.toLong()
+                    val bitrate = vCaps.bitrateRange.upper.toLong()
+                    val score = area + (bitrate / 1000L)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestInfo = info
+                        bestCaps = caps
+                    }
+                }
+                if (bestInfo != null) break
+            }
+
+            if (bestInfo == null || bestCaps == null || bestCaps.videoCapabilities == null) {
+                result[codecKey] = unavailableCodecMap(codecKey, mime)
+                continue
+            }
+
+            val vCaps = bestCaps.videoCapabilities!!
+            val eCaps = bestCaps.encoderCapabilities
+            val isHw = isHardwareEncoder(bestInfo)
+            val codecMinFps = vCaps.supportedFrameRates.lower.coerceIn(1, 1000)
+            val codecMaxFps = vCaps.supportedFrameRates.upper.coerceIn(codecMinFps, 1000)
+
+            val matrix = LinkedHashMap<String, List<Int>>()
+            val fpsRanges = LinkedHashMap<String, List<Int>>()
+            for ((label, dims) in STANDARD_RESOLUTIONS) {
+                val (w, h) = dims
+                val supportedFpsList = STANDARD_FPS.filter { fps ->
+                    try {
+                        vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                matrix[label] = supportedFpsList
+                try {
+                    if (vCaps.isSizeSupported(w, h)) {
+                        val range = vCaps.getSupportedFrameRatesFor(w, h)
+                        val lowerVal = range.lower
+                        val upperVal = range.upper
+                        if (lowerVal.isFinite() && upperVal.isFinite()) {
+                            val minR = lowerVal.toInt().coerceIn(1, 1000)
+                            val maxR = upperVal.toInt().coerceIn(minR, 1000)
+                            fpsRanges[label] = listOf(minR, maxR)
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+
+            result[codecKey] = mapOf(
+                "codecKey" to codecKey,
+                "mimeType" to mime,
+                "hardwareAccelerated" to isHw,
+                "available" to true,
+                "encoderName" to bestInfo.name,
+                "maxWidth" to vCaps.supportedWidths.upper,
+                "maxHeight" to vCaps.supportedHeights.upper,
+                "widthAlignment" to vCaps.widthAlignment,
+                "heightAlignment" to vCaps.heightAlignment,
+                "minFrameRate" to codecMinFps,
+                "maxFrameRate" to codecMaxFps,
+                "minBitrateBps" to vCaps.bitrateRange.lower,
+                "maxBitrateBps" to vCaps.bitrateRange.upper,
+                "supportsCbr" to (eCaps?.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                ) ?: false),
+                "supportsVbr" to (eCaps?.isBitrateModeSupported(
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+                ) ?: false),
+                "supportedMatrix" to matrix,
+                "fpsRangeByResolution" to fpsRanges,
+            )
+        }
+
+        return result
+    }
 
     private fun isHardwareEncoder(info: MediaCodecInfo): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

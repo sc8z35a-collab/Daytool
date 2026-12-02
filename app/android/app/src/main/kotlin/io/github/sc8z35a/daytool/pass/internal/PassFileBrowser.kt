@@ -47,7 +47,7 @@ object PathPolicy {
 
     /** `name.ext`, `name (1).ext`, `name (2).ext`... (new files only, never overwrite). */
     fun numberedName(name: String, n: Int): String {
-        if (n == 0) return name
+        if (n <= 0) return name
         val dot = name.lastIndexOf('.')
         return if (dot > 0 && name.length - dot <= 10) {
             "${name.substring(0, dot)} ($n)${name.substring(dot)}"
@@ -132,6 +132,9 @@ class PassFileBrowser(private val context: Context) {
 
     /** Validates a path received from Dart; returns its canonical form or throws. */
     fun resolve(path: String): File {
+        if (path.isBlank() || path.indexOf('\u0000') >= 0) {
+            throw SecurityException("無効なパスです")
+        }
         val roots = volumes().map { it.path }
         val c = canonical(File(path)) ?: throw SecurityException("パスを解決できません（循環リンクの可能性）")
         PathPolicy.allowedRoot(roots, c) ?: throw SecurityException("許可されていない場所です")
@@ -169,17 +172,18 @@ class PassFileBrowser(private val context: Context) {
     /** Magic-byte check of a file chosen for import. */
     fun verify(path: String): Map<String, Any> {
         val f = resolve(path)
-        if (!f.exists() || !f.isFile || !f.canRead()) {
-            return mapOf("ok" to false, "reason" to "ファイルを読み取れません")
-        }
+        if (!f.isFile) return mapOf("ok" to false, "reason" to "ファイルではありません")
         val kind = PathPolicy.kindByExtension(f.name) ?: return mapOf("ok" to false, "reason" to "対応していない形式です")
         val head = ByteArray(32)
-        val n = try {
-            f.inputStream().use { it.read(head) }
-        } catch (_: Throwable) {
-            return mapOf("ok" to false, "reason" to "ファイルの読み込みに失敗しました")
+        var total = 0
+        f.inputStream().use { input ->
+            while (total < head.size) {
+                val n = input.read(head, total, head.size - total)
+                if (n <= 0) break
+                total += n
+            }
         }
-        val ok = n > 0 && PathPolicy.magicMatches(kind, head.copyOf(n.coerceAtLeast(0)))
+        val ok = total > 0 && PathPolicy.magicMatches(kind, head.copyOf(total))
         return mapOf("ok" to ok, "kind" to kind, "size" to f.length(), "reason" to if (ok) "" else "中身が拡張子と一致しません")
     }
 

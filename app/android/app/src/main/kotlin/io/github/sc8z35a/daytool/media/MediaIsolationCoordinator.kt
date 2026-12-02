@@ -57,7 +57,8 @@ object MediaIsolationCoordinator {
                 ComponentName(pkg, MediaHwWorkerService::class.java.name),
                 0,
             )
-            !info.exported && info.processName.endsWith(":media_worker") && info.processName != pkg
+            val proc = info.processName.orEmpty()
+            !info.exported && proc.endsWith(":media_worker") && proc != pkg
         } catch (_: Throwable) {
             false
         }
@@ -102,8 +103,11 @@ object MediaIsolationCoordinator {
         val replyMessenger = Messenger(
             object : Handler(replyThread.looper) {
                 override fun handleMessage(msg: Message) {
-                    resultRef.set(Bundle(msg.data))
-                    replyLatch.countDown()
+                    try {
+                        resultRef.set(msg.data?.let { Bundle(it) } ?: Bundle())
+                    } finally {
+                        replyLatch.countDown()
+                    }
                 }
             },
         )
@@ -131,9 +135,10 @@ object MediaIsolationCoordinator {
         }
 
         val intent = Intent(appContext, MediaIsolatedWorkerService::class.java)
-        var bound = false
+        var bindCalled = false
         return try {
-            bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            bindCalled = true
+            val bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
             if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
                 return null
             }
@@ -168,7 +173,7 @@ object MediaIsolationCoordinator {
         } catch (_: Throwable) {
             null
         } finally {
-            if (bound) {
+            if (bindCalled) {
                 try {
                     appContext.unbindService(conn)
                 } catch (_: Throwable) {}

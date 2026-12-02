@@ -95,20 +95,29 @@ class SsManganAirlockView(
             marginTop(4),
         )
 
+        val sourceAllowed = SsManganGatePolicy.isAllowedWebViewNavigationUrl(sourceUrl)
         val actionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(
                 Button(context).apply {
                     text = "隔離 WebView へ昇格"
                     textSize = 12f
-                    setOnClickListener { onElevateToWebView(sourceUrl) }
+                    isEnabled = sourceAllowed
+                    setOnClickListener {
+                        if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(sourceUrl)) {
+                            onElevateToWebView(sourceUrl)
+                        }
+                    }
                 },
             )
             addView(
                 Button(context).apply {
                     text = "URLコピー(30s消去)"
                     textSize = 12f
-                    setOnClickListener { onCopyUrl(sourceUrl) }
+                    isEnabled = sourceUrl.isNotBlank()
+                    setOnClickListener {
+                        if (sourceUrl.isNotBlank()) onCopyUrl(sourceUrl)
+                    }
                 },
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -132,39 +141,46 @@ class SsManganAirlockView(
 
         // Validated outbound HTTPS links (still stay inside Airlock when tapped)
         if (links != null && links.length() > 0) {
-            container.addView(
-                TextView(context).apply {
-                    text = "抽出リンク（${links.length()}件 · タップで Airlock 移動）"
-                    textSize = 12f
-                    setTypeface(Typeface.DEFAULT_BOLD)
-                    setTextColor(Color.parseColor("#333333"))
-                },
-                marginTop(16),
-            )
+            val safeLinks = mutableListOf<Triple<String, String, Pair<String, Boolean>>>()
             val limit = minOf(links.length(), 40)
             for (i in 0 until limit) {
                 val item = links.optJSONObject(i) ?: continue
-                val label = item.optString("label", "")
                 val linkUrl = item.optString("url", "")
+                if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(linkUrl)) continue
+                val label = item.optString("label", "")
                 val host = item.optString("host", "")
                 val idnWarn = item.optBoolean("idn_warning", false)
-                if (linkUrl.isEmpty()) continue
+                safeLinks.add(Triple(label, linkUrl, host to idnWarn))
+            }
+            if (safeLinks.isNotEmpty()) {
                 container.addView(
                     TextView(context).apply {
-                        text = buildString {
-                            append(label.ifBlank { host })
-                            append("\n")
-                            if (idnWarn) append("[IDN注意] ")
-                            append(host)
-                        }
-                        textSize = 12.5f
-                        setTextColor(Color.parseColor("#1D4ED8"))
-                        setBackgroundColor(Color.parseColor("#F7F7F7"))
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        setOnClickListener { onLinkClicked(linkUrl) }
+                        text = "抽出リンク（${safeLinks.size}件 · タップで Airlock 移動）"
+                        textSize = 12f
+                        setTypeface(Typeface.DEFAULT_BOLD)
+                        setTextColor(Color.parseColor("#333333"))
                     },
-                    marginTop(6),
+                    marginTop(16),
                 )
+                for ((label, linkUrl, hostInfo) in safeLinks) {
+                    val (host, idnWarn) = hostInfo
+                    container.addView(
+                        TextView(context).apply {
+                            text = buildString {
+                                append(label.ifBlank { host })
+                                append("\n")
+                                if (idnWarn) append("[IDN注意] ")
+                                append(host)
+                            }
+                            textSize = 12.5f
+                            setTextColor(Color.parseColor("#1D4ED8"))
+                            setBackgroundColor(Color.parseColor("#F7F7F7"))
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                            setOnClickListener { onLinkClicked(linkUrl) }
+                        },
+                        marginTop(6),
+                    )
+                }
             }
         }
     }

@@ -53,13 +53,16 @@ class SsManganBrokerService : Service() {
         const val KEY_CFG_FP_OBSERVER = "cfg_fp_observer"
         const val KEY_CFG_UBLACKLIST = "cfg_ublacklist"
 
+        private const val MAX_PENDING_NONCES = 64
+
         private data class PendingLaunch(
-            val expiresAtMs: Long,
+            val expiresAtElapsedMs: Long,
             val config: SsManganConfigStore.Config,
         )
 
         private data class ActiveSession(
             val clientMessenger: Messenger,
+            val deathRecipient: IBinder.DeathRecipient?,
         )
 
         private val rng = SecureRandom()
@@ -72,15 +75,24 @@ class SsManganBrokerService : Service() {
 
         /** Issues a single-use 128-bit launch nonce valid for 15 seconds. */
         fun issueLaunchNonce(config: SsManganConfigStore.Config): String {
-            val now = System.currentTimeMillis()
-            pendingNonces.entries.removeIf { it.value.expiresAtMs < now }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
+            pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
+            if (pendingNonces.size >= MAX_PENDING_NONCES) {
+                pendingNonces.clear()
+            }
             val bytes = ByteArray(16).also(rng::nextBytes)
             val nonce = bytes.joinToString("") { "%02x".format(it) }
+            bytes.fill(0)
             pendingNonces[nonce] = PendingLaunch(
-                expiresAtMs = now + SsManganGatePolicy.SESSION_NONCE_TTL_MS,
+                expiresAtElapsedMs = nowElapsed + SsManganGatePolicy.SESSION_NONCE_TTL_MS,
                 config = config,
             )
             return nonce
+        }
+
+        private fun unlinkSessionDeath(session: ActiveSession) {
+            val dr = session.deathRecipient ?: return
+            runCatching { session.clientMessenger.binder.unlinkToDeath(dr, 0) }
         }
 
         /**
@@ -115,7 +127,7 @@ class SsManganBrokerService : Service() {
                     }
                     session.clientMessenger.send(killMsg)
                 }
-                activeSessions.remove(nonce)
+                activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
             }
             notifyStateChanged()
         }
@@ -151,16 +163,28 @@ class SsManganBrokerService : Service() {
     }
 
     private fun handleBrokerMessage(msg: Message) {
-        val data = msg.data ?: return
+        if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
+        val data = msg.peekData() ?: return
         val replyTo = msg.replyTo
         val nonce = data.getString(KEY_NONCE, "").orEmpty()
 
         when (msg.what) {
             MSG_HANDSHAKE -> {
                 val pending = pendingNonces.remove(nonce)
-                val now = System.currentTimeMillis()
-                if (pending != null && replyTo != null && pending.expiresAtMs >= now) {
-                    activeSessions[nonce] = ActiveSession(replyTo)
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                if (pending != null && replyTo != null && pending.expiresAtElapsedMs >= nowElapsed) {
+                    val appCtx = applicationContext
+                    val deathRecipient = IBinder.DeathRecipient {
+                        if (activeSessions.remove(nonce) != null && activeSessions.isEmpty()) {
+                            runCatching { sweepResidualWebViewDataDir(appCtx) }
+                        }
+                        notifyStateChanged()
+                    }
+                    val linked = runCatching {
+                        replyTo.binder.linkToDeath(deathRecipient, 0)
+                        true
+                    }.getOrDefault(false)
+                    activeSessions[nonce] = ActiveSession(replyTo, if (linked) deathRecipient else null)
                     diagBuffer.record(SsManganGatePolicy.DiagEventCode.SESSION_STARTED)
                     runCatching {
                         securityEngine.appendSecuaAuditEvent(
@@ -213,8 +237,11 @@ class SsManganBrokerService : Service() {
             }
 
             MSG_SESSION_CLOSED -> {
-                activeSessions.remove(nonce)
-                sweepResidualWebViewDataDir(applicationContext)
+                val removed = activeSessions.remove(nonce) ?: return
+                unlinkSessionDeath(removed)
+                if (activeSessions.isEmpty()) {
+                    sweepResidualWebViewDataDir(applicationContext)
+                }
                 notifyStateChanged()
             }
         }

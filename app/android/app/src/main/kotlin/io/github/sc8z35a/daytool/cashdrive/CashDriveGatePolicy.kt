@@ -1,7 +1,5 @@
 package io.github.sc8z35a.daytool.cashdrive
 
-import java.util.Locale
-
 /**
  * Pure JVM-testable security, runtime gating, CSP, JSON-RPC, auto-quarantine, and
  * Auto-Epitaph policy core for **Cash Drive APP** (Q8:A, Q9:A, Q16:A, Q18:A, Q19:A, Idea #3).
@@ -15,8 +13,6 @@ object CashDriveGatePolicy {
     const val SESSION_NONCE_TTL_MS = 15_000L // 15 seconds single-use launch nonce
     const val MAX_ENTRY_KV_BYTES = 16L * 1024L * 1024L // 16 MiB per entry
     const val MAX_STAGE_CACHE_BYTES = 256L * 1024L * 1024L // 256 MiB LRU staging cap
-
-    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
 
     val ENTRY_ID_REGEX = Regex("^[a-z0-9][a-z0-9_-]{1,31}$")
 
@@ -47,6 +43,8 @@ object CashDriveGatePolicy {
         val reasons: List<String>,
     )
 
+    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
+
     /**
      * Evaluates Cash Drive runtime access:
      * - Below API 36 (or 32-bit): read-only catalog/archive metadata viewing allowed,
@@ -56,7 +54,7 @@ object CashDriveGatePolicy {
     fun evaluate(input: GateInput): GateOutcome {
         val platformSupported = input.apiLevel >= MIN_REQUIRED_API && input.is64Bit
         val reasons = mutableListOf<String>()
-        val normalizedTier = input.trustTier.trim().lowercase(Locale.US)
+        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.US)
 
         if (!platformSupported) {
             reasons.add("作品実行には Android 16 (API 36+) かつ 64-bit 端末が必要です（現在: API ${input.apiLevel}／閲覧専用モード）")
@@ -127,12 +125,13 @@ object CashDriveGatePolicy {
     /** Fail-closed URL check for `shouldInterceptRequest` / `shouldOverrideUrlLoading`. */
     fun isAllowedVirtualRequest(entryId: String, rawUrl: String): Boolean {
         if (!isValidEntryId(entryId)) return false
-        if (rawUrl.any { it.code <= 0x1F || it.code == 0x7F }) return false
+        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = rawUrl.trim()
+        if (trimmed.length > 4096 || trimmed.any { it.isWhitespace() }) return false
         val expectedPrefix = "${virtualOriginFor(entryId)}/"
         if (!trimmed.startsWith(expectedPrefix)) return false
         val pathPart = trimmed.substring(expectedPrefix.length).substringBefore('?').substringBefore('#')
-        val lowerPath = pathPart.lowercase(Locale.US)
+        val lowerPath = pathPart.lowercase()
         if (pathPart.contains("..") ||
             pathPart.contains("\\") ||
             pathPart.contains('\u0000') ||
@@ -194,7 +193,11 @@ object CashDriveGatePolicy {
      * given recent abnormal exit timestamps (3+ abnormal exits within 10 minutes).
      */
     fun shouldQuarantine(abnormalExitTimestampsMs: List<Long>, nowMs: Long): Boolean {
-        val cutoff = nowMs - QUARANTINE_WINDOW_MS
+        val cutoff = if (nowMs > Long.MIN_VALUE + QUARANTINE_WINDOW_MS) {
+            nowMs - QUARANTINE_WINDOW_MS
+        } else {
+            Long.MIN_VALUE
+        }
         val recentCount = abnormalExitTimestampsMs.count { it in cutoff..nowMs }
         return recentCount >= QUARANTINE_CRASH_THRESHOLD
     }
@@ -219,8 +222,7 @@ object CashDriveGatePolicy {
         val avgSec = (safeSurvivalMs / m.launchCount) / 1000L
         val avgLabel = if (avgSec >= 60) "${avgSec / 60}分${avgSec % 60}秒" else "${avgSec}秒"
         val peakMb = m.peakRssKb.coerceAtLeast(0L) / 1024L
-        val safeQuarantineCount = m.quarantineCount.coerceAtLeast(0)
         val cause = m.lastExitReason.ifBlank { "正常終了" }
-        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${safeQuarantineCount}回"
+        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${m.quarantineCount.coerceAtLeast(0)}回"
     }
 }

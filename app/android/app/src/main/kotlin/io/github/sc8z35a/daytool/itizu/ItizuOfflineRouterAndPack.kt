@@ -61,17 +61,19 @@ data class ItizuComputedRoute(
 object ItizuOfflineBicycleRouter {
     private val FORBIDDEN_HIGHWAYS = setOf("motorway", "motorway_link", "steps")
     private val UNPAVED_SURFACES = setOf("unpaved", "gravel", "dirt", "earth", "ground", "mud", "sand")
+    private const val MAX_GRAPH_FILE_BYTES = 64L * 1024L * 1024L // 64 MiB
 
     /**
      * Evaluates BRouter-aligned bicycle traversal cost factor (`null` means strictly forbidden).
      */
     fun edgeCostFactor(edge: ItizuRoadEdge, profile: ItizuBicycleProfile): Double? {
         if (!edge.bicycleAllowed || edge.motorroad || edge.isFerry) return null
-        if (edge.highway in FORBIDDEN_HIGHWAYS) return null
-        val isUnpaved = edge.surface.lowercase() in UNPAVED_SURFACES
+        val hw = edge.highway.trim().lowercase(java.util.Locale.US)
+        if (hw in FORBIDDEN_HIGHWAYS) return null
+        val isUnpaved = edge.surface.trim().lowercase(java.util.Locale.US) in UNPAVED_SURFACES
 
         return when (profile) {
-            ItizuBicycleProfile.PAVED -> when (edge.highway) {
+            ItizuBicycleProfile.PAVED -> when (hw) {
                 "cycleway" -> 1.0
                 "tertiary", "tertiary_link", "unclassified", "residential" -> if (isUnpaved) 3.2 else 1.15
                 "secondary", "secondary_link" -> if (isUnpaved) 3.5 else 1.35
@@ -80,7 +82,7 @@ object ItizuOfflineBicycleRouter {
                 "track" -> if (isUnpaved) 4.2 else 1.6
                 else -> 2.6
             }
-            ItizuBicycleProfile.GRAVEL -> when (edge.highway) {
+            ItizuBicycleProfile.GRAVEL -> when (hw) {
                 "cycleway" -> 1.0
                 "tertiary", "tertiary_link", "unclassified", "residential" -> 1.1
                 "track" -> if (isUnpaved) 1.45 else 1.25
@@ -106,6 +108,7 @@ object ItizuOfflineBicycleRouter {
         profile: ItizuBicycleProfile,
     ): ItizuComputedRoute? {
         if (nodes.size < 2 || edges.isEmpty()) return null
+        if (!startLat.isFinite() || !startLon.isFinite() || !goalLat.isFinite() || !goalLon.isFinite()) return null
         val startNode = nearestNode(nodes.values, startLat, startLon) ?: return null
         val goalNode = nearestNode(nodes.values, goalLat, goalLon) ?: return null
 
@@ -169,8 +172,9 @@ object ItizuOfflineBicycleRouter {
         profile: ItizuBicycleProfile,
     ): ItizuComputedRoute {
         val rev = mutableListOf<ItizuRoadNode>()
+        val seen = HashSet<Int>()
         var cur: Int? = goalId
-        while (cur != null) {
+        while (cur != null && seen.add(cur)) {
             nodes[cur]?.let { rev.add(it) }
             cur = cameFrom[cur]
         }
@@ -197,7 +201,7 @@ object ItizuOfflineBicycleRouter {
      * Loads a lightweight offline graph JSON (`aichi_graph_v1.json`) from the verified pack directory.
      */
     fun loadGraphFromFile(file: File): Pair<Map<Int, ItizuRoadNode>, List<ItizuRoadEdge>>? {
-        if (!file.isFile) return null
+        if (!file.isFile || file.length() > MAX_GRAPH_FILE_BYTES) return null
         return try {
             val root = JSONObject(file.readText(Charsets.UTF_8))
             val nodesArr = root.optJSONArray("nodes") ?: return null
@@ -205,11 +209,15 @@ object ItizuOfflineBicycleRouter {
             val nodes = HashMap<Int, ItizuRoadNode>(nodesArr.length())
             for (i in 0 until nodesArr.length()) {
                 val n = nodesArr.getJSONObject(i)
+                val lat = n.getDouble("lat")
+                val lon = n.getDouble("lon")
+                val elev = n.optDouble("elev", 0.0)
+                if (!lat.isFinite() || !lon.isFinite()) continue
                 val node = ItizuRoadNode(
                     id = n.getInt("id"),
-                    lat = n.getDouble("lat"),
-                    lon = n.getDouble("lon"),
-                    elevationM = n.optDouble("elev", 0.0),
+                    lat = lat,
+                    lon = lon,
+                    elevationM = if (elev.isFinite()) elev else 0.0,
                 )
                 nodes[node.id] = node
             }
@@ -262,7 +270,7 @@ object ItizuOfflineBicycleRouter {
         return ItizuComputedRoute(
             points = pts,
             totalDistanceM = geo.distanceMeters * detourFactor,
-            elevationGainM = max(0.0, targetElevationM),
+            elevationGainM = max(0.0, if (targetElevationM.isFinite()) targetElevationM else 0.0),
             elevationLossM = 0.0,
             profile = profile,
             engineMode = "AICHI_CORRIDOR_FALLBACK",
@@ -276,6 +284,7 @@ object ItizuOfflineBicycleRouter {
 object ItizuOfflinePackVerifier {
     const val MAX_ENTRIES = 64
     const val MAX_TOTAL_BYTES = 1024L * 1024L * 1024L // 1 GiB
+    private const val MAX_MANIFEST_BYTES = 4L * 1024L * 1024L // 4 MiB
     private val ED25519_X509_PREFIX = byteArrayOf(
         0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
     )
@@ -290,7 +299,12 @@ object ItizuOfflinePackVerifier {
     )
 
     fun validateSafeRelativePath(rawName: String): String {
-        require(rawName.isNotEmpty() && !rawName.startsWith("/") && !rawName.contains("\\")) {
+        require(
+            rawName.isNotEmpty() &&
+                !rawName.startsWith("/") &&
+                !rawName.contains("\\") &&
+                rawName.none { it.code < 0x20 || it.code == 0x7F },
+        ) {
             "Unsafe pack path: $rawName"
         }
         val parts = rawName.split("/")
@@ -330,8 +344,13 @@ object ItizuOfflinePackVerifier {
         stagingDir.deleteRecursively()
         stagingDir.mkdirs()
 
+        val canonicalStaging = stagingDir.canonicalFile
+        val stagingPrefix = if (canonicalStaging.path.endsWith(File.separator)) {
+            canonicalStaging.path
+        } else {
+            canonicalStaging.path + File.separator
+        }
         try {
-            val canonicalStaging = stagingDir.canonicalFile
             val extracted = HashMap<String, Pair<Long, String>>() // path -> (size, sha256)
             var entryCount = 0
             var totalBytes = 0L
@@ -346,7 +365,7 @@ object ItizuOfflinePackVerifier {
                         require(safeRel !in extracted) { "Duplicate pack entry: $safeRel" }
 
                         val dest = File(canonicalStaging, safeRel).canonicalFile
-                        require(dest.path.startsWith(canonicalStaging.path + File.separator)) {
+                        require(dest.path.startsWith(stagingPrefix)) {
                             "Zip-Slip traversal blocked: $safeRel"
                         }
                         dest.parentFile?.mkdirs()
@@ -366,7 +385,7 @@ object ItizuOfflinePackVerifier {
                             }
                             out.fd.sync()
                         }
-                        val sha = md.digest().joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
+                        val sha = md.digest().joinToString("") { "%02x".format(it) }
                         extracted[safeRel] = entrySize to sha
                     }
                     zis.closeEntry()
@@ -377,6 +396,8 @@ object ItizuOfflinePackVerifier {
             val manifestFile = File(canonicalStaging, "pack_manifest.json")
             val sigFile = File(canonicalStaging, "pack_manifest.sig")
             require(manifestFile.isFile && sigFile.isFile) { "Offline pack missing manifest or signature" }
+            require(manifestFile.length() in 2L..MAX_MANIFEST_BYTES) { "Offline pack manifest size out of bounds" }
+            require(sigFile.length() == 64L) { "Offline pack signature length invalid" }
 
             val manifestBytes = manifestFile.readBytes()
             val sigBytes = sigFile.readBytes()
@@ -395,9 +416,7 @@ object ItizuOfflinePackVerifier {
                 val item = filesArr.getJSONObject(i)
                 val safePath = validateSafeRelativePath(item.getString("path"))
                 val expectedSize = item.getLong("sizeBytes")
-                require(expectedSize >= 0L) { "Negative sizeBytes for $safePath" }
                 val expectedSha = item.getString("sha256").trim().lowercase(java.util.Locale.US)
-                require(expectedSha.length == 64) { "Invalid SHA-256 length for $safePath" }
                 expectedSet.add(safePath)
                 val actual = extracted[safePath] ?: error("Manifest entry missing in archive: $safePath")
                 require(actual.first == expectedSize) { "Size mismatch for $safePath" }
@@ -413,17 +432,15 @@ object ItizuOfflinePackVerifier {
             require(extra.isEmpty()) { "Unsigned extra files rejected: $extra" }
 
             // Atomic swap into active directory with rollback on activation failure
-            val backupDir = File(activeDir.parentFile, "${activeDir.name}.old")
+            activeDir.parentFile?.mkdirs()
+            val backupDir = File(activeDir.parentFile, "${activeDir.name}.${System.nanoTime()}.old")
             backupDir.deleteRecursively()
-            val hadActive = activeDir.exists()
-            val backedUp = hadActive && activeDir.renameTo(backupDir)
-            if (hadActive && !backedUp) {
-                throw IllegalStateException("Failed to back up active offline pack")
+            val hadExisting = activeDir.exists()
+            if (hadExisting) {
+                require(activeDir.renameTo(backupDir)) { "Failed to back up existing offline pack" }
             }
             if (!canonicalStaging.renameTo(activeDir)) {
-                if (backedUp) {
-                    backupDir.renameTo(activeDir)
-                }
+                if (hadExisting) backupDir.renameTo(activeDir)
                 throw IllegalStateException("Failed to activate verified offline pack")
             }
             backupDir.deleteRecursively()
@@ -439,7 +456,7 @@ object ItizuOfflinePackVerifier {
                 totalBytes = verifiedPayloadBytes,
             )
         } catch (t: Throwable) {
-            stagingDir.deleteRecursively()
+            runCatching { canonicalStaging.deleteRecursively() }
             throw t
         }
     }
@@ -468,6 +485,21 @@ object ItizuPrivacyExporter {
         return points.filter { it.cumulativeDistanceM.isFinite() && it.cumulativeDistanceM >= safeTrim }
     }
 
+    private fun escapeXml(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&apos;")
+                else -> if (ch == '\t' || ch == '\n' || ch == '\r' || ch.code >= 0x20) sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
     fun toGpx11(
         trackName: String,
         points: List<TrackSample>,
@@ -475,21 +507,16 @@ object ItizuPrivacyExporter {
         trimMeters: Double = DEFAULT_START_PRIVACY_TRIM_M,
     ): String {
         val safeTrim = if (trimMeters.isFinite() && trimMeters >= 0.0) trimMeters else DEFAULT_START_PRIVACY_TRIM_M
-        val kept = (if (applyPrivacyTrim) trimStartZone(points, safeTrim) else points)
-            .filter { it.lat.isFinite() && it.lon.isFinite() && it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
-        val escaped = trackName
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("'", "&apos;")
+        val kept = if (applyPrivacyTrim) trimStartZone(points, safeTrim) else points
+        val escaped = escapeXml(trackName)
+        val safeTrimInt = safeTrim.toInt()
         val sb = StringBuilder()
         sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
         sb.appendLine("""<gpx version="1.1" creator="DAYTOOL Country Itizu" xmlns="http://www.topografix.com/GPX/1/1">""")
         sb.appendLine("  <metadata>")
         sb.appendLine("    <name>$escaped</name>")
         if (applyPrivacyTrim) {
-            sb.appendLine("    <desc>Start privacy mask applied (${safeTrim.toInt()}m trimmed)</desc>")
+            sb.appendLine("    <desc>Start privacy mask applied (${safeTrimInt}m trimmed)</desc>")
         }
         sb.appendLine("  </metadata>")
         sb.appendLine("  <trk>")
@@ -499,11 +526,12 @@ object ItizuPrivacyExporter {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
         }
         for (p in kept) {
+            if (!p.lat.isFinite() || !p.lon.isFinite() || p.lat !in -90.0..90.0 || p.lon !in -180.0..180.0) continue
+            val ele = if (p.elevationM.isFinite()) p.elevationM else 0.0
             val iso = isoFmt.format(java.util.Date(p.timestampUtcMs))
-            val safeEle = if (p.elevationM.isFinite()) p.elevationM else 0.0
-            val latStr = String.format(java.util.Locale.US, "%.6f", p.lat)
-            val lonStr = String.format(java.util.Locale.US, "%.6f", p.lon)
-            val eleStr = String.format(java.util.Locale.US, "%.1f", safeEle)
+            val latStr = java.lang.String.format(java.util.Locale.US, "%.6f", p.lat)
+            val lonStr = java.lang.String.format(java.util.Locale.US, "%.6f", p.lon)
+            val eleStr = java.lang.String.format(java.util.Locale.US, "%.1f", ele)
             sb.appendLine("""      <trkpt lat="$latStr" lon="$lonStr">""")
             sb.appendLine("""        <ele>$eleStr</ele>""")
             sb.appendLine("""        <time>$iso</time>""")

@@ -42,9 +42,13 @@ class ItizuLocationForegroundService : Service() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_SUBTITLE = "subtitle"
 
+        @Volatile
+        var isForegroundActive: Boolean = false
+            private set
+
         fun ensureChannels(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
             if (nm.getNotificationChannel(CHANNEL_TRACKING_ID) == null) {
                 val ch = NotificationChannel(
@@ -79,6 +83,29 @@ class ItizuLocationForegroundService : Service() {
             }
         }
 
+        private fun buildTrackingNotificationStatic(context: Context, title: String, subtitle: String): Notification {
+            ensureChannels(context)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                46021,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            return NotificationCompat.Builder(context, CHANNEL_TRACKING_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_compass)
+                .setContentTitle(title)
+                .setContentText(subtitle)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setContentIntent(pi)
+                .build()
+        }
+
         fun startOrUpdateSafely(context: Context, title: String, subtitle: String): Boolean {
             return try {
                 ensureChannels(context)
@@ -87,18 +114,27 @@ class ItizuLocationForegroundService : Service() {
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_SUBTITLE, subtitle)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val comp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
                 } else {
                     context.startService(intent)
                 }
-                true
+                comp != null
             } catch (_: Throwable) {
                 false
             }
         }
 
+        fun updateNotificationIfActive(context: Context, title: String, subtitle: String) {
+            if (!isForegroundActive) return
+            runCatching {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                nm.notify(NOTIF_TRACKING_ID, buildTrackingNotificationStatic(context, title, subtitle))
+            }
+        }
+
         fun stopSafely(context: Context) {
+            isForegroundActive = false
             runCatching {
                 context.stopService(Intent(context, ItizuLocationForegroundService::class.java))
             }
@@ -111,7 +147,7 @@ class ItizuLocationForegroundService : Service() {
         fun notifyArrivalUnlocked(context: Context, spotName: String, modeLabel: String, distM: Double) {
             runCatching {
                 ensureChannels(context)
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
                 val openIntent = Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 }
@@ -121,10 +157,11 @@ class ItizuLocationForegroundService : Service() {
                     openIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
+                val safeDistM = if (distM.isFinite() && distM >= 0.0) distM.toInt() else 0
                 val notif = NotificationCompat.Builder(context, CHANNEL_ARRIVAL_ID)
                     .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                     .setContentTitle("到達ロック解除: $spotName")
-                    .setContentText("直線 ${distM.toInt()}m（$modeLabel）— 次のGOボタンが解放されました")
+                    .setContentText("直線 ${safeDistM}m（$modeLabel）— 次のGOボタンが解放されました")
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setAutoCancel(true)
                     .setContentIntent(pi)
@@ -157,14 +194,15 @@ class ItizuLocationForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        if (intent == null || intent.action == ACTION_STOP) {
+            isForegroundActive = false
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Country Itizu 測位中"
-        val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE) ?: "GNSS 衛星を捕捉中..."
-        val notif = buildTrackingNotification(title, subtitle)
+        val title = intent.getStringExtra(EXTRA_TITLE) ?: "Country Itizu 測位中"
+        val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: "GNSS 衛星を捕捉中..."
+        val notif = buildTrackingNotificationStatic(this, title, subtitle)
         try {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
@@ -172,33 +210,18 @@ class ItizuLocationForegroundService : Service() {
                 0
             }
             ServiceCompat.startForeground(this, NOTIF_TRACKING_ID, notif, fgsType)
+            isForegroundActive = true
         } catch (_: Throwable) {
-            stopSelf()
+            isForegroundActive = false
+            stopSelf(startId)
             return START_NOT_STICKY
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
-    private fun buildTrackingNotification(title: String, subtitle: String): Notification {
-        ensureChannels(this)
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val pi = PendingIntent.getActivity(
-            this,
-            46021,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        return NotificationCompat.Builder(this, CHANNEL_TRACKING_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle(title)
-            .setContentText(subtitle)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(NotificationCompat.CATEGORY_NAVIGATION)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setContentIntent(pi)
-            .build()
+    override fun onDestroy() {
+        isForegroundActive = false
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        super.onDestroy()
     }
 }
