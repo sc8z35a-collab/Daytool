@@ -53,13 +53,25 @@ abstract class GoogleTokenFetcher {
 
 class RealGoogleTokenFetcher implements GoogleTokenFetcher {
   bool _initialized = false;
+  Future<void>? _initFuture;
 
-  Future<void> _ensureInitialized(String serverClientId) async {
-    if (_initialized) return;
-    await GoogleSignIn.instance.initialize(
-      serverClientId: serverClientId.isEmpty ? null : serverClientId,
-    );
-    _initialized = true;
+  Future<void> _ensureInitialized(String serverClientId) {
+    if (_initialized) return Future<void>.value();
+    final pending = _initFuture;
+    if (pending != null) return pending;
+    final next = GoogleSignIn.instance
+        .initialize(
+          serverClientId: serverClientId.isEmpty ? null : serverClientId,
+        )
+        .then((_) {
+          _initialized = true;
+        })
+        .catchError((Object error, StackTrace st) {
+          _initFuture = null;
+          Error.throwWithStackTrace(error, st);
+        });
+    _initFuture = next;
+    return next;
   }
 
   @override
@@ -79,9 +91,8 @@ class RealGoogleTokenFetcher implements GoogleTokenFetcher {
 
   @override
   Future<void> signOut() async {
-    if (_initialized) {
-      await GoogleSignIn.instance.signOut();
-    }
+    await _ensureInitialized(AppConfig.googleServerClientId);
+    await GoogleSignIn.instance.signOut();
   }
 }
 
@@ -90,16 +101,26 @@ final googleTokenFetcherProvider = Provider<GoogleTokenFetcher>((ref) {
 });
 
 class AuthController extends Notifier<AuthState> {
+  int _opEpoch = 0;
+  bool _signingOut = false;
+
   @override
   AuthState build() {
-    Future.microtask(_restoreSession);
+    final epoch = ++_opEpoch;
+    _signingOut = false;
+    final buildRef = ref;
+    Future.microtask(() => _restoreSession(buildRef, epoch));
     return const AuthState(status: AuthStatus.loading);
   }
 
   /// Restores locally persisted session immediately without requiring network.
   /// Even if offline or Refresh Token later expires, local tools stay unlocked.
-  Future<void> _restoreSession() async {
-    final store = ref.read(sessionStoreProvider);
+  Future<void> _restoreSession(Ref opRef, int epoch) async {
+    if (!opRef.mounted || epoch != _opEpoch) return;
+    final store = opRef.read(sessionStoreProvider);
+    final db = opRef.read(appDatabaseProvider);
+    final syncService = opRef.read(syncServiceProvider);
+
     AuthSession? existing;
     try {
       existing = await store.readSession();
@@ -108,15 +129,19 @@ class AuthController extends Notifier<AuthState> {
       // loading spinner forever. Signing in again writes a fresh session.
       existing = null;
     }
+    if (!opRef.mounted || epoch != _opEpoch) return;
     if (existing != null) {
       state = AuthState(
         status: AuthStatus.authenticated,
         session: existing,
       );
       try {
-        await ref.read(appDatabaseProvider).bindSyncOwner(existing.user.id);
+        await db.bindSyncOwner(existing.user.id);
       } catch (_) {}
-      await ref.read(syncServiceProvider).startMonitoring();
+      if (!opRef.mounted || epoch != _opEpoch) return;
+      try {
+        await syncService.startMonitoring();
+      } catch (_) {}
     } else {
       state = const AuthState(status: AuthStatus.unauthenticated);
     }
@@ -124,7 +149,9 @@ class AuthController extends Notifier<AuthState> {
 
   /// First-launch online Google Sign-In or non-intrusive re-authentication.
   Future<bool> signInWithGoogle() async {
-    if (state.busy) return false;
+    if (state.busy || _signingOut) return false;
+    final opRef = ref;
+    final epoch = ++_opEpoch;
     state = state.copyWith(busy: true, clearError: true);
 
     try {
@@ -137,33 +164,52 @@ class AuthController extends Notifier<AuthState> {
         );
       }
 
-      final store = ref.read(sessionStoreProvider);
-      final api = ref.read(apiClientProvider);
-      final google = ref.read(googleTokenFetcherProvider);
+      final store = opRef.read(sessionStoreProvider);
+      final api = opRef.read(apiClientProvider);
+      final google = opRef.read(googleTokenFetcherProvider);
+      final db = opRef.read(appDatabaseProvider);
+      final syncService = opRef.read(syncServiceProvider);
       final deviceId = await store.getOrCreateDeviceId();
+      if (!opRef.mounted || epoch != _opEpoch) return false;
 
       final idToken = await google.fetchIdToken(
         serverClientId: AppConfig.googleServerClientId,
       );
+      if (!opRef.mounted || epoch != _opEpoch) return false;
+
       final session = await api.exchangeGoogleIdToken(
         idToken: idToken,
         deviceId: deviceId,
       );
+      if (!opRef.mounted || epoch != _opEpoch) return false;
+
+      // Another account on this device must not inherit the previous delta cursor
+      // or upload the previous account's pending rows. Bind before persisting session.
+      await db.bindSyncOwner(session.user.id);
+      if (!opRef.mounted || epoch != _opEpoch) return false;
 
       await store.writeSession(session);
-      // Another account on this device must not inherit the previous delta cursor
-      // or upload the previous account's pending rows.
-      await ref.read(appDatabaseProvider).bindSyncOwner(session.user.id);
+      if (!opRef.mounted || epoch != _opEpoch) {
+        try {
+          await store.clearSession();
+        } catch (_) {}
+        return false;
+      }
+
       state = AuthState(
         status: AuthStatus.authenticated,
         session: session,
       );
 
-      final syncService = ref.read(syncServiceProvider);
-      await syncService.startMonitoring();
-      await syncService.onReauthenticated(session);
+      try {
+        await syncService.startMonitoring();
+        if (opRef.mounted && epoch == _opEpoch) {
+          await syncService.onReauthenticated(session);
+        }
+      } catch (_) {}
       return true;
     } on GoogleSignInException catch (e) {
+      if (!opRef.mounted || epoch != _opEpoch) return false;
       final isCancelled = e.code == GoogleSignInExceptionCode.canceled;
       state = state.copyWith(
         busy: false,
@@ -171,9 +217,11 @@ class AuthController extends Notifier<AuthState> {
       );
       return false;
     } on ApiException catch (e) {
+      if (!opRef.mounted || epoch != _opEpoch) return false;
       state = state.copyWith(busy: false, errorMessage: e.message);
       return false;
     } catch (e) {
+      if (!opRef.mounted || epoch != _opEpoch) return false;
       state = state.copyWith(
         busy: false,
         errorMessage: '認証に失敗しました: $e',
@@ -184,33 +232,44 @@ class AuthController extends Notifier<AuthState> {
 
   /// Explicit user-initiated sign-out.
   Future<void> signOut() async {
+    if (_signingOut) return;
+    _signingOut = true;
+    final opRef = ref;
+    final epoch = ++_opEpoch;
     final current = state.session;
-    final store = ref.read(sessionStoreProvider);
-    final api = ref.read(apiClientProvider);
-    final google = ref.read(googleTokenFetcherProvider);
+    final store = opRef.read(sessionStoreProvider);
+    final api = opRef.read(apiClientProvider);
+    final google = opRef.read(googleTokenFetcherProvider);
+    state = state.copyWith(busy: true, clearError: true);
 
-    if (current != null && api.isConfigured) {
+    try {
+      if (current != null && api.isConfigured) {
+        try {
+          await api.logout(
+            accessToken: current.accessToken,
+            deviceId: current.deviceId,
+            refreshToken: current.refreshToken,
+          );
+        } catch (_) {
+          // Proceed with local sign-out even if offline
+        }
+      }
+
       try {
-        await api.logout(
-          accessToken: current.accessToken,
-          deviceId: current.deviceId,
-          refreshToken: current.refreshToken,
-        );
+        await google.signOut();
+      } catch (_) {}
+
+      try {
+        await store.clearSession();
       } catch (_) {
-        // Proceed with local sign-out even if offline
+        // The server side was already revoked above; never leave the user stuck signed in.
+      }
+    } finally {
+      _signingOut = false;
+      if (opRef.mounted && epoch == _opEpoch) {
+        state = const AuthState(status: AuthStatus.unauthenticated);
       }
     }
-
-    try {
-      await google.signOut();
-    } catch (_) {}
-
-    try {
-      await store.clearSession();
-    } catch (_) {
-      // The server side was already revoked above; never leave the user stuck signed in.
-    }
-    state = const AuthState(status: AuthStatus.unauthenticated);
   }
 }
 

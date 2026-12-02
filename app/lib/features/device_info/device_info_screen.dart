@@ -155,7 +155,7 @@ class _DiagnosticsSection extends ConsumerWidget {
                   final text = report.buildCopyText();
                   await ref.read(securityChannelProvider).copyDiagnosticText(text);
                   if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                       const SnackBar(content: Text('診断ログをコピーしました')),
                     );
                   }
@@ -171,7 +171,9 @@ class _DiagnosticsSection extends ConsumerWidget {
               TextButton(
                 onPressed: () async {
                   await ref.read(diagnosticsChannelProvider).clearDiagnostics();
-                  ref.invalidate(diagnosticsReportProvider);
+                  if (context.mounted) {
+                    ref.invalidate(diagnosticsReportProvider);
+                  }
                 },
                 style: TextButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),

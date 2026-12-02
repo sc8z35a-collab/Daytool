@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:uuid/uuid.dart';
 
@@ -30,86 +32,111 @@ class SecureSessionStore implements SessionStore {
 
   final FlutterSecureStorage _storage;
   final SecurityChannel _security;
+  Future<void> _lockTail = Future<void>.value();
+  String? _cachedDeviceId;
+
+  Future<T> _synchronized<T>(Future<T> Function() action) {
+    final prev = _lockTail;
+    final gate = Completer<void>();
+    _lockTail = gate.future;
+    return () async {
+      await prev;
+      try {
+        return await action();
+      } finally {
+        if (!gate.isCompleted) gate.complete();
+      }
+    }();
+  }
 
   static String _v2MacInput(String deviceId, String raw) =>
       '$_sealPrefixV2$deviceId|$raw';
 
-  @override
-  Future<AuthSession?> readSession() async {
-    final raw = await _storage.read(key: _sessionKey);
-    if (raw == null || raw.isEmpty) return null;
-
-    // Secua Z2 L10: mandatory MAC presence — deleting the MAC key (MAC stripping)
-    // is treated as tampering and immediately quarantines the session.
-    final storedMac = await _storage.read(key: _sessionMacKey);
-    if (storedMac == null || storedMac.isEmpty) {
-      await clearSession();
-      return null;
-    }
-
-    final decoded = AuthSession.tryDecode(raw);
-    if (decoded == null) {
-      await clearSession();
-      return null;
-    }
-
-    final v2Ok = await _security.verifyIntegrityHmac(
-      _v2MacInput(decoded.deviceId, raw),
-      storedMac,
-    );
-    if (v2Ok) return decoded;
-
-    // Lossless migration path for existing v1 MACs sealed directly over `raw`.
-    final legacyV1Ok = await _security.verifyIntegrityHmac(raw, storedMac);
-    if (legacyV1Ok) {
-      final upgradedMac = await _security.computeIntegrityHmac(
-        _v2MacInput(decoded.deviceId, raw),
-      );
-      if (upgradedMac != null && upgradedMac.isNotEmpty) {
-        await _storage.write(key: _sessionMacKey, value: upgradedMac);
-      }
-      return decoded;
-    }
-
-    // Tampered local session detected -> quarantine immediately.
-    await clearSession();
-    return null;
-  }
-
-  /// Writes the session together with a mandatory v2 hardware HMAC bound to
-  /// `deviceId`. Refuses to persist an unsealed session if the hardware HMAC
-  /// cannot be computed (Fail-Close).
-  @override
-  Future<void> writeSession(AuthSession session) async {
-    final encoded = session.encode();
-    final mac = await _security.computeIntegrityHmac(
-      _v2MacInput(session.deviceId, encoded),
-    );
-    if (mac == null || mac.isEmpty) {
-      await clearSession();
-      throw StateError('Unable to compute hardware HMAC for session seal (Fail-Close).');
-    }
-    await _storage.delete(key: _sessionMacKey);
-    await _storage.write(key: _sessionKey, value: encoded);
-    await _storage.write(key: _sessionMacKey, value: mac);
-  }
-
-  @override
-  Future<void> clearSession() async {
+  Future<void> _clearSessionLocked() async {
     await _storage.delete(key: _sessionKey);
     await _storage.delete(key: _sessionMacKey);
   }
 
   @override
-  Future<String> getOrCreateDeviceId() async {
-    final existing = await _storage.read(key: _deviceIdKey);
-    if (existing != null && existing.isNotEmpty) {
-      return existing;
-    }
-    final created = const Uuid().v4();
-    await _storage.write(key: _deviceIdKey, value: created);
-    return created;
-  }
+  Future<AuthSession?> readSession() => _synchronized(() async {
+        final raw = await _storage.read(key: _sessionKey);
+        if (raw == null || raw.isEmpty) return null;
+
+        // Secua Z2 L10: mandatory MAC presence — deleting the MAC key (MAC stripping)
+        // is treated as tampering and immediately quarantines the session.
+        final storedMac = await _storage.read(key: _sessionMacKey);
+        if (storedMac == null || storedMac.isEmpty) {
+          await _clearSessionLocked();
+          return null;
+        }
+
+        final decoded = AuthSession.tryDecode(raw);
+        if (decoded == null) {
+          await _clearSessionLocked();
+          return null;
+        }
+
+        final v2Ok = await _security.verifyIntegrityHmac(
+          _v2MacInput(decoded.deviceId, raw),
+          storedMac,
+        );
+        if (v2Ok) return decoded;
+
+        // Lossless migration path for existing v1 MACs sealed directly over `raw`.
+        final legacyV1Ok = await _security.verifyIntegrityHmac(raw, storedMac);
+        if (legacyV1Ok) {
+          final upgradedMac = await _security.computeIntegrityHmac(
+            _v2MacInput(decoded.deviceId, raw),
+          );
+          if (upgradedMac != null && upgradedMac.isNotEmpty) {
+            await _storage.write(key: _sessionMacKey, value: upgradedMac);
+          }
+          return decoded;
+        }
+
+        // Tampered local session detected -> quarantine immediately.
+        await _clearSessionLocked();
+        return null;
+      });
+
+  /// Writes the session together with a mandatory v2 hardware HMAC bound to
+  /// `deviceId`. Refuses to persist an unsealed session if the hardware HMAC
+  /// cannot be computed (Fail-Close).
+  @override
+  Future<void> writeSession(AuthSession session) => _synchronized(() async {
+        final encoded = session.encode();
+        final mac = await _security.computeIntegrityHmac(
+          _v2MacInput(session.deviceId, encoded),
+        );
+        if (mac == null || mac.isEmpty) {
+          await _clearSessionLocked();
+          throw StateError(
+            'Unable to compute hardware HMAC for session seal (Fail-Close).',
+          );
+        }
+        await _storage.write(key: _sessionKey, value: encoded);
+        await _storage.write(key: _sessionMacKey, value: mac);
+      });
+
+  @override
+  Future<void> clearSession() => _synchronized(_clearSessionLocked);
+
+  @override
+  Future<String> getOrCreateDeviceId() => _synchronized(() async {
+        final cached = _cachedDeviceId;
+        if (cached != null && cached.isNotEmpty) {
+          return cached;
+        }
+        final existing = await _storage.read(key: _deviceIdKey);
+        if (existing != null && existing.isNotEmpty) {
+          _cachedDeviceId = existing;
+          return existing;
+        }
+        final created = const Uuid().v4();
+        await _storage.write(key: _deviceIdKey, value: created);
+        _cachedDeviceId = created;
+        return created;
+      });
 }
 
 /// In-memory session store for deterministic unit/widget testing.

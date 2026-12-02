@@ -110,18 +110,24 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
     await FFmpegKit.executeWithArgumentsAsync(
       arguments,
       (session) async {
-        final rc = await session.getReturnCode();
-        final success = ReturnCode.isSuccess(rc);
-        final cancelled = ReturnCode.isCancel(rc);
-        final allLogs = await session.getAllLogsAsString() ?? logs.toString();
-        if (!completer.isCompleted) {
-          completer.complete(
-            FfmpegRunResult(
-              success: success,
-              cancelled: cancelled,
-              outputLog: allLogs,
-            ),
-          );
+        try {
+          final rc = await session.getReturnCode();
+          final success = ReturnCode.isSuccess(rc);
+          final cancelled = ReturnCode.isCancel(rc);
+          final allLogs = await session.getAllLogsAsString() ?? logs.toString();
+          if (!completer.isCompleted) {
+            completer.complete(
+              FfmpegRunResult(
+                success: success,
+                cancelled: cancelled,
+                outputLog: allLogs,
+              ),
+            );
+          }
+        } catch (e, st) {
+          if (!completer.isCompleted) {
+            completer.completeError(e, st);
+          }
         }
       },
       (log) {
@@ -131,8 +137,10 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
       },
       (statistics) {
         if (onTimeMs != null) {
-          final ms = statistics.getTime().round();
-          if (ms >= 0) onTimeMs(ms);
+          final rawTime = statistics.getTime();
+          if (rawTime.isFinite && rawTime >= 0) {
+            onTimeMs(rawTime.round());
+          }
         }
       },
     );
@@ -574,14 +582,22 @@ class BatchExportPipeline {
             return _ffmpeg.run(arguments: args, onTimeMs: emitChunkProgress);
           }
 
-          await logStage(
-            'ffmpeg_exec',
-            'clip ${i + 1}/$totalClips mode=$resolveMode dims=${clipDims.width}x${clipDims.height} encoder=${activeEncoder.ffmpegEncoderName}',
-          );
-          result = await runChunk(
-            pathToUse: inputPath,
-            encoderToUse: activeEncoder,
-          );
+          if (_cancelled) {
+            result = const FfmpegRunResult(
+              success: false,
+              cancelled: true,
+              outputLog: '',
+            );
+          } else {
+            await logStage(
+              'ffmpeg_exec',
+              'clip ${i + 1}/$totalClips mode=$resolveMode dims=${clipDims.width}x${clipDims.height} encoder=${activeEncoder.ffmpegEncoderName}',
+            );
+            result = await runChunk(
+              pathToUse: inputPath,
+              encoderToUse: activeEncoder,
+            );
+          }
 
           // Fallback 1: Image format unsupported by FFmpeg (e.g. exotic HEIC/RAW) -> Android ImageDecoder
           if (!result.success &&
@@ -606,10 +622,18 @@ class BatchExportPipeline {
               inputPath = predecodedTempPath;
               usedImagePredecode = true;
               resolveMode = 'predecoded';
-              result = await runChunk(
-                pathToUse: inputPath,
-                encoderToUse: activeEncoder,
-              );
+              if (_cancelled) {
+                result = const FfmpegRunResult(
+                  success: false,
+                  cancelled: true,
+                  outputLog: '',
+                );
+              } else {
+                result = await runChunk(
+                  pathToUse: inputPath,
+                  encoderToUse: activeEncoder,
+                );
+              }
             } catch (_) {
               // Keep original error if ImageDecoder also fails
             }
@@ -629,7 +653,13 @@ class BatchExportPipeline {
               'hw_fallback_sw',
               'clip ${i + 1}/$totalClips mode=$resolveMode -> ${activeEncoder.ffmpegEncoderName}',
             );
-            if (currentBatchChunks.isNotEmpty ||
+            if (_cancelled) {
+              result = const FfmpegRunResult(
+                success: false,
+                cancelled: true,
+                outputLog: '',
+              );
+            } else if (currentBatchChunks.isNotEmpty ||
                 completedBatchFiles.isNotEmpty) {
               // Earlier chunks were HW-encoded. Their SPS/PPS differ from the SW encoder's,
               // and Stage 2 stream-copies every chunk, so mixing encoders would corrupt
@@ -767,6 +797,20 @@ class BatchExportPipeline {
           );
           await _writeConcatList(listPath, currentBatchChunks);
 
+          if (_cancelled) {
+            await _safeDeleteFile(listPath);
+            await logStage('cancelled', 'before batch_compact');
+            return _cancelledResult(
+              audio: (runAudioCodec, runAudioBps, runVideoBps),
+              activeEncoder,
+              predicted.totalBytes,
+              dimensions,
+              plan.totalNominalDurationMs,
+              totalClips,
+              stopwatch.elapsedMilliseconds,
+            );
+          }
+
           final compactRes = await _ffmpeg.run(
             arguments: FfmpegCommandBuilder.buildBatchCompactionCommand(
               concatListPath: listPath,
@@ -829,7 +873,25 @@ class BatchExportPipeline {
         resolvedDims: dimensions,
         overridePattern: overrideFilenamePattern,
       );
-      final finalTempPath = p.join(workDir.path, displayName);
+      // Use a reserved internal temp filename so custom display names (e.g.
+      // chunk_00000.mkv / batch_0000.mkv) never collide in-place with Stage 1 inputs.
+      final finalTempPath = p.join(
+        workDir.path,
+        'final_output.${settings.format.container}',
+      );
+
+      if (_cancelled) {
+        await logStage('cancelled', 'before final_concat');
+        return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
+          activeEncoder,
+          predicted.totalBytes,
+          dimensions,
+          plan.totalNominalDurationMs,
+          totalClips,
+          stopwatch.elapsedMilliseconds,
+        );
+      }
 
       await logStage(
         'final_concat',
@@ -898,6 +960,19 @@ class BatchExportPipeline {
         );
       }
 
+      if (_cancelled) {
+        await logStage('cancelled', 'before mediastore_save');
+        return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
+          activeEncoder,
+          predicted.totalBytes,
+          dimensions,
+          plan.totalNominalDurationMs,
+          totalClips,
+          stopwatch.elapsedMilliseconds,
+        );
+      }
+
       // Stage 3: Publish to Android Movies/DAYTOOL/ via MediaStore
       await logStage('mediastore_save', 'Movies/DAYTOOL/$displayName');
       final finalSize = await File(finalTempPath).exists()
@@ -910,6 +985,19 @@ class BatchExportPipeline {
         detailLabel: 'Movies/DAYTOOL/$displayName',
         maxClamp: 0.995,
       );
+
+      if (_cancelled) {
+        await logStage('cancelled', 'before mediastore_save_call');
+        return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
+          activeEncoder,
+          predicted.totalBytes,
+          dimensions,
+          plan.totalNominalDurationMs,
+          totalClips,
+          stopwatch.elapsedMilliseconds,
+        );
+      }
 
       final saved = await _exportService.saveVideoToMediaStore(
         sourcePath: finalTempPath,

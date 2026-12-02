@@ -164,6 +164,7 @@ class MediaPickerChannel {
     MediaImportSession session, {
     int pageSize = 200,
   }) async {
+    final safePageSize = pageSize < 1 ? 200 : pageSize;
     final collected = <NativeMediaItem>[];
     var offset = 0;
     try {
@@ -171,14 +172,16 @@ class MediaPickerChannel {
         final page = await readImportSessionPage(
           sessionId: session.sessionId,
           offset: offset,
-          limit: pageSize,
+          limit: safePageSize,
         );
         collected.addAll(page.items);
         if (!page.hasMore || page.items.isEmpty) break;
         offset += page.items.length;
       }
     } finally {
-      await closeImportSession(session.sessionId);
+      try {
+        await closeImportSession(session.sessionId);
+      } catch (_) {}
     }
     return collected;
   }
