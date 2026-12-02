@@ -110,6 +110,19 @@ mod page_lock {
         Some((first_page, last_page, ps))
     }
 
+    fn rollback_pages(pages: &[usize], ps: usize) {
+        for &p in pages {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                let _ = libc::madvise(p as *mut libc::c_void, ps, libc::MADV_DODUMP);
+            }
+            // SAFETY: page was locked by this call and had refcount 0.
+            unsafe {
+                libc::munlock(p as *const libc::c_void, ps);
+            }
+        }
+    }
+
     pub fn lock(data: &[u8]) -> bool {
         let Some((first_page, last_page, ps)) = page_range(data) else {
             return false;
@@ -121,25 +134,20 @@ mod page_lock {
         loop {
             let count = guard.get(&page).copied().unwrap_or(0);
             if count == usize::MAX {
-                for p in newly_locked {
-                    // SAFETY: page was locked by this call and had refcount 0.
-                    unsafe {
-                        libc::munlock(p as *const libc::c_void, ps);
-                    }
-                }
+                rollback_pages(&newly_locked, ps);
                 return false;
             }
             if count == 0 {
                 // SAFETY: `page` is page-aligned and overlaps the live allocation `data`.
                 let rc = unsafe { libc::mlock(page as *const libc::c_void, ps) };
                 if rc != 0 {
-                    for p in newly_locked {
-                        // SAFETY: page was locked by this call and had refcount 0.
-                        unsafe {
-                            libc::munlock(p as *const libc::c_void, ps);
-                        }
-                    }
+                    rollback_pages(&newly_locked, ps);
                     return false;
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                unsafe {
+                    // Best-effort exclusion from core dumps for locked secret pages.
+                    let _ = libc::madvise(page as *mut libc::c_void, ps, libc::MADV_DONTDUMP);
                 }
                 newly_locked.push(page);
             }
@@ -147,8 +155,11 @@ mod page_lock {
                 break;
             }
             page = match page.checked_add(ps) {
-                Some(next) => next,
-                None => break,
+                Some(next) if next <= last_page => next,
+                _ => {
+                    rollback_pages(&newly_locked, ps);
+                    return false;
+                }
             };
         }
 
@@ -160,8 +171,8 @@ mod page_lock {
                 break;
             }
             page = match page.checked_add(ps) {
-                Some(next) => next,
-                None => break,
+                Some(next) if next <= last_page => next,
+                _ => break,
             };
         }
         true
@@ -178,6 +189,10 @@ mod page_lock {
             if let Some(count) = guard.get_mut(&page) {
                 if *count <= 1 {
                     guard.remove(&page);
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    unsafe {
+                        let _ = libc::madvise(page as *mut libc::c_void, ps, libc::MADV_DODUMP);
+                    }
                     // SAFETY: refcount reached zero for this page locked by `lock`.
                     unsafe {
                         libc::munlock(page as *const libc::c_void, ps);
@@ -190,8 +205,8 @@ mod page_lock {
                 break;
             }
             page = match page.checked_add(ps) {
-                Some(next) => next,
-                None => break,
+                Some(next) if next <= last_page => next,
+                _ => break,
             };
         }
     }

@@ -204,7 +204,7 @@ pub struct QuarantineReport {
     pub sbir_bytes: Vec<u8>,
 }
 
-/// Inspects raw JSON bytes strictly for size, NUL absence, and JSON nesting depth.
+/// Inspects raw JSON bytes strictly for size, NUL absence, and balanced JSON nesting depth.
 pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
     if raw.is_empty() {
         return Err(SimCodecError::InvalidInput("empty payload".into()));
@@ -221,7 +221,7 @@ pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| SimCodecError::InvalidInput("invalid UTF-8".into()))?;
 
-    let mut depth: usize = 0;
+    let mut stack: Vec<u8> = Vec::with_capacity(MAX_JSON_NESTING_DEPTH);
     let mut in_string = false;
     let mut escaped = false;
     for b in text.bytes() {
@@ -232,25 +232,48 @@ pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
+            } else if b < 0x20 {
+                return Err(SimCodecError::InvalidInput(
+                    "unescaped control character in JSON string".into(),
+                ));
             }
             continue;
         }
         match b {
             b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_JSON_NESTING_DEPTH {
+            b'{' => {
+                if stack.len() >= MAX_JSON_NESTING_DEPTH {
                     return Err(SimCodecError::QuotaExceeded(format!(
                         "JSON nesting depth exceeded {}",
                         MAX_JSON_NESTING_DEPTH
                     )));
                 }
+                stack.push(b'}');
             }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
+            b'[' => {
+                if stack.len() >= MAX_JSON_NESTING_DEPTH {
+                    return Err(SimCodecError::QuotaExceeded(format!(
+                        "JSON nesting depth exceeded {}",
+                        MAX_JSON_NESTING_DEPTH
+                    )));
+                }
+                stack.push(b']');
             }
+            b'}' | b']' => match stack.pop() {
+                Some(expected) if expected == b => {}
+                _ => {
+                    return Err(SimCodecError::InvalidInput(
+                        "unbalanced or mismatched JSON delimiter".into(),
+                    ));
+                }
+            },
             _ => {}
         }
+    }
+    if in_string || !stack.is_empty() {
+        return Err(SimCodecError::InvalidInput(
+            "unterminated JSON string or container".into(),
+        ));
     }
     Ok(sha256_hex(raw))
 }
@@ -277,6 +300,8 @@ fn require_finite_range(name: &str, v: f32, min: f32, max: f32) -> Result<()> {
 /// Validates blueprint quotas & finite numerical bounds.
 /// Q22:A: unsigned external blueprints run under a 50% safe quota sandbox.
 pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()> {
+    use std::collections::HashSet;
+
     if bp.schema_version != SBIR_VERSION {
         return Err(SimCodecError::InvalidInput(format!(
             "unsupported schema_version {}",
@@ -335,11 +360,18 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
     require_finite_range("world_width", bp.world_width, 4.0, 500.0)?;
     require_finite_range("world_height", bp.world_height, 4.0, 500.0)?;
 
+    let mut body_ids = HashSet::with_capacity(bp.bodies.len());
     for b in &bp.bodies {
-        if b.body_type > 2 || b.shape_kind > 4 || b.material_id > 7 {
+        if b.body_type > 2 || b.shape_kind > 4 || b.material_id > 7 || b.flags != 0 {
             return Err(SimCodecError::InvalidInput(
-                "invalid body enum field".into(),
+                "invalid body enum or flags field".into(),
             ));
+        }
+        if !body_ids.insert(b.id) {
+            return Err(SimCodecError::InvalidInput(format!(
+                "duplicate rigid body id {}",
+                b.id
+            )));
         }
         require_finite_range("body.x", b.x, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
         require_finite_range("body.y", b.y, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
@@ -350,6 +382,11 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         require_finite_range("body.half_w", b.half_w, 0.02, 200.0)?;
         require_finite_range("body.half_h", b.half_h, 0.02, 200.0)?;
         require_finite_range("body.density", b.density, 0.0, MAX_DENSITY)?;
+        if b.body_type == 1 && b.density <= 0.0 {
+            return Err(SimCodecError::InvalidInput(
+                "dynamic body must have positive density".into(),
+            ));
+        }
         require_finite_range("body.friction", b.friction, 0.0, 5.0)?;
         require_finite_range("body.restitution", b.restitution, 0.0, 1.2)?;
         require_finite_range("body.refractive_index", b.refractive_index, 1.0, 3.0)?;
@@ -362,9 +399,23 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         require_finite_range("body.break_impulse", b.break_impulse, 0.0, 1_000_000.0)?;
     }
 
+    let mut joint_ids = HashSet::with_capacity(bp.joints.len());
     for j in &bp.joints {
-        if j.joint_kind > 3 {
-            return Err(SimCodecError::InvalidInput("invalid joint_kind".into()));
+        if j.joint_kind > 3 || j.breakable > 1 || j.motor_enabled > 1 || j.reserved != 0 {
+            return Err(SimCodecError::InvalidInput(
+                "invalid joint enum or reserved field".into(),
+            ));
+        }
+        if !joint_ids.insert(j.id) {
+            return Err(SimCodecError::InvalidInput(format!(
+                "duplicate joint id {}",
+                j.id
+            )));
+        }
+        if j.body_a == j.body_b || !body_ids.contains(&j.body_a) || !body_ids.contains(&j.body_b) {
+            return Err(SimCodecError::InvalidInput(
+                "joint references missing or identical body ids".into(),
+            ));
         }
         require_finite_range(
             "joint.anchor_x",
@@ -380,6 +431,11 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         )?;
         require_finite_range("joint.axis_x", j.axis_x, -10.0, 10.0)?;
         require_finite_range("joint.axis_y", j.axis_y, -10.0, 10.0)?;
+        if j.joint_kind == 2 && j.axis_x.hypot(j.axis_y) < 1e-4 {
+            return Err(SimCodecError::InvalidInput(
+                "prismatic joint axis must be non-zero".into(),
+            ));
+        }
         require_finite_range("joint.stiffness", j.stiffness, 0.0, 1_000_000.0)?;
         require_finite_range("joint.damping", j.damping, 0.0, 100_000.0)?;
         require_finite_range("joint.motor_speed", j.motor_speed, -500.0, 500.0)?;
@@ -394,15 +450,29 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
     }
 
     let mut total_initial_particles: usize = 0;
+    let mut emitter_ids = HashSet::with_capacity(bp.emitters.len());
     for e in &bp.emitters {
-        if e.fluid_kind > 6 {
-            return Err(SimCodecError::InvalidInput("invalid fluid_kind".into()));
+        if e.fluid_kind > 6 || e.enabled > 1 || e.reserved != 0 {
+            return Err(SimCodecError::InvalidInput(
+                "invalid emitter enum or reserved field".into(),
+            ));
+        }
+        if !emitter_ids.insert(e.id) {
+            return Err(SimCodecError::InvalidInput(format!(
+                "duplicate emitter id {}",
+                e.id
+            )));
         }
         require_finite_range("emitter.x", e.x, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
         require_finite_range("emitter.y", e.y, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
         require_finite_range("emitter.dir_x", e.dir_x, -10.0, 10.0)?;
         require_finite_range("emitter.dir_y", e.dir_y, -10.0, 10.0)?;
         require_finite_range("emitter.speed", e.speed, 0.0, MAX_SPEED_BOUND)?;
+        if e.speed > 0.0 && e.dir_x.hypot(e.dir_y) < 1e-4 {
+            return Err(SimCodecError::InvalidInput(
+                "emitter direction must be non-zero when speed > 0".into(),
+            ));
+        }
         require_finite_range("emitter.spread_rad", e.spread_rad, 0.0, 6.29)?;
         require_finite_range("emitter.rate_per_sec", e.rate_per_sec, 0.0, 20_000.0)?;
         require_finite_range(
@@ -420,14 +490,32 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         }
     }
 
+    let mut light_ids = HashSet::with_capacity(bp.lights.len());
     for l in &bp.lights {
-        if l.light_kind > 2 {
-            return Err(SimCodecError::InvalidInput("invalid light_kind".into()));
+        if l.light_kind > 2
+            || l.spectral_dispersion > 1
+            || l.opto_thermal_enabled > 1
+            || l.reserved != 0
+        {
+            return Err(SimCodecError::InvalidInput(
+                "invalid light enum or reserved field".into(),
+            ));
+        }
+        if !light_ids.insert(l.id) {
+            return Err(SimCodecError::InvalidInput(format!(
+                "duplicate light id {}",
+                l.id
+            )));
         }
         require_finite_range("light.x", l.x, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
         require_finite_range("light.y", l.y, WORLD_COORD_MIN, WORLD_COORD_MAX)?;
         require_finite_range("light.dir_x", l.dir_x, -10.0, 10.0)?;
         require_finite_range("light.dir_y", l.dir_y, -10.0, 10.0)?;
+        if (l.light_kind == 1 || l.light_kind == 2) && l.dir_x.hypot(l.dir_y) < 1e-4 {
+            return Err(SimCodecError::InvalidInput(
+                "directional/laser light direction must be non-zero".into(),
+            ));
+        }
         require_finite_range("light.color_r", l.color_r, 0.0, 10.0)?;
         require_finite_range("light.color_g", l.color_g, 0.0, 10.0)?;
         require_finite_range("light.color_b", l.color_b, 0.0, 10.0)?;
@@ -457,12 +545,27 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
         flags |= FLAG_SIGNED_VERIFIED;
     }
 
-    let capacity = 48
-        + bp.bodies.len() * 64
-        + bp.joints.len() * 56
-        + bp.emitters.len() * 48
-        + bp.lights.len() * 48
-        + 4;
+    let body_count_u32 = u32::try_from(bp.bodies.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("body count overflow".into()))?;
+    let joint_count_u32 = u32::try_from(bp.joints.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("joint count overflow".into()))?;
+    let emitter_count_u32 = u32::try_from(bp.emitters.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("emitter count overflow".into()))?;
+    let light_count_u32 = u32::try_from(bp.lights.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("light count overflow".into()))?;
+
+    let capacity = 48usize
+        .checked_add(
+            bp.bodies
+                .len()
+                .checked_mul(64)
+                .ok_or_else(|| SimCodecError::QuotaExceeded("SBIR1 capacity overflow".into()))?,
+        )
+        .and_then(|v| v.checked_add(bp.joints.len().checked_mul(56)?))
+        .and_then(|v| v.checked_add(bp.emitters.len().checked_mul(48)?))
+        .and_then(|v| v.checked_add(bp.lights.len().checked_mul(48)?))
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| SimCodecError::QuotaExceeded("SBIR1 capacity overflow".into()))?;
     let mut out = Vec::with_capacity(capacity);
 
     // 48-byte fixed header
@@ -475,10 +578,10 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
     out.extend_from_slice(&bp.gravity_y.to_le_bytes()); // 20..24
     out.extend_from_slice(&bp.world_width.to_le_bytes()); // 24..28
     out.extend_from_slice(&bp.world_height.to_le_bytes()); // 28..32
-    out.extend_from_slice(&(bp.bodies.len() as u32).to_le_bytes()); // 32..36
-    out.extend_from_slice(&(bp.joints.len() as u32).to_le_bytes()); // 36..40
-    out.extend_from_slice(&(bp.emitters.len() as u32).to_le_bytes()); // 40..44
-    out.extend_from_slice(&(bp.lights.len() as u32).to_le_bytes()); // 44..48
+    out.extend_from_slice(&body_count_u32.to_le_bytes()); // 32..36
+    out.extend_from_slice(&joint_count_u32.to_le_bytes()); // 36..40
+    out.extend_from_slice(&emitter_count_u32.to_le_bytes()); // 40..44
+    out.extend_from_slice(&light_count_u32.to_le_bytes()); // 44..48
     debug_assert_eq!(out.len(), 48);
 
     // Bodies (64 B each)
@@ -579,10 +682,20 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
     Ok(out)
 }
 
+/// Maximum accepted `SBIR1` binary payload size (matches C++ parser 4 MiB ceiling).
+pub const MAX_SBIR1_BYTES: usize = 4 * 1024 * 1024;
+const KNOWN_SBIR_FLAGS_MASK: u8 =
+    FLAG_OPTO_THERMAL | FLAG_MODAL_AUDIO | FLAG_LOCK_AUTHORED_PHYSICS | FLAG_SIGNED_VERIFIED;
+
 /// Decodes and strictly verifies an `SBIR1` binary buffer (CRC32 + finite bounds + quotas).
 pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
     if bytes.len() < 52 {
         return Err(SimCodecError::InvalidInput("SBIR1 buffer too short".into()));
+    }
+    if bytes.len() > MAX_SBIR1_BYTES {
+        return Err(SimCodecError::QuotaExceeded(
+            "SBIR1 buffer exceeds 4 MiB ceiling".into(),
+        ));
     }
     if &bytes[0..5] != SBIR_MAGIC || bytes[5] != SBIR_VERSION {
         return Err(SimCodecError::InvalidInput(
@@ -598,7 +711,13 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
 
     let authored_tier = QualityTier::from_u8(bytes[6])?;
     let flags = bytes[7];
+    if (flags & !KNOWN_SBIR_FLAGS_MASK) != 0 {
+        return Err(SimCodecError::InvalidInput(
+            "unknown SBIR1 header flags".into(),
+        ));
+    }
     let signed_verified = (flags & FLAG_SIGNED_VERIFIED) != 0;
+    let quota_div = if signed_verified { 1 } else { 2 };
     let seed = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
     let gravity_x = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
     let gravity_y = f32::from_le_bytes(bytes[20..24].try_into().unwrap());
@@ -609,11 +728,26 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
     let emitter_count = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
     let light_count = u32::from_le_bytes(bytes[44..48].try_into().unwrap()) as usize;
 
+    // Enforce quotas BEFORE allocating any Vecs to block pre-validation OOM DoS
+    if body_count > MAX_BODIES_FULL / quota_div
+        || joint_count > MAX_JOINTS_FULL / quota_div
+        || emitter_count > MAX_EMITTERS_FULL / quota_div
+        || light_count > MAX_LIGHTS_FULL / quota_div
+    {
+        return Err(SimCodecError::QuotaExceeded(
+            "SBIR1 entity quota exceeded".into(),
+        ));
+    }
+
     let expected_len = 48usize
-        .checked_add(body_count.saturating_mul(64))
-        .and_then(|v| v.checked_add(joint_count.saturating_mul(56)))
-        .and_then(|v| v.checked_add(emitter_count.saturating_mul(48)))
-        .and_then(|v| v.checked_add(light_count.saturating_mul(48)))
+        .checked_add(
+            body_count
+                .checked_mul(64)
+                .ok_or_else(|| SimCodecError::QuotaExceeded("SBIR1 length overflow".into()))?,
+        )
+        .and_then(|v| v.checked_add(joint_count.checked_mul(56)?))
+        .and_then(|v| v.checked_add(emitter_count.checked_mul(48)?))
+        .and_then(|v| v.checked_add(light_count.checked_mul(48)?))
         .ok_or_else(|| SimCodecError::QuotaExceeded("SBIR1 length overflow".into()))?;
     if expected_len != payload_len {
         return Err(SimCodecError::InvalidInput(
@@ -774,19 +908,38 @@ pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
     let bp: SimBlueprint = serde_json::from_slice(raw)
         .map_err(|e| SimCodecError::InvalidInput(format!("malformed blueprint JSON: {e}")))?;
 
-    // Check optional ML-DSA-65 signature (Q22:A)
+    // Check optional ML-DSA-65 signature (Q22:A) fail-closed: partial/malformed pairs are rejected
     let mut signed_verified = false;
-    if let (Some(sig_hex), Some(pk_hex)) = (&bp.author_mldsa65_sig_hex, &bp.author_mldsa65_pk_hex) {
-        if !sig_hex.trim().is_empty() && !pk_hex.trim().is_empty() {
-            // Canonical unsigned SBIR payload signed by the author
-            let canonical = encode_sbir1(&bp, true)?;
-            if crate::signing::verify_blueprint_mldsa65_hex(&canonical, pk_hex, sig_hex) {
-                signed_verified = true;
+    match (&bp.author_mldsa65_sig_hex, &bp.author_mldsa65_pk_hex) {
+        (None, None) => {}
+        (Some(sig_hex), Some(pk_hex)) => {
+            let sig_clean = sig_hex.trim();
+            let pk_clean = pk_hex.trim();
+            if sig_clean.is_empty() && pk_clean.is_empty() {
+                // Explicitly empty pair treated as unsigned
             } else {
-                return Err(SimCodecError::Tampered(
-                    "ML-DSA-65 blueprint signature verification failed".into(),
-                ));
+                if pk_clean.len() != crate::signing::MLDSA65_PK_LEN * 2
+                    || sig_clean.len() != crate::signing::MLDSA65_SIG_LEN * 2
+                {
+                    return Err(SimCodecError::Tampered(
+                        "ML-DSA-65 blueprint signature/key length invalid".into(),
+                    ));
+                }
+                // Canonical SBIR payload signed by the author
+                let canonical = encode_sbir1(&bp, true)?;
+                if crate::signing::verify_blueprint_mldsa65_hex(&canonical, pk_clean, sig_clean) {
+                    signed_verified = true;
+                } else {
+                    return Err(SimCodecError::Tampered(
+                        "ML-DSA-65 blueprint signature verification failed".into(),
+                    ));
+                }
             }
+        }
+        _ => {
+            return Err(SimCodecError::Tampered(
+                "incomplete ML-DSA-65 signature/public key pair".into(),
+            ));
         }
     }
 

@@ -230,4 +230,85 @@ mod tests {
         assert_eq!(QualityTier::Balanced60.target_fps(), 60);
         assert_eq!(QualityTier::Fluid120.target_fps(), 120);
     }
+
+    #[test]
+    fn fix1200_agent_a_cycle01_regressions() {
+        // [A-077] Unbalanced JSON delimiters and raw control chars rejected in precheck
+        assert!(quarantine_blueprint_json(b"{]}").is_err());
+        assert!(quarantine_blueprint_json(b"{\"a\":\"\x01\"}").is_err());
+
+        // [A-078] Duplicate body IDs, dynamic zero-density, self-joints, and dangling joints rejected
+        let mut bp = build_preset_blueprint("mech_planetary_gears").unwrap();
+        let mut dup = bp.bodies[0].clone();
+        dup.id = bp.bodies[0].id;
+        bp.bodies.push(dup);
+        assert!(encode_sbir1(&bp, true).is_err());
+
+        let mut bp_zero = build_preset_blueprint("mech_planetary_gears").unwrap();
+        if let Some(dyn_body) = bp_zero.bodies.iter_mut().find(|b| b.body_type == 1) {
+            dyn_body.density = 0.0;
+        }
+        assert!(encode_sbir1(&bp_zero, true).is_err());
+
+        // [A-082] Partial ML-DSA-65 signature (sig without pk or vice versa) must fail closed
+        let mut partial_sig = build_preset_blueprint("opt_prism_dispersion").unwrap();
+        partial_sig.author_mldsa65_sig_hex = Some("00".repeat(3309));
+        let partial_json = serde_json::to_vec(&partial_sig).unwrap();
+        assert!(quarantine_blueprint_json(&partial_json).is_err());
+
+        // [A-084] Non-hex 64-byte strings must not match in constant_time_sha256_hex_eq
+        let non_hex = "g".repeat(64);
+        assert!(!constant_time_sha256_hex_eq(&non_hex, &non_hex));
+
+        // [A-085] BlueprintSigner Debug must redact secret key material
+        let signer = BlueprintSigner::from_seed(&[0x55u8; 32]);
+        let dbg = format!("{signer:?}");
+        assert!(dbg.contains("redacted"));
+
+        // [A-086][A-088][A-089] All-zero IKM rejected, seq == u64::MAX rejected, empty pipeline cache rejected
+        let zero_ikm = [0u8; 32];
+        let good_ikm = [0x22u8; 32];
+        assert!(seal_project_vault(&zero_ikm, "proj_a", b"abc").is_err());
+        let mut wal = init_wal_stream().unwrap();
+        assert!(
+            append_wal_record(&good_ikm, "proj_a", &mut wal, u64::MAX, &[0u8; 32], b"x").is_err()
+        );
+        assert!(seal_pipeline_cache(&good_ikm, &[1u8; 16], 1, 2, 3, b"").is_err());
+
+        // [A-088] WAL tampered ct_len < DUAL_OVERHEAD in trailing record must NOT be silently recovered
+        let mut wal2 = init_wal_stream().unwrap();
+        let h1 = append_wal_record(&good_ikm, "proj_a", &mut wal2, 0, &[0u8; 32], b"ok").unwrap();
+        let valid_end = wal2.len();
+        let _h2 = append_wal_record(&good_ikm, "proj_a", &mut wal2, 1, &h1, b"next").unwrap();
+        // Overwrite record #1's ct_len (4 bytes after 8-byte seq) with 4 (< DUAL_OVERHEAD)
+        wal2[valid_end + 8..valid_end + 12].copy_from_slice(&4u32.to_le_bytes());
+        assert!(replay_wal(&good_ikm, "proj_a", &wal2).is_err());
+
+        // [A-090] APNG aggregate raw RGBA bytes cap (> 256 MiB)
+        let big_frame = vec![0u8; 1024 * 1024 * 4]; // 4 MiB per 1024x1024 frame
+        let many: Vec<&[u8]> = vec![big_frame.as_slice(); 65]; // 260 MiB > 256 MiB
+        assert!(encode_apng_rgba(1024, 1024, 24, &many).is_err());
+
+        // [A-091] CSV formula injection with leading '-' and -0.0 normalization
+        let csv = encode_telemetry_csv(
+            "-2+3",
+            &[TelemetrySample {
+                frame_index: 0,
+                sim_time_s: -0.0,
+                quality_tier: "balanced_60",
+                active_bodies: 0,
+                active_particles: 0,
+                kinetic_energy_j: -0.0,
+                potential_energy_j: 0.0,
+                thermal_energy_j: 0.0,
+                optical_flux_w: 0.0,
+                max_temp_k: 293.15,
+                frame_ms: 1.0,
+                audio_peak_linear: 0.0,
+            }],
+        );
+        assert!(csv.contains("\n23,0,0.000000,"));
+        assert!(!csv.contains("\n-"));
+        assert!(!csv.contains("-0.000"));
+    }
 }

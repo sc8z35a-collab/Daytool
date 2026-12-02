@@ -2,12 +2,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace simbench {
 
 namespace {
 
 constexpr float kTwoPi = 6.28318530717958647692f;
+constexpr float kDenormalThreshold = 1e-18f;
+
+inline float FlushDenormal(float x) {
+    return (std::isfinite(x) && std::fabs(x) >= kDenormalThreshold) ? x : 0.0f;
+}
 
 struct MaterialAcousticSpec {
     float base_hz;
@@ -49,14 +55,24 @@ void ModalAudioSynth::Reset() {
         v = ModalVoice{};
     }
     cavitation_level_ = 0.0f;
-    last_peak_ = 0.0f;
+    last_peak_.store(0.0f, std::memory_order_release);
     dc_x1_l_ = dc_y1_l_ = dc_x1_r_ = dc_y1_r_ = 0.0f;
     cav_lp_ = 0.0f;
+}
+
+void ModalAudioSynth::SetEnabled(bool enabled) {
+    if (enabled_ && !enabled) {
+        Reset();
+    }
+    enabled_ = enabled;
 }
 
 void ModalAudioSynth::SetTierLimits(uint32_t max_voices, uint32_t modes_per_voice) {
     max_voices_ = std::clamp(max_voices, 2u, kMaxModalVoices);
     modes_per_voice_ = std::clamp(modes_per_voice, 2u, kMaxModesPerVoice);
+    for (uint32_t i = max_voices_; i < kMaxModalVoices; ++i) {
+        voices_[i] = ModalVoice{};
+    }
 }
 
 float ModalAudioSynth::NextNoiseSample() {
@@ -69,6 +85,10 @@ float ModalAudioSynth::NextNoiseSample() {
 }
 
 void ModalAudioSynth::TriggerVoice(const CollisionImpulseEvent& ev, float world_width) {
+    if (!std::isfinite(ev.impulse) || ev.impulse <= 0.25f) {
+        return;
+    }
+
     // Select either an inactive voice or the lowest-energy active voice inside current tier voice cap
     uint32_t slot = 0;
     float lowest_energy = 1e9f;
@@ -84,19 +104,24 @@ void ModalAudioSynth::TriggerVoice(const CollisionImpulseEvent& ev, float world_
     }
 
     const auto& spec = AcousticForMaterial(ev.material_a);
-    const float mass_scale = std::clamp(std::pow(std::max(0.2f, ev.mass_kg), -0.22f), 0.45f, 1.9f);
-    const float norm_impulse = std::clamp(ev.impulse / 35.0f, 0.04f, 1.0f);
-    const float pan = std::clamp(ev.x / std::max(2.0f, world_width * 0.5f), -1.0f, 1.0f);
+    const float safe_mass = ClampFinite(ev.mass_kg, 0.2f, 50000.0f, 1.0f);
+    const float mass_scale = std::clamp(std::pow(safe_mass, -0.22f), 0.45f, 1.9f);
+    const float norm_impulse = ClampFinite(ev.impulse / 35.0f, 0.04f, 1.0f, 0.04f);
+    const float safe_half_w = std::max(2.0f, ClampFinite(world_width, 4.0f, 500.0f, 32.0f) * 0.5f);
+    const float safe_x = ClampFinite(ev.x, -safe_half_w, safe_half_w, 0.0f);
+    const float pan = std::clamp(safe_x / safe_half_w, -1.0f, 1.0f);
 
     auto& v = voices_[slot];
+    v = ModalVoice{};
     v.active = true;
     v.energy = norm_impulse;
-    v.pan_l = std::sqrt(0.5f * (1.0f - pan));
-    v.pan_r = std::sqrt(0.5f * (1.0f + pan));
+    v.pan_l = std::sqrt(std::max(0.0f, 0.5f * (1.0f - pan)));
+    v.pan_r = std::sqrt(std::max(0.0f, 0.5f * (1.0f + pan)));
     v.active_modes = modes_per_voice_;
 
     const float sr = static_cast<float>(sample_rate_);
     const float nyquist = 0.44f * sr;
+    bool any_mode = false;
 
     for (uint32_t m = 0; m < modes_per_voice_; ++m) {
         auto& osc = v.modes[m];
@@ -115,6 +140,10 @@ void ModalAudioSynth::TriggerVoice(const CollisionImpulseEvent& ev, float world_
         osc.y2 = 0.0f;
         osc.y1 = osc.gain * std::sin(w);
         osc.active = true;
+        any_mode = true;
+    }
+    if (!any_mode) {
+        v.active = false;
     }
 }
 
@@ -128,34 +157,47 @@ void ModalAudioSynth::IngestFrameCollisions(
         return;
     }
 
-    // Collision-storm aggregation (Idea B protection): sort indices and trigger at most top 4 collisions per frame
-    std::vector<size_t> order(events.size());
-    for (size_t i = 0; i < events.size(); ++i) {
-        order[i] = i;
-    }
-    const size_t kTopN = std::min<size_t>(4u, events.size());
-    std::partial_sort(
-        order.begin(),
-        order.begin() + static_cast<std::ptrdiff_t>(kTopN),
-        order.end(),
-        [&](size_t a, size_t b) { return events[a].impulse > events[b].impulse; }
-    );
+    // Collision-storm aggregation (Idea B protection): heap-free, NaN-safe Top-4 selection
+    constexpr size_t kMaxTop = 4u;
+    std::array<size_t, kMaxTop> top_idx{};
+    std::array<float, kMaxTop> top_imp{};
+    size_t top_count = 0;
 
-    for (size_t k = 0; k < kTopN; ++k) {
-        const auto& ev = events[order[k]];
-        if (std::isfinite(ev.impulse) && ev.impulse > 0.25f) {
-            TriggerVoice(ev, world_width);
+    for (size_t i = 0; i < events.size(); ++i) {
+        const float imp = events[i].impulse;
+        if (!std::isfinite(imp) || imp <= 0.25f) {
+            continue;
         }
+        size_t insert_at = top_count;
+        while (insert_at > 0 && imp > top_imp[insert_at - 1]) {
+            if (insert_at < kMaxTop) {
+                top_imp[insert_at] = top_imp[insert_at - 1];
+                top_idx[insert_at] = top_idx[insert_at - 1];
+            }
+            --insert_at;
+        }
+        if (insert_at < kMaxTop) {
+            top_imp[insert_at] = imp;
+            top_idx[insert_at] = i;
+            if (top_count < kMaxTop) {
+                ++top_count;
+            }
+        }
+    }
+
+    for (size_t k = 0; k < top_count; ++k) {
+        TriggerVoice(events[top_idx[k]], world_width);
     }
 }
 
 size_t ModalAudioSynth::RenderStereo(float* out_interleaved, size_t frame_count) {
-    if (out_interleaved == nullptr || frame_count == 0) {
+    if (out_interleaved == nullptr || frame_count == 0 ||
+        frame_count > (std::numeric_limits<size_t>::max() / 2u)) {
         return 0;
     }
     if (!enabled_) {
-        std::fill(out_interleaved, out_interleaved + frame_count * 2, 0.0f);
-        last_peak_ = 0.0f;
+        std::fill(out_interleaved, out_interleaved + frame_count * 2u, 0.0f);
+        last_peak_.store(0.0f, std::memory_order_release);
         return frame_count;
     }
 
@@ -171,20 +213,22 @@ size_t ModalAudioSynth::RenderStereo(float* out_interleaved, size_t frame_count)
                 continue;
             }
             float sample = 0.0f;
-            float max_abs = 0.0f;
-            for (uint32_t mi = 0; mi < v.active_modes; ++mi) {
+            float max_env = 0.0f;
+            const uint32_t mode_limit = std::min(v.active_modes, kMaxModesPerVoice);
+            for (uint32_t mi = 0; mi < mode_limit; ++mi) {
                 auto& osc = v.modes[mi];
                 if (!osc.active) {
                     continue;
                 }
-                const float y0 = osc.a1 * osc.y1 + osc.a2 * osc.y2;
-                osc.y2 = osc.y1;
-                osc.y1 = std::isfinite(y0) ? y0 : 0.0f;
+                const float y0 = FlushDenormal(osc.a1 * osc.y1 + osc.a2 * osc.y2);
+                osc.y2 = FlushDenormal(osc.y1);
+                osc.y1 = y0;
                 sample += osc.y1;
-                max_abs = std::max(max_abs, std::fabs(osc.y1));
+                // Check both y1 and y2 so a waveform zero-crossing does not prematurely kill the voice
+                max_env = std::max(max_env, std::max(std::fabs(osc.y1), std::fabs(osc.y2)));
             }
-            v.energy = max_abs;
-            if (max_abs < 1e-4f) {
+            v.energy = max_env;
+            if (max_env < 1e-4f) {
                 v.active = false;
             }
             mix_l += sample * v.pan_l;
@@ -194,7 +238,7 @@ size_t ModalAudioSynth::RenderStereo(float* out_interleaved, size_t frame_count)
         // Subtle fluid cavitation bubble noise bed
         if (cavitation_level_ > 0.02f) {
             const float white = NextNoiseSample();
-            cav_lp_ = cav_lp_ * 0.86f + white * 0.14f;
+            cav_lp_ = FlushDenormal(cav_lp_ * 0.86f + white * 0.14f);
             const float cav = (white - cav_lp_) * cavitation_level_ * 0.06f;
             mix_l += cav;
             mix_r += cav;
@@ -205,26 +249,26 @@ size_t ModalAudioSynth::RenderStereo(float* out_interleaved, size_t frame_count)
         if (!std::isfinite(mix_r)) mix_r = 0.0f;
 
         // 1st-order DC blocker
-        const float out_l = mix_l - dc_x1_l_ + 0.995f * dc_y1_l_;
+        const float out_l = FlushDenormal(mix_l - dc_x1_l_ + 0.995f * dc_y1_l_);
         dc_x1_l_ = mix_l;
-        dc_y1_l_ = std::isfinite(out_l) ? out_l : 0.0f;
+        dc_y1_l_ = out_l;
 
-        const float out_r = mix_r - dc_x1_r_ + 0.995f * dc_y1_r_;
+        const float out_r = FlushDenormal(mix_r - dc_x1_r_ + 0.995f * dc_y1_r_);
         dc_x1_r_ = mix_r;
-        dc_y1_r_ = std::isfinite(out_r) ? out_r : 0.0f;
+        dc_y1_r_ = out_r;
 
         // Soft saturation + strict -0.5 dBFS (0.944) hard limiter
         const float sat_l = std::tanh(dc_y1_l_ * 1.15f) * kAudioHardLimiterPeak;
         const float sat_r = std::tanh(dc_y1_r_ * 1.15f) * kAudioHardLimiterPeak;
-        const float lim_l = std::clamp(sat_l, -kAudioHardLimiterPeak, kAudioHardLimiterPeak);
-        const float lim_r = std::clamp(sat_r, -kAudioHardLimiterPeak, kAudioHardLimiterPeak);
+        const float lim_l = ClampFinite(sat_l, -kAudioHardLimiterPeak, kAudioHardLimiterPeak, 0.0f);
+        const float lim_r = ClampFinite(sat_r, -kAudioHardLimiterPeak, kAudioHardLimiterPeak, 0.0f);
 
-        out_interleaved[n * 2] = lim_l;
-        out_interleaved[n * 2 + 1] = lim_r;
+        out_interleaved[n * 2u] = lim_l;
+        out_interleaved[n * 2u + 1u] = lim_r;
         frame_peak = std::max(frame_peak, std::max(std::fabs(lim_l), std::fabs(lim_r)));
     }
 
-    last_peak_ = frame_peak;
+    last_peak_.store(frame_peak, std::memory_order_release);
     return frame_count;
 }
 
