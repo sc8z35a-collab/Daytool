@@ -39,24 +39,52 @@ pub const PINNED_RELEASE_SLH_DSA_PK_HEX: Option<&str> =
 /// Total seed length for an offline Dual PQC keypair (`32 B ML-DSA + 48 B SLH-DSA = 80 B`).
 pub const DUAL_PQ_PACKED_SEED_LEN: usize = 80;
 
+/// Parses compile-time pinned release public key hex strings with fail-closed semantics:
+/// - Both absent/empty -> `Ok(None)` (unpinned development build).
+/// - Partial, invalid hex, or wrong key length -> `Err(RocinError::SignatureInvalid)` (fail closed).
+pub fn parse_pinned_release_keys(
+    ml_env: Option<&str>,
+    slh_env: Option<&str>,
+) -> Result<Option<DualPqPublicKey>> {
+    let ml_hex = ml_env.map(str::trim).filter(|s| !s.is_empty());
+    let slh_hex = slh_env.map(str::trim).filter(|s| !s.is_empty());
+    match (ml_hex, slh_hex) {
+        (None, None) => Ok(None),
+        (Some(ml), Some(slh)) => {
+            let mldsa65_pk = crate::capsule::hex_decode(ml).map_err(|_| {
+                RocinError::SignatureInvalid("malformed pinned ML-DSA-65 public key hex")
+            })?;
+            let slh_dsa_pk = crate::capsule::hex_decode(slh).map_err(|_| {
+                RocinError::SignatureInvalid("malformed pinned SLH-DSA public key hex")
+            })?;
+            if mldsa65_pk.len() != MLDSA65_PK_LEN || slh_dsa_pk.len() != SLH_DSA_SHA2_128S_PK_LEN {
+                return Err(RocinError::SignatureInvalid(
+                    "pinned release public key length mismatch",
+                ));
+            }
+            Ok(Some(DualPqPublicKey {
+                mldsa65_pk,
+                slh_dsa_pk,
+            }))
+        }
+        _ => Err(RocinError::SignatureInvalid(
+            "incomplete compile-time pinned release public key pair",
+        )),
+    }
+}
+
+/// Fail-closed accessor for the compile-time pinned release public key pair injected via
+/// `ROCINTIME_RELEASE_MLDSA65_PK_HEX` and `ROCINTIME_RELEASE_SLH_DSA_PK_HEX`.
+pub fn pinned_release_public_key_checked() -> Result<Option<DualPqPublicKey>> {
+    parse_pinned_release_keys(PINNED_RELEASE_MLDSA65_PK_HEX, PINNED_RELEASE_SLH_DSA_PK_HEX)
+}
+
 /// Parses the compile-time pinned release public key pair injected via
 /// `ROCINTIME_RELEASE_MLDSA65_PK_HEX` and `ROCINTIME_RELEASE_SLH_DSA_PK_HEX`.
-/// Returns `None` in unpinned development builds (fail-closed if malformed).
+/// Returns `None` in unpinned development builds; prefer [`pinned_release_public_key_checked`]
+/// for fail-closed error reporting.
 pub fn pinned_release_public_key() -> Option<DualPqPublicKey> {
-    let ml_hex = PINNED_RELEASE_MLDSA65_PK_HEX?.trim();
-    let slh_hex = PINNED_RELEASE_SLH_DSA_PK_HEX?.trim();
-    if ml_hex.is_empty() || slh_hex.is_empty() {
-        return None;
-    }
-    let mldsa65_pk = crate::capsule::hex_decode(ml_hex).ok()?;
-    let slh_dsa_pk = crate::capsule::hex_decode(slh_hex).ok()?;
-    if mldsa65_pk.len() != MLDSA65_PK_LEN || slh_dsa_pk.len() != SLH_DSA_SHA2_128S_PK_LEN {
-        return None;
-    }
-    Some(DualPqPublicKey {
-        mldsa65_pk,
-        slh_dsa_pk,
-    })
+    pinned_release_public_key_checked().ok().flatten()
 }
 
 /// Public verification key bundle containing both ML-DSA-65 and SLH-DSA-SHA2-128s keys.

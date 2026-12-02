@@ -5,7 +5,10 @@ import {
   verifyAndroidKeyAttestation,
 } from '../auth/attestation.js';
 import {
+  buildUpsertDeviceSessionStatement,
   bumpSessionEpoch,
+  consumeSingleUseToken,
+  ensureSecuaZ2Tables,
   getDeviceSession,
   spkiBase64ToJkt,
   upsertDeviceSession,
@@ -38,6 +41,7 @@ import {
 
 const DEFAULT_ACCESS_TTL_SECONDS = 900; // 15 minutes (Secua Z2 L17)
 const DEFAULT_REFRESH_TTL_SECONDS = 90 * 24 * 60 * 60; // 90 days
+const PLAY_INTEGRITY_REPLAY_TTL_MS = 5 * 60 * 1000;
 
 function parseAllowedList(raw: string | undefined): string[] {
   if (!raw) return [];
@@ -92,29 +96,18 @@ export async function handleGoogleAuth(
   });
 
   const nowMs = Date.now();
-  // One atomic upsert keyed by the Google `sub`: a SELECT-then-INSERT let two
-  // concurrent first logins both INSERT, and the loser failed on UNIQUE(google_sub).
-  const upserted = await env.DB.prepare(
-    `INSERT INTO users (id, google_sub, email, display_name, avatar_url, created_at, updated_at, last_login_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)
-     ON CONFLICT(google_sub) DO UPDATE SET
-       email = excluded.email,
-       display_name = excluded.display_name,
-       avatar_url = excluded.avatar_url,
-       updated_at = excluded.updated_at,
-       last_login_at = excluded.last_login_at
-     RETURNING id`,
-  )
-    .bind(crypto.randomUUID(), claims.sub, claims.email, claims.name, claims.picture, nowMs)
+
+  // Look up existing user without mutating `users` until all device, DPoP,
+  // attestation, and Play Integrity checks succeed.
+  await ensureDeviceKeysTable(env);
+  const existingUser = await env.DB.prepare('SELECT id FROM users WHERE google_sub = ?1')
+    .bind(claims.sub)
     .first<{ id: string }>();
-  if (!upserted) {
-    throw new HttpError(500, 'USER_UPSERT_FAILED', 'Unable to create or update the user.');
-  }
-  const userId = upserted.id;
+  const existingBoundKey = existingUser
+    ? await boundDeviceKey(env, existingUser.id, body.deviceId)
+    : null;
 
   // TEPPEKI L17: verify device key possession & optional RFC 9449 DPoP proof.
-  await ensureDeviceKeysTable(env);
-  const existingBoundKey = await boundDeviceKey(env, userId, body.deviceId);
   const deviceKey = await provenPresentedKey(
     body.devicePublicKey,
     body.deviceProof,
@@ -145,6 +138,7 @@ export async function handleGoogleAuth(
 
   // TEPPEKI L18: server-side Android Key Attestation & optional Play Integrity verification.
   let attestationVerified = false;
+  let challengeConsumed = false;
   let trustTier = 'tier_b';
   if (body.attestationChain && body.attestationChain.length > 0) {
     if (!body.attestationChallenge) {
@@ -154,11 +148,19 @@ export async function handleGoogleAuth(
         'attestationChallenge is required when attestationChain is provided.',
       );
     }
+    if (!deviceKey) {
+      throw new HttpError(
+        400,
+        'ATTESTATION_KEY_BINDING_REQUIRED',
+        'Hardware key attestation requires a proven devicePublicKey and deviceProof.',
+      );
+    }
     await verifyAndConsumeAttestationChallenge(body.attestationChallenge, body.deviceId, env);
+    challengeConsumed = true;
     await verifyAndroidKeyAttestation({
       chainBase64: body.attestationChain,
       expectedChallenge: body.attestationChallenge,
-      expectedLeafSpkiBase64: deviceKey ?? undefined,
+      expectedLeafSpkiBase64: deviceKey,
       expectedPackageName: env.EXPECTED_ANDROID_PACKAGE,
       expectedSigningDigests: parseAllowedList(env.EXPECTED_SIGNING_SHA256),
       fetcher,
@@ -175,6 +177,10 @@ export async function handleGoogleAuth(
 
   if (body.playIntegrityToken && env.PLAY_INTEGRITY_ACCESS_TOKEN) {
     const expectedPkg = env.EXPECTED_ANDROID_PACKAGE || 'io.github.sc8z35a.daytool';
+    if (body.attestationChallenge && !challengeConsumed) {
+      await verifyAndConsumeAttestationChallenge(body.attestationChallenge, body.deviceId, env);
+      challengeConsumed = true;
+    }
     const expectedHash = body.attestationChallenge ?? (await sha256Hex(`${body.deviceId}:${body.idToken}`));
     const pi = await verifyPlayIntegrityToken({
       integrityToken: body.playIntegrityToken,
@@ -183,43 +189,62 @@ export async function handleGoogleAuth(
       accessToken: env.PLAY_INTEGRITY_ACCESS_TOKEN,
       fetcher,
     });
+    const piTokenHash = await sha256Hex(body.playIntegrityToken);
+    const piFresh = await consumeSingleUseToken(
+      env,
+      'play_integrity',
+      piTokenHash,
+      PLAY_INTEGRITY_REPLAY_TTL_MS,
+      nowMs,
+    );
+    if (!piFresh) {
+      throw new HttpError(401, 'PLAY_INTEGRITY_REPLAY', 'Play Integrity token has already been used.');
+    }
     if (pi.strongIntegrity && pi.appRecognized) {
       trustTier = 'tier_a';
     }
   }
 
-  const sessionEpoch = await upsertDeviceSession(env, {
-    userId,
-    deviceId: body.deviceId,
-    jkt: dpopJkt ?? deviceKeyJkt,
-    trustTier,
-    attestationVerifiedAt: attestationVerified ? nowMs : null,
-    nowMs,
-    advanceEpoch: true,
-  });
+  // One atomic upsert keyed by the Google `sub`: a SELECT-then-INSERT let two
+  // concurrent first logins both INSERT, and the loser failed on UNIQUE(google_sub).
+  const upserted = await env.DB.prepare(
+    `INSERT INTO users (id, google_sub, email, display_name, avatar_url, created_at, updated_at, last_login_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)
+     ON CONFLICT(google_sub) DO UPDATE SET
+       email = excluded.email,
+       display_name = excluded.display_name,
+       avatar_url = excluded.avatar_url,
+       updated_at = excluded.updated_at,
+       last_login_at = excluded.last_login_at
+     RETURNING id`,
+  )
+    .bind(crypto.randomUUID(), claims.sub, claims.email, claims.name, claims.picture, nowMs)
+    .first<{ id: string }>();
+  if (!upserted) {
+    throw new HttpError(500, 'USER_UPSERT_FAILED', 'Unable to create or update the user.');
+  }
+  const userId = upserted.id;
 
   const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
   const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
-
-  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
-    {
-      userId,
-      deviceId: body.deviceId,
-      email: claims.email,
-      ttlSeconds: accessTtl,
-      epoch: sessionEpoch,
-      jkt: dpopJkt,
-    },
-    env.JWT_SECRET,
-  );
 
   const refreshToken = generateOpaqueRefreshToken();
   const refreshHash = await sha256Hex(refreshToken);
   const refreshExpiresAt = nowMs + refreshTtl * 1000;
 
-  // Revoke previous active tokens for the same user+device, insert the fresh token
-  // and update the device binding atomically
+  // Advance session epoch, revoke previous active tokens for the same user+device,
+  // insert the fresh refresh token, and update the device binding atomically.
+  await ensureSecuaZ2Tables(env);
   const authStatements: D1PreparedStatement[] = [
+    buildUpsertDeviceSessionStatement(env, {
+      userId,
+      deviceId: body.deviceId,
+      jkt: dpopJkt ?? null,
+      trustTier,
+      attestationVerifiedAt: attestationVerified ? nowMs : null,
+      nowMs,
+      advanceEpoch: true,
+    }),
     env.DB.prepare(
       `UPDATE refresh_tokens
        SET revoked_at = ?1
@@ -248,7 +273,24 @@ export async function handleGoogleAuth(
       ),
     );
   }
-  await env.DB.batch(authStatements);
+  const [sessionResult] = await env.DB.batch(authStatements);
+  const sessionRow = (sessionResult?.results?.[0] ?? undefined) as
+    | { session_epoch?: number }
+    | undefined;
+  const sessionEpoch =
+    typeof sessionRow?.session_epoch === 'number' ? sessionRow.session_epoch : 1;
+
+  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
+    {
+      userId,
+      deviceId: body.deviceId,
+      email: claims.email,
+      ttlSeconds: accessTtl,
+      epoch: sessionEpoch,
+      jkt: dpopJkt,
+    },
+    env.JWT_SECRET,
+  );
 
   return jsonResponse({
     accessToken,
@@ -338,8 +380,10 @@ export async function handleRefreshAuth(
     newDeviceKey = await provenPresentedKey(body.devicePublicKey, body.deviceProof, proofMessage);
   }
 
+  const existingSession = await getDeviceSession(env, row.user_id, body.deviceId);
   const effectiveSpki = boundKey ?? newDeviceKey;
-  const expectedJkt = effectiveSpki ? await spkiBase64ToJkt(effectiveSpki) : null;
+  const spkiJkt = effectiveSpki ? await spkiBase64ToJkt(effectiveSpki) : null;
+  const expectedJkt = spkiJkt ?? existingSession?.jkt ?? null;
   const dpopHeader = request.headers.get('dpop');
   let dpopJkt: string | undefined;
   if (dpopHeader) {
@@ -350,7 +394,7 @@ export async function handleRefreshAuth(
       expectedJkt: expectedJkt ?? undefined,
     });
     dpopJkt = verifiedDpop.jkt;
-  } else if (env.REQUIRE_DPOP === 'true') {
+  } else if (env.REQUIRE_DPOP === 'true' || existingSession?.jkt != null) {
     throw new HttpError(401, 'DPOP_REQUIRED', 'Server policy requires a DPoP proof on refresh.');
   }
 
@@ -364,30 +408,8 @@ export async function handleRefreshAuth(
     throw new HttpError(401, 'USER_NOT_FOUND', 'User associated with token no longer exists.');
   }
 
-  const existingSession = await getDeviceSession(env, user.id, body.deviceId);
-  const sessionEpoch = await upsertDeviceSession(env, {
-    userId: user.id,
-    deviceId: body.deviceId,
-    jkt: dpopJkt ?? expectedJkt,
-    trustTier: existingSession?.trustTier ?? 'tier_b',
-    nowMs,
-    advanceEpoch: false,
-  });
-
   const accessTtl = parseTtl(env.ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TTL_SECONDS);
   const refreshTtl = parseTtl(env.REFRESH_TOKEN_TTL_SECONDS, DEFAULT_REFRESH_TTL_SECONDS);
-
-  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
-    {
-      userId: user.id,
-      deviceId: body.deviceId,
-      email: user.email,
-      ttlSeconds: accessTtl,
-      epoch: sessionEpoch,
-      jkt: dpopJkt,
-    },
-    env.JWT_SECRET,
-  );
 
   // Rotate refresh token atomically
   const nextRefreshToken = generateOpaqueRefreshToken();
@@ -429,6 +451,29 @@ export async function handleRefreshAuth(
     );
   }
 
+  // Only update device_sessions after CAS succeeds so losing concurrent refreshes
+  // cannot overwrite session state before seeing token reuse.
+  const sessionEpoch = await upsertDeviceSession(env, {
+    userId: user.id,
+    deviceId: body.deviceId,
+    jkt: dpopJkt ?? existingSession?.jkt ?? null,
+    trustTier: existingSession?.trustTier ?? 'tier_b',
+    nowMs,
+    advanceEpoch: false,
+  });
+
+  const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
+    {
+      userId: user.id,
+      deviceId: body.deviceId,
+      email: user.email,
+      ttlSeconds: accessTtl,
+      epoch: sessionEpoch,
+      jkt: dpopJkt,
+    },
+    env.JWT_SECRET,
+  );
+
   return jsonResponse({
     accessToken,
     accessExpiresAt,
@@ -456,18 +501,19 @@ export async function handleLogout(
 
   if (body.refreshToken) {
     const tokenHash = await sha256Hex(body.refreshToken);
-    const target = await env.DB.prepare(
-      'SELECT user_id, device_id FROM refresh_tokens WHERE token_hash = ?1',
+    const revoked = await env.DB.prepare(
+      `UPDATE refresh_tokens
+       SET revoked_at = ?1
+       WHERE token_hash = ?2
+         AND revoked_at IS NULL
+         AND expires_at > ?1
+         AND (?3 IS NULL OR device_id = ?3)
+       RETURNING user_id, device_id`,
     )
-      .bind(tokenHash)
+      .bind(nowMs, tokenHash, body.deviceId ?? null)
       .first<{ user_id: string; device_id: string }>();
-    await env.DB.prepare(
-      'UPDATE refresh_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL',
-    )
-      .bind(nowMs, tokenHash)
-      .run();
-    if (target) {
-      await bumpSessionEpoch(env, target.user_id, target.device_id, nowMs);
+    if (revoked) {
+      await bumpSessionEpoch(env, revoked.user_id, revoked.device_id, nowMs);
     }
     return jsonResponse({ ok: true });
   }

@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroize;
 
 use crate::archive::{
-    diagnose_2036_compatibility, ArchiveInputItem, CodecCompatReport, EntryType, ARCHIVE_MAGIC,
+    diagnose_2036_compatibility, validate_archive_item_name, ArchiveInputItem, CodecCompatReport,
+    EntryType, ARCHIVE_MAGIC,
 };
 use crate::capsule::{
     hex_encode, AiPreferences, CapsuleManifest, DualPqSigHex, EmbeddedWasmMeta, ManifestCore,
@@ -269,6 +270,9 @@ impl Drop for TempFilesGuard {
     }
 }
 
+const MAX_STREAM_ARCHIVE_ENTRIES: usize = 1024;
+const MAX_STREAM_NAME_LEN: usize = 255;
+
 /// Streaming reader that produces the uncompressed inner TLV archive + trailing CSPRNG padding
 /// on demand without buffering entire multi-gigabyte media in RAM.
 struct StreamingTlvReader {
@@ -279,6 +283,7 @@ struct StreamingTlvReader {
     cur_stage: u8, // 0=prefix, 1=file_body, 2=sha256_trailer
     cur_prefix_pos: usize,
     cur_file: Option<File>,
+    cur_file_rem: u64,
     cur_hasher: Sha256,
     cur_trailer: [u8; 32],
     cur_trailer_pos: usize,
@@ -288,9 +293,18 @@ struct StreamingTlvReader {
 
 impl StreamingTlvReader {
     fn new(files: &[StreamInputFile], padded_target: u64) -> Result<Self> {
+        if files.is_empty() || files.len() > MAX_STREAM_ARCHIVE_ENTRIES {
+            return Err(RocinError::InvalidInput(
+                "archive must contain 1..=1024 items".into(),
+            ));
+        }
         let mut prepared = Vec::with_capacity(files.len());
         let mut total_raw: u64 = 20;
         for f in files {
+            validate_archive_item_name(&f.name)?;
+            if f.mime.len() > MAX_STREAM_NAME_LEN {
+                return Err(RocinError::InvalidInput("item mime length invalid".into()));
+            }
             let meta = std::fs::metadata(&f.path)?;
             let len = meta.len();
             let mut prefix = Vec::with_capacity(1 + 2 + f.name.len() + 2 + f.mime.len() + 8);
@@ -300,8 +314,12 @@ impl StreamingTlvReader {
             prefix.extend_from_slice(&(f.mime.len() as u16).to_be_bytes());
             prefix.extend_from_slice(f.mime.as_bytes());
             prefix.extend_from_slice(&len.to_be_bytes());
+            let entry_len = (prefix.len() as u64)
+                .checked_add(len)
+                .and_then(|v| v.checked_add(32))
+                .ok_or_else(|| RocinError::Format("streaming archive overflow".into()))?;
             total_raw = total_raw
-                .checked_add(prefix.len() as u64 + len + 32)
+                .checked_add(entry_len)
                 .ok_or_else(|| RocinError::Format("streaming archive overflow".into()))?;
             prepared.push((f.clone(), len, prefix));
         }
@@ -323,6 +341,7 @@ impl StreamingTlvReader {
             cur_stage: 0,
             cur_prefix_pos: 0,
             cur_file: None,
+            cur_file_rem: 0,
             cur_hasher: Sha256::new(),
             cur_trailer: [0u8; 32],
             cur_trailer_pos: 0,
@@ -355,22 +374,36 @@ impl StreamingTlvReader {
                         self.emitted += n as u64;
                         if self.cur_prefix_pos == prefix.len() {
                             self.cur_file = Some(File::open(&self.items[self.cur_item].0.path)?);
+                            self.cur_file_rem = self.items[self.cur_item].1;
                             self.cur_hasher = Sha256::new();
                             self.cur_stage = 1;
                         }
                     }
                     1 => {
                         let f = self.cur_file.as_mut().unwrap();
-                        let n = f.read(&mut dst[filled..])?;
-                        if n == 0 {
+                        if self.cur_file_rem == 0 {
+                            let mut probe = [0u8; 1];
+                            if f.read(&mut probe)? != 0 {
+                                return Err(RocinError::InvalidInput(
+                                    "input file grew while sealing".into(),
+                                ));
+                            }
                             self.cur_file = None;
                             self.cur_trailer =
                                 std::mem::take(&mut self.cur_hasher).finalize().into();
                             self.cur_trailer_pos = 0;
                             self.cur_stage = 2;
                         } else {
+                            let want = self.cur_file_rem.min((dst.len() - filled) as u64) as usize;
+                            let n = f.read(&mut dst[filled..filled + want])?;
+                            if n == 0 {
+                                return Err(RocinError::InvalidInput(
+                                    "input file truncated while sealing".into(),
+                                ));
+                            }
                             self.cur_hasher.update(&dst[filled..filled + n]);
                             filled += n;
+                            self.cur_file_rem -= n as u64;
                             self.emitted += n as u64;
                         }
                     }
@@ -392,8 +425,7 @@ impl StreamingTlvReader {
                 continue;
             }
             // Trailing CSPRNG padding up to padded_target
-            let rem = (self.padded_target - self.emitted) as usize;
-            let n = rem.min(dst.len() - filled);
+            let n = (self.padded_target - self.emitted).min((dst.len() - filled) as u64) as usize;
             if n == 0 {
                 return Err(RocinError::Format("unexpected EOF in streaming TLV".into()));
             }
@@ -416,8 +448,23 @@ pub fn seal_files_streaming(
     opts: StreamSealOptions<'_>,
     progress_cb: Option<&dyn Fn(u64, u64) -> bool>,
 ) -> Result<StreamSealedResult> {
-    if files.is_empty() {
-        return Err(RocinError::InvalidInput("no input files provided".into()));
+    if files.is_empty() || files.len() > MAX_STREAM_ARCHIVE_ENTRIES {
+        return Err(RocinError::InvalidInput(
+            "archive must contain 1..=1024 input files".into(),
+        ));
+    }
+    let mut seen_input_names = std::collections::HashSet::with_capacity(files.len());
+    for f in files {
+        validate_archive_item_name(&f.name)?;
+        if f.mime.len() > MAX_STREAM_NAME_LEN {
+            return Err(RocinError::InvalidInput("item mime length invalid".into()));
+        }
+        if !seen_input_names.insert(f.name.as_str()) {
+            return Err(RocinError::InvalidInput(format!(
+                "duplicate archive item name: {}",
+                f.name
+            )));
+        }
     }
 
     let mut temp_guard = TempFilesGuard(Vec::new());
@@ -455,8 +502,14 @@ pub fn seal_files_streaming(
         .all(|f| f.entry_type == EntryType::TextUtf8);
     for f in &effective_files {
         let sz = std::fs::metadata(&f.path)?.len();
-        orig_content_bytes += sz;
-        raw_archive_len += 1 + 2 + f.name.len() as u64 + 2 + f.mime.len() as u64 + 8 + sz + 32;
+        orig_content_bytes = orig_content_bytes
+            .checked_add(sz)
+            .ok_or_else(|| RocinError::Format("archive content size overflow".into()))?;
+        let entry_overhead = 1u64 + 2 + f.name.len() as u64 + 2 + f.mime.len() as u64 + 8 + 32;
+        raw_archive_len = raw_archive_len
+            .checked_add(entry_overhead)
+            .and_then(|v| v.checked_add(sz))
+            .ok_or_else(|| RocinError::Format("archive length overflow".into()))?;
     }
 
     let geom = CapsuleGeometry::plan(raw_archive_len, orig_content_bytes.max(1), is_text_only)?;
@@ -534,8 +587,9 @@ pub fn seal_files_streaming(
     drop(k_time);
     drop(k_user_opt);
 
-    // Write `capsule.rtime` into a sibling temp file one Super-Stripe at a time (constant RAM).
-    let tmp_rtime_path = out_zip_path.with_extension("rtime.tmp");
+    // Write `capsule.rtime` into a unique sibling temp file one Super-Stripe at a time (constant RAM).
+    let rtime_nonce: [u8; 8] = random_array()?;
+    let tmp_rtime_path = work_dir.join(format!(".rt_seal_{}.rtime.tmp", hex_encode(&rtime_nonce)));
     temp_guard.0.push(tmp_rtime_path.clone());
     let (sb_offsets, _, total_rtime_len) = geom.layout_offsets()?;
     let mid_after = geom.mid_superblock_after_stripe();
@@ -787,12 +841,18 @@ pub fn locate_rtime_in_file(path: &Path) -> Result<(Superblock, CapsuleGeometry,
     if let Ok(zr) = Zip64Reader::open(File::open(path)?) {
         if let Some(info) = zr.find_entry("capsule.rtime") {
             let mut sb_buf = vec![0u8; 64 * 1024];
-            let read_len = (info.size as usize).min(sb_buf.len());
+            let read_len = info.size.min(sb_buf.len() as u64) as usize;
             f.seek(SeekFrom::Start(info.data_offset))?;
             f.read_exact(&mut sb_buf[..read_len])?;
             if let Ok((sb, _, 0, total, _)) = Superblock::decode_copy(&sb_buf[..read_len]) {
-                let geom = sb.geometry()?;
-                return Ok((sb, geom, info.data_offset, total, false));
+                if info
+                    .data_offset
+                    .checked_add(total)
+                    .is_some_and(|end| end <= file_len)
+                {
+                    let geom = sb.geometry()?;
+                    return Ok((sb, geom, info.data_offset, total, false));
+                }
             }
         }
     }
@@ -803,7 +863,7 @@ pub fn locate_rtime_in_file(path: &Path) -> Result<(Superblock, CapsuleGeometry,
     let mut offset = 0u64;
     let mut buf = vec![0u8; WINDOW + OVERLAP];
     while offset < file_len {
-        let to_read = ((file_len - offset) as usize).min(buf.len());
+        let to_read = (file_len - offset).min(buf.len() as u64) as usize;
         f.seek(SeekFrom::Start(offset))?;
         f.read_exact(&mut buf[..to_read])?;
 
@@ -816,13 +876,17 @@ pub fn locate_rtime_in_file(path: &Path) -> Result<(Superblock, CapsuleGeometry,
                 let hit = pos + rel;
                 let abs_hit = offset + hit as u64;
                 let mut sb_buf = vec![0u8; 64 * 1024];
-                let sb_read = ((file_len - abs_hit) as usize).min(sb_buf.len());
+                let sb_read = (file_len - abs_hit).min(sb_buf.len() as u64) as usize;
                 f.seek(SeekFrom::Start(abs_hit))?;
                 f.read_exact(&mut sb_buf[..sb_read])?;
                 if let Ok((sb, _, sb_off, total_len, _)) =
                     Superblock::decode_copy(&sb_buf[..sb_read])
                 {
-                    if abs_hit >= sb_off && (abs_hit - sb_off) + total_len <= file_len {
+                    if abs_hit >= sb_off
+                        && (abs_hit - sb_off)
+                            .checked_add(total_len)
+                            .is_some_and(|end| end <= file_len)
+                    {
                         let geom = sb.geometry()?;
                         return Ok((sb, geom, abs_hit - sb_off, total_len, true));
                     }
@@ -985,15 +1049,24 @@ pub fn scrub_files_streaming(
     let mut located = Vec::with_capacity(paths.len());
     let mut used_carving = false;
     for &p in paths {
-        let loc = locate_rtime_in_file(p)?;
-        if loc.4 {
-            used_carving = true;
+        if let Ok(loc) = locate_rtime_in_file(p) {
+            if loc.4 {
+                used_carving = true;
+            }
+            located.push((p, loc));
         }
-        located.push((p, loc));
+    }
+    if located.is_empty() {
+        return Err(RocinError::Format(
+            "none of the input files contained a valid Rocin'Time Superblock".into(),
+        ));
     }
     let (sb, geom, _, total_rtime_len, _) = located[0].1.clone();
     for (_, loc) in &located[1..] {
-        if loc.0.capsule_id != sb.capsule_id || loc.0.capsule_merkle_root != sb.capsule_merkle_root
+        if loc.0.capsule_id != sb.capsule_id
+            || loc.0.capsule_merkle_root != sb.capsule_merkle_root
+            || loc.1 != geom
+            || loc.3 != total_rtime_len
         {
             return Err(RocinError::InvalidInput(
                 "input files belong to different capsules".into(),
@@ -1009,7 +1082,9 @@ pub fn scrub_files_streaming(
     }
     let mid_after = geom.mid_superblock_after_stripe();
 
-    let tmp_rtime_path = out_zip_path.with_extension("scrub.rtime.tmp");
+    let work_dir = out_zip_path.parent().unwrap_or_else(|| Path::new("."));
+    let scrub_nonce: [u8; 8] = random_array()?;
+    let tmp_rtime_path = work_dir.join(format!(".rt_scrub_{}.rtime.tmp", hex_encode(&scrub_nonce)));
     let _guard = TempFilesGuard(vec![tmp_rtime_path.clone()]);
 
     let mut files: Vec<(File, u64)> = Vec::with_capacity(located.len());
@@ -1123,15 +1198,24 @@ pub fn unlock_files_streaming(
     let mut located = Vec::with_capacity(paths.len());
     let mut used_carving = false;
     for &p in paths {
-        let loc = locate_rtime_in_file(p)?;
-        if loc.4 {
-            used_carving = true;
+        if let Ok(loc) = locate_rtime_in_file(p) {
+            if loc.4 {
+                used_carving = true;
+            }
+            located.push((p, loc));
         }
-        located.push((p, loc));
     }
-    let (sb, geom, _, _, _) = located[0].1.clone();
+    if located.is_empty() {
+        return Err(RocinError::Format(
+            "none of the input files contained a valid Rocin'Time Superblock".into(),
+        ));
+    }
+    let (sb, geom, _, total_rtime_len, _) = located[0].1.clone();
     for (_, loc) in &located[1..] {
-        if loc.0.capsule_id != sb.capsule_id || loc.0.capsule_merkle_root != sb.capsule_merkle_root
+        if loc.0.capsule_id != sb.capsule_id
+            || loc.0.capsule_merkle_root != sb.capsule_merkle_root
+            || loc.1 != geom
+            || loc.3 != total_rtime_len
         {
             return Err(RocinError::InvalidInput(
                 "input files belong to different capsules".into(),
@@ -1152,7 +1236,14 @@ pub fn unlock_files_streaming(
         BlsfulBackend::ibe_unseal(&beacon_pk, tslot.unlock_round, sig_g1, &tslot.ciphertext)?;
 
     let k_user_opt: Option<SecureBuf> = match sb.protection_mode {
-        ProtectionMode::TimelockOnly => None,
+        ProtectionMode::TimelockOnly => {
+            if !matches!(secret, UnlockSecret::TimelockOnly) {
+                return Err(RocinError::InvalidInput(
+                    "TimelockOnly capsule does not accept passphrase or recovery sheet".into(),
+                ));
+            }
+            None
+        }
         ProtectionMode::TwoFactorAnd => {
             let slots = sb
                 .user_slots
@@ -1202,7 +1293,8 @@ pub fn unlock_files_streaming(
     }
 
     std::fs::create_dir_all(out_dir)?;
-    let tmp_tlv = out_dir.join(".rocintime_unlock_tlv.tmp");
+    let tlv_nonce: [u8; 8] = random_array()?;
+    let tmp_tlv = out_dir.join(format!(".rocintime_unlock_{}.tmp", hex_encode(&tlv_nonce)));
     let _guard = TempFilesGuard(vec![tmp_tlv.clone()]);
 
     let mut total_repaired = 0usize;
@@ -1289,13 +1381,32 @@ pub fn unlock_files_streaming(
 
 fn extract_tlv_file_to_dir(tlv_path: &Path, out_dir: &Path) -> Result<Vec<String>> {
     let mut tlv_in = File::open(tlv_path)?;
+    let file_len = tlv_in.seek(SeekFrom::End(0))?;
+    tlv_in.seek(SeekFrom::Start(0))?;
+
     let mut hdr = [0u8; 20];
     tlv_in.read_exact(&mut hdr)?;
     if hdr[0..8] != ARCHIVE_MAGIC {
         return Err(RocinError::Tampered("bad inner archive magic".into()));
     }
     let count = u32::from_be_bytes(hdr[8..12].try_into().unwrap()) as usize;
+    let raw_end = u64::from_be_bytes(hdr[12..20].try_into().unwrap());
+    if count == 0 || count > MAX_STREAM_ARCHIVE_ENTRIES {
+        return Err(RocinError::Format(
+            "invalid inner archive entry count".into(),
+        ));
+    }
+    if raw_end < 20 || raw_end > file_len {
+        return Err(RocinError::Tampered(
+            "inner archive raw_end out of bounds".into(),
+        ));
+    }
+
     let mut extracted_names = Vec::with_capacity(count);
+    let mut seen_names = std::collections::HashSet::with_capacity(count);
+    let mut created_guard = TempFilesGuard(Vec::new());
+    let mut io_buf = vec![0u8; 256 * 1024];
+
     for _ in 0..count {
         let mut b1 = [0u8; 1];
         tlv_in.read_exact(&mut b1)?;
@@ -1304,48 +1415,81 @@ fn extract_tlv_file_to_dir(tlv_path: &Path, out_dir: &Path) -> Result<Vec<String
         let mut u2 = [0u8; 2];
         tlv_in.read_exact(&mut u2)?;
         let name_len = u16::from_be_bytes(u2) as usize;
+        if name_len == 0 || name_len > MAX_STREAM_NAME_LEN {
+            return Err(RocinError::Tampered("invalid archive entry name".into()));
+        }
         let mut name_buf = vec![0u8; name_len];
         tlv_in.read_exact(&mut name_buf)?;
         let name = String::from_utf8(name_buf)
             .map_err(|_| RocinError::Tampered("non-UTF-8 item name".into()))?;
-        let safe_name = Path::new(&name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| RocinError::Tampered("unsafe output filename".into()))?
-            .to_string();
+        validate_archive_item_name(&name)
+            .map_err(|_| RocinError::Tampered("unsafe output filename".into()))?;
+        if !seen_names.insert(name.clone()) {
+            return Err(RocinError::Tampered(format!(
+                "duplicate archive filename: {name}"
+            )));
+        }
 
         tlv_in.read_exact(&mut u2)?;
         let mime_len = u16::from_be_bytes(u2) as usize;
+        if mime_len > MAX_STREAM_NAME_LEN {
+            return Err(RocinError::Tampered("invalid archive entry mime".into()));
+        }
         let mut mime_buf = vec![0u8; mime_len];
         tlv_in.read_exact(&mut mime_buf)?;
+        let _ = std::str::from_utf8(&mime_buf)
+            .map_err(|_| RocinError::Tampered("non-UTF-8 entry mime".into()))?;
 
         let mut u8b = [0u8; 8];
         tlv_in.read_exact(&mut u8b)?;
         let mut rem = u64::from_be_bytes(u8b);
+        let pos_before_data = tlv_in.stream_position()?;
+        if pos_before_data
+            .checked_add(rem)
+            .and_then(|p| p.checked_add(32))
+            .is_none_or(|end| end > raw_end)
+        {
+            return Err(RocinError::Tampered("truncated archive entry data".into()));
+        }
 
-        let out_path = out_dir.join(&safe_name);
+        let out_path = out_dir.join(&name);
+        if out_path == tlv_path {
+            return Err(RocinError::Tampered(
+                "output filename collides with temporary TLV file".into(),
+            ));
+        }
+        created_guard.0.push(out_path.clone());
         let mut item_out = File::create(&out_path)?;
         let mut hasher = Sha256::new();
-        let mut io_buf = vec![0u8; 256 * 1024];
         while rem > 0 {
-            let take = (rem as usize).min(io_buf.len());
+            let take = rem.min(io_buf.len() as u64) as usize;
             tlv_in.read_exact(&mut io_buf[..take])?;
             hasher.update(&io_buf[..take]);
             item_out.write_all(&io_buf[..take])?;
             rem -= take as u64;
         }
         item_out.flush()?;
+        drop(item_out);
+
         let mut expected_sha = [0u8; 32];
         tlv_in.read_exact(&mut expected_sha)?;
         let actual_sha: [u8; 32] = hasher.finalize().into();
         if actual_sha != expected_sha {
-            let _ = std::fs::remove_file(&out_path);
             return Err(RocinError::Tampered(format!(
-                "SHA-256 mismatch extracting {safe_name}"
+                "SHA-256 mismatch extracting {name}"
             )));
         }
-        extracted_names.push(safe_name);
+        extracted_names.push(name);
     }
+
+    if tlv_in.stream_position()? != raw_end {
+        return Err(RocinError::Tampered(
+            "inner archive trailing bytes before raw_end".into(),
+        ));
+    }
+
+    // Disarm cleanup guard only once every item and trailer verified cleanly.
+    created_guard.0.clear();
     Ok(extracted_names)
 }
 

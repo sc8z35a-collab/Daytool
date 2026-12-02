@@ -612,4 +612,175 @@ describe('Secua Z2 Phase 2: DPoP (L17), Server Key Attestation & Play Integrity 
       }),
     ).rejects.toMatchObject({ code: 'PLAY_INTEGRITY_ACCESS_RISK' });
   });
+
+  it('Cycle 1 regressions: blocks REQUIRE_DPOP bypass, standalone nonce, DPoP refresh downgrade, unbound attestation, stale-token logout DoS, and null JWT crash', async () => {
+    const phone = await makeEcDevice();
+    const attacker = await makeEcDevice();
+    const authUrl = 'https://api.daytool.test/v1/auth/google';
+    const refreshUrl = 'https://api.daytool.test/v1/auth/refresh';
+    const syncUrl = 'https://api.daytool.test/v1/sync';
+
+    // 1. Standalone x-daytool-nonce without x-daytool-timestamp -> 400 INVALID_TIMESTAMP
+    const noTsRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/challenge', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-daytool-nonce': 'orphan-nonce-1',
+        },
+        body: JSON.stringify({ deviceId: 'dev-reg-1' }),
+      }),
+      env,
+    );
+    expect(noTsRes.status).toBe(400);
+    expect(((await noTsRes.json()) as { error: { code: string } }).error.code).toBe('INVALID_TIMESTAMP');
+
+    // 2. JSON `null` JWT segments -> 401 (never 500)
+    const nullSeg = toBase64Url(new TextEncoder().encode('null'));
+    const nullJwtRes = await routeRequest(
+      new Request(syncUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${nullSeg}.${nullSeg}.${nullSeg}`,
+        },
+        body: JSON.stringify({ lastSyncedAt: 0, settings: [], exportLogs: [] }),
+      }),
+      env,
+    );
+    expect(nullJwtRes.status).toBe(401);
+
+    // 3. Unbound token cannot bypass REQUIRE_DPOP='true' via a throwaway DPoP proof
+    const idToken1 = await googleIdToken('z2-reg-unbound');
+    const plainLogin = await routeRequest(
+      new Request(authUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken: idToken1, deviceId: 'dev-reg-unbound' }),
+      }),
+      env,
+      jwksFetcher,
+    );
+    expect(plainLogin.status).toBe(200);
+    const plainData = (await plainLogin.json()) as { accessToken: string; refreshToken: string };
+    const throwawayDpop = await attacker.dpop('POST', syncUrl, plainData.accessToken);
+    const bypassRes = await routeRequest(
+      new Request(syncUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `DPoP ${plainData.accessToken}`,
+          dpop: throwawayDpop,
+        },
+        body: JSON.stringify({ lastSyncedAt: 0, settings: [], exportLogs: [] }),
+      }),
+      { ...env, REQUIRE_DPOP: 'true' },
+    );
+    expect(bypassRes.status).toBe(401);
+    expect(((await bypassRes.json()) as { error: { code: string } }).error.code).toBe('DPOP_REQUIRED');
+
+    // 4. DPoP-bound session cannot downgrade by omitting DPoP header on refresh
+    const idToken2 = await googleIdToken('z2-reg-dpop-ref');
+    const dpopLogin = await routeRequest(
+      new Request(authUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          dpop: await phone.dpop('POST', authUrl),
+        },
+        body: JSON.stringify({ idToken: idToken2, deviceId: 'dev-reg-dpop' }),
+      }),
+      env,
+      jwksFetcher,
+    );
+    expect(dpopLogin.status).toBe(200);
+    const dpopData = (await dpopLogin.json()) as { accessToken: string; refreshToken: string };
+
+    const downgradeRefresh = await routeRequest(
+      new Request(refreshUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: dpopData.refreshToken, deviceId: 'dev-reg-dpop' }),
+      }),
+      env,
+    );
+    expect(downgradeRefresh.status).toBe(401);
+    expect(((await downgradeRefresh.json()) as { error: { code: string } }).error.code).toBe('DPOP_REQUIRED');
+
+    // 5. Hardware attestation without proven deviceKey -> 400 ATTESTATION_KEY_BINDING_REQUIRED
+    const chalRes = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/challenge', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ deviceId: 'dev-reg-att' }),
+      }),
+      env,
+    );
+    const { challenge } = (await chalRes.json()) as { challenge: string };
+    const unboundAttRes = await routeRequest(
+      new Request(authUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          idToken: await googleIdToken('z2-reg-att'),
+          deviceId: 'dev-reg-att',
+          attestationChallenge: challenge,
+          attestationChain: ['AAAA', 'BBBB'],
+        }),
+      }),
+      env,
+      jwksFetcher,
+    );
+    expect(unboundAttRes.status).toBe(400);
+    expect(((await unboundAttRes.json()) as { error: { code: string } }).error.code).toBe(
+      'ATTESTATION_KEY_BINDING_REQUIRED',
+    );
+
+    // 6. Replaying an already-revoked refresh token on /v1/auth/logout must NOT revoke a newer session
+    const logout1 = await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: plainData.refreshToken, deviceId: 'dev-reg-unbound' }),
+      }),
+      env,
+    );
+    expect(logout1.status).toBe(200);
+
+    // Re-sign-in creates a fresh active session
+    const relogin = await routeRequest(
+      new Request(authUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ idToken: await googleIdToken('z2-reg-unbound'), deviceId: 'dev-reg-unbound' }),
+      }),
+      env,
+      jwksFetcher,
+    );
+    expect(relogin.status).toBe(200);
+    const freshData = (await relogin.json()) as { accessToken: string };
+
+    // Replaying the old revoked refresh token to /v1/auth/logout must not bump epoch
+    await routeRequest(
+      new Request('https://api.daytool.test/v1/auth/logout', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refreshToken: plainData.refreshToken, deviceId: 'dev-reg-unbound' }),
+      }),
+      env,
+    );
+
+    const stillAlive = await routeRequest(
+      new Request(syncUrl, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${freshData.accessToken}`,
+        },
+        body: JSON.stringify({ lastSyncedAt: 0, settings: [], exportLogs: [] }),
+      }),
+      env,
+    );
+    expect(stillAlive.status).toBe(200);
+  });
 });

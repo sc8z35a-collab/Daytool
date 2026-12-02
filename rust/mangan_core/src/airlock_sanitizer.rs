@@ -49,9 +49,6 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     let lower_raw = raw_html.to_ascii_lowercase();
     let had_script_or_img = lower_raw.contains("<script") || lower_raw.contains("<img");
 
-    // Extract body fragment if present so `<head>` metadata never pollutes text output.
-    let working_html = extract_body_inner(raw_html).unwrap_or(raw_html);
-
     // Whitelist ONLY inert structural/typographic tags — NO script, style, iframe, img, svg, form, meta, link.
     let allowed_tags: HashSet<&str> = [
         "article",
@@ -106,16 +103,29 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
 
     let allowed_schemes: HashSet<&str> = ["https", "http"].into_iter().collect();
 
+    let base_for_filter = base_url.clone();
     let mut builder = Builder::empty();
     builder
         .tags(allowed_tags)
         .tag_attributes(tag_attributes)
         .url_schemes(allowed_schemes)
+        .url_relative(ammonia::UrlRelative::PassThrough)
+        .attribute_filter(move |element, attribute, value| {
+            if element == "a" && attribute == "href" {
+                let resolved = base_for_filter.join(value).ok()?;
+                let verdict = normalize_and_validate_url(resolved.as_str(), true).ok()?;
+                return Some(std::borrow::Cow::Owned(verdict.normalized_url));
+            }
+            Some(std::borrow::Cow::Borrowed(value))
+        })
         .link_rel(Some("noopener noreferrer nofollow"))
         .strip_comments(true)
-        .add_clean_content_tags(["script", "style", "noscript", "template", "svg", "math"]);
+        .add_clean_content_tags([
+            "head", "title", "script", "style", "noscript", "template", "svg", "math", "iframe",
+            "object", "embed", "noembed", "noframes", "textarea",
+        ]);
 
-    let sanitized_html = builder.clean(working_html).to_string();
+    let sanitized_html = builder.clean(raw_html).to_string();
     let plain_text = html_to_readable_text(&sanitized_html);
     let links = extract_validated_links(&sanitized_html, &base_url);
 
@@ -138,9 +148,27 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     })
 }
 
+fn find_html_tag_open(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("<{tag}");
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after = start + needle.len();
+        let next = lower.as_bytes().get(after).copied();
+        if matches!(
+            next,
+            Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+        ) {
+            return Some(start);
+        }
+        search_from = after;
+    }
+    None
+}
+
 fn extract_html_title(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
-    let start_tag = lower.find("<title")?;
+    let start_tag = find_html_tag_open(&lower, "title")?;
     let after_open = html[start_tag..].find('>')? + start_tag + 1;
     let end_rel = lower[after_open..].find("</title>")?;
     let raw_title = &html[after_open..after_open + end_rel];
@@ -151,17 +179,6 @@ fn extract_html_title(html: &str) -> Option<String> {
     } else {
         Some(collapsed.chars().take(180).collect())
     }
-}
-
-fn extract_body_inner(html: &str) -> Option<&str> {
-    let lower = html.to_ascii_lowercase();
-    let start_tag = lower.find("<body")?;
-    let after_open = html[start_tag..].find('>')? + start_tag + 1;
-    let end = lower[after_open..]
-        .rfind("</body>")
-        .map(|rel| after_open + rel)
-        .unwrap_or(html.len());
-    Some(&html[after_open..end])
 }
 
 fn html_to_readable_text(sanitized_html: &str) -> String {
@@ -277,11 +294,11 @@ fn extract_href_attr(attrs: &str) -> Option<&str> {
 
 fn decode_basic_entities(input: &str) -> String {
     input
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
 }

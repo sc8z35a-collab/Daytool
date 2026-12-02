@@ -151,7 +151,7 @@ function requireInt(
   min = 0,
 ): number {
   const val = obj[field];
-  if (typeof val !== 'number' || !Number.isInteger(val) || val < min) {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < min) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be an integer >= ${min}.`);
   }
   return val;
@@ -164,7 +164,7 @@ function optionalNullableInt(
 ): number | null {
   const val = obj[field];
   if (val === undefined || val === null) return null;
-  if (typeof val !== 'number' || !Number.isInteger(val) || val < min) {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < min) {
     throw new HttpError(400, 'VALIDATION_ERROR', `Field '${field}' must be an integer >= ${min} or null.`);
   }
   return val;
@@ -198,14 +198,47 @@ export async function parseJsonBody(request: Request): Promise<Record<string, un
   }
 
   let rawText: string;
-  try {
-    rawText = await request.text();
-  } catch {
-    throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
-  }
-
-  if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
-    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+  if (request.body) {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_JSON_BODY_BYTES) {
+            await reader.cancel();
+            throw new HttpError(
+              413,
+              'PAYLOAD_TOO_LARGE',
+              'Request body exceeds maximum allowed size.',
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+      throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    rawText = new TextDecoder().decode(merged);
+  } else {
+    try {
+      rawText = await request.text();
+    } catch {
+      throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+    }
+    if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
+      throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+    }
   }
 
   let raw: unknown;

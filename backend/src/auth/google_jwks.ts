@@ -77,7 +77,11 @@ function decodeJwtPart<T>(segment: string, label: string): T {
   try {
     const bytes = base64UrlToUint8Array(segment);
     const json = new TextDecoder().decode(bytes);
-    return JSON.parse(json) as T;
+    const parsed: unknown = JSON.parse(json);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error('Non-object JWT segment');
+    }
+    return parsed as T;
   } catch {
     throw new HttpError(401, 'INVALID_ID_TOKEN', `Malformed Google ID token ${label}.`);
   }
@@ -108,6 +112,7 @@ async function fetchJwks(
 
   // Try Cloudflare Cache API if available in runtime
   let response: Response | undefined;
+  let fetchedFresh = false;
   const cfCache =
     typeof caches !== 'undefined' && 'default' in caches
       ? (caches as CacheStorage & { default?: Cache }).default
@@ -119,9 +124,18 @@ async function fetchJwks(
   }
 
   if (!response) {
-    const fetched = await fetcher(jwksUrl, {
-      headers: { accept: 'application/json' },
-    });
+    let fetched: Response;
+    try {
+      fetched = await fetcher(jwksUrl, {
+        headers: { accept: 'application/json' },
+      });
+    } catch {
+      throw new HttpError(
+        502,
+        'GOOGLE_JWKS_UNAVAILABLE',
+        'Failed to contact Google JWKS endpoint.',
+      );
+    }
     if (!fetched.ok) {
       throw new HttpError(
         502,
@@ -130,17 +144,11 @@ async function fetchJwks(
       );
     }
     response = fetched;
-
-    if (cfCache) {
-      try {
-        await cfCache.put(cacheKey, response.clone());
-      } catch {
-        // Ignore cache storage errors in isolated test environments
-      }
-    }
+    fetchedFresh = true;
   }
 
   const maxAgeMs = parseMaxAgeMs(response.headers.get('cache-control'));
+  const cacheClone = fetchedFresh && cfCache ? response.clone() : undefined;
   let parsed: JwksResponse;
   try {
     parsed = (await response.json()) as JwksResponse;
@@ -148,8 +156,16 @@ async function fetchJwks(
     throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Invalid JSON from Google JWKS endpoint.');
   }
 
-  if (!parsed || !Array.isArray(parsed.keys)) {
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.keys)) {
     throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Missing keys array in Google JWKS.');
+  }
+
+  if (cacheClone && cfCache) {
+    try {
+      await cfCache.put(cacheKey, cacheClone);
+    } catch {
+      // Ignore cache storage errors in isolated test environments
+    }
   }
 
   const keyMap = new Map<string, GoogleJwksKey>();
@@ -216,8 +232,8 @@ export async function verifyGoogleIdToken(
     const nowMs = Date.now();
     const lastForced = lastForcedRefreshMs.get(jwksUrl) ?? 0;
     if (nowMs - lastForced >= FORCED_REFRESH_COOLDOWN_MS) {
-      lastForcedRefreshMs.set(jwksUrl, nowMs);
       keys = await fetchJwks(jwksUrl, true, fetcher);
+      lastForcedRefreshMs.set(jwksUrl, nowMs);
       jwk = keys.get(header.kid);
     }
   }

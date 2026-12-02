@@ -148,7 +148,13 @@ impl ManganAdblockEngine {
 
     /// Evaluates a host-only connection (used by the HTTPS CONNECT loopback proxy).
     pub fn check_host(&self, host: &str) -> Result<FilterDecision> {
-        let target_url = format!("https://{host}/");
+        let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let formatted = if clean.contains(':') && !clean.starts_with('[') {
+            format!("[{clean}]")
+        } else {
+            clean
+        };
+        let target_url = format!("https://{formatted}/");
         // Use a neutral synthetic origin so third-party tracker rules evaluate accurately.
         self.check_network(&target_url, "https://mangan.origin.invalid/", "script")
     }

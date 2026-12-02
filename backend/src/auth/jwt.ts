@@ -115,16 +115,27 @@ export async function verifyAccessToken(
   }
   const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
 
-  let header: { alg?: string; typ?: string };
-  let payload: AccessTokenPayload;
+  let header: Record<string, unknown>;
+  let payload: Record<string, unknown>;
   try {
-    header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64))) as {
-      alg?: string;
-      typ?: string;
-    };
-    payload = JSON.parse(
+    const parsedHeader: unknown = JSON.parse(
+      new TextDecoder().decode(base64UrlToUint8Array(headerB64)),
+    );
+    const parsedPayload: unknown = JSON.parse(
       new TextDecoder().decode(base64UrlToUint8Array(payloadB64)),
-    ) as AccessTokenPayload;
+    );
+    if (
+      typeof parsedHeader !== 'object' ||
+      parsedHeader === null ||
+      Array.isArray(parsedHeader) ||
+      typeof parsedPayload !== 'object' ||
+      parsedPayload === null ||
+      Array.isArray(parsedPayload)
+    ) {
+      throw new Error('Non-object JWT segment');
+    }
+    header = parsedHeader as Record<string, unknown>;
+    payload = parsedPayload as Record<string, unknown>;
   } catch {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unable to decode access token.');
   }
@@ -149,16 +160,23 @@ export async function verifyAccessToken(
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Access token signature mismatch.');
   }
 
-  if (payload.iss !== TOKEN_ISSUER || !payload.sub || !payload.deviceId) {
+  if (
+    payload.iss !== TOKEN_ISSUER ||
+    typeof payload.sub !== 'string' ||
+    payload.sub.length === 0 ||
+    typeof payload.deviceId !== 'string' ||
+    payload.deviceId.length === 0 ||
+    typeof payload.email !== 'string'
+  ) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token claims.');
   }
 
   const nowSec = nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec) {
     throw new HttpError(401, 'ACCESS_TOKEN_EXPIRED', 'Access token has expired.');
   }
 
-  return payload;
+  return payload as unknown as AccessTokenPayload;
 }
 
 export function generateOpaqueRefreshToken(): string {

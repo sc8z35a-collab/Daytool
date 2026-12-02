@@ -36,11 +36,11 @@ export const GOOGLE_ATTESTATION_ROOTS = new Set<string>([
 
 export const GOOGLE_RKP_ROOTS = new Set<string>([GOOGLE_RKP_EC_ROOT_SPKI_SHA256]);
 
-// Per-isolate cache for Google's revocation list
-let cachedRevocations: { serials: Set<string>; expiresAtMs: number } | null = null;
+// Per-isolate cache for Google's revocation list keyed by URL
+const cachedRevocations = new Map<string, { serials: Set<string>; expiresAtMs: number }>();
 
 export function clearRevocationCacheForTesting(): void {
-  cachedRevocations = null;
+  cachedRevocations.clear();
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -52,11 +52,19 @@ function toBase64Url(bytes: Uint8Array): string {
 function fromBase64(input: string): Uint8Array {
   const normalized = input.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
   const pad = normalized.length % 4;
+  if (pad === 1) throw new Error('Invalid base64 length');
   const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
+}
+
+function fromBase64UrlStrict(input: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+$/.test(input)) {
+    throw new Error('Non-canonical base64url');
+  }
+  return fromBase64(input);
 }
 
 async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
@@ -122,13 +130,15 @@ export async function verifyAndConsumeAttestationChallenge(
   let macBytes: Uint8Array;
   let parsed: { v?: number; d?: string; n?: string; exp?: number };
   try {
-    macBytes = fromBase64(macB64);
-    parsed = JSON.parse(new TextDecoder().decode(fromBase64(payloadB64))) as {
-      v?: number;
-      d?: string;
-      n?: string;
-      exp?: number;
-    };
+    macBytes = fromBase64UrlStrict(macB64);
+    if (macBytes.byteLength !== 32 || toBase64Url(macBytes) !== macB64) {
+      throw new Error('Non-canonical challenge MAC');
+    }
+    const decoded: unknown = JSON.parse(new TextDecoder().decode(fromBase64UrlStrict(payloadB64)));
+    if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) {
+      throw new Error('Non-object challenge payload');
+    }
+    parsed = decoded as { v?: number; d?: string; n?: string; exp?: number };
   } catch {
     throw new HttpError(401, 'ATTESTATION_CHALLENGE_INVALID', 'Unable to decode challenge.');
   }
@@ -139,7 +149,15 @@ export async function verifyAndConsumeAttestationChallenge(
     macBytes,
     new TextEncoder().encode(`daytool-att-chal:${payloadB64}`),
   );
-  if (!ok || parsed.v !== 1 || parsed.d !== deviceId || typeof parsed.exp !== 'number') {
+  if (
+    !ok ||
+    parsed.v !== 1 ||
+    parsed.d !== deviceId ||
+    typeof parsed.n !== 'string' ||
+    parsed.n.length === 0 ||
+    typeof parsed.exp !== 'number' ||
+    !Number.isFinite(parsed.exp)
+  ) {
     throw new HttpError(401, 'ATTESTATION_CHALLENGE_INVALID', 'Challenge verification failed.');
   }
   if (parsed.exp <= nowSeconds) {
@@ -148,7 +166,7 @@ export async function verifyAndConsumeAttestationChallenge(
   const fresh = await consumeSingleUseToken(
     env,
     'att_chal',
-    challenge,
+    payloadB64,
     (parsed.exp - nowSeconds + 60) * 1000,
     nowSeconds * 1000,
   );
@@ -215,17 +233,24 @@ function children(der: Uint8Array, parent: Tlv): Tlv[] {
 }
 
 function decodeOid(der: Uint8Array, tlv: Tlv): string {
+  if (tlv.valueStart >= tlv.valueEnd) throw new Error('DER empty OID');
   const first = der[tlv.valueStart]!;
-  const parts = [Math.floor(first / 40), first % 40];
+  const parts = first < 40 ? [0, first] : first < 80 ? [1, first - 40] : [2, first - 80];
   let acc = 0;
+  let inArc = false;
   for (let i = tlv.valueStart + 1; i < tlv.valueEnd; i++) {
     const b = der[i]!;
-    acc = (acc << 7) | (b & 0x7f);
+    if (!inArc && b === 0x80) throw new Error('DER non-minimal OID arc');
+    acc = acc * 128 + (b & 0x7f);
+    if (!Number.isSafeInteger(acc)) throw new Error('DER OID arc overflow');
+    inArc = true;
     if ((b & 0x80) === 0) {
       parts.push(acc);
       acc = 0;
+      inArc = false;
     }
   }
+  if (inArc) throw new Error('DER truncated OID');
   return parts.join('.');
 }
 
@@ -241,32 +266,42 @@ function readSmallInt(der: Uint8Array, tlv: Tlv): number {
 
 function parseAsn1Time(der: Uint8Array, tlv: Tlv): Date {
   const str = new TextDecoder().decode(der.subarray(tlv.valueStart, tlv.valueEnd));
+  let year: number;
+  let month: number;
+  let day: number;
+  let hour: number;
+  let minute: number;
+  let second: number;
   if (tlv.tagNumber === 23) {
     // UTCTime: YYMMDDHHMMSSZ
+    if (!/^\d{12}Z$/.test(str)) throw new Error('DER malformed UTCTime');
     const yy = Number.parseInt(str.slice(0, 2), 10);
-    const year = yy >= 50 ? 1900 + yy : 2000 + yy;
-    return new Date(
-      Date.UTC(
-        year,
-        Number.parseInt(str.slice(2, 4), 10) - 1,
-        Number.parseInt(str.slice(4, 6), 10),
-        Number.parseInt(str.slice(6, 8), 10),
-        Number.parseInt(str.slice(8, 10), 10),
-        Number.parseInt(str.slice(10, 12), 10),
-      ),
-    );
+    year = yy >= 50 ? 1900 + yy : 2000 + yy;
+    month = Number.parseInt(str.slice(2, 4), 10);
+    day = Number.parseInt(str.slice(4, 6), 10);
+    hour = Number.parseInt(str.slice(6, 8), 10);
+    minute = Number.parseInt(str.slice(8, 10), 10);
+    second = Number.parseInt(str.slice(10, 12), 10);
+  } else if (tlv.tagNumber === 24) {
+    // GeneralizedTime: YYYYMMDDHHMMSSZ
+    if (!/^\d{14}Z$/.test(str)) throw new Error('DER malformed GeneralizedTime');
+    year = Number.parseInt(str.slice(0, 4), 10);
+    month = Number.parseInt(str.slice(4, 6), 10);
+    day = Number.parseInt(str.slice(6, 8), 10);
+    hour = Number.parseInt(str.slice(8, 10), 10);
+    minute = Number.parseInt(str.slice(10, 12), 10);
+    second = Number.parseInt(str.slice(12, 14), 10);
+  } else {
+    throw new Error('DER unexpected time tag');
   }
-  // GeneralizedTime: YYYYMMDDHHMMSSZ
-  return new Date(
-    Date.UTC(
-      Number.parseInt(str.slice(0, 4), 10),
-      Number.parseInt(str.slice(4, 6), 10) - 1,
-      Number.parseInt(str.slice(6, 8), 10),
-      Number.parseInt(str.slice(8, 10), 10),
-      Number.parseInt(str.slice(10, 12), 10),
-      Number.parseInt(str.slice(12, 14), 10),
-    ),
-  );
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+    throw new Error('DER out-of-range ASN.1 time');
+  }
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (Number.isNaN(date.getTime())) {
+    throw new Error('DER invalid ASN.1 time');
+  }
+  return date;
 }
 
 interface ParsedX509 {
@@ -286,21 +321,33 @@ interface ParsedX509 {
 
 function parseX509Certificate(der: Uint8Array): ParsedX509 {
   const root = readTlv(der, 0);
-  if (!root.constructed || root.tagNumber !== 16) throw new Error('Not X509 SEQUENCE');
+  if (!root.constructed || root.tagNumber !== 16 || root.next !== der.length) {
+    throw new Error('Not X509 SEQUENCE');
+  }
   const [tbs, sigAlg, sigVal] = children(der, root);
   if (!tbs || !sigAlg || !sigVal) throw new Error('Incomplete X509');
   const tbsBytes = der.subarray(tbs.start, tbs.valueEnd);
   const sigAlgParts = children(der, sigAlg);
+  if (sigAlgParts.length === 0) throw new Error('Missing sigAlg OID');
   const sigAlgOid = decodeOid(der, sigAlgParts[0]!);
   // BIT STRING: first byte is unused-bits count (must be 0)
-  if (sigVal.tagNumber !== 3 || der[sigVal.valueStart] !== 0) throw new Error('Bad signature BIT STRING');
+  if (sigVal.tagNumber !== 3 || sigVal.valueEnd <= sigVal.valueStart || der[sigVal.valueStart] !== 0) {
+    throw new Error('Bad signature BIT STRING');
+  }
   const signatureBytes = der.subarray(sigVal.valueStart + 1, sigVal.valueEnd);
 
   const tbsChildren = children(der, tbs);
   let idx = 0;
-  if (tbsChildren[0]!.tagClass === 2 && tbsChildren[0]!.tagNumber === 0) idx++; // optional [0] version
+  if (tbsChildren.length > 0 && tbsChildren[0]!.tagClass === 2 && tbsChildren[0]!.tagNumber === 0) {
+    idx++; // optional [0] version
+  }
+  if (idx + 6 > tbsChildren.length) throw new Error('Truncated TBSCertificate');
   const serialTlv = tbsChildren[idx++]!;
-  idx++; // signature alg
+  const tbsSigAlgTlv = tbsChildren[idx++]!;
+  const tbsSigAlgParts = children(der, tbsSigAlgTlv);
+  if (tbsSigAlgParts.length === 0 || decodeOid(der, tbsSigAlgParts[0]!) !== sigAlgOid) {
+    throw new Error('X509 signatureAlgorithm mismatch');
+  }
   idx++; // issuer
   const validityTlv = tbsChildren[idx++]!;
   idx++; // subject
@@ -313,12 +360,15 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
     .replace(/^0+/, '') || '0';
 
   const valParts = children(der, validityTlv);
+  if (valParts.length < 2) throw new Error('Incomplete validity');
   const notBefore = parseAsn1Time(der, valParts[0]!);
   const notAfter = parseAsn1Time(der, valParts[1]!);
 
   const spkiBytes = der.subarray(spkiTlv.start, spkiTlv.valueEnd);
   const spkiParts = children(der, spkiTlv);
+  if (spkiParts.length < 2) throw new Error('Incomplete SPKI');
   const spkiAlgParts = children(der, spkiParts[0]!);
+  if (spkiAlgParts.length === 0) throw new Error('Missing SPKI alg OID');
   const spkiAlgOid = decodeOid(der, spkiAlgParts[0]!);
   const spkiCurveOid =
     spkiAlgParts.length > 1 && spkiAlgParts[1]!.tagNumber === 6
@@ -335,20 +385,32 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
       const extSeq = readTlv(der, extWrap.valueStart, extWrap.valueEnd);
       for (const ext of children(der, extSeq)) {
         const parts = children(der, ext);
+        if (parts.length < 2) throw new Error('Malformed X509 extension');
         const oid = decodeOid(der, parts[0]!);
         const valTlv = parts[parts.length - 1]!; // OCTET STRING
         if (oid === BASIC_CONSTRAINTS_OID) {
           const bcSeq = readTlv(der, valTlv.valueStart, valTlv.valueEnd);
           const bcParts = children(der, bcSeq);
-          if (bcParts.length > 0 && bcParts[0]!.tagNumber === 1 && der[bcParts[0]!.valueStart] !== 0) {
+          if (
+            bcParts.length > 0 &&
+            bcParts[0]!.tagNumber === 1 &&
+            bcParts[0]!.valueEnd - bcParts[0]!.valueStart === 1 &&
+            der[bcParts[0]!.valueStart] !== 0
+          ) {
             isCa = true;
           }
         } else if (oid === KEY_USAGE_OID) {
           const kuBits = readTlv(der, valTlv.valueStart, valTlv.valueEnd);
-          // Bit 5 (0-indexed MSB) is keyCertSign => byte 1, bit mask 0x04
-          if (kuBits.valueEnd - kuBits.valueStart >= 2) {
+          // Bit 5 (0-indexed MSB) is keyCertSign => byte 1, bit mask 0x04.
+          // Reject absent/short BIT STRING or unused-bit count masking off bit 5.
+          const kuLen = kuBits.valueEnd - kuBits.valueStart;
+          if (kuBits.tagNumber !== 3 || kuLen < 2) {
+            keyCertSignAllowed = false;
+          } else {
+            const unusedBits = der[kuBits.valueStart]!;
             const firstOctet = der[kuBits.valueStart + 1]!;
-            keyCertSignAllowed = (firstOctet & 0x04) !== 0;
+            const bit5Present = kuLen > 2 || unusedBits <= 2;
+            keyCertSignAllowed = bit5Present && (firstOctet & 0x04) !== 0;
           }
         } else if (oid === KEY_ATTESTATION_OID) {
           attestationExtension = der.subarray(valTlv.valueStart, valTlv.valueEnd);
@@ -375,11 +437,17 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
 
 function derEcdsaToP1363(der: Uint8Array, componentSize: number): Uint8Array {
   const seq = readTlv(der, 0);
+  if (!seq.constructed || seq.tagNumber !== 16 || seq.next !== der.length) {
+    throw new Error('Bad ECDSA DER SEQUENCE');
+  }
   const parts = children(der, seq);
   if (parts.length !== 2) throw new Error('Bad ECDSA DER');
   const out = new Uint8Array(componentSize * 2);
   for (let i = 0; i < 2; i++) {
     const p = parts[i]!;
+    if (p.tagNumber !== 2 || p.valueStart >= p.valueEnd || (der[p.valueStart]! & 0x80) !== 0) {
+      throw new Error('Bad ECDSA INTEGER component');
+    }
     let start = p.valueStart;
     while (start < p.valueEnd - 1 && der[start] === 0) start++;
     const len = p.valueEnd - start;
@@ -390,57 +458,66 @@ function derEcdsaToP1363(der: Uint8Array, componentSize: number): Uint8Array {
 }
 
 async function verifyCertSignature(subject: ParsedX509, issuer: ParsedX509): Promise<boolean> {
-  // RSA PKCS#1 v1.5 (SHA-256: 1.2.840.113549.1.1.11, SHA-384: .12, SHA-512: .13)
-  if (issuer.spkiAlgOid === '1.2.840.113549.1.1.1') {
-    const hash =
-      subject.sigAlgOid === '1.2.840.113549.1.1.11'
-        ? 'SHA-256'
-        : subject.sigAlgOid === '1.2.840.113549.1.1.12'
-          ? 'SHA-384'
-          : subject.sigAlgOid === '1.2.840.113549.1.1.13'
-            ? 'SHA-512'
-            : null;
-    if (!hash) return false;
-    const key = await crypto.subtle.importKey(
-      'spki',
-      issuer.spkiBytes,
-      { name: 'RSASSA-PKCS1-v1_5', hash },
-      false,
-      ['verify'],
-    );
-    return crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, subject.signatureBytes, subject.tbsBytes);
-  }
+  try {
+    // RSA PKCS#1 v1.5 (SHA-256: 1.2.840.113549.1.1.11, SHA-384: .12, SHA-512: .13)
+    if (issuer.spkiAlgOid === '1.2.840.113549.1.1.1') {
+      const hash =
+        subject.sigAlgOid === '1.2.840.113549.1.1.11'
+          ? 'SHA-256'
+          : subject.sigAlgOid === '1.2.840.113549.1.1.12'
+            ? 'SHA-384'
+            : subject.sigAlgOid === '1.2.840.113549.1.1.13'
+              ? 'SHA-512'
+              : null;
+      if (!hash) return false;
+      const key = await crypto.subtle.importKey(
+        'spki',
+        issuer.spkiBytes,
+        { name: 'RSASSA-PKCS1-v1_5', hash },
+        false,
+        ['verify'],
+      );
+      return await crypto.subtle.verify(
+        'RSASSA-PKCS1-v1_5',
+        key,
+        subject.signatureBytes,
+        subject.tbsBytes,
+      );
+    }
 
-  // ECDSA (1.2.840.10045.2.1): P-256 (1.2.840.10045.3.1.7) or P-384 (1.3.132.0.34)
-  if (issuer.spkiAlgOid === '1.2.840.10045.2.1') {
-    const namedCurve =
-      issuer.spkiCurveOid === '1.2.840.10045.3.1.7'
-        ? 'P-256'
-        : issuer.spkiCurveOid === '1.3.132.0.34'
-          ? 'P-384'
-          : null;
-    const hash =
-      subject.sigAlgOid === '1.2.840.10045.4.3.2'
-        ? 'SHA-256'
-        : subject.sigAlgOid === '1.2.840.10045.4.3.3'
-          ? 'SHA-384'
-          : subject.sigAlgOid === '1.2.840.10045.4.3.4'
-            ? 'SHA-512'
+    // ECDSA (1.2.840.10045.2.1): P-256 (1.2.840.10045.3.1.7) or P-384 (1.3.132.0.34)
+    if (issuer.spkiAlgOid === '1.2.840.10045.2.1') {
+      const namedCurve =
+        issuer.spkiCurveOid === '1.2.840.10045.3.1.7'
+          ? 'P-256'
+          : issuer.spkiCurveOid === '1.3.132.0.34'
+            ? 'P-384'
             : null;
-    if (!namedCurve || !hash) return false;
-    const componentSize = namedCurve === 'P-256' ? 32 : 48;
-    const key = await crypto.subtle.importKey(
-      'spki',
-      issuer.spkiBytes,
-      { name: 'ECDSA', namedCurve },
-      false,
-      ['verify'],
-    );
-    const p1363 = derEcdsaToP1363(subject.signatureBytes, componentSize);
-    return crypto.subtle.verify({ name: 'ECDSA', hash }, key, p1363, subject.tbsBytes);
-  }
+      const hash =
+        subject.sigAlgOid === '1.2.840.10045.4.3.2'
+          ? 'SHA-256'
+          : subject.sigAlgOid === '1.2.840.10045.4.3.3'
+            ? 'SHA-384'
+            : subject.sigAlgOid === '1.2.840.10045.4.3.4'
+              ? 'SHA-512'
+              : null;
+      if (!namedCurve || !hash) return false;
+      const componentSize = namedCurve === 'P-256' ? 32 : 48;
+      const key = await crypto.subtle.importKey(
+        'spki',
+        issuer.spkiBytes,
+        { name: 'ECDSA', namedCurve },
+        false,
+        ['verify'],
+      );
+      const p1363 = derEcdsaToP1363(subject.signatureBytes, componentSize);
+      return await crypto.subtle.verify({ name: 'ECDSA', hash }, key, p1363, subject.tbsBytes);
+    }
 
-  return false;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 export interface ServerAttestationResult {
@@ -453,8 +530,19 @@ export interface ServerAttestationResult {
   isRkp: boolean;
 }
 
+function decodeSecurityLevel(v: number): ServerAttestationResult['securityLevel'] {
+  return v === 0
+    ? 'SOFTWARE'
+    : v === 1
+      ? 'TRUSTED_ENVIRONMENT'
+      : v === 2
+        ? 'STRONG_BOX'
+        : 'UNKNOWN';
+}
+
 function parseKeyDescription(extBytes: Uint8Array): {
   securityLevel: ServerAttestationResult['securityLevel'];
+  keymasterSecurityLevel: ServerAttestationResult['securityLevel'];
   challenge: Uint8Array;
   deviceLocked: boolean | null;
   bootState: ServerAttestationResult['bootState'];
@@ -466,15 +554,8 @@ function parseKeyDescription(extBytes: Uint8Array): {
   const fields = children(extBytes, desc);
   if (fields.length < 8) throw new Error('Short KeyDescription');
 
-  const secVal = readSmallInt(extBytes, fields[1]!);
-  const securityLevel =
-    secVal === 0
-      ? 'SOFTWARE'
-      : secVal === 1
-        ? 'TRUSTED_ENVIRONMENT'
-        : secVal === 2
-          ? 'STRONG_BOX'
-          : 'UNKNOWN';
+  const securityLevel = decodeSecurityLevel(readSmallInt(extBytes, fields[1]!));
+  const keymasterSecurityLevel = decodeSecurityLevel(readSmallInt(extBytes, fields[3]!));
 
   const challenge = extBytes.subarray(fields[4]!.valueStart, fields[4]!.valueEnd);
 
@@ -515,7 +596,11 @@ function parseKeyDescription(extBytes: Uint8Array): {
       const rotSeq = readTlv(extBytes, hw.valueStart, hw.valueEnd);
       const parts = children(extBytes, rotSeq);
       if (parts.length >= 3) {
-        deviceLocked = extBytes[parts[1]!.valueStart] !== 0;
+        const lockTlv = parts[1]!;
+        if (lockTlv.tagNumber !== 1 || lockTlv.valueEnd - lockTlv.valueStart !== 1) {
+          throw new Error('Malformed RootOfTrust deviceLocked BOOLEAN');
+        }
+        deviceLocked = extBytes[lockTlv.valueStart] !== 0;
         const b = readSmallInt(extBytes, parts[2]!);
         bootState =
           b === 0
@@ -533,6 +618,7 @@ function parseKeyDescription(extBytes: Uint8Array): {
 
   return {
     securityLevel,
+    keymasterSecurityLevel,
     challenge,
     deviceLocked,
     bootState,
@@ -543,21 +629,37 @@ function parseKeyDescription(extBytes: Uint8Array): {
 
 async function fetchRevokedSerials(fetcher: typeof fetch, url: string): Promise<Set<string>> {
   const now = Date.now();
-  if (cachedRevocations && cachedRevocations.expiresAtMs > now) {
-    return cachedRevocations.serials;
+  const cached = cachedRevocations.get(url);
+  if (cached && cached.expiresAtMs > now) {
+    return cached.serials;
   }
-  const res = await fetcher(url, { headers: { accept: 'application/json' } });
+  let res: Response;
+  try {
+    res = await fetcher(url, { headers: { accept: 'application/json' } });
+  } catch {
+    throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Unable to reach revocation status endpoint.');
+  }
   if (!res.ok) {
     throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Unable to fetch revocation status.');
   }
-  const json = (await res.json()) as { entries?: Record<string, unknown> };
-  const serials = new Set<string>();
-  if (json.entries && typeof json.entries === 'object') {
-    for (const k of Object.keys(json.entries)) {
-      serials.add(k.trim().toLowerCase().replace(/^0+/, '') || '0');
+  let json: { entries?: Record<string, unknown> };
+  try {
+    const raw: unknown = await res.json();
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new Error('Non-object revocation response');
     }
+    json = raw as { entries?: Record<string, unknown> };
+  } catch {
+    throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Invalid revocation status JSON.');
   }
-  cachedRevocations = { serials, expiresAtMs: now + REVOCATION_CACHE_TTL_MS };
+  if (!json.entries || typeof json.entries !== 'object' || Array.isArray(json.entries)) {
+    throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Missing entries map in revocation status.');
+  }
+  const serials = new Set<string>();
+  for (const k of Object.keys(json.entries)) {
+    serials.add(k.trim().toLowerCase().replace(/^0+/, '') || '0');
+  }
+  cachedRevocations.set(url, { serials, expiresAtMs: now + REVOCATION_CACHE_TTL_MS });
   return serials;
 }
 
@@ -599,7 +701,12 @@ export async function verifyAndroidKeyAttestation(
 
   // Bind the leaf attestation certificate directly to the registered device public key when supplied.
   if (options.expectedLeafSpkiBase64) {
-    const expectedSpki = fromBase64(options.expectedLeafSpkiBase64);
+    let expectedSpki: Uint8Array;
+    try {
+      expectedSpki = fromBase64(options.expectedLeafSpkiBase64);
+    } catch {
+      throw new HttpError(401, 'ATTESTATION_KEY_MISMATCH', 'Malformed expectedLeafSpkiBase64.');
+    }
     if (!bytesEqual(leaf.spkiBytes, expectedSpki)) {
       throw new HttpError(401, 'ATTESTATION_KEY_MISMATCH', 'Attestation leaf key does not match devicePublicKey.');
     }
@@ -661,7 +768,9 @@ export async function verifyAndroidKeyAttestation(
     throw new HttpError(401, 'ATTESTATION_CHALLENGE_MISMATCH', 'Attestation challenge mismatch.');
   }
 
-  if (record.securityLevel !== 'TRUSTED_ENVIRONMENT' && record.securityLevel !== 'STRONG_BOX') {
+  const isHwLevel = (lvl: ServerAttestationResult['securityLevel']) =>
+    lvl === 'TRUSTED_ENVIRONMENT' || lvl === 'STRONG_BOX';
+  if (!isHwLevel(record.securityLevel) || !isHwLevel(record.keymasterSecurityLevel)) {
     throw new HttpError(401, 'ATTESTATION_SOFTWARE_ONLY', 'Software-only attestation is not accepted.');
   }
 
@@ -669,16 +778,12 @@ export async function verifyAndroidKeyAttestation(
     throw new HttpError(401, 'ATTESTATION_BOOT_COMPROMISED', 'Device bootloader unlocked or unverified OS boot.');
   }
 
-  if (options.expectedPackageName && record.applicationPackages.length > 0) {
+  if (options.expectedPackageName) {
     if (!record.applicationPackages.includes(options.expectedPackageName)) {
       throw new HttpError(401, 'ATTESTATION_APP_MISMATCH', 'Attestation application package mismatch.');
     }
   }
-  if (
-    options.expectedSigningDigests &&
-    options.expectedSigningDigests.length > 0 &&
-    record.applicationSignatureDigests.length > 0
-  ) {
+  if (options.expectedSigningDigests && options.expectedSigningDigests.length > 0) {
     const allowed = new Set(options.expectedSigningDigests.map((d) => d.replace(/:/g, '').toLowerCase()));
     const matched = record.applicationSignatureDigests.some((d) => allowed.has(d.toLowerCase()));
     if (!matched) {

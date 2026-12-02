@@ -408,4 +408,86 @@ fn zeroize_and_constant_time_digest_helpers_work() {
     assert_eq!(h1.len(), 64);
     assert!(constant_time_sha256_eq(&h1, &h1.to_uppercase()));
     assert!(!constant_time_sha256_eq(&h1, &"0".repeat(64)));
+    assert!(!constant_time_sha256_eq(&"z".repeat(64), &"z".repeat(64)));
+}
+
+#[test]
+fn cycle_1_security_regressions() {
+    // 1. Non-canonical IPv4, bare home.arpa, double trailing dots, and non-global IPv6
+    for bad in [
+        "https://0177.0.0.1/",
+        "https://127.1/",
+        "https://0x7f.0.0.1/",
+        "https://home.arpa/",
+        "https://example.com../",
+        "https://[::127.0.0.1]/",
+        "https://[2001:db8::1]/",
+        "https://[3fff::1]/",
+        "https://[2002:7f00:1::1]/",
+        "https://[100::1]/",
+    ] {
+        assert!(
+            normalize_and_validate_url(bad, true).is_err(),
+            "Expected blocked URL: {bad}"
+        );
+    }
+    let canon = normalize_and_validate_url("https://Example.COM./path", false).unwrap();
+    assert_eq!(canon.normalized_url, "https://example.com/path");
+    assert_eq!(canon.host, "example.com");
+
+    // 2. Airlock strips <script> containing "<body>" and removes SSRF hrefs from sanitized_html
+    let tricky_html = r#"<html><head><script>var s="<body>";alert(1)</script></head><body><p>Safe</p><a href="http://127.0.0.1/admin">loop</a><a href="http://example.com/a?utm_source=x">ok</a></body></html>"#;
+    let doc = sanitize_for_airlock("https://example.com/", tricky_html).unwrap();
+    assert!(!doc.sanitized_html.contains("alert(1)"));
+    assert!(!doc.sanitized_html.contains("127.0.0.1"));
+    assert!(!doc.sanitized_html.contains("utm_source"));
+    assert!(doc.sanitized_html.contains("https://example.com/a"));
+
+    // 3. threat_hash rejects non-ASCII sha256p without panicking, stages atomically, and strips #fragment
+    let mut store = LocalThreatHashStore::new();
+    let before_len = store.len();
+    assert!(store
+        .load_feed_lines("host:good.example\nsha256p:あいうえおかきくけこさ\n")
+        .is_err());
+    assert_eq!(store.len(), before_len);
+    assert_eq!(
+        store
+            .load_feed_lines("url:https://phish.example/login\n")
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .check("phish.example", Some("https://phish.example./login#frag"))
+            .blocked
+    );
+
+    // 4. reranker handles usize::MAX rank_index without overflow and ignores whitespace-padded snippets
+    let reranked = rerank_results(
+        &[
+            RawSearchResult {
+                title: "A".into(),
+                url: "https://example.com/1".into(),
+                snippet: "real snippet".into(),
+                engine: "brave".into(),
+                rank_index: usize::MAX,
+            },
+            RawSearchResult {
+                title: "A".into(),
+                url: "https://example.com/1".into(),
+                snippet: "                    ".into(),
+                engine: "searxng".into(),
+                rank_index: 1,
+            },
+        ],
+        "",
+        true,
+    );
+    assert_eq!(reranked.results.len(), 1);
+    assert_eq!(reranked.results[0].snippet, "real snippet");
+
+    // 5. DNS wire rejects IP literals and TC=1 truncated responses
+    assert!(build_dns_query("1.1.1.1", DNS_TYPE_A).is_err());
+    let tc_pkt = vec![0x00, 0x00, 0x83, 0x80, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(parse_dns_response_ips(&tc_pkt).is_err());
 }

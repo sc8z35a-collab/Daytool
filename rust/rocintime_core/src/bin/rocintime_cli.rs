@@ -17,7 +17,8 @@ use rocintime_core::capsule::{
 use rocintime_core::kdf::Argon2Config;
 use rocintime_core::params::{LockDuration, DRAND_PUBLIC_KEY_G2};
 use rocintime_core::signing::{
-    DualPqKeypair, DualPqPublicKey, DualPqSignature, CTX_WASM_V1, DUAL_PQ_PACKED_SEED_LEN,
+    pinned_release_public_key_checked, verify_wasm_for_embed, DualPqKeypair, DualPqPublicKey,
+    DualPqSignature, CTX_WASM_V1, DUAL_PQ_PACKED_SEED_LEN,
 };
 use rocintime_core::streaming::{
     inspect_file_summary_streaming, scrub_files_streaming, seal_files_streaming,
@@ -157,22 +158,21 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
         Some(ref p) => Some(fs::read(p).map_err(|e| e.to_string())?),
         None => None,
     };
-    let wasm_sig: Option<DualPqSigHex> = match wasm_sig_path {
+    let wasm_sig_raw: Option<String> = match wasm_sig_path {
         Some(ref p) => {
-            let txt = fs::read_to_string(p).map_err(|e| e.to_string())?;
-            let v: serde_json::Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
-            Some(DualPqSigHex {
-                mldsa65_sig_hex: v["mldsa65_sig_hex"]
-                    .as_str()
-                    .ok_or("missing mldsa65_sig_hex")?
-                    .to_string(),
-                slh_dsa_sha2_128s_sig_hex: v["slh_dsa_sha2_128s_sig_hex"]
-                    .as_str()
-                    .ok_or("missing slh_dsa_sha2_128s_sig_hex")?
-                    .to_string(),
-            })
+            if wasm_bytes.is_none() {
+                return Err("--wasm-sig-json requires --wasm".into());
+            }
+            Some(fs::read_to_string(p).map_err(|e| e.to_string())?)
         }
         None => None,
+    };
+    let wasm_sig: Option<DualPqSigHex> = if let Some(ref bytes) = wasm_bytes {
+        let pinned = pinned_release_public_key_checked().map_err(|e| e.to_string())?;
+        verify_wasm_for_embed(bytes, wasm_sig_raw.as_deref(), pinned.as_ref())
+            .map_err(|e| e.to_string())?
+    } else {
+        None
     };
 
     let argon2 = if fast_kdf {
@@ -422,14 +422,20 @@ fn cmd_keygen_pqc(args: &[String]) -> Result<(), String> {
     let seed_p = out_seed.ok_or("missing --out-seed")?;
     let pub_p = out_pub.ok_or("missing --out-pub")?;
 
-    let (kp, mut seed) = DualPqKeypair::generate_with_packed_seed().map_err(|e| e.to_string())?;
-    fs::write(&seed_p, seed).map_err(|e| e.to_string())?;
-    seed.zeroize();
-    #[cfg(unix)]
+    let (kp, raw_seed) = DualPqKeypair::generate_with_packed_seed().map_err(|e| e.to_string())?;
+    let seed = zeroize::Zeroizing::new(raw_seed);
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&seed_p, fs::Permissions::from_mode(0o600))
-            .map_err(|e| e.to_string())?;
+        use std::io::Write as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&seed_p).map_err(|e| e.to_string())?;
+        f.write_all(&*seed).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
     }
 
     let pk = kp.public_key();
