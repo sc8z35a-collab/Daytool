@@ -15,7 +15,7 @@
 set -euo pipefail
 umask 077
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(dirname "${BASH_SOURCE[0]}")/..")"
 CLI="${ROOT}/rust/rocintime_core/target/release/rocintime-cli"
 DEFAULT_WASM="${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm"
 
@@ -34,16 +34,21 @@ case "${cmd}" in
       echo "Usage: $0 keygen <offline_dir_outside_repo>" >&2
       exit 2
     fi
-    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${OUT_DIR}")"
+    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${OUT_DIR}")"
     if [[ "${ABS_OUT}" == "${ROOT}" || "${ABS_OUT}" == "${ROOT}/"* ]]; then
       echo "ERROR (Q37): Refusing to write offline PQC seed inside git repository (${ROOT})." >&2
       exit 1
     fi
     mkdir -p "${ABS_OUT}"
+    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${ABS_OUT}")"
+    if [[ "${ABS_OUT}" == "${ROOT}" || "${ABS_OUT}" == "${ROOT}/"* ]]; then
+      echo "ERROR (Q37): Refusing to write offline PQC seed inside git repository (${ROOT})." >&2
+      exit 1
+    fi
     ensure_cli
     SEED="${ABS_OUT}/rocintime_release.pqc.seed"
     PUB="${ABS_OUT}/rocintime_release_pub.json"
-    if [[ -e "${SEED}" ]]; then
+    if [[ -e "${SEED}" || -L "${SEED}" ]]; then
       echo "ERROR: ${SEED} already exists; refusing to overwrite existing root key." >&2
       exit 1
     fi
@@ -61,7 +66,7 @@ PY
     SEED="${2:-}"
     WASM="${3:-${DEFAULT_WASM}}"
     OUT_SIG="${4:-${WASM}.pqc.sig.json}"
-    if [[ -z "${SEED}" || ! -f "${SEED}" ]]; then
+    if [[ -z "${SEED}" || ! -f "${SEED}" || -L "${SEED}" ]]; then
       echo "Usage: $0 sign <seed_file> [wasm_path] [out_sig_json]" >&2
       exit 2
     fi

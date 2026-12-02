@@ -130,23 +130,22 @@ fn hash_round_to_g1(round: u64) -> G1Projective {
 }
 
 fn h2_mask(gt: &Gt) -> [u8; 32] {
+    let gt_bytes = zeroize::Zeroizing::new(gt.to_bytes());
     let mut h = Sha256::new();
     h.update(IBE_H2_DOMAIN);
-    h.update(gt.to_bytes());
+    h.update(*gt_bytes);
     h.finalize().into()
 }
 
 fn h3_scalar(sigma: &[u8; 32], k_time: &[u8; 32]) -> Result<Scalar> {
-    let mut ikm = [0u8; 64];
+    let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
     ikm[0..32].copy_from_slice(sigma);
     ikm[32..64].copy_from_slice(k_time);
-    let hk = Hkdf::<Sha512>::new(Some(IBE_H3_SALT), &ikm);
-    let mut wide = [0u8; 64];
-    hk.expand(IBE_H3_INFO, &mut wide)
+    let hk = Hkdf::<Sha512>::new(Some(IBE_H3_SALT), &*ikm);
+    let mut wide = zeroize::Zeroizing::new([0u8; 64]);
+    hk.expand(IBE_H3_INFO, &mut *wide)
         .map_err(|_| RocinError::Crypto("IBE H3 HKDF expand failed"))?;
     let r = Scalar::from_bytes_wide(&wide);
-    ikm.zeroize();
-    wide.zeroize();
     if bool::from(r.is_zero()) {
         return Err(RocinError::Crypto("IBE H3 derived zero scalar"));
     }
@@ -318,10 +317,17 @@ pub fn verify_quorum_current_round(observations: &[(u64, [u8; 48])]) -> Result<u
     verify_quorum_with_pk(&DRAND_PUBLIC_KEY_G2, observations)
 }
 
+const MAX_QUORUM_OBSERVATIONS: usize = 32;
+
 pub fn verify_quorum_with_pk(pk_g2: &[u8; 96], observations: &[(u64, [u8; 48])]) -> Result<u64> {
     if observations.len() < 2 {
         return Err(RocinError::BeaconMismatch(
             "at least 2 independent relay observations required".into(),
+        ));
+    }
+    if observations.len() > MAX_QUORUM_OBSERVATIONS {
+        return Err(RocinError::BeaconMismatch(
+            "too many relay observations supplied".into(),
         ));
     }
     let mut min_round = u64::MAX;

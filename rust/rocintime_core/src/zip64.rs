@@ -47,9 +47,13 @@ fn validate_entry_name(name: &str) -> Result<()> {
         ));
     }
     if name.starts_with('/')
+        || name.ends_with('/')
         || name.starts_with('\\')
-        || name.contains("..")
         || name.contains('\\')
+        || name.contains(':')
+        || name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(RocinError::InvalidInput(format!(
@@ -322,6 +326,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
         let mut total_entries = total_entries_16 as u64;
         let mut cd_size = u32::from_le_bytes(eocd[12..16].try_into().unwrap()) as u64;
         let mut cd_offset = u32::from_le_bytes(eocd[16..20].try_into().unwrap()) as u64;
+        let mut cd_upper_bound = eocd_pos;
 
         // Check for ZIP64 EOCD Locator immediately preceding EOCD.
         if eocd_pos >= 20 {
@@ -347,6 +352,15 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 if u32::from_le_bytes(z64[0..4].try_into().unwrap()) != SIG_ZIP64_EOCD {
                     return Err(RocinError::Format("bad ZIP64 EOCD signature".into()));
                 }
+                let z64_rec_size = u64::from_le_bytes(z64[4..12].try_into().unwrap());
+                if z64_rec_size < 44
+                    || z64_offset
+                        .checked_add(12)
+                        .and_then(|o| o.checked_add(z64_rec_size))
+                        .is_none_or(|end| end > eocd_pos - 20)
+                {
+                    return Err(RocinError::Format("invalid ZIP64 EOCD record size".into()));
+                }
                 let z64_disk_no = u32::from_le_bytes(z64[16..20].try_into().unwrap());
                 let z64_cd_disk = u32::from_le_bytes(z64[20..24].try_into().unwrap());
                 let z64_disk_entries = u64::from_le_bytes(z64[24..32].try_into().unwrap());
@@ -356,6 +370,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 }
                 cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
                 cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
+                cd_upper_bound = z64_offset;
             }
         }
 
@@ -369,7 +384,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
         }
         if cd_offset
             .checked_add(cd_size)
-            .is_none_or(|end| end > file_len)
+            .is_none_or(|end| end > cd_upper_bound)
         {
             return Err(RocinError::Format(
                 "ZIP central directory out of bounds".into(),
@@ -451,7 +466,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
             }
 
             // Verify Local File Header at lfh_offset.
-            if lfh_offset.checked_add(30).is_none_or(|end| end > file_len) {
+            if lfh_offset.checked_add(30).is_none_or(|end| end > cd_offset) {
                 return Err(RocinError::Format("local file header out of bounds".into()));
             }
             inner.seek(SeekFrom::Start(lfh_offset))?;
@@ -470,6 +485,14 @@ impl<R: Read + Seek> Zip64Reader<R> {
             if lfh_method != METHOD_STORE {
                 return Err(RocinError::Format("LFH compression method != Store".into()));
             }
+            let lfh_crc32 = u32::from_le_bytes(lfh[14..18].try_into().unwrap());
+            if lfh_crc32 != crc32 {
+                return Err(RocinError::Format(
+                    "LFH CRC-32 mismatch with central directory".into(),
+                ));
+            }
+            let lfh_comp_32 = u32::from_le_bytes(lfh[18..22].try_into().unwrap());
+            let lfh_uncomp_32 = u32::from_le_bytes(lfh[22..26].try_into().unwrap());
             let lfh_name_len = u16::from_le_bytes(lfh[26..28].try_into().unwrap()) as u64;
             let lfh_extra_len = u16::from_le_bytes(lfh[28..30].try_into().unwrap()) as u64;
             if lfh_name_len != name.len() as u64 {
@@ -484,7 +507,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 .ok_or_else(|| RocinError::Format("ZIP data_offset overflow".into()))?;
             if data_offset
                 .checked_add(uncomp_size)
-                .is_none_or(|end| end > file_len)
+                .is_none_or(|end| end > cd_offset)
             {
                 return Err(RocinError::Format("ZIP entry data out of bounds".into()));
             }
@@ -493,6 +516,15 @@ impl<R: Read + Seek> Zip64Reader<R> {
             if lfh_name.as_slice() != name.as_bytes() {
                 return Err(RocinError::Format(
                     "LFH entry name mismatch with central directory".into(),
+                ));
+            }
+            let mut lfh_extra = vec![0u8; lfh_extra_len as usize];
+            inner.read_exact(&mut lfh_extra)?;
+            let (lfh_uncomp, lfh_comp, _) =
+                parse_zip64_extra(&lfh_extra, lfh_uncomp_32, lfh_comp_32, 0)?;
+            if lfh_uncomp != uncomp_size || lfh_comp != comp_size {
+                return Err(RocinError::Format(
+                    "LFH entry size mismatch with central directory".into(),
                 ));
             }
 
@@ -572,16 +604,19 @@ fn parse_zip64_extra(
     let mut uncomp = uncomp_32 as u64;
     let mut comp = comp_32 as u64;
     let mut lfh = lfh_32 as u64;
+    let needs_z64 = uncomp_32 == u32::MAX || comp_32 == u32::MAX || lfh_32 == u32::MAX;
+    let mut found_z64 = false;
 
     let mut i = 0usize;
     while i + 4 <= extra.len() {
         let tag = u16::from_le_bytes(extra[i..i + 2].try_into().unwrap());
         let sz = u16::from_le_bytes(extra[i + 2..i + 4].try_into().unwrap()) as usize;
         i += 4;
-        if i + sz > extra.len() {
+        if i.checked_add(sz).is_none_or(|end| end > extra.len()) {
             return Err(RocinError::Format("truncated ZIP extra field".into()));
         }
         if tag == ZIP64_EXTRA_TAG {
+            found_z64 = true;
             let mut p = i;
             if uncomp_32 == u32::MAX {
                 if p + 8 > i + sz {
@@ -608,10 +643,10 @@ fn parse_zip64_extra(
         i += sz;
     }
 
-    if (uncomp_32 == u32::MAX && uncomp == u32::MAX as u64)
-        || (comp_32 == u32::MAX && comp == u32::MAX as u64)
-    {
-        // Valid if actual size is literally u32::MAX, so we trust parsed ZIP64 field.
+    if needs_z64 && !found_z64 {
+        return Err(RocinError::Format(
+            "ZIP64 sentinel present without ZIP64 extra field".into(),
+        ));
     }
     Ok((uncomp, comp, lfh))
 }

@@ -89,10 +89,12 @@ mod page_lock {
             // SAFETY: sysconf(_SC_PAGESIZE) has no pointer arguments and is thread-safe.
             let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if sz > 0 {
-                sz as usize
-            } else {
-                4096
+                let ps = sz as usize;
+                if ps.is_power_of_two() {
+                    return ps;
+                }
             }
+            4096
         })
     }
 
@@ -118,6 +120,15 @@ mod page_lock {
         let mut page = first_page;
         loop {
             let count = guard.get(&page).copied().unwrap_or(0);
+            if count == usize::MAX {
+                for p in newly_locked {
+                    // SAFETY: page was locked by this call and had refcount 0.
+                    unsafe {
+                        libc::munlock(p as *const libc::c_void, ps);
+                    }
+                }
+                return false;
+            }
             if count == 0 {
                 // SAFETY: `page` is page-aligned and overlaps the live allocation `data`.
                 let rc = unsafe { libc::mlock(page as *const libc::c_void, ps) };
@@ -143,7 +154,8 @@ mod page_lock {
 
         let mut page = first_page;
         loop {
-            *guard.entry(page).or_insert(0) += 1;
+            let entry = guard.entry(page).or_insert(0);
+            *entry = entry.saturating_add(1);
             if page == last_page {
                 break;
             }

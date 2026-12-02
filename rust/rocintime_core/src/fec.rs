@@ -61,6 +61,45 @@ pub fn compute_capsule_merkle_root(super_stripe_roots: &[[u8; 32]]) -> [u8; 32] 
     h.finalize().into()
 }
 
+fn checked_super_stripe_dims(
+    interleave_stripes: usize,
+    k_per_stripe: usize,
+    shard_len: usize,
+) -> Result<(usize, usize, usize, usize)> {
+    if interleave_stripes == 0 || k_per_stripe == 0 || k_per_stripe > 32_768 {
+        return Err(RocinError::InvalidInput(
+            "invalid FEC interleave_stripes or k_per_stripe".into(),
+        ));
+    }
+    if shard_len == 0 || shard_len % 2 != 0 {
+        return Err(RocinError::InvalidInput(
+            "shard_len must be non-zero and even".into(),
+        ));
+    }
+    let shards_per_stripe = k_per_stripe
+        .checked_mul(2)
+        .ok_or_else(|| RocinError::Format("FEC shards_per_stripe overflow".into()))?;
+    let total_shards = interleave_stripes
+        .checked_mul(shards_per_stripe)
+        .ok_or_else(|| RocinError::Format("FEC total_shards overflow".into()))?;
+    let data_region_len = total_shards
+        .checked_mul(shard_len)
+        .ok_or_else(|| RocinError::Format("FEC data_region_len overflow".into()))?;
+    let tmr_len = total_shards
+        .checked_mul(32)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| RocinError::Format("FEC TMR table length overflow".into()))?;
+    let expected_wire = data_region_len
+        .checked_add(tmr_len)
+        .ok_or_else(|| RocinError::Format("FEC wire length overflow".into()))?;
+    Ok((
+        shards_per_stripe,
+        total_shards,
+        data_region_len,
+        expected_wire,
+    ))
+}
+
 /// Encodes `interleave_stripes * k_per_stripe` data shards (each `shard_len` bytes) into one
 /// interleaved Super-Stripe with 100% RS-FEC (`M = K`) and a 3x TMR shard hash table.
 ///
@@ -76,16 +115,20 @@ pub fn encode_super_stripe(
     k_per_stripe: usize,
     shard_len: usize,
 ) -> Result<EncodedSuperStripe> {
-    let expected_data = interleave_stripes * k_per_stripe;
+    let (shards_per_stripe, total_shards, _data_region_len, wire_len) =
+        checked_super_stripe_dims(interleave_stripes, k_per_stripe, shard_len)?;
+    let expected_data = interleave_stripes
+        .checked_mul(k_per_stripe)
+        .ok_or_else(|| RocinError::Format("FEC expected_data overflow".into()))?;
     if data_shards.len() != expected_data {
         return Err(RocinError::InvalidInput(format!(
             "expected {expected_data} data shards, got {}",
             data_shards.len()
         )));
     }
-    if shard_len == 0 || shard_len % 2 != 0 {
+    if data_shards.iter().any(|s| s.len() != shard_len) {
         return Err(RocinError::InvalidInput(
-            "shard_len must be non-zero and even".into(),
+            "all data shards must match shard_len".into(),
         ));
     }
 
@@ -107,10 +150,7 @@ pub fn encode_super_stripe(
         .map(encode_stripe)
         .collect::<Result<Vec<_>>>()?;
 
-    let shards_per_stripe = 2 * k_per_stripe;
-    let total_shards = interleave_stripes * shards_per_stripe;
     let hash_table_bytes = total_shards * 32;
-    let wire_len = total_shards * shard_len + 3 * hash_table_bytes;
     let mut wire_bytes = Vec::with_capacity(wire_len);
     let mut shard_hashes = Vec::with_capacity(total_shards);
 
@@ -161,8 +201,13 @@ pub fn recover_tmr_hash_table(
     total_shards: usize,
     expected_root: Option<&[u8; 32]>,
 ) -> Result<(Vec<[u8; 32]>, bool)> {
-    let table_len = total_shards * 32;
-    if tmr_bytes.len() != 3 * table_len {
+    let table_len = total_shards
+        .checked_mul(32)
+        .ok_or_else(|| RocinError::Format("TMR hash table size overflow".into()))?;
+    let expected_tmr_len = table_len
+        .checked_mul(3)
+        .ok_or_else(|| RocinError::Format("TMR hash table size overflow".into()))?;
+    if total_shards == 0 || tmr_bytes.len() != expected_tmr_len {
         return Err(RocinError::Format("invalid TMR hash table size".into()));
     }
     let c0 = &tmr_bytes[0..table_len];
@@ -224,10 +269,8 @@ pub fn inspect_super_stripe_health(
     shard_len: usize,
     expected_root: Option<&[u8; 32]>,
 ) -> Result<SuperStripeHealth> {
-    let shards_per_stripe = 2 * k_per_stripe;
-    let total_shards = interleave_stripes * shards_per_stripe;
-    let data_region_len = total_shards * shard_len;
-    let expected_wire = data_region_len + 3 * total_shards * 32;
+    let (shards_per_stripe, total_shards, data_region_len, expected_wire) =
+        checked_super_stripe_dims(interleave_stripes, k_per_stripe, shard_len)?;
     if wire_bytes.len() != expected_wire {
         return Err(RocinError::Format(
             "Super-Stripe wire length mismatch".into(),
@@ -296,10 +339,8 @@ pub fn decode_or_merge_super_stripe(
             "at least one Super-Stripe copy is required".into(),
         ));
     }
-    let shards_per_stripe = 2 * k_per_stripe;
-    let total_shards = interleave_stripes * shards_per_stripe;
-    let data_region_len = total_shards * shard_len;
-    let expected_wire = data_region_len + 3 * total_shards * 32;
+    let (shards_per_stripe, total_shards, data_region_len, expected_wire) =
+        checked_super_stripe_dims(interleave_stripes, k_per_stripe, shard_len)?;
 
     for c in copies {
         if c.len() != expected_wire {

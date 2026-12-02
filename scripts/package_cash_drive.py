@@ -151,9 +151,14 @@ def _strip_inline_comment(val: str) -> str:
         return ""
     if val[0] in ("'", '"'):
         q = val[0]
-        end = val.find(q, 1)
-        if end != -1:
-            return val[: end + 1]
+        i = 1
+        while i < len(val):
+            if q == '"' and val[i] == "\\":
+                i += 2
+                continue
+            if val[i] == q:
+                return val[: i + 1]
+            i += 1
         return val
     hash_pos = val.find(" #")
     if hash_pos != -1:
@@ -178,6 +183,31 @@ def _parse_scalar(val: str) -> Any:
     if re.fullmatch(r"-?[0-9]+", val):
         return int(val)
     return val
+
+
+def _require_strict_int(raw: Any, label: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{label} must be an integer, got {raw!r}")
+    return raw
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def validate_entry_spec(spec: dict[str, Any], folder_name: str) -> dict[str, Any]:
@@ -211,7 +241,14 @@ def validate_entry_spec(spec: dict[str, Any], folder_name: str) -> dict[str, Any
         )
 
     entrypoint = str(spec.get("entrypoint", "")).strip()
-    if not entrypoint or ".." in entrypoint or entrypoint.startswith("/"):
+    ep_parts = entrypoint.split("/")
+    if (
+        not entrypoint
+        or entrypoint.startswith("/")
+        or entrypoint.endswith("/")
+        or "\\" in entrypoint
+        or any(p in ("", ".", "..") for p in ep_parts)
+    ):
         raise ValueError(f"[{entry_id}] invalid entrypoint '{entrypoint}'")
 
     pm = spec.get("post_mortem") or {}
@@ -224,20 +261,23 @@ def validate_entry_spec(spec: dict[str, Any], folder_name: str) -> dict[str, Any
     caps = spec.get("capabilities") or {}
     if not isinstance(caps, dict):
         raise ValueError(f"[{entry_id}] capabilities must be a mapping")
-    wasm = bool(caps.get("wasm", False))
-    failure_capsule = bool(caps.get("failure_capsule", False))
-    target_fps = int(caps.get("target_fps", 60))
+    wasm = caps.get("wasm", False)
+    failure_capsule = caps.get("failure_capsule", False)
+    if not isinstance(wasm, bool) or not isinstance(failure_capsule, bool):
+        raise ValueError(f"[{entry_id}] capabilities.wasm and failure_capsule must be booleans")
+    target_fps = _require_strict_int(caps.get("target_fps", 60), f"[{entry_id}] target_fps")
     if target_fps not in ALLOWED_TARGET_FPS:
         raise ValueError(f"[{entry_id}] target_fps must be one of {sorted(ALLOWED_TARGET_FPS)}")
     orientation = str(caps.get("orientation", "adaptive")).strip()
     if orientation not in ALLOWED_ORIENTATIONS:
         raise ValueError(f"[{entry_id}] invalid orientation '{orientation}'")
-    max_memory_mb = int(caps.get("max_memory_mb", 256))
-    max_save_mb = int(caps.get("max_save_mb", 16))
+    max_memory_mb = _require_strict_int(caps.get("max_memory_mb", 256), f"[{entry_id}] max_memory_mb")
+    max_save_mb = _require_strict_int(caps.get("max_save_mb", 16), f"[{entry_id}] max_save_mb")
     if not (16 <= max_memory_mb <= 2048):
         raise ValueError(f"[{entry_id}] max_memory_mb out of range (16..2048)")
     if not (1 <= max_save_mb <= 128):
         raise ValueError(f"[{entry_id}] max_save_mb out of range (1..128)")
+    shelved_year = _require_strict_int(pm.get("shelved_year", 2026), f"[{entry_id}] shelved_year")
 
     return {
         "id": entry_id,
@@ -252,7 +292,7 @@ def validate_entry_spec(spec: dict[str, Any], folder_name: str) -> dict[str, Any
         "postMortem": {
             "summary": str(pm.get("summary", "")).strip(),
             "knownIssues": [str(x).strip() for x in known_issues if str(x).strip()],
-            "shelvedYear": int(pm.get("shelved_year", 2026)),
+            "shelvedYear": shelved_year,
         },
         "capabilities": {
             "wasm": wasm,
@@ -276,9 +316,15 @@ def build_cdpak_bytes(entry_dir: Path, entry_meta: dict[str, Any]) -> tuple[byte
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        if payload_dir.is_symlink():
+            raise ValueError(f"[{entry_id}] payload directory must not be a symlink")
         if payload_dir.is_dir():
             rel_paths: list[Path] = []
             for root, dirs, files in os.walk(payload_dir, followlinks=False):
+                for d in dirs:
+                    dpath = Path(root) / d
+                    if dpath.is_symlink():
+                        raise ValueError(f"[{entry_id}] symlinked directories are forbidden: {dpath}")
                 dirs[:] = sorted(d for d in dirs if d != "__pycache__")
                 files.sort()
                 for fname in files:
@@ -294,6 +340,8 @@ def build_cdpak_bytes(entry_dir: Path, entry_meta: dict[str, Any]) -> tuple[byte
 
             for rel in sorted(rel_paths, key=lambda p: p.as_posix()):
                 posix = rel.as_posix()
+                if posix == "__cdpak_index.json":
+                    raise ValueError(f"[{entry_id}] reserved payload filename forbidden: {posix}")
                 if ".." in rel.parts or posix.startswith("/"):
                     raise ValueError(f"[{entry_id}] unsafe relative path: {posix}")
                 ext = rel.suffix.lower()
@@ -457,11 +505,10 @@ def main(argv: list[str] | None = None) -> int:
         if old.name not in pak_map:
             old.unlink()
     for name, data in sorted(pak_map.items()):
-        (OUT_ENTRIES_DIR / name).write_bytes(data)
+        _atomic_write_bytes(OUT_ENTRIES_DIR / name, data)
 
-    OUT_MANIFEST_PATH.write_bytes(manifest_bytes)
-    OUT_PIN_DART_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUT_PIN_DART_PATH.write_text(pin_dart, encoding="utf-8")
+    _atomic_write_bytes(OUT_MANIFEST_PATH, manifest_bytes)
+    _atomic_write_bytes(OUT_PIN_DART_PATH, pin_dart.encode("utf-8"))
     print(
         f"[OK] Generated Cash Drive assets (entries={len(pak_map)}, sha256={manifest_sha})"
     )

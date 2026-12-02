@@ -14,12 +14,12 @@ use daytool_crypto_common::media_sanitize::{
     copy_text, copy_with_patches, detect_kind, plan_isobmff, sanitize_jpeg, MediaKind,
     SanitizeReport,
 };
-use daytool_crypto_common::secure::{fill_random, random_array, SecureBuf};
+use daytool_crypto_common::secure::{ct_eq, fill_random, random_array, SecureBuf};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::archive::{
     diagnose_2036_compatibility, validate_archive_item_name, ArchiveInputItem, CodecCompatReport,
@@ -64,16 +64,38 @@ pub fn should_auto_embed_wasm(
 ) -> bool {
     // Covers SPEC_V1.md + KAT_VECTORS.json + README.txt + manifest.json (including ~22 KiB Dual PQC sig hex) + ZIP64 headers.
     const ZIP_META_OVERHEAD: u64 = 64 * 1024;
-    let projected = base_rtime_bytes
-        .saturating_add(wasm_bytes_len)
-        .saturating_add(ZIP_META_OVERHEAD);
+    let projected = (base_rtime_bytes as u128)
+        .saturating_add(wasm_bytes_len as u128)
+        .saturating_add(ZIP_META_OVERHEAD as u128);
     if is_text_only {
         orig_content_bytes >= AUTO_WASM_MIN_TEXT_BYTES
-            && projected <= (orig_content_bytes as f64 * MAX_TEXT_SIZE_MULTIPLIER) as u64
+            && projected <= (orig_content_bytes as u128).saturating_mul(30)
     } else {
         orig_content_bytes >= AUTO_WASM_MIN_MEDIA_BYTES
-            && projected <= (orig_content_bytes as f64 * MAX_MEDIA_SIZE_MULTIPLIER) as u64
+            && projected <= (orig_content_bytes as u128).saturating_mul(3)
     }
+}
+
+fn open_private_new_file(path: &Path, read: bool) -> Result<File> {
+    let mut opts = File::options();
+    opts.write(true).create_new(true).read(read);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
+fn open_private_create_file(path: &Path) -> Result<File> {
+    let mut opts = File::options();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
 }
 
 /// Input item backed by a file path on disk (zero full-file RAM buffering).
@@ -192,10 +214,18 @@ pub fn sanitize_file_streaming(
 ) -> Result<u64> {
     let mut probe_file = File::open(src_path)?;
     let mut head = [0u8; 64];
-    let head_len = probe_file.read(&mut head)?;
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        let n = probe_file.read(&mut head[head_len..])?;
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
     drop(probe_file);
 
-    let out_file = File::create(dst_path)?;
+    let out_file = open_private_create_file(dst_path)?;
+    let mut dst_guard = TempFilesGuard(vec![dst_path.to_path_buf()]);
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     let mut written = 0u64;
     let mut write_err: Option<std::io::Error> = None;
@@ -219,7 +249,6 @@ pub fn sanitize_file_streaming(
             }
             EntryType::Jpeg => {
                 if detect_kind(&head[..head_len], name_hint) != Some(MediaKind::Jpeg) {
-                    let _ = std::fs::remove_file(dst_path);
                     return Err(RocinError::MalformedMedia(
                         "input declared as JPEG does not have JPEG magic".into(),
                     ));
@@ -232,7 +261,6 @@ pub fn sanitize_file_streaming(
                 match detect_kind(&head[..head_len], name_hint) {
                     Some(MediaKind::Mp4) | Some(MediaKind::Mov) => {}
                     _ => {
-                        let _ = std::fs::remove_file(dst_path);
                         return Err(RocinError::MalformedMedia(
                             "input declared as Video is not a valid MP4/MOV ISOBMFF container"
                                 .into(),
@@ -246,16 +274,15 @@ pub fn sanitize_file_streaming(
         };
 
         if let Some(io_e) = write_err {
-            let _ = std::fs::remove_file(dst_path);
             return Err(RocinError::Io(io_e));
         }
         if let Err(e) = res {
-            let _ = std::fs::remove_file(dst_path);
             return Err(e.into());
         }
     }
 
     writer.flush()?;
+    dst_guard.0.clear();
     Ok(written)
 }
 
@@ -302,7 +329,7 @@ impl StreamingTlvReader {
         let mut total_raw: u64 = 20;
         for f in files {
             validate_archive_item_name(&f.name)?;
-            if f.mime.len() > MAX_STREAM_NAME_LEN {
+            if f.mime.len() > MAX_STREAM_NAME_LEN || f.mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
                 return Err(RocinError::InvalidInput("item mime length invalid".into()));
             }
             let meta = std::fs::metadata(&f.path)?;
@@ -456,7 +483,7 @@ pub fn seal_files_streaming(
     let mut seen_input_names = std::collections::HashSet::with_capacity(files.len());
     for f in files {
         validate_archive_item_name(&f.name)?;
-        if f.mime.len() > MAX_STREAM_NAME_LEN {
+        if f.mime.len() > MAX_STREAM_NAME_LEN || f.mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(RocinError::InvalidInput("item mime length invalid".into()));
         }
         if !seen_input_names.insert(f.name.as_str()) {
@@ -468,7 +495,10 @@ pub fn seal_files_streaming(
     }
 
     let mut temp_guard = TempFilesGuard(Vec::new());
-    let work_dir = out_zip_path.parent().unwrap_or_else(|| Path::new("."));
+    let work_dir = out_zip_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
     // Optional streaming lossless EXIF/MP4 sanitization into sibling temp files
     let effective_files: Vec<StreamInputFile> = if opts.sanitize_media {
@@ -527,10 +557,9 @@ pub fn seal_files_streaming(
         SealSecret::TwoFactorPassphrase { passphrase, argon2 } => {
             let (k_user, rc_secret, slots) =
                 create_zero_oracle_slots(passphrase, k_time.as_slice(), &capsule_salt, argon2)?;
-            let mut rc_arr = [0u8; 32];
+            let mut rc_arr = zeroize::Zeroizing::new([0u8; 32]);
             rc_arr.copy_from_slice(rc_secret.as_slice());
             let sheet = format_recovery_sheet(&rc_arr);
-            rc_arr.zeroize();
             (
                 ProtectionMode::TwoFactorAnd,
                 Some(k_user),
@@ -595,12 +624,7 @@ pub fn seal_files_streaming(
     let mid_after = geom.mid_superblock_after_stripe();
 
     let rtime_sha512: [u8; 64] = {
-        let mut rtime_file = File::options()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&tmp_rtime_path)?;
+        let mut rtime_file = open_private_new_file(&tmp_rtime_path, true)?;
         let zeros = vec![0u8; geom.superblock_len];
         rtime_file.write_all(&zeros)?;
 
@@ -617,25 +641,26 @@ pub fn seal_files_streaming(
             }
             let (k, _) = geom.super_stripe_km(ss_idx)?;
             let n_chunks = geom.interleave_stripes * k;
-            let mut plain_chunks = Vec::with_capacity(n_chunks);
+            let mut plain_chunks: Vec<zeroize::Zeroizing<Vec<u8>>> = Vec::with_capacity(n_chunks);
             for _ in 0..n_chunks {
-                let mut buf = vec![0u8; chunk_plain_len];
+                let mut buf = zeroize::Zeroizing::new(vec![0u8; chunk_plain_len]);
                 tlv.read_exact_chunk(&mut buf)?;
                 plain_chunks.push(buf);
             }
 
-            let enc_chunk = |(local_i, plain): (usize, &Vec<u8>)| -> Result<Vec<u8>> {
-                let c_idx = global_chunk_start + local_i as u64;
-                let is_final = c_idx + 1 == total_chunks;
-                encrypt_chunk_record(
-                    root_dek.as_slice(),
-                    &sb.capsule_id,
-                    sb.layer_depth,
-                    c_idx,
-                    is_final,
-                    plain,
-                )
-            };
+            let enc_chunk =
+                |(local_i, plain): (usize, &zeroize::Zeroizing<Vec<u8>>)| -> Result<Vec<u8>> {
+                    let c_idx = global_chunk_start + local_i as u64;
+                    let is_final = c_idx + 1 == total_chunks;
+                    encrypt_chunk_record(
+                        root_dek.as_slice(),
+                        &sb.capsule_id,
+                        sb.layer_depth,
+                        c_idx,
+                        is_final,
+                        plain.as_slice(),
+                    )
+                };
             #[cfg(feature = "parallel")]
             let shards: Vec<Vec<u8>> = plain_chunks
                 .par_iter()
@@ -649,9 +674,7 @@ pub fn seal_files_streaming(
                 .map(enc_chunk)
                 .collect::<Result<Vec<_>>>()?;
 
-            for mut c in plain_chunks {
-                c.zeroize();
-            }
+            drop(plain_chunks);
             global_chunk_start += n_chunks as u64;
 
             let enc_ss = encode_super_stripe(&shards, geom.interleave_stripes, k, geom.shard_len)?;
@@ -738,7 +761,11 @@ pub fn seal_files_streaming(
         }
     }
 
-    // Mandatory post-export full readback verification!
+    // Mandatory post-export full readback verification (ZIP64 CRCs + container health)!
+    if let Err(e) = verify_zip_entries_crc_streaming(out_zip_path) {
+        let _ = std::fs::remove_file(out_zip_path);
+        return Err(e);
+    }
     let readback_health = inspect_file_health_streaming(out_zip_path)?;
     if !readback_health.recoverable
         || readback_health.needs_repair
@@ -761,6 +788,19 @@ pub fn seal_files_streaming(
         geometry: geom,
         readback_health,
     })
+}
+
+fn verify_zip_entries_crc_streaming(zip_path: &Path) -> Result<()> {
+    let mut zr = Zip64Reader::open(File::open(zip_path)?)?;
+    for entry in zr.entries().to_vec() {
+        if !zr.verify_entry_crc(&entry.name)? {
+            return Err(RocinError::Tampered(format!(
+                "ZIP64 CRC-32 readback failed for {}",
+                entry.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn build_manifest_from_sb(
@@ -816,7 +856,14 @@ fn write_capsule_zip_from_rtime(
 ) -> Result<u64> {
     let manifest_bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| RocinError::Format(format!("manifest json error: {e}")))?;
-    let out_file = File::create(out_zip_path)?;
+    let parent = out_zip_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce: [u8; 8] = random_array()?;
+    let tmp_zip = parent.join(format!(".rt_zip_{}.tmp", hex_encode(&nonce)));
+    let mut tmp_guard = TempFilesGuard(vec![tmp_zip.clone()]);
+    let out_file = open_private_new_file(&tmp_zip, false)?;
     let mut zw = Zip64Writer::new(out_file);
     zw.write_bytes_entry("manifest.json", &manifest_bytes)?;
     let mut rtime_reader = File::open(rtime_path)?;
@@ -828,7 +875,12 @@ fn write_capsule_zip_from_rtime(
         zw.write_bytes_entry("decryptor.wasm", wasm)?;
     }
     let mut f = zw.finish()?;
-    Ok(f.seek(SeekFrom::End(0))?)
+    f.sync_all()?;
+    let total_len = f.seek(SeekFrom::End(0))?;
+    drop(f);
+    std::fs::rename(&tmp_zip, out_zip_path)?;
+    tmp_guard.0.clear();
+    Ok(total_len)
 }
 
 /// Locates `capsule.rtime` inside a `.zip` file using ZIP64 metadata or streaming block-carving
@@ -836,22 +888,29 @@ fn write_capsule_zip_from_rtime(
 pub fn locate_rtime_in_file(path: &Path) -> Result<(Superblock, CapsuleGeometry, u64, u64, bool)> {
     let mut f = File::open(path)?;
     let file_len = f.seek(SeekFrom::End(0))?;
+    let mut sb_buf = vec![0u8; 64 * 1024];
 
     // Fast path: standard ZIP64 reader
     if let Ok(zr) = Zip64Reader::open(File::open(path)?) {
         if let Some(info) = zr.find_entry("capsule.rtime") {
-            let mut sb_buf = vec![0u8; 64 * 1024];
             let read_len = info.size.min(sb_buf.len() as u64) as usize;
-            f.seek(SeekFrom::Start(info.data_offset))?;
-            f.read_exact(&mut sb_buf[..read_len])?;
-            if let Ok((sb, _, 0, total, _)) = Superblock::decode_copy(&sb_buf[..read_len]) {
-                if info
-                    .data_offset
-                    .checked_add(total)
-                    .is_some_and(|end| end <= file_len)
-                {
-                    let geom = sb.geometry()?;
-                    return Ok((sb, geom, info.data_offset, total, false));
+            if info
+                .data_offset
+                .checked_add(read_len as u64)
+                .is_some_and(|end| end <= file_len)
+                && f.seek(SeekFrom::Start(info.data_offset)).is_ok()
+                && f.read_exact(&mut sb_buf[..read_len]).is_ok()
+            {
+                if let Ok((sb, _, 0, total, _)) = Superblock::decode_copy(&sb_buf[..read_len]) {
+                    if total == info.size
+                        && info
+                            .data_offset
+                            .checked_add(total)
+                            .is_some_and(|end| end <= file_len)
+                    {
+                        let geom = sb.geometry()?;
+                        return Ok((sb, geom, info.data_offset, total, false));
+                    }
                 }
             }
         }
@@ -875,7 +934,6 @@ pub fn locate_rtime_in_file(path: &Path) -> Result<(Superblock, CapsuleGeometry,
             {
                 let hit = pos + rel;
                 let abs_hit = offset + hit as u64;
-                let mut sb_buf = vec![0u8; 64 * 1024];
                 let sb_read = (file_len - abs_hit).min(sb_buf.len() as u64) as usize;
                 f.seek(SeekFrom::Start(abs_hit))?;
                 f.read_exact(&mut sb_buf[..sb_read])?;
@@ -954,7 +1012,10 @@ fn inspect_health_inner(
     let mut sb_needs_repair = false;
     let mut sb_buf = vec![0u8; geom.superblock_len];
     for (idx, &off) in sb_offsets.iter().enumerate() {
-        f.seek(SeekFrom::Start(rtime_start + off))?;
+        let abs_off = rtime_start
+            .checked_add(off)
+            .ok_or_else(|| RocinError::Format("superblock file offset overflow".into()))?;
+        f.seek(SeekFrom::Start(abs_off))?;
         if f.read_exact(&mut sb_buf).is_ok() {
             match Superblock::decode_copy(&sb_buf) {
                 Ok((sb_i, copy_i, _, _, rs_used)) if copy_i == idx as u8 && &sb_i == sb => {
@@ -970,8 +1031,9 @@ fn inspect_health_inner(
         }
     }
 
-    let mut stripes_health: Vec<SuperStripeHealth> =
-        Vec::with_capacity(geom.super_stripe_count as usize);
+    let ss_count = usize::try_from(geom.super_stripe_count)
+        .map_err(|_| RocinError::Format("super-stripe count exceeds platform usize".into()))?;
+    let mut stripes_health: Vec<SuperStripeHealth> = Vec::with_capacity(ss_count);
     let mut total_shards = 0usize;
     let mut healthy_shards = 0usize;
     let mut worst_margin = isize::MAX;
@@ -980,9 +1042,13 @@ fn inspect_health_inner(
 
     for ss_idx in 0..geom.super_stripe_count {
         let (k, _) = geom.super_stripe_km(ss_idx)?;
-        let wire_len = geom.super_stripe_wire_len(ss_idx)? as usize;
+        let wire_len = usize::try_from(geom.super_stripe_wire_len(ss_idx)?)
+            .map_err(|_| RocinError::Format("super-stripe wire length exceeds usize".into()))?;
+        let ss_pos = rtime_start
+            .checked_add(ss_offsets[ss_idx as usize])
+            .ok_or_else(|| RocinError::Format("super-stripe file offset overflow".into()))?;
         let mut ss_buf = vec![0u8; wire_len];
-        f.seek(SeekFrom::Start(rtime_start + ss_offsets[ss_idx as usize]))?;
+        f.seek(SeekFrom::Start(ss_pos))?;
         f.read_exact(&mut ss_buf)?;
         let h = inspect_super_stripe_health(
             &ss_buf,
@@ -992,8 +1058,8 @@ fn inspect_health_inner(
             geom.shard_len,
             Some(&sb.super_stripe_roots[ss_idx as usize]),
         )?;
-        total_shards += h.total_shards;
-        healthy_shards += h.healthy_shards;
+        total_shards = total_shards.saturating_add(h.total_shards);
+        healthy_shards = healthy_shards.saturating_add(h.healthy_shards);
         worst_margin = worst_margin.min(h.worst_stripe_margin);
         if !h.recoverable {
             all_recoverable = false;
@@ -1004,7 +1070,7 @@ fn inspect_health_inner(
         stripes_health.push(h);
     }
 
-    let damaged_shards = total_shards - healthy_shards;
+    let damaged_shards = total_shards.saturating_sub(healthy_shards);
     let health_ratio = if total_shards == 0 {
         0.0
     } else {
@@ -1013,7 +1079,9 @@ fn inspect_health_inner(
     let remaining_burst_tolerance_bytes = if worst_margin <= 0 {
         0
     } else {
-        (worst_margin as u64) * (geom.interleave_stripes as u64) * (geom.shard_len as u64)
+        (worst_margin as u64)
+            .saturating_mul(geom.interleave_stripes as u64)
+            .saturating_mul(geom.shard_len as u64)
     };
     let needs_repair =
         damaged_shards > 0 || sb_needs_repair || healthy_sb_copies < 3 || any_tmr_repaired;
@@ -1082,7 +1150,10 @@ pub fn scrub_files_streaming(
     }
     let mid_after = geom.mid_superblock_after_stripe();
 
-    let work_dir = out_zip_path.parent().unwrap_or_else(|| Path::new("."));
+    let work_dir = out_zip_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let scrub_nonce: [u8; 8] = random_array()?;
     let tmp_rtime_path = work_dir.join(format!(".rt_scrub_{}.rtime.tmp", hex_encode(&scrub_nonce)));
     let _guard = TempFilesGuard(vec![tmp_rtime_path.clone()]);
@@ -1092,12 +1163,7 @@ pub fn scrub_files_streaming(
         files.push((File::open(p)?, loc.2));
     }
 
-    let mut out_rtime = File::options()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(&tmp_rtime_path)?;
+    let mut out_rtime = open_private_new_file(&tmp_rtime_path, true)?;
     let sb0 = sb.encode_copy(0, sb_offsets[0], total_rtime_len)?;
     out_rtime.write_all(&sb0)?;
 
@@ -1109,16 +1175,25 @@ pub fn scrub_files_streaming(
             }
         }
         let (k, _) = geom.super_stripe_km(ss_idx)?;
-        let wire_len = geom.super_stripe_wire_len(ss_idx)? as usize;
+        let wire_len = usize::try_from(geom.super_stripe_wire_len(ss_idx)?)
+            .map_err(|_| RocinError::Format("super-stripe wire length exceeds usize".into()))?;
         let mut copy_bufs: Vec<Vec<u8>> = Vec::with_capacity(files.len());
         for (f, rtime_start) in &mut files {
+            let ss_pos = rtime_start
+                .checked_add(ss_offsets[ss_idx as usize])
+                .ok_or_else(|| RocinError::Format("super-stripe file offset overflow".into()))?;
             let mut b = vec![0u8; wire_len];
-            f.seek(SeekFrom::Start(*rtime_start + ss_offsets[ss_idx as usize]))?;
+            f.seek(SeekFrom::Start(ss_pos))?;
             if f.read_exact(&mut b).is_ok() {
                 copy_bufs.push(b);
             }
         }
         let views: Vec<&[u8]> = copy_bufs.iter().map(Vec::as_slice).collect();
+        if views.is_empty() {
+            return Err(RocinError::Format(
+                "no readable copies of super-stripe".into(),
+            ));
+        }
         let (data_shards, repaired) = decode_or_merge_super_stripe(
             &views,
             geom.interleave_stripes,
@@ -1161,8 +1236,12 @@ pub fn scrub_files_streaming(
     let manifest = build_manifest_from_sb(&sb, &geom, total_rtime_len, &rtime_sha512, None);
     let output_zip_bytes =
         write_capsule_zip_from_rtime(out_zip_path, &manifest, &tmp_rtime_path, None)?;
+    if let Err(e) = verify_zip_entries_crc_streaming(out_zip_path) {
+        let _ = std::fs::remove_file(out_zip_path);
+        return Err(e);
+    }
     let health = inspect_file_health_streaming(out_zip_path)?;
-    if !health.recoverable || health.needs_repair {
+    if !health.recoverable || health.needs_repair || health.healthy_superblock_copies != 3 {
         let _ = std::fs::remove_file(out_zip_path);
         return Err(RocinError::Tampered(
             "scrubbed output failed readback".into(),
@@ -1299,7 +1378,7 @@ pub fn unlock_files_streaming(
 
     let mut total_repaired = 0usize;
     {
-        let mut tlv_out = File::create(&tmp_tlv)?;
+        let mut tlv_out = open_private_new_file(&tmp_tlv, false)?;
         let mut global_chunk_start = 0u64;
         let total_chunks = geom.total_data_chunks;
         let chunk_plain_len = geom.chunk_plain_len;
@@ -1311,16 +1390,27 @@ pub fn unlock_files_streaming(
                 }
             }
             let (k, _) = geom.super_stripe_km(ss_idx)?;
-            let wire_len = geom.super_stripe_wire_len(ss_idx)? as usize;
+            let wire_len = usize::try_from(geom.super_stripe_wire_len(ss_idx)?)
+                .map_err(|_| RocinError::Format("super-stripe wire length exceeds usize".into()))?;
             let mut copy_bufs: Vec<Vec<u8>> = Vec::with_capacity(files.len());
             for (f, rtime_start) in &mut files {
+                let ss_pos = rtime_start
+                    .checked_add(ss_offsets[ss_idx as usize])
+                    .ok_or_else(|| {
+                        RocinError::Format("super-stripe file offset overflow".into())
+                    })?;
                 let mut b = vec![0u8; wire_len];
-                f.seek(SeekFrom::Start(*rtime_start + ss_offsets[ss_idx as usize]))?;
+                f.seek(SeekFrom::Start(ss_pos))?;
                 if f.read_exact(&mut b).is_ok() {
                     copy_bufs.push(b);
                 }
             }
             let views: Vec<&[u8]> = copy_bufs.iter().map(Vec::as_slice).collect();
+            if views.is_empty() {
+                return Err(RocinError::Format(
+                    "no readable copies of super-stripe".into(),
+                ));
+            }
             let (data_shards, repaired) = decode_or_merge_super_stripe(
                 &views,
                 geom.interleave_stripes,
@@ -1330,10 +1420,10 @@ pub fn unlock_files_streaming(
             )?;
             total_repaired += repaired;
 
-            let dec_chunk = |(local_i, shard): (usize, &Vec<u8>)| -> Result<Vec<u8>> {
+            let dec_chunk = |(local_i, shard): (usize, &Vec<u8>)| -> Result<Zeroizing<Vec<u8>>> {
                 let c_idx = global_chunk_start + local_i as u64;
                 let is_final = c_idx + 1 == total_chunks;
-                decrypt_chunk_record(
+                let plain = decrypt_chunk_record(
                     root_dek.as_slice(),
                     &sb.capsule_id,
                     sb.layer_depth,
@@ -1341,25 +1431,25 @@ pub fn unlock_files_streaming(
                     is_final,
                     chunk_plain_len,
                     shard,
-                )
+                )?;
+                Ok(Zeroizing::new(plain))
             };
             #[cfg(feature = "parallel")]
-            let chunks: Vec<Vec<u8>> = data_shards
+            let chunks: Vec<Zeroizing<Vec<u8>>> = data_shards
                 .par_iter()
                 .enumerate()
                 .map(dec_chunk)
                 .collect::<Result<Vec<_>>>()?;
             #[cfg(not(feature = "parallel"))]
-            let chunks: Vec<Vec<u8>> = data_shards
+            let chunks: Vec<Zeroizing<Vec<u8>>> = data_shards
                 .iter()
                 .enumerate()
                 .map(dec_chunk)
                 .collect::<Result<Vec<_>>>()?;
 
             global_chunk_start += data_shards.len() as u64;
-            for mut ch in chunks {
-                tlv_out.write_all(&ch)?;
-                ch.zeroize();
+            for ch in chunks {
+                tlv_out.write_all(ch.as_slice())?;
             }
         }
         tlv_out.flush()?;
@@ -1405,9 +1495,14 @@ fn extract_tlv_file_to_dir(tlv_path: &Path, out_dir: &Path) -> Result<Vec<String
     let mut extracted_names = Vec::with_capacity(count);
     let mut seen_names = std::collections::HashSet::with_capacity(count);
     let mut created_guard = TempFilesGuard(Vec::new());
-    let mut io_buf = vec![0u8; 256 * 1024];
+    let mut io_buf = Zeroizing::new(vec![0u8; 256 * 1024]);
 
     for _ in 0..count {
+        if tlv_in.stream_position()? >= raw_end {
+            return Err(RocinError::Tampered(
+                "inner archive entry exceeds raw_end".into(),
+            ));
+        }
         let mut b1 = [0u8; 1];
         tlv_in.read_exact(&mut b1)?;
         let _et = EntryType::from_u8(b1[0])?;
@@ -1458,8 +1553,17 @@ fn extract_tlv_file_to_dir(tlv_path: &Path, out_dir: &Path) -> Result<Vec<String
                 "output filename collides with temporary TLV file".into(),
             ));
         }
-        created_guard.0.push(out_path.clone());
-        let mut item_out = File::create(&out_path)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err(RocinError::Tampered(format!(
+                    "refusing to overwrite symlink or directory: {name}"
+                )));
+            }
+        }
+        let item_nonce: [u8; 8] = random_array()?;
+        let tmp_item = out_dir.join(format!(".rt_ext_{}.tmp", hex_encode(&item_nonce)));
+        let mut tmp_item_guard = TempFilesGuard(vec![tmp_item.clone()]);
+        let mut item_out = open_private_new_file(&tmp_item, false)?;
         let mut hasher = Sha256::new();
         while rem > 0 {
             let take = rem.min(io_buf.len() as u64) as usize;
@@ -1474,11 +1578,14 @@ fn extract_tlv_file_to_dir(tlv_path: &Path, out_dir: &Path) -> Result<Vec<String
         let mut expected_sha = [0u8; 32];
         tlv_in.read_exact(&mut expected_sha)?;
         let actual_sha: [u8; 32] = hasher.finalize().into();
-        if actual_sha != expected_sha {
+        if !ct_eq(&actual_sha, &expected_sha) {
             return Err(RocinError::Tampered(format!(
                 "SHA-256 mismatch extracting {name}"
             )));
         }
+        std::fs::rename(&tmp_item, &out_path)?;
+        tmp_item_guard.0.clear();
+        created_guard.0.push(out_path);
         extracted_names.push(name);
     }
 

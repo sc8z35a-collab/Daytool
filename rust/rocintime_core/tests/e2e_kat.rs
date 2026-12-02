@@ -872,3 +872,42 @@ fn test_short_lock_domain_is_strictly_separated_from_production() {
     .unwrap();
     assert_eq!(ok.items[0].data, b"test-only-domain");
 }
+
+#[test]
+fn cycle3_security_regressions_archive_kdf_and_zip64() {
+    use rocintime_core::archive::{encode_archive_unpadded, validate_archive_item_name};
+    use rocintime_core::kdf::{format_recovery_sheet, verify_recovery_quiz};
+
+    // Windows reserved names, trailing dots/spaces, and bidi overrides must be rejected
+    assert!(validate_archive_item_name("CON.txt").is_err());
+    assert!(validate_archive_item_name("report.txt.").is_err());
+    assert!(validate_archive_item_name("report.txt ").is_err());
+    assert!(validate_archive_item_name("safe\u{202E}txt.exe").is_err());
+
+    // Duplicate item names in archive encoding must fail closed
+    let dup_a = ArchiveInputItem {
+        entry_type: EntryType::TextUtf8,
+        name: "note.txt".into(),
+        mime: "text/plain".into(),
+        data: b"first".to_vec(),
+    };
+    let dup_b = ArchiveInputItem {
+        entry_type: EntryType::TextUtf8,
+        name: "note.txt".into(),
+        mime: "text/plain".into(),
+        data: b"second".to_vec(),
+    };
+    assert!(encode_archive_unpadded(&[dup_a, dup_b]).is_err());
+
+    // Recovery quiz must reject duplicate block indices even with valid block text
+    let secret = [0x42u8; 32];
+    let lines = format_recovery_sheet(&secret);
+    let mut parts = lines[0].split('-');
+    let block0 = parts.next().unwrap();
+    let block1 = parts.next().unwrap();
+    assert!(!verify_recovery_quiz(
+        &lines,
+        [0, 0, 1],
+        [block0, block0, block1]
+    ));
+}

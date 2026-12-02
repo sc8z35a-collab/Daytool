@@ -17,11 +17,17 @@ MANIFEST_PATH = PAYLOAD_DIR / "MANIFEST.sha256"
 def compute_manifest_text(payload_dir: Path) -> str:
     entries: list[str] = []
     for root, dirs, files in os.walk(payload_dir, followlinks=False):
+        root_path = Path(root)
+        for d in dirs:
+            if (root_path / d).is_symlink():
+                raise ValueError(f"Refusing symlinked directory in payload: {root_path / d}")
         dirs[:] = sorted(d for d in dirs if d != "__pycache__")
         for fname in sorted(files):
             if fname == "MANIFEST.sha256" or fname.endswith(".pyc"):
                 continue
-            full = Path(root) / fname
+            full = root_path / fname
+            if full.is_symlink():
+                raise ValueError(f"Refusing symlinked file in payload: {full}")
             rel = full.relative_to(payload_dir).as_posix()
             digest = hashlib.sha256(full.read_bytes()).hexdigest()
             entries.append(f"{digest}  {rel}")
@@ -46,7 +52,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] MUSE Browser plugin MANIFEST.sha256 verified ({len(expected.splitlines())} files)")
         return 0
 
-    MANIFEST_PATH.write_text(expected, encoding="utf-8")
+    tmp_path = MANIFEST_PATH.with_name(f".{MANIFEST_PATH.name}.{os.getpid()}.tmp")
+    try:
+        tmp_path.write_text(expected, encoding="utf-8")
+        os.replace(tmp_path, MANIFEST_PATH)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     print(f"[OK] Wrote {MANIFEST_PATH} ({len(expected.splitlines())} files)")
     return 0
 

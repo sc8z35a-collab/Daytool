@@ -24,11 +24,19 @@ CLEAN=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --tiers)
-      TIERS="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --tiers requires an argument" >&2
+        exit 2
+      fi
+      TIERS="$2"
       shift 2
       ;;
     --local-dir)
-      LOCAL_DIR="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "ERROR: --local-dir requires an argument" >&2
+        exit 2
+      fi
+      LOCAL_DIR="$2"
       shift 2
       ;;
     --clean)
@@ -54,6 +62,13 @@ if [[ ! -f "${MANIFEST}" ]]; then
 fi
 
 mkdir -p "${CACHE_DIR}" "${ASSETS_DIR}"
+ACTIVE_TMP_FILES=()
+cleanup_tmp() {
+  for f in "${ACTIVE_TMP_FILES[@]}"; do
+    rm -f "$f"
+  done
+}
+trap cleanup_tmp EXIT
 
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -64,15 +79,33 @@ sha256_file() {
 }
 
 python3 - "${MANIFEST}" "${TIERS}" <<'PY' | while IFS=$'\t' read -r tier fname expected_sha expected_bytes url; do
-import json, sys
+import json, re, sys
 manifest = json.loads(open(sys.argv[1], encoding="utf-8").read())
+if not isinstance(manifest, dict):
+    raise SystemExit("Manifest root must be a JSON object")
 want = set(sys.argv[2].split())
+if not want:
+    raise SystemExit("No pack tiers specified")
 found = set()
 for p in manifest.get("packs", []):
+    if not isinstance(p, dict):
+        continue
     t = p.get("tier", "")
     if t in want:
+        fname = p.get("file", "")
+        sha = p.get("sha256", "")
+        total_bytes = p.get("total_bytes")
+        url = p.get("url", "")
+        if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname or fname in (".", "..") or ".." in fname or any(ord(c) < 32 for c in fname):
+            raise SystemExit(f"Unsafe manifest filename: {fname!r}")
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise SystemExit(f"Invalid manifest sha256 for {fname}: {sha!r}")
+        if isinstance(total_bytes, bool) or not isinstance(total_bytes, int) or total_bytes < 0:
+            raise SystemExit(f"Invalid manifest total_bytes for {fname}: {total_bytes!r}")
+        if not isinstance(url, str) or not url.startswith("https://") or any(c in url for c in ("\t", "\n", "\r")):
+            raise SystemExit(f"Unsafe manifest url for {fname}: {url!r}")
         found.add(t)
-        print(f"{t}\t{p['file']}\t{p['sha256']}\t{p['total_bytes']}\t{p['url']}")
+        print(f"{t}\t{fname}\t{sha}\t{total_bytes}\t{url}")
 missing = want - found
 if missing:
     raise SystemExit(f"Missing tiers in manifest: {sorted(missing)}")
@@ -97,6 +130,7 @@ PY
   if [[ ! -f "${cached}" ]] || [[ "$(sha256_file "${cached}")" != "${expected_sha}" ]]; then
     echo "Downloading ${tier} pack (${fname}, $(( expected_bytes / 1048576 )) MiB) from ${url} ..."
     tmp="${cached}.tmp.$$"
+    ACTIVE_TMP_FILES+=("${tmp}")
     curl -fsSL --retry 3 --retry-delay 3 -o "${tmp}" "${url}"
     actual_sha="$(sha256_file "${tmp}")"
     if [[ "${actual_sha}" != "${expected_sha}" ]]; then
@@ -107,7 +141,9 @@ PY
     mv -f "${tmp}" "${cached}"
   fi
 
-  cp -f "${cached}" "${dest}.tmp.$$"
-  mv -f "${dest}.tmp.$$" "${dest}"
+  dest_tmp="${dest}.tmp.$$"
+  ACTIVE_TMP_FILES+=("${dest_tmp}")
+  cp -f "${cached}" "${dest_tmp}"
+  mv -f "${dest_tmp}" "${dest}"
   echo "verified ${tier}: ${dest} (${expected_bytes} bytes, sha256=${expected_sha:0:16}...)"
 done
