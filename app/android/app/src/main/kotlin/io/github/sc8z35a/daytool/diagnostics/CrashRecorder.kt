@@ -36,8 +36,13 @@ object CrashRecorder {
     private const val MAX_EXIT_TRACE_BYTES = 8192
     private const val MAX_EXPORT_STAGE_BYTES = 64 * 1024
     private const val MAX_NON_FATAL_ENTRY_CHARS = 16 * 1024
+    private const val MAX_STACK_TRACE_CHARS = 64 * 1024
+    private const val MAX_DART_ERROR_CHARS = 32 * 1024
+    private const val MAX_STAGE_DETAIL_CHARS = 2048
     private const val MAX_READ_SAFE_BYTES = 256 * 1024
     private const val MAX_PENDING_EXIT_LINES = 256
+    private const val MAX_CRASH_FILES_PER_SUBDIR = 32
+    private const val STALE_TMP_MS = 5L * 60L * 1000L
 
     /** Android 17 QPR2 (API 37.2) ApplicationExitInfo.REASON_MEMORY_LIMITER numeric code when compiled on SDK 36. */
     const val REASON_MEMORY_LIMITER_API37 = 16
@@ -50,6 +55,39 @@ object CrashRecorder {
         val reasonLabel: String,
         val isMemoryLimiter: Boolean,
     )
+
+    private fun appCtx(context: Context): Context = context.applicationContext ?: context
+
+    /** Surrogate-pair safe truncation so UTF-16 emojis/supplementary chars are never split. */
+    internal fun safeTakeChars(text: String, maxChars: Int): String {
+        if (maxChars <= 0 || text.isEmpty()) return ""
+        if (text.length <= maxChars) return text
+        var cut = maxChars
+        if (cut > 0 && Character.isHighSurrogate(text[cut - 1])) cut--
+        return text.substring(0, cut)
+    }
+
+    /** Returns the largest valid UTF-8 prefix length <= bytes.size, trimming any split trailing sequence. */
+    internal fun trimTrailingIncompleteUtf8(bytes: ByteArray): Int {
+        if (bytes.isEmpty()) return 0
+        var i = bytes.size - 1
+        var contCount = 0
+        while (i >= 0 && contCount < 3 && (bytes[i].toInt() and 0xC0) == 0x80) {
+            contCount++
+            i--
+        }
+        if (i < 0) return 0
+        val lead = bytes[i].toInt() and 0xFF
+        val expectedLen = when {
+            (lead and 0x80) == 0 -> 1
+            (lead and 0xE0) == 0xC0 -> 2
+            (lead and 0xF0) == 0xE0 -> 3
+            (lead and 0xF8) == 0xF0 -> 4
+            else -> return i // Invalid/stray continuation or non-UTF8 byte at tail
+        }
+        val actualLen = bytes.size - i
+        return if (actualLen < expectedLen) i else bytes.size
+    }
 
     /**
      * Pure JVM-testable classifier separating main DAYTOOL process exits from `:cash_drive`,
@@ -83,7 +121,7 @@ object CrashRecorder {
                 reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> true
             reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
                 reason == ApplicationExitInfo.REASON_SIGNALED ->
-                importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
+                importance in 1..ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
             else -> false
         }
 
@@ -103,19 +141,26 @@ object CrashRecorder {
     private val cashDriveInstalled = AtomicBoolean(false)
     private val ssManganInstalled = AtomicBoolean(false)
     private val simWorkerInstalled = AtomicBoolean(false)
+    private val inUncaughtHandler = ThreadLocal.withInitial { false }
     private val fileLock = Any()
 
     fun installUncaughtExceptionHandler(context: Context) {
         if (!installed.compareAndSet(false, true)) return
-        val appContext = context.applicationContext
+        val appContext = appCtx(context)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            if (inUncaughtHandler.get() == true) {
+                previous?.uncaughtException(thread, throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+            inUncaughtHandler.set(true)
             try {
                 writeCrashReport(appContext, thread, throwable)
             } catch (_: Throwable) {
                 // Never interfere with default crash propagation
             } finally {
+                inUncaughtHandler.set(false)
                 previous?.uncaughtException(thread, throwable)
             }
         }
@@ -127,10 +172,15 @@ object CrashRecorder {
      */
     fun installCashDriveUncaughtExceptionHandler(context: Context) {
         if (!cashDriveInstalled.compareAndSet(false, true)) return
-        val appContext = context.applicationContext
+        val appContext = appCtx(context)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
 
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            if (inUncaughtHandler.get() == true) {
+                previous?.uncaughtException(thread, throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+            inUncaughtHandler.set(true)
             try {
                 synchronized(fileLock) {
                     val crashDir = File(appContext.filesDir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
@@ -143,10 +193,12 @@ object CrashRecorder {
                         appendLine(stackTraceOf(throwable))
                     }
                     writeSync(outFile, report, append = false)
+                    pruneCrashDirFileCap(crashDir, MAX_CRASH_FILES_PER_SUBDIR)
                 }
             } catch (_: Throwable) {
                 // Never interfere with default crash propagation
             } finally {
+                inUncaughtHandler.set(false)
                 previous?.uncaughtException(thread, throwable)
             }
         }
@@ -172,22 +224,41 @@ object CrashRecorder {
      */
     fun installSimWorkerUncaughtExceptionHandler(context: Context) {
         if (!simWorkerInstalled.compareAndSet(false, true)) return
-        val appContext = context.applicationContext
+        val appContext = appCtx(context)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            if (inUncaughtHandler.get() == true) {
+                previous?.uncaughtException(thread, throwable)
+                return@setDefaultUncaughtExceptionHandler
+            }
+            inUncaughtHandler.set(true)
             try {
                 synchronized(fileLock) {
                     val dir = File(appContext.filesDir, SIM_WORKER_CRASH_DIR).apply { mkdirs() }
                     val outFile = File(dir, "worker_crash_${System.currentTimeMillis()}_${System.nanoTime()}.txt")
                     val report = "SIM_WORKER_CRASH|${timestamp()}|${throwable::class.java.simpleName}\n"
                     writeSync(outFile, report, append = false)
+                    pruneCrashDirFileCap(dir, MAX_CRASH_FILES_PER_SUBDIR)
                 }
             } catch (_: Throwable) {
                 // Never interfere with default crash propagation
             } finally {
+                inUncaughtHandler.set(false)
                 previous?.uncaughtException(thread, throwable)
             }
         }
+    }
+
+    private fun pruneCrashDirFileCap(dir: File, maxFiles: Int) {
+        try {
+            val files = dir.listFiles()
+                ?.filter { it.isFile && it.name != CASH_DRIVE_PENDING_EXITS_FILE && !it.name.endsWith(".tmp") }
+                ?: return
+            if (files.size <= maxFiles) return
+            files.sortedBy { it.lastModified() }
+                .take(files.size - maxFiles)
+                .forEach { runCatching { it.delete() } }
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -200,7 +271,7 @@ object CrashRecorder {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
         synchronized(fileLock) {
             try {
-                val appContext = context.applicationContext
+                val appContext = appCtx(context)
                 val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
                     ?: return
                 val reasons = am.getHistoricalProcessExitReasons(appContext.packageName, 0, 12)
@@ -232,28 +303,39 @@ object CrashRecorder {
                 if (cashDriveExits.isNotEmpty()) {
                     val cdDir = File(dir, CASH_DRIVE_CRASH_DIR).apply { mkdirs() }
                     val queueFile = File(cdDir, CASH_DRIVE_PENDING_EXITS_FILE)
-                    val lines = buildString {
-                        for ((info, cls) in cashDriveExits) {
-                            val entryTag = try {
-                                info.processStateSummary?.toString(Charsets.UTF_8)?.trim().orEmpty()
-                            } catch (_: Throwable) {
-                                ""
-                            }
-                            val json = org.json.JSONObject()
-                                .put("timestampMs", info.timestamp)
-                                .put("entryId", CrashRedactor.redact(entryTag))
-                                .put("reason", cls.reasonLabel)
-                                .put("reasonCode", info.reason)
-                                .put("isMemoryLimiter", cls.isMemoryLimiter)
-                                .put("status", formatExitStatus(info.reason, info.status))
-                                .put("pssKb", info.pss)
-                                .put("rssKb", info.rss)
-                                .put("importance", info.importance)
-                                .put("description", CrashRedactor.redact(info.description.orEmpty()).take(200))
-                            appendLine(json.toString())
+                    val newLines = ArrayList<String>(cashDriveExits.size)
+                    for ((info, cls) in cashDriveExits) {
+                        val entryTag = try {
+                            info.processStateSummary?.toString(Charsets.UTF_8)?.trim().orEmpty()
+                        } catch (_: Throwable) {
+                            ""
                         }
+                        val json = org.json.JSONObject()
+                            .put("timestampMs", info.timestamp)
+                            .put("entryId", CrashRedactor.redact(entryTag))
+                            .put("reason", cls.reasonLabel)
+                            .put("reasonCode", info.reason)
+                            .put("isMemoryLimiter", cls.isMemoryLimiter)
+                            .put("status", formatExitStatus(info.reason, info.status))
+                            .put("pssKb", info.pss)
+                            .put("rssKb", info.rss)
+                            .put("importance", info.importance)
+                            .put("description", safeTakeChars(CrashRedactor.redact(info.description.orEmpty()), 200))
+                        newLines.add(json.toString())
                     }
-                    writeSync(queueFile, lines, append = true, redact = false)
+                    // Retain the newest MAX_PENDING_EXIT_LINES entries so repeated crashes never
+                    // grow the queue unboundedly or drop recent exits during drain.
+                    val existingLines = if (queueFile.exists() && queueFile.isFile) {
+                        readSafe(queueFile, MAX_READ_SAFE_BYTES)
+                            .lineSequence()
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .toList()
+                    } else {
+                        emptyList()
+                    }
+                    val combined = (existingLines + newLines).takeLast(MAX_PENDING_EXIT_LINES)
+                    writeSync(queueFile, combined.joinToString("\n", postfix = "\n"), append = false, redact = false)
                 }
 
                 val newestAbnormal = unseen
@@ -291,14 +373,16 @@ object CrashRecorder {
                             ""
                         }
 
+                        val procLabel = abnormalInfo.processName.orEmpty().ifEmpty { appContext.packageName }
+                        val abisLabel = Build.SUPPORTED_ABIS?.joinToString(", ").orEmpty()
                         val report = buildString {
                             appendLine("=== DAYTOOL PROCESS EXIT REPORT (ApplicationExitInfo) ===")
                             appendLine("ExitTime: ${formatTimestamp(abnormalInfo.timestamp)}")
                             appendLine("DetectedAt: ${timestamp()}")
-                            appendLine("Process: ${abnormalInfo.processName.ifEmpty { appContext.packageName }}")
+                            appendLine("Process: $procLabel")
                             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
                             appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                            appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+                            appendLine("ABIs: $abisLabel")
                             appendLine("Reason: ${abnormalCls.reasonLabel} (${abnormalInfo.reason})")
                             appendLine("Status/Signal: ${formatExitStatus(abnormalInfo.reason, abnormalInfo.status)}")
                             appendLine("Importance: ${abnormalInfo.importance}")
@@ -339,7 +423,7 @@ object CrashRecorder {
     /** Drains queued `:cash_drive` abnormal exits for Cash Drive's auto-quarantine & Auto-Epitaph. */
     fun drainCashDrivePendingExits(context: Context): List<org.json.JSONObject> {
         synchronized(fileLock) {
-            val f = File(File(context.applicationContext.filesDir, CASH_DRIVE_CRASH_DIR), CASH_DRIVE_PENDING_EXITS_FILE)
+            val f = File(File(appCtx(context).filesDir, CASH_DRIVE_CRASH_DIR), CASH_DRIVE_PENDING_EXITS_FILE)
             if (!f.exists()) return emptyList()
             val out = mutableListOf<org.json.JSONObject>()
             try {
@@ -366,9 +450,10 @@ object CrashRecorder {
     fun resetExportStageLog(context: Context, header: String) {
         synchronized(fileLock) {
             try {
-                val f = File(context.applicationContext.filesDir, EXPORT_STAGE_FILE)
+                val f = File(appCtx(context).filesDir, EXPORT_STAGE_FILE)
                 val ts = timestamp()
-                val content = "[$ts] start_clicked: $header\n"
+                val safeHeader = safeTakeChars(header, MAX_STAGE_DETAIL_CHARS)
+                val content = "[$ts] start_clicked: $safeHeader\n"
                 writeSync(f, content, append = false)
             } catch (_: Throwable) {}
         }
@@ -377,12 +462,14 @@ object CrashRecorder {
     fun recordExportStage(context: Context, stage: String, detail: String = "") {
         synchronized(fileLock) {
             try {
-                val f = File(context.applicationContext.filesDir, EXPORT_STAGE_FILE)
+                val f = File(appCtx(context).filesDir, EXPORT_STAGE_FILE)
                 val ts = timestamp()
-                val line = if (detail.isNotBlank()) {
-                    "[$ts] $stage: $detail\n"
+                val safeStage = safeTakeChars(stage, 128)
+                val safeDetail = safeTakeChars(detail, MAX_STAGE_DETAIL_CHARS)
+                val line = if (safeDetail.isNotBlank()) {
+                    "[$ts] $safeStage: $safeDetail\n"
                 } else {
-                    "[$ts] $stage\n"
+                    "[$ts] $safeStage\n"
                 }
                 if (f.exists() && f.length() >= MAX_EXPORT_STAGE_BYTES) {
                     val tail = readSafe(f, MAX_EXPORT_STAGE_BYTES / 2)
@@ -397,17 +484,25 @@ object CrashRecorder {
     fun recordNonFatal(context: Context, tag: String, throwable: Throwable) {
         synchronized(fileLock) {
             try {
-                val dir = context.applicationContext.filesDir
+                val dir = appCtx(context).filesDir
                 val f = File(dir, NON_FATAL_FILE)
                 val lockFile = File(dir, "$NON_FATAL_FILE.lock")
                 val ts = timestamp()
-                val entry = buildString {
-                    append("[$ts] [$tag] ${throwable::class.java.name}: ${throwable.message}\n")
-                    append(stackTraceOf(throwable)).append("\n---\n")
-                }.take(MAX_NON_FATAL_ENTRY_CHARS)
+                val safeTag = safeTakeChars(tag, 128)
+                val entry = safeTakeChars(
+                    buildString {
+                        append("[$ts] [$safeTag] ${throwable::class.java.name}: ${throwable.message}\n")
+                        append(stackTraceOf(throwable)).append("\n---\n")
+                    },
+                    MAX_NON_FATAL_ENTRY_CHARS,
+                )
                 val doUpdate = {
-                    // Keep log bounded to recent entries
-                    val existing = if (f.exists() && f.length() < 32768) readSafe(f, 32768) else ""
+                    // Retain the recent tail when rotating at 32 KiB instead of wiping all history.
+                    val existing = if (f.exists()) {
+                        readSafe(f, if (f.length() < 32768) 32768 else 16384)
+                    } else {
+                        ""
+                    }
                     writeSync(f, existing + entry, append = false)
                 }
                 try {
@@ -426,22 +521,25 @@ object CrashRecorder {
     fun recordDartFatal(context: Context, source: String, errorText: String, stackText: String) {
         synchronized(fileLock) {
             try {
-                val dir = context.applicationContext.filesDir
+                val dir = appCtx(context).filesDir
                 val crashFile = File(dir, CRASH_FILE)
                 val unreadFile = File(dir, CRASH_UNREAD_FLAG)
                 val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
+                val safeSource = safeTakeChars(source, 128)
+                val safeError = safeTakeChars(errorText, MAX_DART_ERROR_CHARS)
+                val safeStack = safeTakeChars(stackText, MAX_STACK_TRACE_CHARS)
                 val report = buildString {
                     appendLine("=== DAYTOOL CRASH REPORT (Dart) ===")
                     appendLine("Time: ${timestamp()}")
                     appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE} / API ${Build.VERSION.SDK_INT})")
-                    appendLine("Source: $source")
+                    appendLine("Source: $safeSource")
                     appendLine()
                     appendLine("--- Error ---")
-                    appendLine(errorText)
-                    if (stackText.isNotBlank()) {
+                    appendLine(safeError)
+                    if (safeStack.isNotBlank()) {
                         appendLine()
                         appendLine("--- StackTrace ---")
-                        appendLine(stackText)
+                        appendLine(safeStack)
                     }
                     if (stageText.isNotBlank()) {
                         appendLine()
@@ -458,7 +556,7 @@ object CrashRecorder {
     fun getDiagnostics(context: Context): Map<String, Any> {
         synchronized(fileLock) {
             captureHistoricalExitIfNeeded(context)
-            val dir = context.applicationContext.filesDir
+            val dir = appCtx(context).filesDir
             val crashFile = File(dir, CRASH_FILE)
             val unreadFile = File(dir, CRASH_UNREAD_FLAG)
             val stageFile = File(dir, EXPORT_STAGE_FILE)
@@ -479,14 +577,14 @@ object CrashRecorder {
     fun markCrashRead(context: Context) {
         synchronized(fileLock) {
             try {
-                File(context.applicationContext.filesDir, CRASH_UNREAD_FLAG).delete()
+                File(appCtx(context).filesDir, CRASH_UNREAD_FLAG).delete()
             } catch (_: Throwable) {}
         }
     }
 
     fun clearDiagnostics(context: Context) {
         synchronized(fileLock) {
-            val dir = context.applicationContext.filesDir
+            val dir = appCtx(context).filesDir
             // Intentionally preserve LAST_EXIT_TS_FILE so already-seen OS exit history is not re-imported.
             listOf(CRASH_FILE, CRASH_UNREAD_FLAG, EXPORT_STAGE_FILE, NON_FATAL_FILE).forEach {
                 try {
@@ -553,7 +651,8 @@ object CrashRecorder {
         }
         val isLikelyBinary = controlBytes > probeLen / 10
         if (!isLikelyBinary) {
-            return String(bytes, Charsets.UTF_8).trim()
+            val validLen = trimTrailingIncompleteUtf8(bytes)
+            return String(bytes, 0, validLen, Charsets.UTF_8).trim()
         }
 
         // Extract printable ASCII strings (e.g. library/symbol names) from binary tombstone proto
@@ -593,18 +692,19 @@ object CrashRecorder {
 
     private fun writeCrashReport(context: Context, thread: Thread, throwable: Throwable) {
         synchronized(fileLock) {
-            val dir = context.filesDir
+            val dir = appCtx(context).filesDir
             val crashFile = File(dir, CRASH_FILE)
             val unreadFile = File(dir, CRASH_UNREAD_FLAG)
             val stageText = readSafe(File(dir, EXPORT_STAGE_FILE))
             val nonFatalText = readSafe(File(dir, NON_FATAL_FILE))
+            val abisLabel = Build.SUPPORTED_ABIS?.joinToString(", ").orEmpty()
 
             val report = buildString {
                 appendLine("=== DAYTOOL CRASH REPORT (Native/JVM) ===")
                 appendLine("Time: ${timestamp()}")
                 appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
                 appendLine("OS: Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-                appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
+                appendLine("ABIs: $abisLabel")
                 appendLine("Thread: ${thread.name} (id=${thread.id})")
                 appendLine()
                 appendLine("--- Exception ---")
@@ -634,8 +734,11 @@ object CrashRecorder {
      */
     fun pruneExpiredDiagnostics(context: Context, maxAgeMs: Long = 14L * 24L * 60L * 60L * 1000L) {
         synchronized(fileLock) {
-            val dir = context.applicationContext.filesDir
-            val cutoff = System.currentTimeMillis() - maxAgeMs
+            val dir = appCtx(context).filesDir
+            val now = System.currentTimeMillis()
+            val safeAge = maxAgeMs.coerceAtLeast(0L)
+            val cutoff = (now - safeAge).coerceAtLeast(0L)
+            val tmpCutoff = (now - STALE_TMP_MS).coerceAtLeast(0L)
             listOf(CRASH_FILE, EXPORT_STAGE_FILE, NON_FATAL_FILE).forEach { name ->
                 try {
                     val f = File(dir, name)
@@ -647,23 +750,52 @@ object CrashRecorder {
                     }
                 } catch (_: Throwable) {}
             }
+            // Remove orphaned unread flag if last_crash.txt is missing or empty.
+            try {
+                val crashFile = File(dir, CRASH_FILE)
+                val unreadFile = File(dir, CRASH_UNREAD_FLAG)
+                if (unreadFile.exists() && (!crashFile.exists() || crashFile.length() == 0L)) {
+                    unreadFile.delete()
+                }
+            } catch (_: Throwable) {}
+            // Clean up stale atomic-write .tmp leftovers in filesDir.
+            try {
+                dir.listFiles()?.forEach { f ->
+                    if (f.isFile && f.name.endsWith(".tmp") && f.lastModified() in 1 until tmpCutoff) {
+                        f.delete()
+                    }
+                }
+            } catch (_: Throwable) {}
             listOf(CASH_DRIVE_CRASH_DIR, SIM_WORKER_CRASH_DIR).forEach { sub ->
                 try {
                     val subDir = File(dir, sub)
                     if (subDir.isDirectory) {
                         subDir.listFiles()?.forEach { f ->
-                            if (f.isFile && f.lastModified() in 1 until cutoff) {
+                            if (!f.isFile) return@forEach
+                            val lm = f.lastModified()
+                            val threshold = if (f.name.endsWith(".tmp")) tmpCutoff else cutoff
+                            if (lm in 1 until threshold) {
                                 f.delete()
                             }
                         }
+                        pruneCrashDirFileCap(subDir, MAX_CRASH_FILES_PER_SUBDIR)
                     }
                 } catch (_: Throwable) {}
             }
         }
     }
 
+    private fun isSymbolicLinkSafe(file: File): Boolean = try {
+        java.nio.file.Files.isSymbolicLink(file.toPath())
+    } catch (_: Throwable) {
+        false
+    }
+
     private fun writeSync(file: File, content: String, append: Boolean, redact: Boolean = true) {
         file.parentFile?.mkdirs()
+        if (isSymbolicLinkSafe(file)) {
+            throw SecurityException("Refusing to write diagnostic log through symlink")
+        }
         val sanitized = if (redact) CrashRedactor.redact(content) else content
         val payload = sanitized.toByteArray(Charsets.UTF_8)
         if (append) {
@@ -691,6 +823,9 @@ object CrashRecorder {
                 } catch (_: Throwable) {}
             }
             if (!tmp.renameTo(file)) {
+                if (isSymbolicLinkSafe(file)) {
+                    throw SecurityException("Refusing to overwrite diagnostic symlink")
+                }
                 FileOutputStream(file, false).use { fos ->
                     fos.write(payload)
                     fos.flush()
@@ -740,7 +875,7 @@ object CrashRecorder {
     private fun stackTraceOf(t: Throwable): String {
         val sw = StringWriter()
         t.printStackTrace(PrintWriter(sw))
-        return sw.toString()
+        return safeTakeChars(sw.toString(), MAX_STACK_TRACE_CHARS)
     }
 
     private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())

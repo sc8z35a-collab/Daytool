@@ -3,6 +3,7 @@ package io.github.sc8z35a.daytool.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -13,6 +14,7 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Memory- and disk-bounded asynchronous thumbnail generator for thousands of timeline clips.
@@ -20,6 +22,11 @@ import java.security.MessageDigest
  * with safe downsampled BitmapFactory/MediaMetadataRetriever fallbacks on API 24-28.
  */
 class ThumbnailLoader(private val context: Context) {
+
+    companion object {
+        private const val MAX_THUMB_FILE_BYTES = 4L * 1024L * 1024L
+        private const val STALE_TMP_MS = 5L * 60L * 1000L
+    }
 
     private val maxMemoryCacheBytes: Int = run {
         val maxHeap = Runtime.getRuntime().maxMemory()
@@ -38,6 +45,7 @@ class ThumbnailLoader(private val context: Context) {
     private val maxDiskCacheBytes = 48L * 1024L * 1024L
 
     fun loadThumbnail(uriString: String, isVideo: Boolean, sizePx: Int): ByteArray? {
+        if (uriString.isBlank()) return null
         // The full-screen image preview asks for 1280 px; the old 512 px cap made it blurry.
         val clampedSize = sizePx.coerceIn(64, 1600)
         val cacheKey = sha256("$uriString|$isVideo|$clampedSize")
@@ -46,16 +54,24 @@ class ThumbnailLoader(private val context: Context) {
 
         val diskFile = File(diskCacheDir, "$cacheKey.jpg")
         val cachedDisk = synchronized(diskLock) {
-            if (diskFile.exists() && diskFile.length() > 0) {
+            val isSymlink = try {
+                java.nio.file.Files.isSymbolicLink(diskFile.toPath())
+            } catch (_: Throwable) {
+                false
+            }
+            if (!isSymlink && diskFile.isFile && diskFile.length() in 1L..MAX_THUMB_FILE_BYTES) {
                 try {
                     val bytes = diskFile.readBytes()
                     diskFile.setLastModified(System.currentTimeMillis())
                     bytes
-                } catch (_: Exception) {
-                    diskFile.delete()
+                } catch (_: Throwable) {
+                    runCatching { diskFile.delete() }
                     null
                 }
             } else {
+                if (diskFile.exists() && (isSymlink || diskFile.length() > MAX_THUMB_FILE_BYTES)) {
+                    runCatching { diskFile.delete() }
+                }
                 null
             }
         }
@@ -64,15 +80,36 @@ class ThumbnailLoader(private val context: Context) {
             return cachedDisk
         }
 
-        val bitmap = decodeThumbnailBitmap(uriString, isVideo, clampedSize) ?: return null
+        val rawBitmap = decodeThumbnailBitmap(uriString, isVideo, clampedSize) ?: return null
+        val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            rawBitmap.config == Bitmap.Config.HARDWARE
+        ) {
+            try {
+                val sw = rawBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                if (sw == null) {
+                    if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                    return null
+                }
+                if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                sw
+            } catch (_: Throwable) {
+                if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                return null
+            }
+        } else {
+            rawBitmap
+        }
+
         val bytes = try {
             ByteArrayOutputStream().use { out ->
                 val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 78, out)
                 if (!ok) return null
                 out.toByteArray()
             }
+        } catch (_: Throwable) {
+            return null
         } finally {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
         if (bytes.isEmpty()) return null
 
@@ -84,7 +121,9 @@ class ThumbnailLoader(private val context: Context) {
     fun clearCache() {
         memoryCache.evictAll()
         synchronized(diskLock) {
-            diskCacheDir.listFiles()?.forEach { it.delete() }
+            diskCacheDir.listFiles()?.forEach { f ->
+                if (f.isFile) runCatching { f.delete() }
+            }
         }
     }
 
@@ -109,7 +148,7 @@ class ThumbnailLoader(private val context: Context) {
         if (isContentUri && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 return context.contentResolver.loadThumbnail(uri, Size(sizePx, sizePx), null)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 // Fall through to manual decoder
             }
         }
@@ -148,12 +187,12 @@ class ThumbnailLoader(private val context: Context) {
                     }
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         } finally {
             try {
                 retriever.release()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
     }
 
@@ -164,13 +203,37 @@ class ThumbnailLoader(private val context: Context) {
 
             val srcW = bounds.outWidth
             val srcH = bounds.outHeight
-            var sampleSize = 1
-            if (srcW > 0 && srcH > 0) {
-                while (((srcW / sampleSize) > sizePx * 2 || (srcH / sampleSize) > sizePx * 2) &&
-                    sampleSize < (1 shl 20)
-                ) {
-                    sampleSize *= 2
+            if (srcW <= 0 || srcH <= 0) {
+                // On API 28+ use software ImageDecoder for HEIC/AVIF; on API < 28 bail out safely
+                // instead of attempting an unbounded full-resolution decode.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val src = if (isContentUri) {
+                        ImageDecoder.createSource(context.contentResolver, uri)
+                    } else {
+                        ImageDecoder.createSource(resolveSafeLocalFile(uriString, uri))
+                    }
+                    return ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        val longest = maxOf(w, h)
+                        if (w > 0 && h > 0 && longest > sizePx) {
+                            val ratio = sizePx.toDouble() / longest.toDouble()
+                            decoder.setTargetSize(
+                                (w * ratio).toInt().coerceAtLeast(1),
+                                (h * ratio).toInt().coerceAtLeast(1),
+                            )
+                        }
+                    }
                 }
+                return null
+            }
+
+            var sampleSize = 1
+            while (((srcW / sampleSize) > sizePx * 2 || (srcH / sampleSize) > sizePx * 2) &&
+                sampleSize < (1 shl 20)
+            ) {
+                sampleSize *= 2
             }
 
             val opts = BitmapFactory.Options().apply {
@@ -189,7 +252,7 @@ class ThumbnailLoader(private val context: Context) {
                             ExifInterface.ORIENTATION_NORMAL,
                         )
                     } ?: ExifInterface.ORIENTATION_NORMAL
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     ExifInterface.ORIENTATION_NORMAL
                 }
                 applyExifTransform(decoded, orientation).also {
@@ -205,7 +268,7 @@ class ThumbnailLoader(private val context: Context) {
                 if (!oriented.isRecycled) oriented.recycle()
                 throw t
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
@@ -264,7 +327,7 @@ class ThumbnailLoader(private val context: Context) {
                     }
                 }
                 trimDiskCacheIfNeeded()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 runCatching { tmp.delete() }
             }
         }
@@ -272,6 +335,16 @@ class ThumbnailLoader(private val context: Context) {
 
     private fun trimDiskCacheIfNeeded() {
         val files = diskCacheDir.listFiles() ?: return
+        val now = System.currentTimeMillis()
+        // Reclaim stale .tmp files left behind by interrupted writes.
+        for (f in files) {
+            if (f.isFile && f.name.endsWith(".tmp")) {
+                val lm = f.lastModified()
+                if (lm > 0L && now - lm > STALE_TMP_MS) {
+                    runCatching { f.delete() }
+                }
+            }
+        }
         val entries = files
             .filter { it.isFile && !it.name.endsWith(".tmp") }
             .map { Triple(it, it.lastModified(), it.length()) }
@@ -288,6 +361,6 @@ class ThumbnailLoader(private val context: Context) {
 
     private fun sha256(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }.take(32)
+        return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }.take(32)
     }
 }

@@ -20,17 +20,22 @@ import io.github.sc8z35a.daytool.pass.jni.PassNativeBridge
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.InvalidKeyException
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipFile
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
@@ -54,13 +59,15 @@ import javax.crypto.SecretKeyFactory
  * Works with both Google Play (Play App Signing key, `com.android.vending`) and owner
  * direct distribution (release key, sideload).
  */
-class SecurityEngine(private val context: Context) {
+class SecurityEngine(context: Context) {
+
+    private val context: Context = context.applicationContext ?: context
 
     /** TEPPEKI L15 / L17: hardware key that binds this device's sign-in and DPoP proofs. */
     val deviceBinding = DeviceBindingKeys()
 
     /** Secua Z2 L18: Google Play Integrity Standard API bridge (optional on non-Play APKs). */
-    val playIntegrity = PlayIntegrityBridge(context)
+    val playIntegrity = PlayIntegrityBridge(this.context)
 
     /**
      * L21 native control-plane hook: invoked synchronously whenever [runAudit] reaches
@@ -71,15 +78,30 @@ class SecurityEngine(private val context: Context) {
     var onCriticalDetected: ((String) -> Unit)? = null
 
     /** Bundled Google Key Attestation revocation snapshot, shared across L8 and PASS. */
-    private val revokedAttestationSerials: Set<String> by lazy {
-        try {
-            context.assets.open("pass/attestation_revoked_serials.txt").use {
-                TeppekiCrypto.parseRevocationSnapshot(it.readBytes().toString(Charsets.UTF_8))
+    @Volatile
+    private var cachedRevokedAttestationSerials: Set<String>? = null
+    private val revokedSerialsLock = Any()
+
+    private val revokedAttestationSerials: Set<String>
+        get() {
+            cachedRevokedAttestationSerials?.let { return it }
+            synchronized(revokedSerialsLock) {
+                cachedRevokedAttestationSerials?.let { return it }
+                val loaded = try {
+                    context.assets.open("pass/attestation_revoked_serials.txt").use { stream ->
+                        val bytes = readStreamBounded(stream, MAX_ASSET_READ_BYTES)
+                        TeppekiCrypto.parseRevocationSnapshot(bytes.toString(Charsets.UTF_8))
+                    }
+                } catch (_: Throwable) {
+                    emptySet()
+                }
+                // Only cache non-empty snapshot so a transient asset I/O failure can recover.
+                if (loaded.isNotEmpty()) {
+                    cachedRevokedAttestationSerials = loaded
+                }
+                return loaded
             }
-        } catch (_: Throwable) {
-            emptySet()
         }
-    }
 
     /**
      * TEPPEKI L8 (formerly L14): what the secure hardware itself attests about the boot
@@ -248,8 +270,77 @@ class SecurityEngine(private val context: Context) {
         private val overlayHidingApplied = AtomicBoolean(false)
         private val windowFlagSecureObserved = AtomicBoolean(false)
         val screenCaptureCallbackRegistered = AtomicBoolean(false)
+        private val screenCaptureRegistrationCount = AtomicInteger(0)
         val sensitiveClipboardGuardActive = AtomicBoolean(true)
         private const val ATTESTATION_PROBE_ALIAS = "daytool_attestation_probe_v1"
+        private const val MAX_ASSET_READ_BYTES = 4 * 1024 * 1024
+        private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+        internal fun onScreenCaptureCallbackChanged(registered: Boolean) {
+            if (registered) {
+                screenCaptureRegistrationCount.incrementAndGet()
+                screenCaptureCallbackRegistered.set(true)
+            } else {
+                val remaining = screenCaptureRegistrationCount.updateAndGet { cur -> (cur - 1).coerceAtLeast(0) }
+                screenCaptureCallbackRegistered.set(remaining > 0)
+            }
+        }
+
+        internal fun readStreamBounded(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                if (n > maxBytes - total) {
+                    throw IllegalStateException("Asset stream exceeds max cap ($maxBytes bytes)")
+                }
+                total += n
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
+        /**
+         * Pure parser for Linux `/proc/net/tcp` and `/proc/net/tcp6` entries: only flags
+         * active LISTEN (`0A`) or ESTABLISHED (`01`) sockets on Frida ports to prevent
+         * TIME_WAIT ephemeral port false positives while detecting both local and remote endpoints.
+         */
+        internal fun parseProcNetTcpForFrida(lines: Sequence<String>): String? {
+            for (line in lines.drop(1)) {
+                val parts = line.trim().split(Regex("\\s+"))
+                if (parts.size < 4) continue
+                val stateHex = parts[3].uppercase(Locale.ROOT)
+                if (stateHex != "0A" && stateHex != "01") continue
+                val localPortHex = parts[1].substringAfter(':', "").uppercase(Locale.ROOT)
+                if (localPortHex in FRIDA_HEX_PORTS) return "port:$localPortHex"
+                val remPortHex = parts[2].substringAfter(':', "").uppercase(Locale.ROOT)
+                if (remPortHex in FRIDA_HEX_PORTS) return "remote_port:$remPortHex"
+            }
+            return null
+        }
+
+        /** Selects active HTTP or HTTPS proxy host without being masked by empty `http.proxyHost=""`. */
+        internal fun selectActiveProxyHost(httpHost: String?, httpsHost: String?): String {
+            return httpHost?.trim()?.takeIf { it.isNotEmpty() }
+                ?: httpsHost?.trim()?.takeIf { it.isNotEmpty() }
+                ?: ""
+        }
+
+        internal fun effectivePositiveTracerPid(nativeTracer: Int, procTracer: Int): Int {
+            return when {
+                nativeTracer > 0 -> nativeTracer
+                procTracer > 0 -> procTracer
+                else -> 0
+            }
+        }
+
+        private fun isSymbolicLinkSafe(file: File): Boolean = try {
+            java.nio.file.Files.isSymbolicLink(file.toPath())
+        } catch (_: Throwable) {
+            false
+        }
 
         /**
          * Secua Z2 L16: Android 12+ hides other apps' overlay windows while DAYTOOL is in
@@ -258,7 +349,8 @@ class SecurityEngine(private val context: Context) {
         fun applyOverlayHiding(activity: Activity) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
             try {
-                activity.window?.setHideOverlayWindows(true)
+                val win = activity.window ?: return
+                win.setHideOverlayWindows(true)
                 overlayHidingApplied.set(true)
             } catch (_: Throwable) {}
         }
@@ -676,7 +768,68 @@ class SecurityEngine(private val context: Context) {
         val rootOfTrustHash: ByteArray,
         /** Attestation chain certificate serials (checked against the revocation snapshot). */
         val attestationSerials: List<String>,
-    )
+    ) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is DetailedSecuritySnapshot) return false
+            return isDebugBuild == other.isDebugBuild &&
+                apkTampered == other.apkTampered &&
+                apkTamperDetail == other.apkTamperDetail &&
+                debuggerAttached == other.debuggerAttached &&
+                tracerPid == other.tracerPid &&
+                usbDebugging == other.usbDebugging &&
+                wirelessDebugging == other.wirelessDebugging &&
+                hookDetected == other.hookDetected &&
+                hookDetail == other.hookDetail &&
+                rootDetected == other.rootDetected &&
+                rootDetail == other.rootDetail &&
+                selinuxPermissive == other.selinuxPermissive &&
+                bootloaderUnlocked == other.bootloaderUnlocked &&
+                emulator == other.emulator &&
+                deviceSecure == other.deviceSecure &&
+                attestationAvailable == other.attestationAvailable &&
+                attestationHardwareBacked == other.attestationHardwareBacked &&
+                attestationStrongBox == other.attestationStrongBox &&
+                attestedDeviceLocked == other.attestedDeviceLocked &&
+                attestedBootState == other.attestedBootState &&
+                attestationChain == other.attestationChain &&
+                attestationRevoked == other.attestationRevoked &&
+                attestationTrustFailed == other.attestationTrustFailed &&
+                attestationTrustDetail == other.attestationTrustDetail &&
+                rootOfTrustHash.contentEquals(other.rootOfTrustHash) &&
+                attestationSerials == other.attestationSerials
+        }
+
+        override fun hashCode(): Int {
+            var result = isDebugBuild.hashCode()
+            result = 31 * result + apkTampered.hashCode()
+            result = 31 * result + apkTamperDetail.hashCode()
+            result = 31 * result + debuggerAttached.hashCode()
+            result = 31 * result + tracerPid
+            result = 31 * result + usbDebugging.hashCode()
+            result = 31 * result + wirelessDebugging.hashCode()
+            result = 31 * result + hookDetected.hashCode()
+            result = 31 * result + hookDetail.hashCode()
+            result = 31 * result + rootDetected.hashCode()
+            result = 31 * result + rootDetail.hashCode()
+            result = 31 * result + selinuxPermissive.hashCode()
+            result = 31 * result + bootloaderUnlocked.hashCode()
+            result = 31 * result + emulator.hashCode()
+            result = 31 * result + deviceSecure.hashCode()
+            result = 31 * result + attestationAvailable.hashCode()
+            result = 31 * result + attestationHardwareBacked.hashCode()
+            result = 31 * result + attestationStrongBox.hashCode()
+            result = 31 * result + (attestedDeviceLocked?.hashCode() ?: 0)
+            result = 31 * result + attestedBootState.hashCode()
+            result = 31 * result + attestationChain.hashCode()
+            result = 31 * result + attestationRevoked.hashCode()
+            result = 31 * result + attestationTrustFailed.hashCode()
+            result = 31 * result + attestationTrustDetail.hashCode()
+            result = 31 * result + rootOfTrustHash.contentHashCode()
+            result = 31 * result + attestationSerials.hashCode()
+            return result
+        }
+    }
 
     /** Runs the checks the PASS gate needs (same probes as [runAudit], no UI events). */
     fun inspectDetailedSnapshot(): DetailedSecuritySnapshot {
@@ -718,15 +871,17 @@ class SecurityEngine(private val context: Context) {
             ),
             "warning",
         )
-        var tracerPid = nativeProbe?.optInt("tracerPid", 0) ?: 0
-        if (tracerPid == 0) {
+        val nativeTracer = nativeProbe?.optInt("tracerPid", 0) ?: 0
+        var procTracer = 0
+        if (nativeTracer <= 0) {
             try {
                 File("/proc/self/status").useLines { lines ->
-                    tracerPid = lines.firstOrNull { it.startsWith("TracerPid:") }
+                    procTracer = lines.firstOrNull { it.startsWith("TracerPid:") }
                         ?.substringAfter(':')?.trim()?.toIntOrNull() ?: 0
                 }
             } catch (_: Throwable) {}
         }
+        val tracerPid = effectivePositiveTracerPid(nativeTracer, procTracer)
         val probe = attestationProbe
         val hw = trustedHardwareAttestation
         val trustFailed = (probe.record != null || probe.chain != null || probe.revoked) && !probe.verdict.chainTrusted
@@ -828,24 +983,52 @@ class SecurityEngine(private val context: Context) {
      * Computes hardware-backed HMAC-SHA256 hex digest using non-exportable Android Keystore key.
      */
     fun computeIntegrityHmac(payload: String): String {
-        val secretKey = getOrCreateHmacKey()
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(secretKey)
-        val bytes = mac.doFinal(payload.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+        val input = payload.toByteArray(Charsets.UTF_8)
+        for (attempt in 0..1) {
+            val secretKey = getOrCreateHmacKey()
+            try {
+                val mac = Mac.getInstance("HmacSHA256")
+                mac.init(secretKey)
+                val bytes = mac.doFinal(input)
+                try {
+                    return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
+                } finally {
+                    bytes.fill(0)
+                }
+            } catch (e: InvalidKeyException) {
+                if (attempt == 0) {
+                    synchronized(hmacKeyLock) { cachedHmacKey = null }
+                } else {
+                    throw e
+                }
+            } catch (e: ProviderException) {
+                if (attempt == 0) {
+                    synchronized(hmacKeyLock) { cachedHmacKey = null }
+                } else {
+                    throw e
+                }
+            }
+        }
+        throw IllegalStateException("Failed to compute integrity HMAC")
     }
 
     /**
      * Constant-time HMAC-SHA256 verification to prevent timing side-channel leaks.
      */
     fun verifyIntegrityHmac(payload: String, expectedHex: String): Boolean {
-        if (expectedHex.isBlank()) return false
+        val trimmed = expectedHex.trim()
+        if (trimmed.isEmpty()) return false
+        var actual: ByteArray? = null
+        var expected: ByteArray? = null
         return try {
-            val actual = computeIntegrityHmac(payload).toByteArray(Charsets.UTF_8)
-            val expected = expectedHex.lowercase().toByteArray(Charsets.UTF_8)
+            actual = computeIntegrityHmac(payload).toByteArray(Charsets.UTF_8)
+            expected = trimmed.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
             MessageDigest.isEqual(actual, expected)
         } catch (_: Throwable) {
             false
+        } finally {
+            actual?.fill(0)
+            expected?.fill(0)
         }
     }
 
@@ -972,9 +1155,12 @@ class SecurityEngine(private val context: Context) {
             var minSeq = 0L
             val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
             if (seqFile.exists()) {
-                val parts = seqFile.readText().trim().split('|')
-                val storedSeq = parts.getOrNull(0)?.toLongOrNull() ?: 0L
-                val storedMac = parts.getOrNull(1) ?: ""
+                if (!seqFile.isFile || isSymbolicLinkSafe(seqFile) || seqFile.length() !in 1L..256L) {
+                    return mapOf("ok" to false, "count" to 0L, "breakReason" to "seq_marker_tampered")
+                }
+                val parts = seqFile.readText(Charsets.UTF_8).trim().split('|')
+                val storedSeq = if (parts.size == 2) parts[0].toLongOrNull() ?: 0L else 0L
+                val storedMac = if (parts.size == 2) parts[1] else ""
                 if (storedSeq > 0L && verifyIntegrityHmac("secua_audit_seq:$storedSeq", storedMac)) {
                     minSeq = storedSeq
                 } else {
@@ -1147,17 +1333,17 @@ class SecurityEngine(private val context: Context) {
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
                         val name = entry.name
-                        val lower = name.lowercase()
-                        if (index == 0 && name == "AndroidManifest.xml" && entry.crc != 0L) {
+                        val lower = name.lowercase(Locale.ROOT)
+                        if (index == 0 && name == "AndroidManifest.xml" && entry.crc > 0L) {
                             hasManifest = true
                         }
                         if (name.startsWith("classes") && name.endsWith(".dex")) {
                             dexCount++
-                            if (entry.crc == 0L || entry.size <= 0L) brokenDex = true
+                            if (entry.crc <= 0L || entry.size <= 0L) brokenDex = true
                         }
                         if (name.startsWith("lib/") && name.endsWith(".so")) {
                             nativeLibCount++
-                            if (entry.crc == 0L || entry.size <= 0L) brokenDex = true
+                            if (entry.crc <= 0L || entry.size <= 0L) brokenDex = true
                         }
                         if (lower.contains("frida-gadget") ||
                             lower.contains("libgadget.so") ||
@@ -1226,9 +1412,9 @@ class SecurityEngine(private val context: Context) {
             }
         } catch (_: Throwable) {}
         val nativeTracer = nativeProbe?.optInt("tracerPid", 0) ?: 0
-        val effectiveTracer = if (nativeTracer != 0) nativeTracer else tracerPid
+        val effectiveTracer = effectivePositiveTracerPid(nativeTracer, tracerPid)
 
-        if (effectiveTracer != 0 && !isDebugBuild) {
+        if (effectiveTracer > 0 && !isDebugBuild) {
             return Finding(
                 passed = false,
                 severity = "critical",
@@ -1273,7 +1459,7 @@ class SecurityEngine(private val context: Context) {
         try {
             File("/proc/self/maps").useLines { lines ->
                 for (line in lines) {
-                    val lower = line.lowercase()
+                    val lower = line.lowercase(Locale.ROOT)
                     if (hookToken == null) {
                         hookToken = HOOK_MAP_SIGNATURES.firstOrNull { lower.contains(it) }
                     }
@@ -1319,34 +1505,31 @@ class SecurityEngine(private val context: Context) {
     private fun checkFridaSockets(): Finding {
         var detected: String? = null
         try {
-            // Active non-blocking localhost probe works even on Android 10+ where SELinux
-            // blocks /proc/net/tcp reads for untrusted apps.
-            for (port in FRIDA_TCP_PORTS) {
-                try {
-                    Socket().use { s ->
-                        s.connect(InetSocketAddress("127.0.0.1", port), 30)
-                        detected = "tcp_local:$port"
+            // Active non-blocking loopback probe (IPv4 127.0.0.1 + IPv6 ::1 without DNS) works
+            // even on Android 10+ where SELinux blocks /proc/net/tcp reads for untrusted apps.
+            val loopbacks = listOf(
+                InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)),
+                InetAddress.getByAddress(ByteArray(16).also { it[15] = 1 }),
+            )
+            outer@ for (port in FRIDA_TCP_PORTS) {
+                for (addr in loopbacks) {
+                    try {
+                        Socket().use { s ->
+                            s.connect(InetSocketAddress(addr, port), 30)
+                            detected = "tcp_local:$port"
+                        }
+                    } catch (_: Throwable) {
+                        // Expected connection refused / timeout on clean devices
                     }
-                } catch (_: Throwable) {
-                    // Expected connection refused / timeout on clean devices
+                    if (detected != null) break@outer
                 }
-                if (detected != null) break
             }
             if (detected == null) {
                 for (path in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
                     val f = File(path)
                     if (!f.canRead()) continue
                     f.useLines { lines ->
-                        for (line in lines.drop(1)) {
-                            val parts = line.trim().split(Regex("\\s+"))
-                            if (parts.size >= 2) {
-                                val localPortHex = parts[1].substringAfter(':', "").uppercase()
-                                if (localPortHex in FRIDA_HEX_PORTS) {
-                                    detected = "port:$localPortHex"
-                                    break
-                                }
-                            }
-                        }
+                        detected = parseProcNetTcpForFrida(lines)
                     }
                     if (detected != null) break
                 }
@@ -1356,7 +1539,7 @@ class SecurityEngine(private val context: Context) {
                 if (unixFile.canRead()) {
                     unixFile.useLines { lines ->
                         for (line in lines) {
-                            val lower = line.lowercase()
+                            val lower = line.lowercase(Locale.ROOT)
                             if (lower.contains("linjector") || lower.contains("frida")) {
                                 detected = "unix_socket:frida"
                                 break
@@ -1392,7 +1575,7 @@ class SecurityEngine(private val context: Context) {
         }
 
         val stackHit = Throwable().stackTrace.firstOrNull { frame ->
-            val cls = frame.className.lowercase()
+            val cls = frame.className.lowercase(Locale.ROOT)
             cls.contains("xposed") || cls.contains("lsposed") || cls.contains("substrate")
         }
         if (stackHit != null) {
@@ -1411,7 +1594,7 @@ class SecurityEngine(private val context: Context) {
         if (ldPreload.isNotEmpty()) {
             // Some vendor ROMs and profilers set LD_PRELOAD legitimately; only a value that
             // points at an instrumentation library is treated as an attack.
-            val lower = ldPreload.lowercase()
+            val lower = ldPreload.lowercase(Locale.ROOT)
             val hostile = HOOK_PRELOAD_SIGNATURES.any { lower.contains(it) }
             return Finding(
                 passed = false,
@@ -1439,7 +1622,7 @@ class SecurityEngine(private val context: Context) {
                 } catch (_: Throwable) {
                     ""
                 }
-                val lower = name.lowercase()
+                val lower = name.lowercase(Locale.ROOT)
                 if (lower.contains("gum-js-loop") || lower.contains("frida")) name else null
             }
         } catch (_: Throwable) {
@@ -1456,11 +1639,19 @@ class SecurityEngine(private val context: Context) {
         val hit = try {
             File("/proc/self/fd").listFiles()?.firstNotNullOfOrNull { fd ->
                 val target = try {
-                    fd.canonicalPath
+                    android.system.Os.readlink(fd.path)
                 } catch (_: Throwable) {
-                    ""
+                    try {
+                        java.nio.file.Files.readSymbolicLink(fd.toPath()).toString()
+                    } catch (_: Throwable) {
+                        try {
+                            fd.canonicalPath
+                        } catch (_: Throwable) {
+                            ""
+                        }
+                    }
                 }
-                val lower = target.lowercase()
+                val lower = target.lowercase(Locale.ROOT)
                 if (lower.contains("linjector") || lower.contains("frida")) target else null
             }
         } catch (_: Throwable) {
@@ -1558,7 +1749,7 @@ class SecurityEngine(private val context: Context) {
         val hit = try {
             File("/proc/self/mounts").useLines { lines ->
                 lines.firstOrNull { line ->
-                    val lower = line.lowercase()
+                    val lower = line.lowercase(Locale.ROOT)
                     lower.contains("magisk") || lower.contains("core/mirror") ||
                         lower.contains("/data/adb") || lower.contains("kernelsu") || lower.contains("apatch")
                 }
@@ -1596,9 +1787,9 @@ class SecurityEngine(private val context: Context) {
      * state (custom OS signed with the owner's key, bootloader locked) is a verified boot.
      */
     private fun checkVerifiedBoot(): Finding {
-        val state = bootProperties["ro.boot.verifiedbootstate"].orEmpty().trim().lowercase()
+        val state = bootProperties["ro.boot.verifiedbootstate"].orEmpty().trim().lowercase(Locale.ROOT)
         val flashLocked = bootProperties["ro.boot.flash.locked"].orEmpty().trim()
-        val vbmetaState = bootProperties["ro.boot.vbmeta.device_state"].orEmpty().trim().lowercase()
+        val vbmetaState = bootProperties["ro.boot.vbmeta.device_state"].orEmpty().trim().lowercase(Locale.ROOT)
         val unlocked = state == "orange" || flashLocked == "0" || vbmetaState == "unlocked"
         return when {
             state == "red" -> Finding(
@@ -1629,9 +1820,9 @@ class SecurityEngine(private val context: Context) {
 
     /** Informational: emulators are common analysis tools, but not an attack by themselves. */
     private fun checkEmulator(): Finding {
-        val fingerprint = Build.FINGERPRINT.orEmpty().lowercase()
-        val hardware = Build.HARDWARE.orEmpty().lowercase()
-        val product = Build.PRODUCT.orEmpty().lowercase()
+        val fingerprint = Build.FINGERPRINT.orEmpty().lowercase(Locale.ROOT)
+        val hardware = Build.HARDWARE.orEmpty().lowercase(Locale.ROOT)
+        val product = Build.PRODUCT.orEmpty().lowercase(Locale.ROOT)
         val emulator = fingerprint.startsWith("generic") ||
             fingerprint.contains("emulator") ||
             hardware == "goldfish" ||
@@ -1682,9 +1873,10 @@ class SecurityEngine(private val context: Context) {
      * positive, so both are informational.
      */
     private fun checkNetworkMitmAndProxy(isDebugBuild: Boolean): Finding {
-        val proxyHost = System.getProperty("http.proxyHost")?.trim()
-            ?: System.getProperty("https.proxyHost")?.trim()
-            ?: ""
+        val proxyHost = selectActiveProxyHost(
+            System.getProperty("http.proxyHost"),
+            System.getProperty("https.proxyHost"),
+        )
 
         var userCaCount = 0
         try {
@@ -1960,10 +2152,11 @@ class SecurityEngine(private val context: Context) {
     // --- L10 / L11 / L13–L15 / L17–L24: Secua Z2 extended layers ---
 
     private fun checkEncryptedLocalDatabase(facts: ClientFacts): Finding {
-        val encDb = File(context.applicationInfo.dataDir, "app_flutter/daytool_local_enc.sqlite")
-        val legacyPlain = File(context.applicationInfo.dataDir, "app_flutter/daytool_local.sqlite")
+        val dataDirPath = context.applicationInfo.dataDir
+        val encDb = if (!dataDirPath.isNullOrBlank()) File(dataDirPath, "app_flutter/daytool_local_enc.sqlite") else null
+        val legacyPlain = if (!dataDirPath.isNullOrBlank()) File(dataDirPath, "app_flutter/daytool_local.sqlite") else null
         return when {
-            legacyPlain.exists() && encDb.exists() -> Finding(
+            legacyPlain != null && encDb != null && legacyPlain.exists() && encDb.exists() -> Finding(
                 passed = false,
                 severity = "warning",
                 detail = "旧平文 DB ファイルが残存しています（次回起動時に安全消去）",
@@ -1983,11 +2176,12 @@ class SecurityEngine(private val context: Context) {
             return Finding(passed = true, severity = "safe", detail = "ローカル設定 HMAC 封印準備済")
         }
         return try {
-            if (prefs.length() > 512L * 1024L) {
+            if (!prefs.isFile || isSymbolicLinkSafe(prefs) || prefs.length() > 512L * 1024L) {
                 return Finding(passed = false, severity = "warning", detail = "ローカル設定ファイルのサイズ異常（Fail-Close）")
             }
             val obj = JSONObject(prefs.readText(Charsets.UTF_8))
-            val sealed = obj.optInt("v", 0) == 2 && obj.optString("mac", "").isNotEmpty()
+            val mac = obj.optString("mac", "").trim()
+            val sealed = obj.optInt("v", 0) == 2 && HEX_64_REGEX.matches(mac)
             if (sealed) {
                 Finding(passed = true, severity = "safe", detail = "ローカル設定 JSON の HMAC v2 封印を確認")
             } else {
@@ -2063,7 +2257,7 @@ class SecurityEngine(private val context: Context) {
     private fun checkBundledPluginManifest(): Finding {
         return try {
             context.assets.open("flutter_assets/assets/plugins/manifest.json").use { stream ->
-                val bytes = stream.readBytes()
+                val bytes = readStreamBounded(stream, MAX_ASSET_READ_BYTES)
                 val sha = TeppekiCrypto.sha256Hex(bytes)
                 if (bytes.isNotEmpty() && sha.length == 64) {
                     Finding(passed = true, severity = "safe", detail = "プラグイン manifest.json 検証済 (${sha.take(12)}…)")
@@ -2206,8 +2400,8 @@ class SecurityEngine(private val context: Context) {
      */
     private fun probeAttestation(): AttestationProbe = synchronized(attestationProbeLock) {
         var ks: KeyStore? = null
+        val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
         try {
-            val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
             generator.initialize(
                 KeyGenParameterSpec.Builder(ATTESTATION_PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
@@ -2224,7 +2418,9 @@ class SecurityEngine(private val context: Context) {
             val extension = chain.firstOrNull()?.getExtensionValue(TeppekiCrypto.KEY_ATTESTATION_OID)
             val record = extension?.let { TeppekiCrypto.parseAttestation(it) }
             val chainStatus = if (chain.size >= 2) TeppekiCrypto.verifyAttestationChain(chain) else null
-            val serials = chain.map { it.serialNumber.toString(16).lowercase() }
+            val serials = chain.map {
+                java.math.BigInteger(1, it.serialNumber.toByteArray()).toString(16).lowercase(Locale.ROOT)
+            }
             val signingSha256 = inspectSigningCertificates().sha256Hex
             val challengeOk = record != null && TeppekiCrypto.matchesChallenge(record, challenge)
             val appIdOk = record != null && TeppekiCrypto.matchesApplicationId(
@@ -2245,6 +2441,7 @@ class SecurityEngine(private val context: Context) {
         } catch (_: Throwable) {
             AttestationProbe(record = null, chain = null)
         } finally {
+            challenge.fill(0)
             try {
                 (ks ?: KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) })
                     .deleteEntry(ATTESTATION_PROBE_ALIAS)
@@ -2420,28 +2617,29 @@ class SecurityEngine(private val context: Context) {
         val existing = ks.getKey(HMAC_KEY_ALIAS, null) as? SecretKey
         if (existing != null) return existing
 
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
-        val specBuilder = KeyGenParameterSpec.Builder(
-            HMAC_KEY_ALIAS,
-            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
-        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                // Attempt StrongBox first if supported, fallback smoothly to TEE
+                // Attempt StrongBox first with a fresh KeyGenerator instance, fallback cleanly to TEE
+                val sbGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
                 val sbSpec = KeyGenParameterSpec.Builder(
                     HMAC_KEY_ALIAS,
                     KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
                 ).setIsStrongBoxBacked(true).build()
-                generator.init(sbSpec)
-                val sbKey = generator.generateKey()
+                sbGenerator.init(sbSpec)
+                val sbKey = sbGenerator.generateKey()
                 hmacKeyCreatedThisProcess = true
                 return sbKey
             } catch (_: Throwable) {
                 // Device lacks StrongBox -> fall back to TEE AndroidKeyStore
             }
         }
-        generator.init(specBuilder.build())
-        val teeKey = generator.generateKey()
+        val teeGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, ANDROID_KEYSTORE)
+        val teeSpec = KeyGenParameterSpec.Builder(
+            HMAC_KEY_ALIAS,
+            KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,
+        ).build()
+        teeGenerator.init(teeSpec)
+        val teeKey = teeGenerator.generateKey()
         hmacKeyCreatedThisProcess = true
         return teeKey
     }
@@ -2454,7 +2652,9 @@ class SecurityEngine(private val context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 when (info.securityLevel) {
                     KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                    KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE,
+                    -> "TEE ハードウェア保護"
                     KeyProperties.SECURITY_LEVEL_SOFTWARE -> "Keystore ソフトウェア保護"
                     else -> "AndroidKeyStore"
                 }
@@ -2500,7 +2700,7 @@ class SecurityEngine(private val context: Context) {
             for (sig in rawSignatures) {
                 val bytes = sig.toByteArray()
                 val sha = MessageDigest.getInstance("SHA-256").digest(bytes)
-                    .joinToString("") { "%02x".format(it) }
+                    .joinToString("") { "%02x".format(Locale.ROOT, it) }
                 if (firstSha.isEmpty()) firstSha = sha
                 if (sha !in expectedPins) allMatchedPin = false
 
@@ -2511,7 +2711,10 @@ class SecurityEngine(private val context: Context) {
                     if (subject.contains("CN=Android Debug", ignoreCase = true)) {
                         anyDebug = true
                     }
-                } catch (_: Throwable) {}
+                } catch (_: Throwable) {
+                    // Malformed signer certificate: fail closed on pin verification.
+                    allMatchedPin = false
+                }
             }
 
             SigningInfoSummary(
@@ -2597,16 +2800,30 @@ class SecurityEngine(private val context: Context) {
                 try {
                     process.outputStream.close()
                 } catch (_: Throwable) {}
-                val value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    if (!process.waitFor(800, TimeUnit.MILLISECONDS)) {
-                        process.destroyForcibly()
-                        continue
-                    }
-                    process.inputStream.bufferedReader().use { it.readText() }.trim()
-                } else {
-                    // waitFor(timeout) is API 26+; getprop prints one line and exits
-                    process.inputStream.bufferedReader().use { it.readLine() }.orEmpty().trim()
+                val captured = arrayOfNulls<String>(1)
+                val procRef = process
+                val readerThread = Thread {
+                    try {
+                        val bytes = readStreamBounded(procRef.inputStream, 8 * 1024)
+                        captured[0] = bytes.toString(Charsets.UTF_8).trim()
+                    } catch (_: Throwable) {}
+                }.apply {
+                    isDaemon = true
+                    start()
                 }
+                val exited = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    process.waitFor(800, TimeUnit.MILLISECONDS)
+                } else {
+                    readerThread.join(800L)
+                    !readerThread.isAlive
+                }
+                if (!exited) {
+                    process.destroyForcibly()
+                    readerThread.join(100L)
+                    continue
+                }
+                readerThread.join(200L)
+                val value = captured[0].orEmpty()
                 if (value.isNotEmpty()) values[key] = value
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -2625,7 +2842,7 @@ class SecurityEngine(private val context: Context) {
                         p.errorStream.close()
                     } catch (_: Throwable) {}
                     try {
-                        p.destroy()
+                        p.destroyForcibly()
                     } catch (_: Throwable) {}
                 }
             }
@@ -2634,11 +2851,11 @@ class SecurityEngine(private val context: Context) {
     }
 
     private fun normalizeHex(raw: String): String =
-        raw.replace(":", "").replace(" ", "").trim().lowercase()
+        raw.replace(":", "").replace(" ", "").trim().lowercase(Locale.ROOT)
 
     private fun formatShortFingerprint(hex: String): String {
         if (hex.length < 16) return "—"
-        val upper = hex.uppercase()
+        val upper = hex.uppercase(Locale.ROOT)
         return "${upper.substring(0, 8)}…${upper.substring(upper.length - 8)}"
     }
 }

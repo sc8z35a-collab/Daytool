@@ -5,10 +5,12 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
+import android.os.Process
 import android.webkit.WebView
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.pass.jni.PassNativeBridge
 import java.io.File
+import java.io.FileInputStream
 
 /**
  * Custom Application class registering process-scoped crash handling, enforcing
@@ -23,6 +25,7 @@ class DaytoolApplication : Application() {
         const val CASH_DRIVE_PROCESS_SUFFIX = ":cash_drive"
         const val SS_MANGAN_PROCESS_SUFFIX = ":ss_mangan"
         const val SIM_WORKER_PROCESS_SUFFIX = ":sim_worker"
+        private const val MAX_CMDLINE_BYTES = 4096
 
         /** True when the main process successfully disabled WebView initialization (API 28+). */
         @Volatile
@@ -44,22 +47,53 @@ class DaytoolApplication : Application() {
         var simWorkerWebViewDisabled: Boolean = false
             private set
 
-        fun currentProcessName(context: Context): String {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val p = getProcessName()
-                if (!p.isNullOrBlank()) return p
+        internal fun isIsolatedWorkerProcess(): Boolean {
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    Process.isIsolated()
+                } else {
+                    val appUid = Process.myUid() % 100_000
+                    appUid in 99_000..99_999
+                }
+            } catch (_: Throwable) {
+                false
             }
-            val cmdline = try {
-                File("/proc/self/cmdline").readText(Charsets.UTF_8)
-                    .substringBefore('\u0000')
-                    .trim()
+        }
+
+        internal fun readProcCmdlineBounded(file: File = File("/proc/self/cmdline")): String {
+            return try {
+                FileInputStream(file).use { fis ->
+                    val buf = ByteArray(MAX_CMDLINE_BYTES)
+                    var total = 0
+                    while (total < buf.size) {
+                        val n = fis.read(buf, total, buf.size - total)
+                        if (n <= 0) break
+                        total += n
+                    }
+                    if (total <= 0) return ""
+                    var end = 0
+                    while (end < total && buf[end].toInt() != 0) end++
+                    String(buf, 0, end, Charsets.UTF_8).trim()
+                }
             } catch (_: Throwable) {
                 ""
             }
+        }
+
+        fun currentProcessName(context: Context): String {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val p = try {
+                    getProcessName()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (!p.isNullOrBlank()) return p.trim()
+            }
+            val cmdline = readProcCmdlineBounded()
             if (cmdline.isNotEmpty()) return cmdline
             val fromAm = try {
                 val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
-                val pid = android.os.Process.myPid()
+                val pid = Process.myPid()
                 am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName?.trim().orEmpty()
             } catch (_: Throwable) {
                 ""
@@ -70,11 +104,13 @@ class DaytoolApplication : Application() {
     }
 
     override fun onCreate() {
+        val pkg = packageName.orEmpty()
         val procName = currentProcessName(this)
-        val isMainProcess = procName == packageName
-        val isCashDriveProcess = procName == "$packageName$CASH_DRIVE_PROCESS_SUFFIX"
-        val isSsManganProcess = procName == "$packageName$SS_MANGAN_PROCESS_SUFFIX"
-        val isSimWorkerProcess = procName == "$packageName$SIM_WORKER_PROCESS_SUFFIX"
+        val isMainProcess = pkg.isNotEmpty() && procName == pkg
+        val isCashDriveProcess = pkg.isNotEmpty() && procName == "$pkg$CASH_DRIVE_PROCESS_SUFFIX"
+        val isSsManganProcess = pkg.isNotEmpty() && procName == "$pkg$SS_MANGAN_PROCESS_SUFFIX"
+        val isSimWorkerProcess = pkg.isNotEmpty() && procName == "$pkg$SIM_WORKER_PROCESS_SUFFIX"
+        val isIsolated = isIsolatedWorkerProcess()
 
         if (isMainProcess) {
             CrashRecorder.installUncaughtExceptionHandler(this)
@@ -117,10 +153,15 @@ class DaytoolApplication : Application() {
                 } catch (_: Throwable) {
                     ssManganWebViewSuffixApplied = false
                 }
+            } else {
+                // Disable WebView in all other non-WebView worker processes (:media_worker, :radio_engine, etc.)
+                try {
+                    WebView.disableWebView()
+                } catch (_: Throwable) {}
             }
         }
 
-        if (!BuildConfig.DEBUG && PassNativeBridge.isAvailable) {
+        if (!BuildConfig.DEBUG && !isIsolated && PassNativeBridge.isAvailable) {
             try {
                 PassNativeBridge.nativeHardenProcess()
             } catch (_: Throwable) {
@@ -136,8 +177,21 @@ class DaytoolApplication : Application() {
             }
         }
         if (isMainProcess) {
-            CrashRecorder.pruneExpiredDiagnostics(this)
-            CrashRecorder.captureHistoricalExitIfNeeded(this)
+            val appCtx = applicationContext ?: this
+            Thread(
+                {
+                    try {
+                        CrashRecorder.pruneExpiredDiagnostics(appCtx)
+                    } catch (_: Throwable) {}
+                    try {
+                        CrashRecorder.captureHistoricalExitIfNeeded(appCtx)
+                    } catch (_: Throwable) {}
+                },
+                "daytool-app-init-io",
+            ).apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 }
