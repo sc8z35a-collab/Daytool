@@ -142,6 +142,15 @@ object SsManganQuarantineCoordinator {
         rawBytes: ByteArray,
         timeoutMs: Long = 5_000L,
     ): Verdict {
+        val maxAllowed = when (kind) {
+            "json" -> SsManganGatePolicy.MAX_JSON_BYTES
+            "html" -> SsManganGatePolicy.MAX_HTML_BYTES
+            "blocklist" -> SsManganGatePolicy.MAX_BLOCKLIST_BYTES
+            else -> return Verdict(false, error = "UNSUPPORTED_KIND")
+        }
+        if (rawBytes.isEmpty()) return Verdict(false, error = "EMPTY_PAYLOAD")
+        if (rawBytes.size > maxAllowed) return Verdict(false, error = "PAYLOAD_EXCEEDS_LIMIT")
+
         val localSha = SsManganGatePolicy.sha256Hex(rawBytes)
         val appContext = context.applicationContext
         val replyThread = HandlerThread("mangan-quarantine-reply").apply { start() }
@@ -166,12 +175,24 @@ object SsManganQuarantineCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                connectedLatch.countDown()
                 replyLatch.countDown()
             }
         }
 
         var bound = false
         var pipe: Array<ParcelFileDescriptor>? = null
+        var writer: Thread? = null
         return try {
             val intent = Intent(appContext, SsManganQuarantineService::class.java)
             bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
@@ -183,15 +204,14 @@ object SsManganQuarantineCoordinator {
             val readEnd = pipe[0]
             val writeEnd = pipe[1]
 
-            val writer = Thread({
+            writer = Thread({
                 runCatching {
                     ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { os ->
                         os.write(rawBytes)
                         os.flush()
                     }
                 }
-            }, "mangan-quarantine-pipe-writer")
-            writer.start()
+            }, "mangan-quarantine-pipe-writer").apply { start() }
 
             val msg = Message.obtain(null, SsManganQuarantineService.MSG_INSPECT_PAYLOAD).apply {
                 data = Bundle().apply {
@@ -220,10 +240,14 @@ object SsManganQuarantineCoordinator {
                 )
             }
             Verdict(allowed = true, sha256 = remoteSha, sizeBytes = size)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            Verdict(false, error = "QUARANTINE_INTERRUPTED")
         } catch (_: Throwable) {
             Verdict(false, error = "QUARANTINE_EXCEPTION")
         } finally {
             pipe?.forEach { p -> runCatching { p.close() } }
+            writer?.let { if (it.isAlive) runCatching { it.interrupt() } }
             if (bound) {
                 runCatching { appContext.unbindService(conn) }
             }

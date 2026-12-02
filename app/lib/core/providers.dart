@@ -120,7 +120,8 @@ final syncServiceProvider = Provider<SyncService>((ref) {
     deviceProfileProvider: ref.watch(deviceProfileProviderCallback),
     isSyncBlockedBySecurity: () =>
         ref.read(securityControllerProvider).cloudSyncBlocked,
-    isSyncDisabledByUser: () => !ref.read(cloudSyncEnabledProvider),
+    isSyncDisabledByUser: () async =>
+        !(await ref.read(cloudSyncEnabledProvider.notifier).ensureLoaded()),
   );
   ref.onDispose(service.dispose);
   return service;

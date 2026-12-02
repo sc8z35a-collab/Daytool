@@ -66,14 +66,15 @@ class CashDriveVaultStore(
 
     /** Sweeps stale staging files and enforces the 256 MiB LRU staging budget (Q10:A). */
     fun sweepStagingCache(maxBytes: Long = CashDriveGatePolicy.MAX_STAGE_CACHE_BYTES) {
+        val safeMaxBytes = maxBytes.coerceAtLeast(0L)
         synchronized(lock) {
             val dir = stagingCacheDir
             val files = dir.walkTopDown().filter { it.isFile }.toList()
             var total = files.sumOf { it.length() }
-            if (total <= maxBytes) return
+            if (total <= safeMaxBytes) return
             val oldestFirst = files.sortedBy { it.lastModified() }
             for (f in oldestFirst) {
-                if (total <= maxBytes) break
+                if (total <= safeMaxBytes) break
                 val sz = f.length()
                 if (runCatching { f.delete() }.getOrDefault(false)) {
                     total -= sz
@@ -82,6 +83,7 @@ class CashDriveVaultStore(
         }
     }
 
+    @Synchronized
     private fun getOrCreateWrapKey(): SecretKey {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         (ks.getKey(WRAP_KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -115,30 +117,34 @@ class CashDriveVaultStore(
             listOf(rootDir),
         )
         val wrapKey = getOrCreateWrapKey()
-        if (seedFile.isFile && seedFile.length() > GCM_IV_LEN) {
+        if (seedFile.isFile && seedFile.length() >= GCM_IV_LEN + 16) {
             val raw = seedFile.readBytes()
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plain = cipher.doFinal(ct)
-            val hex = PassNative.bytesToHex(plain)
-            plain.fill(0)
-            return hex
+            return try {
+                PassNative.bytesToHex(plain)
+            } finally {
+                plain.fill(0)
+            }
         }
         val seed = ByteArray(32)
-        rng.nextBytes(seed)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(seed)
-        val packed = ByteArray(iv.size + ct.size)
-        System.arraycopy(iv, 0, packed, 0, iv.size)
-        System.arraycopy(ct, 0, packed, iv.size, ct.size)
-        writeAtomic(seedFile, packed)
-        val hex = PassNative.bytesToHex(seed)
-        seed.fill(0)
-        return hex
+        return try {
+            rng.nextBytes(seed)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(seed)
+            val packed = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, packed, 0, iv.size)
+            System.arraycopy(ct, 0, packed, iv.size, ct.size)
+            writeAtomic(seedFile, packed)
+            PassNative.bytesToHex(seed)
+        } finally {
+            seed.fill(0)
+        }
     }
 
     private fun deriveScopedAesKey(domain: String): SecretKey {
@@ -167,7 +173,7 @@ class CashDriveVaultStore(
     }
 
     private fun decryptBytes(key: SecretKey, aad: String, blob: ByteArray): ByteArray {
-        if (blob.size <= GCM_IV_LEN + 16) throw SecurityException("Encrypted store blob truncated")
+        if (blob.size < GCM_IV_LEN + 16) throw SecurityException("Encrypted store blob truncated")
         val iv = blob.copyOfRange(0, GCM_IV_LEN)
         val ct = blob.copyOfRange(GCM_IV_LEN, blob.size)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -179,15 +185,28 @@ class CashDriveVaultStore(
     private fun writeAtomic(target: File, data: ByteArray) {
         val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
         parent.mkdirs()
-        val tmp = File(parent, "${target.name}.tmp")
-        FileOutputStream(tmp, false).use { fos ->
-            fos.write(data)
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(data)
+        val nonce = System.nanoTime()
+        val tmp = File(parent, "${target.name}.$nonce.tmp")
+        try {
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(data)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (tmp.renameTo(target)) return
+            val backup = File(parent, "${target.name}.$nonce.bak")
+            val backedUp = target.exists() && target.renameTo(backup)
+            if (tmp.renameTo(target)) {
+                if (backedUp) backup.delete()
+                return
+            }
+            if (backedUp) {
+                backup.renameTo(target)
+            }
+            throw java.io.IOException("Failed to atomically replace ${target.name}")
+        } catch (t: Throwable) {
             tmp.delete()
+            throw t
         }
     }
 
@@ -202,7 +221,11 @@ class CashDriveVaultStore(
         return try {
             val key = deriveScopedAesKey("cash_drive:v1:registry_state")
             val plain = decryptBytes(key, "cash_drive:registry_state:v1", file.readBytes())
-            JSONObject(String(plain, Charsets.UTF_8))
+            try {
+                JSONObject(String(plain, Charsets.UTF_8))
+            } finally {
+                plain.fill(0)
+            }
         } catch (_: Throwable) {
             // Fail-safe reset of corrupted metadata without touching entry KV stores
             JSONObject().put("schema", 1).put("entries", JSONObject())
@@ -215,11 +238,12 @@ class CashDriveVaultStore(
             listOf(rootDir),
         )
         val key = deriveScopedAesKey("cash_drive:v1:registry_state")
-        val enc = encryptBytes(
-            key,
-            "cash_drive:registry_state:v1",
-            state.toString().toByteArray(Charsets.UTF_8),
-        )
+        val raw = state.toString().toByteArray(Charsets.UTF_8)
+        val enc = try {
+            encryptBytes(key, "cash_drive:registry_state:v1", raw)
+        } finally {
+            raw.fill(0)
+        }
         writeAtomic(file, enc)
     }
 
@@ -387,7 +411,11 @@ class CashDriveVaultStore(
         val root = loadRegistryStateLocked()
         val key = entryKeyLocked(root, entryId)
         val plain = decryptBytes(key, "cash_drive:kv:$entryId:v1", file.readBytes())
-        val obj = JSONObject(String(plain, Charsets.UTF_8))
+        val obj = try {
+            JSONObject(String(plain, Charsets.UTF_8))
+        } finally {
+            plain.fill(0)
+        }
         val out = linkedMapOf<String, String>()
         val keys = obj.keys()
         while (keys.hasNext()) {
@@ -405,16 +433,20 @@ class CashDriveVaultStore(
             obj.put(k, v)
         }
         val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-        if (bytes.size.toLong() > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
-            throw SecurityException("Entry KV quota (16 MiB) exceeded")
+        try {
+            if (bytes.size.toLong() > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
+                throw SecurityException("Entry KV quota (16 MiB) exceeded")
+            }
+            val dir = entryDir(entryId)
+            val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
+            val root = loadRegistryStateLocked()
+            val key = entryKeyLocked(root, entryId)
+            saveRegistryStateLocked(root)
+            val enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
+            writeAtomic(file, enc)
+        } finally {
+            bytes.fill(0)
         }
-        val dir = entryDir(entryId)
-        val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
-        val root = loadRegistryStateLocked()
-        val key = entryKeyLocked(root, entryId)
-        saveRegistryStateLocked(root)
-        val enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
-        writeAtomic(file, enc)
     }
 
     /** Crypto-shreds an entry's save data + capsules by deleting files AND rotating its HKDF salt. */
@@ -476,7 +508,12 @@ class CashDriveVaultStore(
                 val id = file.name.removeSuffix(".enc")
                 runCatching {
                     val plain = decryptBytes(key, "cash_drive:capsule:$entryId:$id", file.readBytes())
-                    val obj = JSONObject(String(plain, Charsets.UTF_8))
+                    val plainSize = plain.size
+                    val obj = try {
+                        JSONObject(String(plain, Charsets.UTF_8))
+                    } finally {
+                        plain.fill(0)
+                    }
                     mapOf(
                         "capsuleId" to obj.optString("capsuleId", id),
                         "entryId" to entryId,
@@ -485,7 +522,7 @@ class CashDriveVaultStore(
                         "exitReason" to obj.optString("exitReason", ""),
                         "effectiveFps" to obj.optInt("effectiveFps", 60),
                         "eventCount" to obj.optInt("eventCount", 0),
-                        "sizeBytes" to plain.size,
+                        "sizeBytes" to plainSize,
                     )
                 }.getOrNull()
             } ?: emptyList()

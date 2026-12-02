@@ -36,6 +36,7 @@ class SecurityAuditSheet extends ConsumerStatefulWidget {
 
 class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
   bool _completed = false;
+  bool _running = false;
   SecurityAuditReport? _report;
 
   @override
@@ -44,21 +45,60 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
     Future.microtask(_runAudit);
   }
 
+  static SecurityAuditReport _errorReport(Object error) => SecurityAuditReport(
+        overallStatus: SecurityThreatLevel.critical,
+        trustTier: 'tier_d',
+        isDebugBuild: false,
+        totalChecks: SecuaZ1.layerCount,
+        passedChecks: 0,
+        elapsedMs: 0,
+        checkedAtMs: DateTime.now().millisecondsSinceEpoch,
+        distributionChannel: 'owner_direct',
+        installerPackage: '',
+        signingFingerprintShort: '—',
+        keystoreHardwareLevel: 'Unavailable',
+        cleartextBlocked: true,
+        playIntegrityConfigured: false,
+        steps: [
+          SecurityCheckStep(
+            index: 1,
+            total: SecuaZ1.layerCount,
+            id: 'audit_sheet_error',
+            layer: SecuaZ1.defenseName,
+            labelJa: 'セキュリティ監査',
+            passed: false,
+            severity: SecurityThreatLevel.critical,
+            detail: '監査の実行に失敗しました (${error.runtimeType})',
+          ),
+        ],
+      );
+
   Future<void> _runAudit() async {
-    if (!mounted) return;
+    if (!mounted || _running) return;
+    _running = true;
     setState(() {
       _completed = false;
       _report = null;
     });
-    final report = await ref
-        .read(securityControllerProvider.notifier)
-        .runForcedAudit(stepDelayMs: widget.stepDelayMs);
-    if (!mounted) return;
-    HapticFeedback.lightImpact();
-    setState(() {
-      _completed = true;
-      _report = report;
-    });
+    try {
+      final report = await ref
+          .read(securityControllerProvider.notifier)
+          .runForcedAudit(stepDelayMs: widget.stepDelayMs);
+      if (!mounted) return;
+      HapticFeedback.lightImpact();
+      setState(() {
+        _completed = true;
+        _report = report;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _completed = true;
+        _report = _errorReport(e);
+      });
+    } finally {
+      _running = false;
+    }
   }
 
   @override
@@ -66,13 +106,13 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
     final sec = ref.watch(securityControllerProvider);
     final isScanning = !_completed || sec.auditing;
     final report = _report;
-    final isSafe = _completed && (report?.isSafe ?? true);
+    final isSafe = _completed && report != null && report.isSafe;
     final statusStr = isScanning
         ? 'scanning'
-        : (report?.overallStatus.id ?? 'safe');
+        : (report?.overallStatus.id ?? SecurityThreatLevel.critical.id);
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(24, 18, 24, 24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -101,7 +141,10 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
                   ? _buildScanningStatus(sec)
                   : isSafe
                       ? _buildSafeOnlyResult()
-                      : _buildThreatResult(report!, sec),
+                      : _buildThreatResult(
+                          report ?? _errorReport(StateError('missing_report')),
+                          sec,
+                        ),
             ),
             const SizedBox(height: 20),
             if (!isScanning)

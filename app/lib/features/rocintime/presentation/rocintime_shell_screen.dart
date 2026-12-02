@@ -38,6 +38,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
   final PassSecureBuffer _unlockPwBuf = PassSecureBuffer(capacity: 256);
   bool _sealPwConfirmMode = false;
   bool _unlockUseRecovery = false;
+  bool _submittingQuiz = false;
 
   @override
   void dispose() {
@@ -508,16 +509,25 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   const SizedBox(height: 8),
                   FilledButton(
                     key: const ValueKey('rocintime_quiz_verify_btn'),
-                    onPressed: () async {
-                      final ok = await ctrl.submitRecoveryQuiz(
-                        _quizCtrls.map((c) => c.text).toList(growable: false),
-                      );
-                      if (ok) {
-                        for (final c in _quizCtrls) {
-                          c.clear();
-                        }
-                      }
-                    },
+                    onPressed: _submittingQuiz
+                        ? null
+                        : () async {
+                            setState(() => _submittingQuiz = true);
+                            try {
+                              final ok = await ctrl.submitRecoveryQuiz(
+                                _quizCtrls.map((c) => c.text).toList(growable: false),
+                              );
+                              if (ok && mounted) {
+                                for (final c in _quizCtrls) {
+                                  c.clear();
+                                }
+                              }
+                            } finally {
+                              if (mounted) {
+                                setState(() => _submittingQuiz = false);
+                              }
+                            }
+                          },
                     child: const Text('3ブロック確認テストを完了してシートを消去'),
                   ),
                 ],
@@ -525,7 +535,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   const SizedBox(height: 12),
                   OutlinedButton.icon(
                     key: const ValueKey('rocintime_delete_originals_btn'),
-                    onPressed: st.originalsDeleted ? null : ctrl.requestDeleteOriginals,
+                    onPressed: (st.originalsDeleted || st.busy) ? null : ctrl.requestDeleteOriginals,
                     icon: const Icon(Icons.delete_outline_rounded, size: 17),
                     label: Text(
                       st.originalsDeleted
@@ -544,33 +554,37 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
 
   Future<void> _handleSealSubmit(RocinTimeController ctrl, RocinTimeState st) async {
     Uint8List? pw;
-    if (!st.timelockOnly) {
-      if (_sealPwBuf1.isEmpty) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('パスフレーズを入力してください')),
-        );
-        return;
+    try {
+      if (!st.timelockOnly) {
+        if (_sealPwBuf1.isEmpty) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(content: Text('パスフレーズを入力してください')),
+          );
+          return;
+        }
+        if (!_sealPwBuf1.sameAs(_sealPwBuf2)) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(content: Text('確認用パスフレーズが一致しません')),
+          );
+          return;
+        }
+        pw = _sealPwBuf1.takeCopy();
       }
-      if (!_sealPwBuf1.sameAs(_sealPwBuf2)) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('確認用パスフレーズが一致しません')),
-        );
-        return;
+      final ok = await ctrl.sealCapsule(
+        inlineText: _inlineTextCtrl.text,
+        inlineTextName: _inlineNameCtrl.text.trim().isEmpty
+            ? 'letter_2036.txt'
+            : _inlineNameCtrl.text.trim(),
+        passphrase: pw,
+      );
+      if (ok && mounted) {
+        _sealPwBuf1.clear();
+        _sealPwBuf2.clear();
+        _inlineTextCtrl.clear();
+        setState(() => _sealPwConfirmMode = false);
       }
-      pw = _sealPwBuf1.takeCopy();
-    }
-    final ok = await ctrl.sealCapsule(
-      inlineText: _inlineTextCtrl.text,
-      inlineTextName: _inlineNameCtrl.text.trim().isEmpty
-          ? 'letter_2036.txt'
-          : _inlineNameCtrl.text.trim(),
-      passphrase: pw,
-    );
-    if (ok && mounted) {
-      _sealPwBuf1.clear();
-      _sealPwBuf2.clear();
-      _inlineTextCtrl.clear();
-      setState(() => _sealPwConfirmMode = false);
+    } finally {
+      pw?.fillRange(0, pw.length, 0);
     }
   }
 
@@ -638,7 +652,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               '保存先: ${scrub.savedRelativePath}\n'
               '修復シャード数: ${scrub.repairedShards}\n'
               'ZIPバイパス・カービング使用: ${scrub.usedCarving ? "はい" : "いいえ"}\n'
-              '修復後健全性: ${(scrub.healthRatio * 100).toStringAsFixed(1)}% (Superblock ${scrub.healthySuperblocks}/3)',
+              '修復後健全性: ${(scrub.healthRatio.isFinite ? (scrub.healthRatio * 100).clamp(0.0, 100.0) : 0.0).toStringAsFixed(1)}% (Superblock ${scrub.healthySuperblocks}/3)',
               style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5, height: 1.5),
             ),
           ),
@@ -783,19 +797,25 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               : () async {
                   Uint8List? pw;
                   List<String>? lines;
-                  if (h == null || h.isTwoFactor) {
-                    if (_unlockUseRecovery) {
-                      lines = _recoveryLineCtrls
-                          .map((c) => c.text.trim())
-                          .toList(growable: false);
-                    } else {
-                      pw = _unlockPwBuf.takeCopy();
+                  try {
+                    if (h == null || h.isTwoFactor) {
+                      if (_unlockUseRecovery) {
+                        lines = _recoveryLineCtrls
+                            .map((c) => c.text.trim())
+                            .toList(growable: false);
+                      } else {
+                        pw = _unlockPwBuf.takeCopy();
+                      }
                     }
-                  }
-                  await ctrl.unlockSelected(passphrase: pw, recoveryLines: lines);
-                  _unlockPwBuf.clear();
-                  for (final c in _recoveryLineCtrls) {
-                    c.clear();
+                    await ctrl.unlockSelected(passphrase: pw, recoveryLines: lines);
+                    if (mounted) {
+                      _unlockPwBuf.clear();
+                      for (final c in _recoveryLineCtrls) {
+                        c.clear();
+                      }
+                    }
+                  } finally {
+                    pw?.fillRange(0, pw.length, 0);
                   }
                 },
           icon: const Icon(Icons.lock_open_rounded, size: 17),
@@ -873,7 +893,7 @@ class _BusyProgressCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final pct = progress?.percent ?? 0;
+    final pct = (progress?.percent ?? 0).clamp(0, 100);
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -903,7 +923,9 @@ class _BusyProgressCard extends StatelessWidget {
           ),
           const SizedBox(height: 6),
           LinearProgressIndicator(
-            value: (progress != null && progress!.total > 0) ? pct / 100.0 : null,
+            value: (progress != null && progress!.total > 0)
+                ? (pct / 100.0).clamp(0.0, 1.0)
+                : null,
             color: DaytoolColors.ink,
             backgroundColor: DaytoolColors.border,
           ),

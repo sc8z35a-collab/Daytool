@@ -16,8 +16,11 @@ import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -59,15 +62,31 @@ class SimExportForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun safeEmitEvent(payload: Map<String, Any>) {
+        runCatching { onExportEvent?.invoke(payload) }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         val notif = buildNotification("24 Hz Cinema Ultra オフスクリーン書き出し準備中...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (t: Throwable) {
+            SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_START_ERR", t.javaClass.simpleName)
+            safeEmitEvent(
+                mapOf(
+                    "type" to "export_failed",
+                    "error" to (t.message ?: "START_FOREGROUND_FAILED"),
+                ),
+            )
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         val presetId = intent?.getStringExtra(EXTRA_PRESET_ID).orEmpty()
@@ -77,8 +96,19 @@ class SimExportForegroundService : Service() {
         val lockPhysics = intent?.getBooleanExtra(EXTRA_LOCK_PHYSICS, false) ?: false
 
         cancelled.set(false)
-        executor.execute {
-            runDualGearExport(presetId, format, fps, lockPhysics, startId)
+        try {
+            executor.execute {
+                runDualGearExport(presetId, format, fps, lockPhysics, startId)
+            }
+        } catch (_: RejectedExecutionException) {
+            safeEmitEvent(
+                mapOf(
+                    "type" to "export_failed",
+                    "error" to "EXPORT_EXECUTOR_SHUTDOWN",
+                ),
+            )
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf(startId)
         }
         return START_NOT_STICKY
     }
@@ -86,12 +116,13 @@ class SimExportForegroundService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         cancelled.set(true)
         SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_TIMEOUT", "checkpoint_stop")
-        onExportEvent?.invoke(
+        safeEmitEvent(
             mapOf(
                 "type" to "export_timeout",
                 "message" to "OS時間制限により安全に中断しました",
             ),
         )
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf(startId)
     }
 
@@ -142,7 +173,6 @@ class SimExportForegroundService : Service() {
                     }
                 }
                 if (cancelled.get()) {
-                    stopSelf(startId)
                     return
                 }
                 emitProgress(presetId, 80, "メタデータ無し PNG エンコード中")
@@ -162,7 +192,7 @@ class SimExportForegroundService : Service() {
             val fileName = "DAYTOOL_SimBench_${presetId}_24Hz_${System.currentTimeMillis()}.$extension"
             val savedPath = writeToMediaStoreOrAppExport(fileName, mimeType, exportedBytes)
             SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_OK", "$format:${exportedBytes.size}B")
-            onExportEvent?.invoke(
+            safeEmitEvent(
                 mapOf(
                     "type" to "export_completed",
                     "presetId" to presetId,
@@ -174,14 +204,14 @@ class SimExportForegroundService : Service() {
             )
         } catch (t: Throwable) {
             SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_ERR", t.javaClass.simpleName)
-            onExportEvent?.invoke(
+            safeEmitEvent(
                 mapOf(
                     "type" to "export_failed",
                     "error" to (t.message ?: "EXPORT_FAILED"),
                 ),
             )
         } finally {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf(startId)
         }
     }
@@ -199,7 +229,11 @@ class SimExportForegroundService : Service() {
                         SimNativeBridge.nativeStep(h, 1.0f / fps.toFloat())
                         val t = SimNativeBridge.nativeGetTelemetry(h)
                         if (t != null && t.size >= 12) {
-                            sb.appendLine("$presetId,$f,${"%.4f".format(t[1])},cinema_ultra_24,$fps,${"%.2f".format(t[11])}")
+                            val simTime = if (t[1].isFinite()) t[1] else 0f
+                            val optoTemp = if (t[11].isFinite()) t[11] else 0f
+                            sb.appendLine(
+                                "$presetId,$f,${String.format(Locale.US, "%.4f", simTime)},cinema_ultra_24,$fps,${String.format(Locale.US, "%.2f", optoTemp)}",
+                            )
                         }
                     }
                 } finally {
@@ -208,28 +242,44 @@ class SimExportForegroundService : Service() {
             }
         } else {
             for (f in 1..24) {
-                sb.appendLine("$presetId,$f,${"%.4f".format(f.toDouble() / fps)},cinema_ultra_24,$fps,293.15")
+                sb.appendLine(
+                    "$presetId,$f,${String.format(Locale.US, "%.4f", f.toDouble() / fps)},cinema_ultra_24,$fps,293.15",
+                )
             }
         }
         return sb.toString()
     }
 
     private fun encodeBitmapPngFallback(width: Int, height: Int, rgba: ByteArray): ByteArray {
+        val expectedBytes = width.toLong() * height.toLong() * 4L
+        if (width <= 0 || height <= 0 || rgba.size.toLong() != expectedBytes) {
+            throw IllegalArgumentException("INVALID_RGBA_BUFFER")
+        }
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-        bmp.recycle()
-        return out.toByteArray()
+        return try {
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+            val out = ByteArrayOutputStream()
+            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                throw IOException("PNG_COMPRESS_FAILED")
+            }
+            out.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
     }
 
     private fun encodeSyntheticCinemaFallbackPng(width: Int, height: Int): ByteArray {
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bmp.eraseColor(0xFF0E1420.toInt())
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-        bmp.recycle()
-        return out.toByteArray()
+        return try {
+            bmp.eraseColor(0xFF0E1420.toInt())
+            val out = ByteArrayOutputStream()
+            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                throw IOException("PNG_COMPRESS_FAILED")
+            }
+            out.toByteArray()
+        } finally {
+            bmp.recycle()
+        }
     }
 
     private fun writeToMediaStoreOrAppExport(fileName: String, mimeType: String, bytes: ByteArray): String {
@@ -253,30 +303,44 @@ class SimExportForegroundService : Service() {
             }
             val uri = resolver.insert(collection, cv)
             if (uri != null) {
-                resolver.openOutputStream(uri)?.use { os ->
-                    os.write(bytes)
-                    os.flush()
+                try {
+                    val os = resolver.openOutputStream(uri)
+                        ?: throw IOException("MEDIASTORE_OUTPUT_STREAM_NULL")
+                    os.use { stream ->
+                        stream.write(bytes)
+                        stream.flush()
+                    }
+                    cv.clear()
+                    cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, cv, null, null)
+                    return "$relDir/$fileName"
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
                 }
-                cv.clear()
-                cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, cv, null, null)
-                return "$relDir/$fileName"
             }
         }
         val dir = File(filesDir, "simbench/exports").apply { mkdirs() }
-        val tmp = File(dir, "$fileName.tmp")
+        val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
         val target = File(dir, fileName)
-        FileOutputStream(tmp).use { fos ->
-            fos.write(bytes)
-            fos.flush()
-            fos.fd.sync()
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(target)) {
+                throw IOException("EXPORT_RENAME_FAILED")
+            }
+            return "app_private/simbench/exports/$fileName"
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
-        tmp.renameTo(target)
-        return "app_private/simbench/exports/$fileName"
     }
 
     private fun emitProgress(presetId: String, percent: Int, stage: String) {
-        onExportEvent?.invoke(
+        safeEmitEvent(
             mapOf(
                 "type" to "export_progress",
                 "presetId" to presetId,
@@ -288,7 +352,7 @@ class SimExportForegroundService : Service() {
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val ch = NotificationChannel(
                 CHANNEL_ID,
                 "SimBench Cinema Export",

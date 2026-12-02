@@ -146,7 +146,7 @@ class SsManganTransportClient(
             hideBlocked = true,
         ) ?: JSONObject().put("results", combined).put("hidden_count", 0).put("deduplicated_count", 0)
 
-        val elapsed = (System.currentTimeMillis() - started).toInt()
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(0L).toInt()
         onDiag(SsManganGatePolicy.DiagEventCode.SEARCH_JSON_OK, elapsed, reranked.optJSONArray("results")?.length() ?: 0)
         return MetaSearchOutput(reranked, enginesUsed, elapsed)
     }
@@ -198,6 +198,9 @@ class SsManganTransportClient(
 
     private fun fetchSearxngJsonApi(query: String, category: String, proxy: Proxy): JSONArray {
         val base = config.customSearxngUrl.trim().trimEnd('/')
+        if (base.isEmpty() || !SsManganGatePolicy.isValidCustomSearxngUrl(base)) {
+            throw SecurityException("INVALID_CUSTOM_SEARXNG_URL")
+        }
         val qEnc = URLEncoder.encode(query, "UTF-8")
         val cat = when (category) {
             "news" -> "news"
@@ -272,7 +275,7 @@ class SsManganTransportClient(
 
         val doc = SsManganNativeBridge.sanitizeAirlock(normalizedUrl, rawHtml)
             ?: throw IllegalStateException("AIRLOCK_SANITIZER_UNAVAILABLE")
-        val elapsed = (System.currentTimeMillis() - started).toInt()
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(0L).toInt()
         onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_RENDERED, elapsed, rawHtml.size)
         if (doc.optBoolean("likely_requires_webview_elevation", false)) {
             onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_SPA_HINT, 0, 1)
@@ -286,12 +289,19 @@ class SsManganTransportClient(
         maxBytes: Int,
         extraHeaders: Map<String, String>,
     ): ByteArray {
+        val sensitiveHeaders = setOf("x-subscription-token", "authorization", "proxy-authorization", "cookie")
+        val initialParsed = URL(initialUrl)
+        val initialOrigin = "${initialParsed.host.lowercase()}:${if (initialParsed.port == -1) 443 else initialParsed.port}"
         var current = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
             if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(current)) {
                 throw SecurityException("DISALLOWED_URL_OR_REDIRECT_TARGET")
             }
-            val conn = (URL(current).openConnection(proxy) as HttpsURLConnection).apply {
+            val parsed = URL(current)
+            val currentOrigin = "${parsed.host.lowercase()}:${if (parsed.port == -1) 443 else parsed.port}"
+            val sameOrigin = currentOrigin == initialOrigin
+            val conn = (parsed.openConnection(proxy) as? HttpsURLConnection
+                ?: throw SecurityException("HTTPS_CONNECTION_REQUIRED")).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
@@ -302,6 +312,7 @@ class SsManganTransportClient(
                 setRequestProperty("DNT", "1")
                 setRequestProperty("Sec-GPC", "1")
                 for ((k, v) in extraHeaders) {
+                    if (!sameOrigin && k.lowercase() in sensitiveHeaders) continue
                     setRequestProperty(k, v)
                 }
             }
@@ -312,7 +323,7 @@ class SsManganTransportClient(
                     if (loc.isEmpty() || hop == MAX_REDIRECTS) {
                         throw SecurityException("REDIRECT_BLOCKED_OR_LIMIT_EXCEEDED")
                     }
-                    val nextUrl = URL(URL(current), loc).toString()
+                    val nextUrl = URL(parsed, loc).toString()
                     val recheck = SsManganNativeBridge.checkRequest(nextUrl, current, "document")
                     if (recheck != null && !recheck.optBoolean("allowed", false)) {
                         throw SecurityException("REDIRECT_TARGET_BLOCKED")

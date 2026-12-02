@@ -52,13 +52,18 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   @override
   void initState() {
     super.initState();
-    _ctrl.registerWiper(_blockWord.clear);
+    _ctrl.registerWiper(_wipeBlockWord);
     unawaited(_load());
+  }
+
+  void _wipeBlockWord() {
+    if (mounted) _blockWord.clear();
   }
 
   @override
   void dispose() {
-    _ctrl.unregisterWiper(_blockWord.clear);
+    _ctrl.unregisterWiper(_wipeBlockWord);
+    _blockWord.clear();
     _blockWord.dispose();
     super.dispose();
   }
@@ -73,6 +78,7 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   }
 
   Future<void> _set(Map<String, Object?> patch) async {
+    if (_saving) return;
     setState(() => _saving = true);
     try {
       final s = await ref.read(passChannelProvider).settingsSet(patch);
@@ -104,11 +110,10 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
     if (w.isEmpty) return;
     try {
       final n = await ref.read(passChannelProvider).setBlockWords([w]);
+      if (!mounted) return;
       _blockWord.clear();
-      if (mounted) {
-        setState(() => _blockHashes = n);
-        showPassSnack(context, '禁止語を追加しました（ハッシュだけを保存します）');
-      }
+      setState(() => _blockHashes = n);
+      showPassSnack(context, '禁止語を追加しました（ハッシュだけを保存します）');
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     }
@@ -120,43 +125,47 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
   }
 
   Future<void> _changePassword() async {
-    final current = await _askCurrent();
-    if (current == null || !mounted) return;
-    final next = await showPassKeypadPrompt(
-      context,
-      title: '新しいマスターパスワード',
-      subtitle: '12〜24文字・青「OK」以上（現在のものとは別のパスワード）',
-      judge: true,
-      minChars: 12,
-      maxChars: passMasterMaxChars,
-    );
-    if (next == null || !mounted) {
-      _wipe([current]);
-      return;
-    }
-    final again = await showPassKeypadPrompt(context, title: '確認: 新しいマスターパスワードをもう一度', minChars: 12, maxChars: passMasterMaxChars);
-    if (again == null || !mounted) {
-      _wipe([current, next]);
-      return;
-    }
-    final same = passBytesEqual(next, again);
-    _wipe([again]);
-    if (!same) {
-      _wipe([current, next]);
-      showPassSnack(context, '確認用の入力が一致しません');
-      return;
-    }
+    Uint8List? current;
+    Uint8List? next;
+    Uint8List? again;
     try {
+      current = await _askCurrent();
+      if (current == null || !mounted) return;
+      next = await showPassKeypadPrompt(
+        context,
+        title: '新しいマスターパスワード',
+        subtitle: '12〜24文字・青「OK」以上（現在のものとは別のパスワード）',
+        judge: true,
+        minChars: 12,
+        maxChars: passMasterMaxChars,
+      );
+      if (next == null || !mounted) return;
+      again = await showPassKeypadPrompt(
+        context,
+        title: '確認: 新しいマスターパスワードをもう一度',
+        minChars: 12,
+        maxChars: passMasterMaxChars,
+      );
+      if (again == null || !mounted) return;
+      final same = passBytesEqual(next, again);
+      _wipe([again]);
+      again = null;
+      if (!same) {
+        showPassSnack(context, '確認用の入力が一致しません');
+        return;
+      }
+      final currentBytes = current;
+      final nextBytes = next;
       await runWithPassProgress(
         context,
         'マスターパスワードを変更中…',
-        () => _ctrl.changePassword(next, current: current.isEmpty ? null : current),
+        () => _ctrl.changePassword(nextBytes, current: currentBytes.isEmpty ? null : currentBytes),
       );
       if (mounted) showPassSnack(context, '変更しました。次回から新しいマスターパスワードで解除します');
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
-      _wipe([current, next]);
+      _wipe([current, next, again]);
     }
   }
 
@@ -168,13 +177,15 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
       confirm: '次へ',
     );
     if (!ok || !mounted) return;
-    final current = await _askCurrent();
-    if (current == null || !mounted) return;
+    Uint8List? current;
     try {
+      current = await _askCurrent();
+      if (current == null || !mounted) return;
+      final currentBytes = current;
       final code = await runWithPassProgress(
         context,
         '新しいリカバリーコードを作成中…',
-        () => ref.read(passChannelProvider).rotateRecovery(current: current.isEmpty ? null : current),
+        () => ref.read(passChannelProvider).rotateRecovery(current: currentBytes.isEmpty ? null : currentBytes),
       );
       if (!mounted) return;
       await Navigator.of(context).push<void>(

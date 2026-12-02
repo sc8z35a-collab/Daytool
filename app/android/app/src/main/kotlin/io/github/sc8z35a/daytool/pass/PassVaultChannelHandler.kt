@@ -127,8 +127,23 @@ class PassVaultChannelHandler(
 
     /** Synchronous instant lock. Safe to call any time; does nothing outside PASS. */
     fun forceLockNow(reason: String) {
-        if (!passActive && !vault.unlocked) return
+        if (!passActive && !vault.unlocked) {
+            // Still wipe any sensitive PASS clipboard entry if one is pending.
+            if (clipboard.pendingClearScheduled()) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    clipboard.clearIfOurs()
+                } else {
+                    main.post { clipboard.clearIfOurs() }
+                }
+            }
+            return
+        }
         main.removeCallbacks(idleLock)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            clipboard.clearIfOurs()
+        } else {
+            main.post { clipboard.clearIfOurs() }
+        }
         media.onLocked()
         try {
             vault.lock()
@@ -141,6 +156,8 @@ class PassVaultChannelHandler(
 
     fun dispose() {
         forceLockNow("destroy")
+        eventSink = null
+        main.removeCallbacks(idleLock)
         clipboard.release()
         media.shutdown()
         serial.shutdownNow()
@@ -188,25 +205,31 @@ class PassVaultChannelHandler(
      */
     private fun afterSignIn() {
         onUserInteraction()
-        serial.execute {
-            try {
-                if (vault.unlocked) media.listResumable()
-            } catch (_: Throwable) {}
-        }
+        try {
+            serial.execute {
+                try {
+                    if (vault.unlocked) media.listResumable()
+                } catch (_: Throwable) {}
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
     private fun background(result: MethodChannel.Result, block: () -> Any?) {
-        serial.execute {
-            try {
-                val value = block()
-                main.post { result.success(value) }
-            } catch (e: PassNativeException) {
-                main.post { result.error(e.code, e.message, null) }
-            } catch (e: SecurityException) {
-                main.post { result.error("forbidden", e.message, null) }
-            } catch (e: Throwable) {
-                main.post { result.error("failed", e.message ?: e.javaClass.simpleName, null) }
+        try {
+            serial.execute {
+                try {
+                    val value = block()
+                    main.post { result.success(value) }
+                } catch (e: PassNativeException) {
+                    main.post { result.error(e.code, e.message, null) }
+                } catch (e: SecurityException) {
+                    main.post { result.error("forbidden", e.message, null) }
+                } catch (e: Throwable) {
+                    main.post { result.error("failed", e.message ?: e.javaClass.simpleName, null) }
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { result.error("disposed", "PASS チャンネルは既に終了しています", null) }
         }
     }
 
@@ -260,7 +283,11 @@ class PassVaultChannelHandler(
             "calibrate" -> background(result) { vault.calibrate() }
             "evaluatePassword" -> background(result) {
                 val pw = bytes(call, "password") ?: ByteArray(0)
-                jsonToPlain(JSONObject(String(PassNative.unwrap(io.github.sc8z35a.daytool.pass.jni.PassNativeBridge.nativeEvaluatePassword(pw)), Charsets.UTF_8)))
+                try {
+                    jsonToPlain(JSONObject(String(PassNative.unwrap(io.github.sc8z35a.daytool.pass.jni.PassNativeBridge.nativeEvaluatePassword(pw)), Charsets.UTF_8)))
+                } finally {
+                    pw.fill(0)
+                }
             }
             "generatePassword" -> background(result) {
                 val out = PassNative.call("generatePassword", JSONObject().put("length", call.argument<Int>("length") ?: 20))
@@ -271,21 +298,48 @@ class PassVaultChannelHandler(
                 nativeJson("setBlockWords", JSONObject().put("words", JSONArray(call.argument<List<String>>("words") ?: emptyList<String>())).put("append", call.argument<Boolean>("append") ?: true))
             }
             "createVault" -> background(result) {
-                vault.createVault(bytes(call, "password") ?: ByteArray(0), call.argument<Map<*, *>>("kdf"))
+                val pw = bytes(call, "password") ?: ByteArray(0)
+                try {
+                    vault.createVault(pw, call.argument<Map<*, *>>("kdf"))
+                } finally {
+                    pw.fill(0)
+                }
             }
             "unlock" -> background(result) {
-                vault.unlock(bytes(call, "password") ?: ByteArray(0), recovery = false).also { if (it["ok"] == true) afterSignIn() }
+                val pw = bytes(call, "password") ?: ByteArray(0)
+                try {
+                    vault.unlock(pw, recovery = false).also { if (it["ok"] == true) afterSignIn() }
+                } finally {
+                    pw.fill(0)
+                }
             }
             "unlockWithRecovery" -> background(result) {
-                vault.unlock(bytes(call, "code") ?: ByteArray(0), recovery = true).also { if (it["ok"] == true) afterSignIn() }
+                val code = bytes(call, "code") ?: ByteArray(0)
+                try {
+                    vault.unlock(code, recovery = true).also { if (it["ok"] == true) afterSignIn() }
+                } finally {
+                    code.fill(0)
+                }
             }
             "rotateRecovery" -> background(result) {
                 requireUnlocked()
-                vault.rotateRecoveryCode(bytes(call, "current"))
+                val cur = bytes(call, "current")
+                try {
+                    vault.rotateRecoveryCode(cur)
+                } finally {
+                    cur?.fill(0)
+                }
             }
             "changePassword" -> background(result) {
                 requireUnlocked()
-                vault.changePassword(bytes(call, "password") ?: ByteArray(0), bytes(call, "current"))
+                val pw = bytes(call, "password") ?: ByteArray(0)
+                val cur = bytes(call, "current")
+                try {
+                    vault.changePassword(pw, cur)
+                } finally {
+                    pw.fill(0)
+                    cur?.fill(0)
+                }
             }
 
             // --- password entries ----------------------------------------------------
@@ -309,7 +363,12 @@ class PassVaultChannelHandler(
             }
             "secretUpsert" -> background(result) {
                 requireUnlocked()
-                nativeJson("secretUpsert", JSONObject(), bytes(call, "record"))
+                val rec = bytes(call, "record")
+                try {
+                    nativeJson("secretUpsert", JSONObject(), rec)
+                } finally {
+                    rec?.fill(0)
+                }
             }
             "secretDelete" -> background(result) {
                 requireUnlocked()
@@ -317,7 +376,12 @@ class PassVaultChannelHandler(
             }
             "secretsImport" -> background(result) {
                 requireUnlocked()
-                nativeJson("secretsImport", JSONObject(), bytes(call, "records"))
+                val recs = bytes(call, "records")
+                try {
+                    nativeJson("secretsImport", JSONObject(), recs)
+                } finally {
+                    recs?.fill(0)
+                }
             }
             "readImportFile" -> background(result) {
                 requireUnlocked()
@@ -338,11 +402,21 @@ class PassVaultChannelHandler(
             }
             "mediaAddText" -> background(result) {
                 requireUnlocked()
-                nativeJson("mediaAddText", JSONObject().put("name", call.argument<String>("name") ?: "memo.txt"), bytes(call, "text"))
+                val text = bytes(call, "text")
+                try {
+                    nativeJson("mediaAddText", JSONObject().put("name", call.argument<String>("name") ?: "memo.txt"), text)
+                } finally {
+                    text?.fill(0)
+                }
             }
             "mediaSaveText" -> background(result) {
                 requireUnlocked()
-                nativeJson("mediaSaveText", JSONObject().put("id", call.argument<String>("id")), bytes(call, "text"))
+                val text = bytes(call, "text")
+                try {
+                    nativeJson("mediaSaveText", JSONObject().put("id", call.argument<String>("id")), text)
+                } finally {
+                    text?.fill(0)
+                }
             }
             "mediaRename" -> background(result) {
                 requireUnlocked()
@@ -393,33 +467,55 @@ class PassVaultChannelHandler(
                 val id = call.argument<String>("id") ?: ""
                 val st = JSONObject(String(PassNative.call("streamOpen", JSONObject().put("id", id)), Charsets.UTF_8))
                 val handle = st.getLong("handle")
-                val settings = JSONObject(String(PassNative.call("settingsGet"), Charsets.UTF_8))
-                val latch = java.util.concurrent.CountDownLatch(1)
-                var opened: Map<String, Any>? = null
-                var failure: Throwable? = null
-                main.post {
-                    try {
-                        opened = player.open(handle, settings.optBoolean("softwareDecode"), settings.optBoolean("autoMute", true)) { h ->
-                            serial.execute {
+                val handleOwned = java.util.concurrent.atomic.AtomicBoolean(false)
+                try {
+                    val settings = JSONObject(String(PassNative.call("settingsGet"), Charsets.UTF_8))
+                    val latch = java.util.concurrent.CountDownLatch(1)
+                    var opened: Map<String, Any>? = null
+                    var failure: Throwable? = null
+                    val posted = main.post {
+                        try {
+                            opened = player.open(handle, settings.optBoolean("softwareDecode"), settings.optBoolean("autoMute", true)) { h ->
                                 try {
-                                    PassNative.call("streamClose", JSONObject().put("handle", h))
-                                } catch (_: Throwable) {}
+                                    serial.execute {
+                                        try {
+                                            PassNative.call("streamClose", JSONObject().put("handle", h))
+                                        } catch (_: Throwable) {}
+                                    }
+                                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                                    runCatching { PassNative.call("streamClose", JSONObject().put("handle", h)) }
+                                }
                             }
+                            handleOwned.set(true)
+                            audioGuard.start()
+                        } catch (t: Throwable) {
+                            failure = t
+                        } finally {
+                            latch.countDown()
                         }
-                        audioGuard.start()
-                    } catch (t: Throwable) {
-                        failure = t
-                    } finally {
-                        latch.countDown()
                     }
+                    if (!posted) throw PassNativeException("failed", "動画再生の初期化に失敗しました")
+                    val completed = try {
+                        latch.await(10L, java.util.concurrent.TimeUnit.SECONDS)
+                    } catch (ie: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw ie
+                    }
+                    if (!completed) {
+                        throw PassNativeException("timeout", "動画の読み込みがタイムアウトしました")
+                    }
+                    failure?.let { throw it }
+                    (opened ?: emptyMap()) + mapOf(
+                        "privateOutput" to audioGuard.privateOutputConnected(),
+                        "outputs" to audioGuard.outputNames(),
+                        "softwareDecode" to settings.optBoolean("softwareDecode"),
+                    )
+                } catch (t: Throwable) {
+                    if (!handleOwned.get()) {
+                        runCatching { PassNative.call("streamClose", JSONObject().put("handle", handle)) }
+                    }
+                    throw t
                 }
-                latch.await()
-                failure?.let { throw it }
-                (opened ?: emptyMap()) + mapOf(
-                    "privateOutput" to audioGuard.privateOutputConnected(),
-                    "outputs" to audioGuard.outputNames(),
-                    "softwareDecode" to settings.optBoolean("softwareDecode"),
-                )
             }
             "videoPlay" -> {
                 player.play(call.argument<Number>("textureId")?.toLong() ?: -1)
@@ -531,20 +627,38 @@ class PassVaultChannelHandler(
                 }
                 main.post {
                     // The share sheet pauses the app: PASS locks (by design).
-                    activity.startActivity(Intent.createChooser(send, "暗号化カプセル (.bpass26) を共有"))
+                    if (!activity.isFinishing && !activity.isDestroyed) {
+                        runCatching {
+                            activity.startActivity(Intent.createChooser(send, "暗号化カプセル (.bpass26) を共有"))
+                        }
+                    }
                 }
                 rep
             }
             "backupVerify" -> background(result) {
                 requireUnlocked()
                 val f = browser.resolve(call.argument<String>("path") ?: "")
-                nativeJson("backupVerify", JSONObject().put("path", f.path), bytes(call, "masterPassword"), bytes(call, "passphrase"))
+                val mp = bytes(call, "masterPassword")
+                val pp = bytes(call, "passphrase")
+                try {
+                    nativeJson("backupVerify", JSONObject().put("path", f.path), mp, pp)
+                } finally {
+                    mp?.fill(0)
+                    pp?.fill(0)
+                }
             }
             "backupRestore" -> background(result) {
                 requireUnlocked()
                 val f = browser.resolve(call.argument<String>("path") ?: "")
                 val label = "復元 " + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-                nativeJson("backupRestore", JSONObject().put("path", f.path).put("label", label), bytes(call, "masterPassword"), bytes(call, "passphrase"))
+                val mp = bytes(call, "masterPassword")
+                val pp = bytes(call, "passphrase")
+                try {
+                    nativeJson("backupRestore", JSONObject().put("path", f.path).put("label", label), mp, pp)
+                } finally {
+                    mp?.fill(0)
+                    pp?.fill(0)
+                }
             }
 
             // --- settings ------------------------------------------------------------
@@ -560,6 +674,11 @@ class PassVaultChannelHandler(
 
     private fun createCapsule(call: MethodCall, dest: File, kind: String, mediaIds: List<String>?): Any? {
         val (header, pepper) = vault.headerAndPepper()
+        val mp = bytes(call, "masterPassword")
+        val pp = bytes(call, "passphrase")
+        val mpConfirm = bytes(call, "masterPasswordConfirm")
+        val ppConfirm = bytes(call, "passphraseConfirm")
+        val pepperCopy = pepper.copyOf()
         try {
             val args = JSONObject().put("dest", dest.path).put("kind", kind)
             if (mediaIds != null) args.put("mediaIds", JSONArray(mediaIds))
@@ -575,15 +694,21 @@ class PassVaultChannelHandler(
             return nativeJson(
                 "backupCreate",
                 args,
-                bytes(call, "masterPassword"),
-                bytes(call, "passphrase"),
-                bytes(call, "masterPasswordConfirm"),
-                bytes(call, "passphraseConfirm"),
+                mp,
+                pp,
+                mpConfirm,
+                ppConfirm,
                 header,
-                pepper.copyOf(),
+                pepperCopy,
             )
         } finally {
+            mp?.fill(0)
+            pp?.fill(0)
+            mpConfirm?.fill(0)
+            ppConfirm?.fill(0)
+            header.fill(0)
             pepper.fill(0)
+            pepperCopy.fill(0)
         }
     }
 

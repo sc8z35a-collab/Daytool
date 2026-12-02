@@ -84,8 +84,12 @@ final radioControllerProvider =
     NotifierProvider<RadioController, RadioState>(RadioController.new);
 
 class RadioController extends Notifier<RadioState> {
+  static final RegExp _sha256HexRe = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final RegExp _controlOrSpaceRe = RegExp(r'[\s\x00-\x1F\x7F]');
+
   StreamSubscription<RadioEngineEvent>? _sub;
   bool _initialized = false;
+  final Set<String> _downloadingPacks = <String>{};
 
   RadioChannel get _ch => ref.read(radioChannelProvider);
 
@@ -95,6 +99,7 @@ class RadioController extends Notifier<RadioState> {
       unawaited(_sub?.cancel());
       _sub = null;
       _initialized = false;
+      _downloadingPacks.clear();
     });
     return const RadioState(loadingEnv: false);
   }
@@ -103,14 +108,20 @@ class RadioController extends Notifier<RadioState> {
   Future<void> ensureInitialized() async {
     if (_initialized) return;
     _initialized = true;
-    _sub = _ch.events().listen(
-      _onEngineEvent,
-      onError: (_) {},
-    );
+    try {
+      _sub = _ch.events().listen(
+        _onEngineEvent,
+        onError: (_) {},
+      );
+    } catch (_) {
+      _initialized = false;
+      rethrow;
+    }
     await refreshEnvironment();
   }
 
   void _onEngineEvent(RadioEngineEvent evt) {
+    if (!ref.mounted) return;
     switch (evt.type) {
       case 'telemetry':
         if (evt.telemetry != null) {
@@ -156,9 +167,12 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> refreshEnvironment() async {
+    if (!ref.mounted) return;
+    final ch = _ch;
     state = state.copyWith(loadingEnv: true, clearError: true);
     try {
-      final env = await _ch.checkEnvironment();
+      final env = await ch.checkEnvironment();
+      if (!ref.mounted) return;
       state = state.copyWith(
         env: env,
         loadingEnv: false,
@@ -166,8 +180,10 @@ class RadioController extends Notifier<RadioState> {
         recording: env.isRecording,
       );
       await refreshAirchecks();
+      if (!ref.mounted) return;
       await refreshPacks();
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         loadingEnv: false,
         error: '環境確認に失敗しました: $e',
@@ -176,39 +192,91 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> refreshPacks() async {
+    if (!ref.mounted) return;
+    final ch = _ch;
     try {
-      final manifest = await _ch.loadPackManifest();
-      final installed = await _ch.listPacks();
+      final manifest = await ch.loadPackManifest();
+      if (!ref.mounted) return;
+      final installed = await ch.listPacks();
+      if (!ref.mounted) return;
       state = state.copyWith(manifest: manifest, installedPacks: installed);
     } catch (_) {}
   }
 
+  static bool isValidPackCatalogEntry(RadioPackCatalogEntry pack) {
+    final file = pack.file.trim();
+    if (file.isEmpty ||
+        file.contains('/') ||
+        file.contains('\\') ||
+        file.contains('..') ||
+        _controlOrSpaceRe.hasMatch(file)) {
+      return false;
+    }
+    final url = pack.url.trim();
+    if (!url.startsWith('https://') ||
+        url.contains('@') ||
+        _controlOrSpaceRe.hasMatch(url)) {
+      return false;
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    if (!_sha256HexRe.hasMatch(pack.sha256.trim())) {
+      return false;
+    }
+    if (pack.totalBytes < 0) {
+      return false;
+    }
+    return true;
+  }
+
   Future<void> scheduleStudioPackDownload(RadioPackCatalogEntry pack) async {
+    if (!ref.mounted) return;
+    if (!isValidPackCatalogEntry(pack)) {
+      state = state.copyWith(
+        error: 'パック定義（URL / ファイル名 / SHA-256）が不正なため取得を中止しました',
+        clearNotice: true,
+      );
+      return;
+    }
+    final packKey = pack.file.trim();
+    if (!_downloadingPacks.add(packKey)) {
+      return;
+    }
+    final ch = _ch;
     state = state.copyWith(clearError: true, clearNotice: true);
     try {
-      final ok = await _ch.schedulePackDownload(
-        url: pack.url,
-        fileName: pack.file,
-        sha256: pack.sha256,
+      final ok = await ch.schedulePackDownload(
+        url: pack.url.trim(),
+        fileName: packKey,
+        sha256: pack.sha256.trim(),
         estimatedBytes: pack.totalBytes,
       );
+      if (!ref.mounted) return;
       if (ok) {
         state = state.copyWith(
-          notice: 'UIDT バックグラウンド取得を開始しました: ${pack.file}（SHA-256 検証付き）',
+          notice: 'UIDT バックグラウンド取得を開始しました: $packKey（SHA-256 検証付き）',
         );
       } else {
         state = state.copyWith(
-          error: 'パック取得ジョブの登録に失敗しました: ${pack.file}',
+          error: 'パック取得ジョブの登録に失敗しました: $packKey',
         );
       }
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(error: 'パック取得エラー: $e');
+    } finally {
+      _downloadingPacks.remove(packKey);
     }
   }
 
   Future<void> refreshAirchecks() async {
+    if (!ref.mounted) return;
+    final ch = _ch;
     try {
-      final list = await _ch.listAirchecks();
+      final list = await ch.listAirchecks();
+      if (!ref.mounted) return;
       state = state.copyWith(airchecks: list);
     } catch (_) {}
   }
@@ -223,7 +291,7 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> startRadio() async {
-    if (state.busy) return;
+    if (!ref.mounted || state.busy) return;
     final env = state.env;
     if (env != null && !env.allowed) {
       state = state.copyWith(
@@ -234,18 +302,51 @@ class RadioController extends Notifier<RadioState> {
       return;
     }
 
+    final ch = _ch;
+    final requestedStation = state.stationId;
+    final requestedTier = state.qualityTier;
     state = state.copyWith(busy: true, clearError: true, clearNotice: true);
     try {
-      final rc = await _ch.startRadio(
-        stationId: state.stationId,
-        qualityTier: state.qualityTier,
+      final rc = await ch.startRadio(
+        stationId: requestedStation,
+        qualityTier: requestedTier,
       );
+      if (!ref.mounted) return;
       if (rc == 0) {
         state = state.copyWith(
           busy: false,
           playing: true,
           statusMessage: 'ライブ再生中（巻き戻し不可）',
         );
+        // Reconcile station/quality changes made while startRadio was in flight.
+        if (state.stationId != requestedStation) {
+          try {
+            final stationRc = await ch.selectStation(state.stationId);
+            if (!ref.mounted) return;
+            if (stationRc != 0) {
+              state = state.copyWith(
+                error: 'ステーション切替に失敗しました（コード: $stationRc）',
+              );
+            }
+          } catch (e) {
+            if (!ref.mounted) return;
+            state = state.copyWith(error: 'ステーション切替に失敗しました: $e');
+          }
+        }
+        if (state.qualityTier != requestedTier) {
+          try {
+            final tierRc = await ch.setQualityTier(state.qualityTier);
+            if (!ref.mounted) return;
+            if (tierRc != 0) {
+              state = state.copyWith(
+                error: '音質ティア切替に失敗しました（コード: $tierRc）',
+              );
+            }
+          } catch (e) {
+            if (!ref.mounted) return;
+            state = state.copyWith(error: '音質ティア切替に失敗しました: $e');
+          }
+        }
       } else {
         state = state.copyWith(
           busy: false,
@@ -254,6 +355,7 @@ class RadioController extends Notifier<RadioState> {
         );
       }
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
         playing: false,
@@ -263,10 +365,12 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> stopRadio() async {
-    if (state.busy) return;
+    if (!ref.mounted || state.busy) return;
+    final ch = _ch;
     state = state.copyWith(busy: true, clearError: true);
     try {
-      await _ch.stopRadio();
+      await ch.stopRadio();
+      if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
         playing: false,
@@ -275,6 +379,7 @@ class RadioController extends Notifier<RadioState> {
         telemetry: const RadioTelemetry(),
       );
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
         error: '停止処理エラー: $e',
@@ -283,38 +388,56 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> selectStation(int stationId) async {
+    if (!ref.mounted) return;
     final safeId = stationId.clamp(0, kRadioStations.length - 1);
     state = state.copyWith(stationId: safeId, clearError: true);
     if (state.playing) {
+      final ch = _ch;
       try {
-        await _ch.selectStation(safeId);
+        final rc = await ch.selectStation(safeId);
+        if (!ref.mounted) return;
+        if (rc != 0) {
+          state = state.copyWith(error: 'ステーション切替に失敗しました（コード: $rc）');
+        }
       } catch (e) {
+        if (!ref.mounted) return;
         state = state.copyWith(error: 'ステーション切替に失敗しました: $e');
       }
     }
   }
 
   Future<void> setQualityTier(RadioQualityTier tier) async {
+    if (!ref.mounted) return;
     state = state.copyWith(qualityTier: tier, clearError: true);
     if (state.playing) {
+      final ch = _ch;
       try {
-        await _ch.setQualityTier(tier);
+        final rc = await ch.setQualityTier(tier);
+        if (!ref.mounted) return;
+        if (rc != 0) {
+          state = state.copyWith(error: '音質ティア切替に失敗しました（コード: $rc）');
+        }
       } catch (e) {
+        if (!ref.mounted) return;
         state = state.copyWith(error: '音質ティア切替に失敗しました: $e');
       }
     }
   }
 
   Future<void> toggleAircheckRecording() async {
-    if (state.busy) return;
+    if (!ref.mounted || state.busy) return;
     if (!state.playing) {
       state = state.copyWith(error: '再生中のみ FLAC エアチェック録音を開始できます');
       return;
     }
+    final ch = _ch;
+    final wasRecording = state.recording;
+    final stationName = state.currentStation.name;
     state = state.copyWith(busy: true, clearError: true, clearNotice: true);
     try {
-      if (state.recording) {
-        final rc = await _ch.stopAircheck();
+      if (wasRecording) {
+        final rc = await ch.stopAircheck();
+        if (!ref.mounted) return;
         state = state.copyWith(
           busy: false,
           recording: false,
@@ -323,7 +446,8 @@ class RadioController extends Notifier<RadioState> {
         );
         await refreshAirchecks();
       } else {
-        final rc = await _ch.startAircheck(state.currentStation.name);
+        final rc = await ch.startAircheck(stationName);
+        if (!ref.mounted) return;
         if (rc == 0) {
           state = state.copyWith(
             busy: false,
@@ -339,6 +463,7 @@ class RadioController extends Notifier<RadioState> {
         }
       }
     } catch (e) {
+      if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
         error: '録音操作エラー: $e',
@@ -347,12 +472,14 @@ class RadioController extends Notifier<RadioState> {
   }
 
   Future<void> openBatterySettings() async {
+    if (!ref.mounted) return;
     try {
       await _ch.openBatterySettings();
     } catch (_) {}
   }
 
   void clearBannerMessages() {
+    if (!ref.mounted) return;
     state = state.copyWith(clearError: true, clearNotice: true);
   }
 }

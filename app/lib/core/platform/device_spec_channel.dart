@@ -50,8 +50,9 @@ class CodecCapability {
       return (minFps: perRes[0].clamp(1, 480), maxFps: perRes[1].clamp(1, 480));
     }
     if (maxFrameRate > 0) {
-      final safeMin = minFrameRate > 0 ? minFrameRate.clamp(1, maxFrameRate) : 1;
-      return (minFps: safeMin, maxFps: maxFrameRate.clamp(safeMin, 480));
+      final safeMax = maxFrameRate.clamp(1, 480);
+      final safeMin = minFrameRate > 0 ? minFrameRate.clamp(1, safeMax) : 1;
+      return (minFps: safeMin, maxFps: safeMax);
     }
     return null;
   }
@@ -80,9 +81,9 @@ class CodecCapability {
     final matrix = <String, List<int>>{};
     for (final entry in rawMatrix.entries) {
       final key = entry.key?.toString() ?? '';
-      final list = (entry.value as List<Object?>? ?? const [])
-          .map((e) => (e as num).toInt())
-          .toList();
+      final rawList = entry.value;
+      if (rawList is! List<Object?>) continue;
+      final list = rawList.whereType<num>().map((e) => e.toInt()).toList();
       matrix[key] = list;
     }
 
@@ -91,9 +92,9 @@ class CodecCapability {
     final fpsRanges = <String, List<int>>{};
     for (final entry in rawRanges.entries) {
       final key = entry.key?.toString() ?? '';
-      final list = (entry.value as List<Object?>? ?? const [])
-          .map((e) => (e as num).toInt())
-          .toList();
+      final rawList = entry.value;
+      if (rawList is! List<Object?>) continue;
+      final list = rawList.whereType<num>().map((e) => e.toInt()).toList();
       if (list.length >= 2) {
         fpsRanges[key] = list;
       }
