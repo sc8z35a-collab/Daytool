@@ -131,7 +131,11 @@ impl<W: Write + Seek> Zip64Writer<W> {
         let mut buf = vec![0u8; 64 * 1024];
         let mut total_size: u64 = 0;
         loop {
-            let n = reader.read(&mut buf)?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 break;
             }
@@ -398,6 +402,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
         let mut pos = 0usize;
         let mut entries = Vec::with_capacity(total_entries as usize);
         let mut seen_names = std::collections::HashSet::with_capacity(total_entries as usize);
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(total_entries as usize);
         for _ in 0..total_entries {
             if pos.checked_add(46).is_none_or(|end| end > cd_buf.len()) {
                 return Err(RocinError::Format(
@@ -409,9 +414,9 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 return Err(RocinError::Format("bad central directory signature".into()));
             }
             let cd_flags = u16::from_le_bytes(h[8..10].try_into().unwrap());
-            if (cd_flags & 0x09) != 0 {
+            if (cd_flags & !FLAG_UTF8) != 0 {
                 return Err(RocinError::Format(
-                    "encrypted or data-descriptor ZIP entries are not supported".into(),
+                    "unsupported ZIP general-purpose bit flags in central directory".into(),
                 ));
             }
             let method = u16::from_le_bytes(h[10..12].try_into().unwrap());
@@ -426,6 +431,12 @@ impl<R: Read + Seek> Zip64Reader<R> {
             let name_len = u16::from_le_bytes(h[28..30].try_into().unwrap()) as usize;
             let extra_len = u16::from_le_bytes(h[30..32].try_into().unwrap()) as usize;
             let comment_len = u16::from_le_bytes(h[32..34].try_into().unwrap()) as usize;
+            let disk_start = u16::from_le_bytes(h[34..36].try_into().unwrap());
+            if disk_start != 0 {
+                return Err(RocinError::Format(
+                    "multi-disk ZIP central directory entry not supported".into(),
+                ));
+            }
             let ext_attrs = u32::from_le_bytes(h[38..42].try_into().unwrap());
             // Reject UNIX symlink mode bits (0o120000) in upper 16 bits of external attributes.
             let unix_mode = (ext_attrs >> 16) & 0o170_000;
@@ -476,9 +487,10 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 return Err(RocinError::Format("bad local file header signature".into()));
             }
             let lfh_flags = u16::from_le_bytes(lfh[6..8].try_into().unwrap());
-            if (lfh_flags & 0x09) != 0 {
+            if (lfh_flags & !FLAG_UTF8) != 0 || lfh_flags != cd_flags {
                 return Err(RocinError::Format(
-                    "LFH encrypted or data-descriptor flag not supported".into(),
+                    "LFH general-purpose bit flags unsupported or mismatched with central directory"
+                        .into(),
                 ));
             }
             let lfh_method = u16::from_le_bytes(lfh[8..10].try_into().unwrap());
@@ -505,12 +517,10 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 .and_then(|o| o.checked_add(lfh_name_len))
                 .and_then(|o| o.checked_add(lfh_extra_len))
                 .ok_or_else(|| RocinError::Format("ZIP data_offset overflow".into()))?;
-            if data_offset
+            let data_end = data_offset
                 .checked_add(uncomp_size)
-                .is_none_or(|end| end > cd_offset)
-            {
-                return Err(RocinError::Format("ZIP entry data out of bounds".into()));
-            }
+                .filter(|&end| end <= cd_offset)
+                .ok_or_else(|| RocinError::Format("ZIP entry data out of bounds".into()))?;
             let mut lfh_name = vec![0u8; name.len()];
             inner.read_exact(&mut lfh_name)?;
             if lfh_name.as_slice() != name.as_bytes() {
@@ -528,6 +538,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 ));
             }
 
+            spans.push((lfh_offset, data_end));
             entries.push(ZipEntryInfo {
                 name,
                 crc32,
@@ -535,6 +546,21 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 data_offset,
                 local_header_offset: lfh_offset,
             });
+        }
+
+        if pos != cd_buf.len() {
+            return Err(RocinError::Format(
+                "trailing bytes in ZIP central directory".into(),
+            ));
+        }
+
+        spans.sort_unstable_by_key(|&(start, _)| start);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(RocinError::Format(
+                    "overlapping ZIP entry spans detected".into(),
+                ));
+            }
         }
 
         Ok(Self { inner, entries })
@@ -559,8 +585,12 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 "ZIP entry {name} exceeds max_bytes {max_bytes}"
             )));
         }
+        let alloc_len = info.size as usize;
         self.inner.seek(SeekFrom::Start(info.data_offset))?;
-        let mut out = vec![0u8; info.size as usize];
+        let mut out = Vec::new();
+        out.try_reserve_exact(alloc_len)
+            .map_err(|_| RocinError::Format("ZIP entry allocation failed".into()))?;
+        out.resize(alloc_len, 0u8);
         self.inner.read_exact(&mut out)?;
         let actual_crc = crc32fast::hash(&out);
         if actual_crc != info.crc32 {
@@ -616,6 +646,11 @@ fn parse_zip64_extra(
             return Err(RocinError::Format("truncated ZIP extra field".into()));
         }
         if tag == ZIP64_EXTRA_TAG {
+            if found_z64 {
+                return Err(RocinError::Format(
+                    "duplicate ZIP64 extra field block".into(),
+                ));
+            }
             found_z64 = true;
             let mut p = i;
             if uncomp_32 == u32::MAX {
@@ -637,10 +672,20 @@ fn parse_zip64_extra(
                     return Err(RocinError::Format("truncated ZIP64 LFH offset".into()));
                 }
                 lfh = u64::from_le_bytes(extra[p..p + 8].try_into().unwrap());
+                p += 8;
             }
-            break;
+            if p != i + sz {
+                return Err(RocinError::Format(
+                    "unexpected trailing bytes in ZIP64 extra field".into(),
+                ));
+            }
         }
         i += sz;
+    }
+    if i != extra.len() {
+        return Err(RocinError::Format(
+            "trailing malformed bytes in ZIP extra field".into(),
+        ));
     }
 
     if needs_z64 && !found_z64 {

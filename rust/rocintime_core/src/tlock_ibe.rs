@@ -10,7 +10,6 @@ use blsful::{Bls12381G1Impl, BlsSignatureBasic, Pairing};
 use daytool_crypto_common::secure::{ct_eq, random_array, SecureBuf};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroize;
 
 use crate::error::{Result, RocinError};
 use crate::params::{DRAND_PUBLIC_KEY_G2, MAX_RELAY_ROUND_SKEW};
@@ -56,6 +55,7 @@ impl TimelockCiphertext {
         let mut v = [0u8; 32];
         let mut w = [0u8; 32];
         u.copy_from_slice(&bytes[0..96]);
+        let _ = decode_g2_checked(&u)?;
         v.copy_from_slice(&bytes[96..128]);
         w.copy_from_slice(&bytes[128..160]);
         Ok(Self { u, v, w })
@@ -129,15 +129,15 @@ fn hash_round_to_g1(round: u64) -> G1Projective {
     G1Projective::hash::<ExpandMsgXmd<Sha256>>(&msg, QUICKNET_G1_DST)
 }
 
-fn h2_mask(gt: &Gt) -> [u8; 32] {
+fn h2_mask(gt: &Gt) -> zeroize::Zeroizing<[u8; 32]> {
     let gt_bytes = zeroize::Zeroizing::new(gt.to_bytes());
     let mut h = Sha256::new();
     h.update(IBE_H2_DOMAIN);
     h.update(*gt_bytes);
-    h.finalize().into()
+    zeroize::Zeroizing::new(h.finalize().into())
 }
 
-fn h3_scalar(sigma: &[u8; 32], k_time: &[u8; 32]) -> Result<Scalar> {
+fn h3_scalar(sigma: &[u8; 32], k_time: &[u8; 32]) -> Result<zeroize::Zeroizing<Scalar>> {
     let mut ikm = zeroize::Zeroizing::new([0u8; 64]);
     ikm[0..32].copy_from_slice(sigma);
     ikm[32..64].copy_from_slice(k_time);
@@ -145,18 +145,18 @@ fn h3_scalar(sigma: &[u8; 32], k_time: &[u8; 32]) -> Result<Scalar> {
     let mut wide = zeroize::Zeroizing::new([0u8; 64]);
     hk.expand(IBE_H3_INFO, &mut *wide)
         .map_err(|_| RocinError::Crypto("IBE H3 HKDF expand failed"))?;
-    let r = Scalar::from_bytes_wide(&wide);
+    let r = zeroize::Zeroizing::new(Scalar::from_bytes_wide(&wide));
     if bool::from(r.is_zero()) {
         return Err(RocinError::Crypto("IBE H3 derived zero scalar"));
     }
     Ok(r)
 }
 
-fn h4_mask(sigma: &[u8; 32]) -> [u8; 32] {
+fn h4_mask(sigma: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
     let mut h = Sha256::new();
     h.update(IBE_H4_DOMAIN);
     h.update(sigma);
-    h.finalize().into()
+    zeroize::Zeroizing::new(h.finalize().into())
 }
 
 fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
@@ -199,7 +199,7 @@ impl PairingBackend for BlsfulBackend {
         let q_id = hash_round_to_g1(round);
         let r = h3_scalar(sigma, k_time)?;
 
-        let u_pt = G2Projective::GENERATOR * r;
+        let u_pt = G2Projective::GENERATOR * *r;
         if bool::from(u_pt.is_identity()) {
             return Err(RocinError::Crypto("IBE ephemeral U is identity"));
         }
@@ -208,16 +208,14 @@ impl PairingBackend for BlsfulBackend {
         let _ = decode_g2_checked(&u_bytes)?;
 
         // G_id = e(Q_id, r * P_pub)
-        let r_pk = pk * r;
+        let r_pk = pk * *r;
         let g_id = Bls12381G1Impl::pairing(&[(q_id, r_pk)]);
 
-        let mut h2 = h2_mask(&g_id);
+        let h2 = h2_mask(&g_id);
         let v = xor32(sigma, &h2);
-        h2.zeroize();
 
-        let mut h4 = h4_mask(sigma);
+        let h4 = h4_mask(sigma);
         let w = xor32(k_time, &h4);
-        h4.zeroize();
 
         Ok(TimelockCiphertext { u: u_bytes, v, w })
     }
@@ -237,37 +235,25 @@ impl PairingBackend for BlsfulBackend {
         // 2. G_id' = e(S_id, U)
         let g_id = Bls12381G1Impl::pairing(&[(s_id, u_pt)]);
 
-        let mut h2 = h2_mask(&g_id);
-        let mut sigma = xor32(&ct.v, &h2);
-        h2.zeroize();
+        let h2 = h2_mask(&g_id);
+        let sigma = zeroize::Zeroizing::new(xor32(&ct.v, &h2));
 
-        let mut h4 = h4_mask(&sigma);
-        let mut k_time = xor32(&ct.w, &h4);
-        h4.zeroize();
+        let h4 = h4_mask(&sigma);
+        let k_time = zeroize::Zeroizing::new(xor32(&ct.w, &h4));
 
         // 3. Fujisaki-Okamoto CCA consistency check: U == H3(sigma, k_time) * G2_gen.
-        let r_check = match h3_scalar(&sigma, &k_time) {
-            Ok(r) => r,
-            Err(e) => {
-                sigma.zeroize();
-                k_time.zeroize();
-                return Err(e);
-            }
-        };
+        let r_check = h3_scalar(&sigma, &k_time)?;
         let u_check: [u8; 96] =
-            G2Affine::from(&(G2Projective::GENERATOR * r_check)).to_compressed();
-        sigma.zeroize();
+            G2Affine::from(&(G2Projective::GENERATOR * *r_check)).to_compressed();
 
         if !ct_eq(&u_check, &ct.u) {
-            k_time.zeroize();
             return Err(RocinError::Tampered(
                 "IBE Fujisaki-Okamoto consistency check failed".into(),
             ));
         }
 
         let mut out = SecureBuf::zeroed(32);
-        out.as_mut_slice().copy_from_slice(&k_time);
-        k_time.zeroize();
+        out.as_mut_slice().copy_from_slice(&*k_time);
         Ok(out)
     }
 }
@@ -282,20 +268,11 @@ pub fn seal_k_time_with_pk(
     pk_g2: &[u8; 96],
     round: u64,
 ) -> Result<(SecureBuf, TimelockCiphertext)> {
-    let mut k_time: [u8; 32] = random_array()?;
-    let mut sigma: [u8; 32] = random_array()?;
-    let ct = BlsfulBackend::ibe_seal_deterministic(pk_g2, round, &k_time, &sigma);
-    sigma.zeroize();
-    let ct = match ct {
-        Ok(c) => c,
-        Err(e) => {
-            k_time.zeroize();
-            return Err(e);
-        }
-    };
+    let k_time = zeroize::Zeroizing::new(random_array::<32>()?);
+    let sigma = zeroize::Zeroizing::new(random_array::<32>()?);
+    let ct = BlsfulBackend::ibe_seal_deterministic(pk_g2, round, &k_time, &sigma)?;
     let mut out = SecureBuf::zeroed(32);
-    out.as_mut_slice().copy_from_slice(&k_time);
-    k_time.zeroize();
+    out.as_mut_slice().copy_from_slice(&*k_time);
     Ok((out, ct))
 }
 
@@ -330,12 +307,16 @@ pub fn verify_quorum_with_pk(pk_g2: &[u8; 96], observations: &[(u64, [u8; 48])])
             "too many relay observations supplied".into(),
         ));
     }
+    let _ = decode_g2_checked(pk_g2)?;
     let mut min_round = u64::MAX;
     let mut max_round = 0u64;
     for &(round, ref sig) in observations {
         BlsfulBackend::verify_beacon_sig(pk_g2, round, sig)?;
         min_round = min_round.min(round);
         max_round = max_round.max(round);
+    }
+    if max_round == 0 || min_round == 0 {
+        return Err(RocinError::BeaconMismatch("round must be >= 1".into()));
     }
     if max_round.saturating_sub(min_round) > MAX_RELAY_ROUND_SKEW {
         return Err(RocinError::BeaconMismatch(format!(

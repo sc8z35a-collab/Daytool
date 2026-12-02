@@ -123,13 +123,23 @@ impl LocalThreatHashStore {
             if trimmed.chars().any(|c| c.is_control()) {
                 return Err(ManganError::InvalidInput("threat_feed_control_chars"));
             }
-            if let Some(hex) = trimmed.strip_prefix("sha256p:") {
+            let strip_ci = |s: &'static str| -> Option<&str> {
+                if trimmed.len() >= s.len()
+                    && trimmed.is_char_boundary(s.len())
+                    && trimmed[..s.len()].eq_ignore_ascii_case(s)
+                {
+                    Some(&trimmed[s.len()..])
+                } else {
+                    None
+                }
+            };
+            if let Some(hex) = strip_ci("sha256p:") {
                 let prefix = parse_hex_prefix(hex.trim())?;
                 if !self.host_prefixes.contains(&prefix) && !staged_hosts.contains(&prefix) {
                     check_capacity(&staged_hosts, &staged_urls)?;
                     staged_hosts.insert(prefix);
                 }
-            } else if let Some(u) = trimmed.strip_prefix("url:") {
+            } else if let Some(u) = strip_ci("url:") {
                 let canon = canonicalize_url(u.trim());
                 if canon.is_empty() {
                     return Err(ManganError::InvalidInput("empty_threat_url"));
@@ -139,7 +149,7 @@ impl LocalThreatHashStore {
                     check_capacity(&staged_hosts, &staged_urls)?;
                     staged_urls.insert(prefix);
                 }
-            } else if let Some(h) = trimmed.strip_prefix("host:") {
+            } else if let Some(h) = strip_ci("host:") {
                 let canon = canonicalize_host(h.trim());
                 if canon.is_empty() {
                     return Err(ManganError::InvalidInput("empty_threat_host"));
@@ -149,7 +159,7 @@ impl LocalThreatHashStore {
                     check_capacity(&staged_hosts, &staged_urls)?;
                     staged_hosts.insert(prefix);
                 }
-            } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            } else if strip_ci("https://").is_some() || strip_ci("http://").is_some() {
                 let canon = canonicalize_url(trimmed);
                 if canon.is_empty() {
                     return Err(ManganError::InvalidInput("empty_threat_url"));
@@ -272,25 +282,38 @@ fn canonicalize_host(host: &str) -> String {
 
 fn canonicalize_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.len() > crate::url_policy::MAX_URL_LEN
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return String::new();
     }
     if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return String::new();
+        }
         parsed.set_fragment(None);
+        if (parsed.scheme() == "https" && parsed.port() == Some(443))
+            || (parsed.scheme() == "http" && parsed.port() == Some(80))
+        {
+            let _ = parsed.set_port(None);
+        }
         if let Some(url::Host::Domain(d)) = parsed.host() {
             if d.ends_with("..") {
                 return String::new();
             }
             let clean = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
-            if !clean.is_empty() && clean != d {
+            if clean.is_empty() {
+                return String::new();
+            }
+            if clean != d {
                 let _ = parsed.set_host(Some(&clean));
             }
         }
         // RFC 3986: scheme and host are already lowercased by `Url`, while path/query remain case-sensitive.
         return parsed.into();
     }
-    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    without_frag.to_string()
+    String::new()
 }
 
 pub fn hash_prefix(input: &[u8]) -> [u8; PREFIX_BYTES] {
@@ -301,8 +324,8 @@ pub fn hash_prefix(input: &[u8]) -> [u8; PREFIX_BYTES] {
 }
 
 fn parse_hex_prefix(hex: &str) -> Result<[u8; PREFIX_BYTES]> {
-    if hex.len() != PREFIX_BYTES * 2 || !hex.is_ascii() {
-        return Err(ManganError::InvalidInput("invalid_sha256_prefix_len"));
+    if hex.len() != PREFIX_BYTES * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ManganError::InvalidInput("invalid_sha256_prefix_hex"));
     }
     let mut out = [0u8; PREFIX_BYTES];
     for i in 0..PREFIX_BYTES {

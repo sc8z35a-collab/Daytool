@@ -137,10 +137,12 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
       },
       (statistics) {
         if (onTimeMs != null) {
-          final rawTime = statistics.getTime();
-          if (rawTime.isFinite && rawTime >= 0) {
-            onTimeMs(rawTime.round());
-          }
+          try {
+            final rawTime = statistics.getTime();
+            if (rawTime.isFinite && rawTime >= 0) {
+              onTimeMs(rawTime.round());
+            }
+          } catch (_) {}
         }
       },
     );
@@ -262,7 +264,9 @@ class BatchExportPipeline {
 
   Future<void> cancel() async {
     _cancelled = true;
-    await _ffmpeg.cancelAll();
+    try {
+      await _ffmpeg.cancelAll();
+    } catch (_) {}
   }
 
   Future<ExportExecutionResult> execute({
@@ -277,7 +281,9 @@ class BatchExportPipeline {
   }) async {
     Future<void> logStage(String stage, [String detail = '']) async {
       if (onStage != null) {
-        await onStage(stage, detail);
+        try {
+          await onStage(stage, detail);
+        } catch (_) {}
       }
     }
 
@@ -285,171 +291,233 @@ class BatchExportPipeline {
     // preparing (permission prompts, metadata probing) must stop this run. The flag
     // is cleared in `finally` so a reused instance starts clean.
     final stopwatch = Stopwatch()..start();
-
-    final plan = TimelineMath.buildPlan(clips: clips, fps: settings.fps);
-
-    await logStage(
-      'ffmpeg_probe',
-      'format=${settings.format.id}, dims=${dimensions.width}x${dimensions.height}, '
-          'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
-    );
-    final caps = await _ffmpeg.probeCapabilities();
-
-    // The chosen audio encoder must exist in the bundled FFmpeg; otherwise fall back
-    // to the container's recommended codec instead of failing at the very last stage.
-    final requestedAudio = settings.effectiveAudioCodec;
-    if (requestedAudio.hasAudioTrack &&
-        caps.encoders.isNotEmpty &&
-        !caps.encoders.contains(requestedAudio.ffmpegEncoder)) {
-      final fallbackAudio = settings.format.defaultAudioCodec;
-      settings = settings.copyWith(audioCodecPreference: fallbackAudio);
-      await logStage(
-        'audio_fallback',
-        '${requestedAudio.ffmpegEncoder} unavailable -> ${fallbackAudio.ffmpegEncoder}',
-      );
-    }
-    final runAudioCodec = settings.effectiveAudioCodec;
-    final runAudioBps = settings.effectiveAudioBitrateBps(dimensions);
-    final runVideoBps = settings.effectiveVideoBitrateBps(dimensions);
-
-    var activeEncoder = CodecSelector.select(
-      format: settings.format,
-      dimensions: dimensions,
-      fps: settings.fps,
-      videoBitrateBps: settings.effectiveVideoBitrateBps(dimensions),
-      deviceSpec: deviceSpec,
-      availableFfmpegEncoders: caps.encoders.isEmpty ? null : caps.encoders,
-      forceSoftware: !settings.preferHardwareEncoder,
-    );
-    await logStage(
-      'encoder_selected',
-      '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} '
-          '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
-    );
-
-    final predicted = FileSizePredictor.predictDetailed(
-      settings: settings,
-      dimensions: dimensions,
-      clips: clips,
-      totalDurationSec: plan.totalExactDurationSec,
-      totalFrames: plan.totalFrames,
-      encoder: activeEncoder,
-      calibration: calibration,
-    );
-    final baselineTotalBytes = predicted.totalBytes > 0
-        ? predicted.totalBytes
-        : 1;
-    final totalSecSafe = plan.totalExactDurationSec > 0
-        ? plan.totalExactDurationSec
-        : 1.0;
-
-    // Hybrid Auto Aspect Ratio resolution:
-    // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
-    // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
-    final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
-    final useDynamicAspect =
-        settings.aspectRatioPreset == AspectRatioPreset.auto &&
-        settings.autoDynamicAspectSwitch &&
-        settings.format.supportsDynamicAspectSwitch &&
-        mixedAspect;
-    final codecAlign = () {
-      final cap = deviceSpec?.capabilityFor(settings.format.videoCodec);
-      if (cap != null && cap.widthAlignment >= 2 && cap.widthAlignment <= 16) {
-        return cap.widthAlignment;
-      }
-      return 2;
-    }();
-
-    // Per-clip predicted byte budgets so byte progress stays smooth & proportional
-    final clipPredictedBytes = List<int>.generate(plan.segments.length, (idx) {
-      final seg = plan.segments[idx];
-      return ((baselineTotalBytes * (seg.exactDurationSec / totalSecSafe))
-              .round())
-          .clamp(1, baselineTotalBytes);
-    });
-    // Reserve ~4% of total byte budget for Stage 2 final mux + audio encode & Stage 3 save
-    final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(
-      1,
-      baselineTotalBytes,
-    );
-
-    final tempRoot = await (_tempRootProvider ?? getTemporaryDirectory)();
-    final workDir = Directory(
-      p.join(
-        tempRoot.path,
-        '$_tempDirPrefix${DateTime.now().millisecondsSinceEpoch}',
-      ),
-    );
-    await workDir.create(recursive: true);
-
-    final batchSize = _overrideBatchSize ?? computeBatchSize(deviceSpec);
-    final interExt = settings.format.intermediateExt;
-    final totalClips = plan.segments.length;
-    final totalDurationMs = (plan.totalExactDurationSec * 1000).round().clamp(
-      1,
-      1 << 30,
-    );
-
-    // Real-time byte progress & EWMA throughput estimator for accurate ETA ("あと約○分")
-    var completedEquivalentBytes = 0;
-    var smoothedBytesPerSec = 0.0;
-    var lastSpeedSampleMs = 0;
-    var lastSpeedSampleBytes = 0;
-
-    int? computeEtaSeconds(int processedBytes, int totalBytes) {
-      final elapsedMs = stopwatch.elapsedMilliseconds;
-      if (processedBytes <= 0 || totalBytes <= processedBytes) return 0;
-      if (elapsedMs < 1200) return null;
-
-      final ratio = processedBytes / totalBytes;
-      if (ratio < 0.015) return null;
-
-      final overallBps = processedBytes / (elapsedMs / 1000.0);
-      final deltaMs = elapsedMs - lastSpeedSampleMs;
-      final deltaBytes = processedBytes - lastSpeedSampleBytes;
-      if (deltaMs >= 500 && deltaBytes > 0) {
-        final instantBps = deltaBytes / (deltaMs / 1000.0);
-        smoothedBytesPerSec = smoothedBytesPerSec <= 0
-            ? instantBps
-            : (0.3 * instantBps + 0.7 * smoothedBytesPerSec);
-        lastSpeedSampleMs = elapsedMs;
-        lastSpeedSampleBytes = processedBytes;
-      }
-
-      final effectiveBps = smoothedBytesPerSec > 0
-          ? (0.65 * smoothedBytesPerSec + 0.35 * overallBps)
-          : overallBps;
-      if (effectiveBps <= 1.0) return null;
-      return ((totalBytes - processedBytes) / effectiveBps).ceil().clamp(
-        1,
-        36000,
-      );
-    }
-
-    void emitByteProgress({
-      required int processedBytes,
-      required int totalBytes,
-      required String phaseLabel,
-      required String detailLabel,
-      double maxClamp = 0.995,
-    }) {
-      final safeTotal = totalBytes > 0 ? totalBytes : 1;
-      final safeProcessed = processedBytes.clamp(0, safeTotal);
-      final rawRatio = (safeProcessed / safeTotal).clamp(0.0, maxClamp);
-      onProgress(
-        ExportProgressSnapshot(
-          progress: rawRatio,
-          phaseLabel: phaseLabel,
-          detailLabel: detailLabel,
-          encoder: activeEncoder,
-          processedBytes: safeProcessed,
-          totalEstimatedBytes: safeTotal,
-          estimatedRemainingSec: computeEtaSeconds(safeProcessed, safeTotal),
-        ),
-      );
-    }
+    var activeEncoder = CodecSelector.softwareFallbackFor(settings.format);
+    var runAudioCodec = settings.effectiveAudioCodec;
+    var runAudioBps = settings.effectiveAudioBitrateBps(dimensions);
+    var runVideoBps = settings.effectiveVideoBitrateBps(dimensions);
+    var predictedTotalBytes = 0;
+    var planTotalNominalMs = 0;
+    Directory? workDir;
 
     try {
+      if (clips.isEmpty) {
+        await logStage('failed', 'empty_clips');
+        return ExportExecutionResult(
+          audioCodec: runAudioCodec,
+          audioBitrateBps: runAudioBps,
+          videoBitrateBps: runVideoBps,
+          status: 'failed',
+          encoder: activeEncoder,
+          predictedSizeBytes: 0,
+          actualSizeBytes: null,
+          dimensions: dimensions,
+          totalDurationMs: 0,
+          itemCount: 0,
+          elapsedMs: stopwatch.elapsedMilliseconds,
+          errorMessage: '書き出す素材がありません',
+        );
+      }
+
+      final plan = TimelineMath.buildPlan(clips: clips, fps: settings.fps);
+      planTotalNominalMs = plan.totalNominalDurationMs;
+
+      if (_cancelled) {
+        await logStage('cancelled', 'before ffmpeg_probe');
+        return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
+          activeEncoder,
+          predictedTotalBytes,
+          dimensions,
+          planTotalNominalMs,
+          clips.length,
+          stopwatch.elapsedMilliseconds,
+        );
+      }
+
+      await logStage(
+        'ffmpeg_probe',
+        'format=${settings.format.id}, dims=${dimensions.width}x${dimensions.height}, '
+            'fps=${settings.fps}, preferHw=${settings.preferHardwareEncoder}',
+      );
+      final caps = await _ffmpeg.probeCapabilities();
+
+      // The chosen audio encoder must exist in the bundled FFmpeg; otherwise fall back
+      // to the container's recommended codec (or first available supported codec / none)
+      // instead of failing at the very last stage.
+      final requestedAudio = settings.effectiveAudioCodec;
+      if (requestedAudio.hasAudioTrack &&
+          caps.encoders.isNotEmpty &&
+          !caps.encoders.contains(requestedAudio.ffmpegEncoder)) {
+        var fallbackAudio = settings.format.defaultAudioCodec;
+        if (fallbackAudio.hasAudioTrack &&
+            !caps.encoders.contains(fallbackAudio.ffmpegEncoder)) {
+          fallbackAudio = settings.format.supportedAudioCodecs.firstWhere(
+            (c) => !c.hasAudioTrack || caps.encoders.contains(c.ffmpegEncoder),
+            orElse: () => TargetAudioCodec.none,
+          );
+        }
+        settings = settings.copyWith(audioCodecPreference: fallbackAudio);
+        await logStage(
+          'audio_fallback',
+          '${requestedAudio.ffmpegEncoder} unavailable -> ${fallbackAudio.ffmpegEncoder}',
+        );
+      }
+      runAudioCodec = settings.effectiveAudioCodec;
+      runAudioBps = settings.effectiveAudioBitrateBps(dimensions);
+      runVideoBps = settings.effectiveVideoBitrateBps(dimensions);
+
+      activeEncoder = CodecSelector.select(
+        format: settings.format,
+        dimensions: dimensions,
+        fps: settings.fps,
+        videoBitrateBps: settings.effectiveVideoBitrateBps(dimensions),
+        deviceSpec: deviceSpec,
+        availableFfmpegEncoders: caps.encoders.isEmpty ? null : caps.encoders,
+        forceSoftware: !settings.preferHardwareEncoder,
+      );
+      await logStage(
+        'encoder_selected',
+        '${activeEncoder.backend.id}:${activeEncoder.ffmpegEncoderName} '
+            '(cbr=${activeEncoder.supportsCbr}, preferHw=${settings.preferHardwareEncoder})',
+      );
+
+      final predicted = FileSizePredictor.predictDetailed(
+        settings: settings,
+        dimensions: dimensions,
+        clips: clips,
+        totalDurationSec: plan.totalExactDurationSec,
+        totalFrames: plan.totalFrames,
+        encoder: activeEncoder,
+        calibration: calibration,
+      );
+      predictedTotalBytes = predicted.totalBytes;
+      final baselineTotalBytes = predicted.totalBytes > 0
+          ? predicted.totalBytes
+          : 1;
+      final totalSecSafe = plan.totalExactDurationSec > 0
+          ? plan.totalExactDurationSec
+          : 1.0;
+
+      // Hybrid Auto Aspect Ratio resolution:
+      // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
+      // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
+      final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
+      final useDynamicAspect =
+          settings.aspectRatioPreset == AspectRatioPreset.auto &&
+          settings.autoDynamicAspectSwitch &&
+          settings.format.supportsDynamicAspectSwitch &&
+          mixedAspect;
+      final codecAlign = () {
+        final cap = deviceSpec?.capabilityFor(settings.format.videoCodec);
+        if (cap == null) return 2;
+        final wAlign = cap.widthAlignment >= 2 && cap.widthAlignment <= 16
+            ? cap.widthAlignment
+            : 2;
+        final hAlign = cap.heightAlignment >= 2 && cap.heightAlignment <= 16
+            ? cap.heightAlignment
+            : 2;
+        return wAlign >= hAlign ? wAlign : hAlign;
+      }();
+
+      // Per-clip predicted byte budgets so byte progress stays smooth & proportional
+      final clipPredictedBytes = List<int>.generate(plan.segments.length, (idx) {
+        final seg = plan.segments[idx];
+        return ((baselineTotalBytes * (seg.exactDurationSec / totalSecSafe))
+                .round())
+            .clamp(1, baselineTotalBytes);
+      });
+      // Reserve ~4% of total byte budget for Stage 2 final mux + audio encode & Stage 3 save
+      final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(
+        1,
+        baselineTotalBytes,
+      );
+
+      if (_cancelled) {
+        await logStage('cancelled', 'before workdir_create');
+        return _cancelledResult(
+          audio: (runAudioCodec, runAudioBps, runVideoBps),
+          activeEncoder,
+          predictedTotalBytes,
+          dimensions,
+          planTotalNominalMs,
+          clips.length,
+          stopwatch.elapsedMilliseconds,
+        );
+      }
+
+      final tempRoot = await (_tempRootProvider ?? getTemporaryDirectory)();
+      await tempRoot.create(recursive: true);
+      final activeWorkDir = await tempRoot.createTemp(_tempDirPrefix);
+      workDir = activeWorkDir;
+
+      final rawBatchSize = _overrideBatchSize ?? computeBatchSize(deviceSpec);
+      final batchSize = rawBatchSize < 1 ? 1 : rawBatchSize;
+      final interExt = settings.format.intermediateExt;
+      final totalClips = plan.segments.length;
+      final totalDurationMs = (plan.totalExactDurationSec * 1000).round().clamp(
+        1,
+        1 << 30,
+      );
+
+      // Real-time byte progress & EWMA throughput estimator for accurate ETA ("あと約○分")
+      var completedEquivalentBytes = 0;
+      var smoothedBytesPerSec = 0.0;
+      var lastSpeedSampleMs = 0;
+      var lastSpeedSampleBytes = 0;
+
+      int? computeEtaSeconds(int processedBytes, int totalBytes) {
+        final elapsedMs = stopwatch.elapsedMilliseconds;
+        if (processedBytes <= 0 || totalBytes <= processedBytes) return 0;
+        if (elapsedMs < 1200) return null;
+
+        final ratio = processedBytes / totalBytes;
+        if (ratio < 0.015) return null;
+
+        final overallBps = processedBytes / (elapsedMs / 1000.0);
+        final deltaMs = elapsedMs - lastSpeedSampleMs;
+        final deltaBytes = processedBytes - lastSpeedSampleBytes;
+        if (deltaMs >= 500 && deltaBytes > 0) {
+          final instantBps = deltaBytes / (deltaMs / 1000.0);
+          smoothedBytesPerSec = smoothedBytesPerSec <= 0
+              ? instantBps
+              : (0.3 * instantBps + 0.7 * smoothedBytesPerSec);
+          lastSpeedSampleMs = elapsedMs;
+          lastSpeedSampleBytes = processedBytes;
+        }
+
+        final effectiveBps = smoothedBytesPerSec > 0
+            ? (0.65 * smoothedBytesPerSec + 0.35 * overallBps)
+            : overallBps;
+        if (effectiveBps <= 1.0) return null;
+        return ((totalBytes - processedBytes) / effectiveBps).ceil().clamp(
+          1,
+          36000,
+        );
+      }
+
+      void emitByteProgress({
+        required int processedBytes,
+        required int totalBytes,
+        required String phaseLabel,
+        required String detailLabel,
+        double maxClamp = 0.995,
+      }) {
+        final safeTotal = totalBytes > 0 ? totalBytes : 1;
+        final safeProcessed = processedBytes.clamp(0, safeTotal);
+        final rawRatio = (safeProcessed / safeTotal).clamp(0.0, maxClamp);
+        onProgress(
+          ExportProgressSnapshot(
+            progress: rawRatio,
+            phaseLabel: phaseLabel,
+            detailLabel: detailLabel,
+            encoder: activeEncoder,
+            processedBytes: safeProcessed,
+            totalEstimatedBytes: safeTotal,
+            estimatedRemainingSec: computeEtaSeconds(safeProcessed, safeTotal),
+          ),
+        );
+      }
+
       final completedBatchFiles = <String>[];
       final currentBatchChunks = <String>[];
       var batchIndex = 0;
@@ -461,9 +529,9 @@ class BatchExportPipeline {
           return _cancelledResult(
             audio: (runAudioCodec, runAudioBps, runVideoBps),
             activeEncoder,
-            predicted.totalBytes,
+            predictedTotalBytes,
             dimensions,
-            plan.totalNominalDurationMs,
+            planTotalNominalMs,
             totalClips,
             stopwatch.elapsedMilliseconds,
           );
@@ -472,7 +540,7 @@ class BatchExportPipeline {
         final segment = plan.segments[i];
         final clip = segment.clip;
         final chunkPath = p.join(
-          workDir.path,
+          activeWorkDir.path,
           'chunk_${i.toString().padLeft(5, '0')}.$interExt',
         );
 
@@ -515,7 +583,7 @@ class BatchExportPipeline {
 
           if (!clip.isVideo && clip.requiresImagePredecode) {
             predecodedTempPath = p.join(
-              workDir.path,
+              activeWorkDir.path,
               'pre_${i.toString().padLeft(5, '0')}.png',
             );
             await _mediaPicker.predecodeImage(
@@ -529,7 +597,7 @@ class BatchExportPipeline {
           } else {
             final prepared = await _mediaPicker.prepareInputForExport(
               uri: clip.uri,
-              targetDirPath: workDir.path,
+              targetDirPath: activeWorkDir.path,
               baseName: 'in_${i.toString().padLeft(5, '0')}',
               isVideo: clip.isVideo,
               displayName: clip.displayName,
@@ -606,12 +674,13 @@ class BatchExportPipeline {
               !clip.isVideo &&
               !usedImagePredecode) {
             try {
+              await _safeDeleteFile(chunkPath);
               await logStage(
                 'image_decoder_fallback',
                 'clip ${i + 1}/$totalClips mode=predecoded encoder=${activeEncoder.ffmpegEncoderName}',
               );
               predecodedTempPath = p.join(
-                workDir.path,
+                activeWorkDir.path,
                 'pre_fb_${i.toString().padLeft(5, '0')}.png',
               );
               await _mediaPicker.predecodeImage(
@@ -666,6 +735,7 @@ class BatchExportPipeline {
               // playback after the switch point: re-encode everything with SW instead.
               restartWithSoftware = true;
             } else {
+              await _safeDeleteFile(chunkPath);
               emitChunkProgress(0);
               result = await runChunk(
                 pathToUse: inputPath,
@@ -699,6 +769,7 @@ class BatchExportPipeline {
           completedBatchFiles.clear();
           batchIndex = 0;
           completedEquivalentBytes = 0;
+          smoothedBytesPerSec = 0.0;
           lastSpeedSampleBytes = 0;
           lastSpeedSampleMs = stopwatch.elapsedMilliseconds;
           i = -1; // the for-loop increment restarts Stage 1a at clip 0
@@ -710,9 +781,9 @@ class BatchExportPipeline {
           return _cancelledResult(
             audio: (runAudioCodec, runAudioBps, runVideoBps),
             activeEncoder,
-            predicted.totalBytes,
+            predictedTotalBytes,
             dimensions,
-            plan.totalNominalDurationMs,
+            planTotalNominalMs,
             totalClips,
             stopwatch.elapsedMilliseconds,
           );
@@ -727,10 +798,10 @@ class BatchExportPipeline {
             videoBitrateBps: runVideoBps,
             status: 'failed',
             encoder: activeEncoder,
-            predictedSizeBytes: predicted.totalBytes,
+            predictedSizeBytes: predictedTotalBytes,
             actualSizeBytes: null,
             dimensions: dimensions,
-            totalDurationMs: plan.totalNominalDurationMs,
+            totalDurationMs: planTotalNominalMs,
             itemCount: totalClips,
             elapsedMs: stopwatch.elapsedMilliseconds,
             errorMessage: errMsg,
@@ -788,11 +859,11 @@ class BatchExportPipeline {
           );
 
           final listPath = p.join(
-            workDir.path,
+            activeWorkDir.path,
             'batch_${batchIndex.toString().padLeft(4, '0')}_list.txt',
           );
           final batchPath = p.join(
-            workDir.path,
+            activeWorkDir.path,
             'batch_${batchIndex.toString().padLeft(4, '0')}.$interExt',
           );
           await _writeConcatList(listPath, currentBatchChunks);
@@ -803,9 +874,9 @@ class BatchExportPipeline {
             return _cancelledResult(
               audio: (runAudioCodec, runAudioBps, runVideoBps),
               activeEncoder,
-              predicted.totalBytes,
+              predictedTotalBytes,
               dimensions,
-              plan.totalNominalDurationMs,
+              planTotalNominalMs,
               totalClips,
               stopwatch.elapsedMilliseconds,
             );
@@ -824,9 +895,9 @@ class BatchExportPipeline {
             return _cancelledResult(
               audio: (runAudioCodec, runAudioBps, runVideoBps),
               activeEncoder,
-              predicted.totalBytes,
+              predictedTotalBytes,
               dimensions,
-              plan.totalNominalDurationMs,
+              planTotalNominalMs,
               totalClips,
               stopwatch.elapsedMilliseconds,
             );
@@ -840,10 +911,10 @@ class BatchExportPipeline {
               videoBitrateBps: runVideoBps,
               status: 'failed',
               encoder: activeEncoder,
-              predictedSizeBytes: predicted.totalBytes,
+              predictedSizeBytes: predictedTotalBytes,
               actualSizeBytes: null,
               dimensions: dimensions,
-              totalDurationMs: plan.totalNominalDurationMs,
+              totalDurationMs: planTotalNominalMs,
               itemCount: totalClips,
               elapsedMs: stopwatch.elapsedMilliseconds,
               errorMessage: errMsg,
@@ -864,7 +935,7 @@ class BatchExportPipeline {
       final finalInputs = completedBatchFiles.isNotEmpty
           ? completedBatchFiles
           : currentBatchChunks;
-      final finalListPath = p.join(workDir.path, 'final_concat_list.txt');
+      final finalListPath = p.join(activeWorkDir.path, 'final_concat_list.txt');
       await _writeConcatList(finalListPath, finalInputs);
 
       final displayName = settings.resolveOutputFilename(
@@ -876,7 +947,7 @@ class BatchExportPipeline {
       // Use a reserved internal temp filename so custom display names (e.g.
       // chunk_00000.mkv / batch_0000.mkv) never collide in-place with Stage 1 inputs.
       final finalTempPath = p.join(
-        workDir.path,
+        activeWorkDir.path,
         'final_output.${settings.format.container}',
       );
 
@@ -885,9 +956,9 @@ class BatchExportPipeline {
         return _cancelledResult(
           audio: (runAudioCodec, runAudioBps, runVideoBps),
           activeEncoder,
-          predicted.totalBytes,
+          predictedTotalBytes,
           dimensions,
-          plan.totalNominalDurationMs,
+          planTotalNominalMs,
           totalClips,
           stopwatch.elapsedMilliseconds,
         );
@@ -933,9 +1004,9 @@ class BatchExportPipeline {
         return _cancelledResult(
           audio: (runAudioCodec, runAudioBps, runVideoBps),
           activeEncoder,
-          predicted.totalBytes,
+          predictedTotalBytes,
           dimensions,
-          plan.totalNominalDurationMs,
+          planTotalNominalMs,
           totalClips,
           stopwatch.elapsedMilliseconds,
         );
@@ -950,10 +1021,10 @@ class BatchExportPipeline {
           videoBitrateBps: runVideoBps,
           status: 'failed',
           encoder: activeEncoder,
-          predictedSizeBytes: predicted.totalBytes,
+          predictedSizeBytes: predictedTotalBytes,
           actualSizeBytes: null,
           dimensions: dimensions,
-          totalDurationMs: plan.totalNominalDurationMs,
+          totalDurationMs: planTotalNominalMs,
           itemCount: totalClips,
           elapsedMs: stopwatch.elapsedMilliseconds,
           errorMessage: errMsg,
@@ -965,9 +1036,9 @@ class BatchExportPipeline {
         return _cancelledResult(
           audio: (runAudioCodec, runAudioBps, runVideoBps),
           activeEncoder,
-          predicted.totalBytes,
+          predictedTotalBytes,
           dimensions,
-          plan.totalNominalDurationMs,
+          planTotalNominalMs,
           totalClips,
           stopwatch.elapsedMilliseconds,
         );
@@ -991,9 +1062,9 @@ class BatchExportPipeline {
         return _cancelledResult(
           audio: (runAudioCodec, runAudioBps, runVideoBps),
           activeEncoder,
-          predicted.totalBytes,
+          predictedTotalBytes,
           dimensions,
-          plan.totalNominalDurationMs,
+          planTotalNominalMs,
           totalClips,
           stopwatch.elapsedMilliseconds,
         );
@@ -1027,10 +1098,10 @@ class BatchExportPipeline {
         videoBitrateBps: runVideoBps,
         status: 'success',
         encoder: activeEncoder,
-        predictedSizeBytes: predicted.totalBytes,
+        predictedSizeBytes: predictedTotalBytes,
         actualSizeBytes: saved.sizeBytes,
         dimensions: dimensions,
-        totalDurationMs: plan.totalNominalDurationMs,
+        totalDurationMs: planTotalNominalMs,
         itemCount: totalClips,
         elapsedMs: stopwatch.elapsedMilliseconds,
         savedVideo: saved,
@@ -1043,22 +1114,26 @@ class BatchExportPipeline {
         videoBitrateBps: runVideoBps,
         status: _cancelled ? 'cancelled' : 'failed',
         encoder: activeEncoder,
-        predictedSizeBytes: predicted.totalBytes,
+        predictedSizeBytes: predictedTotalBytes,
         actualSizeBytes: null,
         dimensions: dimensions,
-        totalDurationMs: plan.totalNominalDurationMs,
-        itemCount: totalClips,
+        totalDurationMs: planTotalNominalMs,
+        itemCount: clips.length,
         elapsedMs: stopwatch.elapsedMilliseconds,
         errorMessage: _cancelled ? null : e.toString(),
       );
     } finally {
+      stopwatch.stop();
       _cancelled = false;
       // 100% guaranteed cleanup of all micro-chunks, batches, concat lists, predecoded PNGs, and temp output
-      try {
-        if (await workDir.exists()) {
-          await workDir.delete(recursive: true);
-        }
-      } catch (_) {}
+      final dirToClean = workDir;
+      if (dirToClean != null) {
+        try {
+          if (await dirToClean.exists()) {
+            await dirToClean.delete(recursive: true);
+          }
+        } catch (_) {}
+      }
     }
   }
 
@@ -1074,6 +1149,11 @@ class BatchExportPipeline {
   ) async {
     final buf = StringBuffer();
     for (final filePath in paths) {
+      if (filePath.contains('\n') ||
+          filePath.contains('\r') ||
+          filePath.contains('\x00')) {
+        throw const FormatException('Concat input path contains illegal control characters');
+      }
       final escaped = filePath.replaceAll("'", r"'\''");
       buf.writeln("file '$escaped'");
     }

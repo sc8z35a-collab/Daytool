@@ -189,14 +189,26 @@ impl VaultHeader {
         let attestation_genesis_hash = r.array()?;
         let vault_id = r.array()?;
         let created_at_ms = r.i64()?;
+        if created_at_ms < 0 {
+            return Err(PassError::Format("negative vault timestamp".into()));
+        }
         let slot_salt = r.array()?;
         let mlkem_ct = r.bytes32(MLKEM1024_CT_LEN)?.to_vec();
         if mlkem_ct.len() != MLKEM1024_CT_LEN {
             return Err(PassError::Format("ml-kem ciphertext length".into()));
         }
         let x25519_eph_pk = r.array()?;
+        let expected_kem_wrap =
+            pqc::MLKEM_SEED_LEN + pqc::X25519_LEN + crate::crypto::dual::DUAL_OVERHEAD;
+        let expected_dek_wrap = ROOT_DEK_LEN + crate::crypto::dual::DUAL_OVERHEAD;
         let wrapped_kem_secret = r.bytes32(512)?.to_vec();
+        if wrapped_kem_secret.len() != expected_kem_wrap {
+            return Err(PassError::Format("wrapped kem secret length".into()));
+        }
         let wrapped_root_dek = r.bytes32(512)?.to_vec();
+        if wrapped_root_dek.len() != expected_dek_wrap {
+            return Err(PassError::Format("wrapped root DEK length".into()));
+        }
         let rec_salt = r.array()?;
         let rec_kdf = KdfParams {
             m_kib: r.u32()?,
@@ -205,6 +217,9 @@ impl VaultHeader {
         };
         rec_kdf.validate()?;
         let rec_wrapped = r.bytes32(512)?.to_vec();
+        if rec_wrapped.len() != expected_dek_wrap {
+            return Err(PassError::Format("recovery wrapped DEK length".into()));
+        }
         let mldsa_pk = r.bytes32(MLDSA65_PK_LEN)?.to_vec();
         if mldsa_pk.len() != MLDSA65_PK_LEN {
             return Err(PassError::Format("ml-dsa public key length".into()));
@@ -371,6 +386,11 @@ pub fn new_recovery_code() -> Result<zeroize::Zeroizing<String>> {
 
 /// Canonical form used for key derivation: 25 symbols, upper case, O→0, I/L→1.
 pub fn normalize_recovery_code(input: &str) -> Result<zeroize::Zeroizing<String>> {
+    if input.len() > 256 {
+        return Err(PassError::InvalidInput(
+            "リカバリーコードが長すぎます".into(),
+        ));
+    }
     let mut out = zeroize::Zeroizing::new(String::with_capacity(RECOVERY_CHARS));
     for c in input.chars() {
         let c = c.to_ascii_uppercase();
@@ -465,6 +485,12 @@ pub struct NewVault<'a> {
 
 /// Creates the header, a fresh Root DEK and the first recovery code.
 pub fn create_header(p: &NewVault) -> Result<(VaultHeader, SecureBuf, zeroize::Zeroizing<String>)> {
+    if p.password.is_empty() {
+        return Err(PassError::InvalidInput("empty password".into()));
+    }
+    if p.now_ms < 0 {
+        return Err(PassError::InvalidInput("negative vault timestamp".into()));
+    }
     let vault_id: [u8; 16] = random_array()?;
     let kdf_salt: [u8; 32] = random_array()?;
     let root_dek = SecureBuf::random(ROOT_DEK_LEN)?;
@@ -510,6 +536,9 @@ pub fn rewrap_password(
     pepper: &[u8],
     kdf: KdfParams,
 ) -> Result<()> {
+    if new_password.is_empty() {
+        return Err(PassError::InvalidInput("empty password".into()));
+    }
     let kdf_salt: [u8; 32] = random_array()?;
     let kek = derive_kek(new_password, pepper, &kdf_salt, kdf)?;
     header.primary = build_primary_slot(&kek, root_dek, &header.vault_id)?;

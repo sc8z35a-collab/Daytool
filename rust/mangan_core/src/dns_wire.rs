@@ -75,54 +75,61 @@ pub fn parse_dns_response_ips(resp: &[u8]) -> Result<Vec<IpAddr>> {
 
     let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
     let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-    if qdcount > 8 || ancount > 64 {
+    if qdcount != 1 || ancount > 64 {
         return Err(ManganError::DnsWireError("excessive_dns_record_count"));
     }
 
     let mut offset = 12usize;
     for _ in 0..qdcount {
         offset = skip_dns_name(resp, offset)?;
-        if offset + 4 > resp.len() {
-            return Err(ManganError::DnsWireError("truncated_dns_question"));
-        }
-        offset += 4; // QTYPE + QCLASS
+        offset = offset
+            .checked_add(4)
+            .filter(|&end| end <= resp.len())
+            .ok_or(ManganError::DnsWireError("truncated_dns_question"))?;
     }
 
     let mut ips = Vec::new();
     for _ in 0..ancount {
         offset = skip_dns_name(resp, offset)?;
-        if offset + 10 > resp.len() {
-            return Err(ManganError::DnsWireError("truncated_dns_answer_header"));
-        }
+        let header_end = offset
+            .checked_add(10)
+            .filter(|&end| end <= resp.len())
+            .ok_or(ManganError::DnsWireError("truncated_dns_answer_header"))?;
         let rtype = u16::from_be_bytes([resp[offset], resp[offset + 1]]);
         let rclass = u16::from_be_bytes([resp[offset + 2], resp[offset + 3]]);
         let rdlength = u16::from_be_bytes([resp[offset + 8], resp[offset + 9]]) as usize;
-        offset += 10;
-        if offset + rdlength > resp.len() {
-            return Err(ManganError::DnsWireError("truncated_dns_rdata"));
-        }
+        offset = header_end;
+        let rdata_end = offset
+            .checked_add(rdlength)
+            .filter(|&end| end <= resp.len())
+            .ok_or(ManganError::DnsWireError("truncated_dns_rdata"))?;
         if rclass == DNS_CLASS_IN {
             if rtype == DNS_TYPE_A {
                 if rdlength != 4 {
                     return Err(ManganError::DnsWireError("invalid_dns_a_rdlength"));
                 }
-                let ip = Ipv4Addr::new(
+                let ip = IpAddr::V4(Ipv4Addr::new(
                     resp[offset],
                     resp[offset + 1],
                     resp[offset + 2],
                     resp[offset + 3],
-                );
-                ips.push(IpAddr::V4(ip));
+                ));
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
             } else if rtype == DNS_TYPE_AAAA {
                 if rdlength != 16 {
                     return Err(ManganError::DnsWireError("invalid_dns_aaaa_rdlength"));
                 }
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&resp[offset..offset + 16]);
-                ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                let ip = IpAddr::V6(Ipv6Addr::from(octets));
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
             }
         }
-        offset += rdlength;
+        offset = rdata_end;
     }
 
     Ok(ips)
@@ -134,6 +141,7 @@ fn skip_dns_name(buf: &[u8], start: usize) -> Result<usize> {
     let mut after_jump_pos = 0usize;
     let mut jumps = 0usize;
     let mut expanded_len = 0usize;
+    let mut max_target = start;
 
     loop {
         if pos >= buf.len() {
@@ -157,14 +165,17 @@ fn skip_dns_name(buf: &[u8], start: usize) -> Result<usize> {
                 return Err(ManganError::DnsWireError("dns_compression_pointer_loop"));
             }
             let ptr = (((len & 0x3f) as usize) << 8) | (buf[pos + 1] as usize);
-            // RFC 1035 §4.1.4: compression pointers must point strictly backward past header.
-            if ptr < 12 || ptr >= pos || ptr >= buf.len() {
+            // RFC 1035 §4.1.4: compression pointers must strictly decrease toward header
+            // and never jump forward past an earlier pointer target.
+            let upper_bound = pos.min(max_target);
+            if ptr < 12 || ptr >= upper_bound || ptr >= buf.len() {
                 return Err(ManganError::DnsWireError("dns_pointer_out_of_bounds"));
             }
             if !jumped {
                 after_jump_pos = pos + 2;
                 jumped = true;
             }
+            max_target = ptr;
             pos = ptr;
         } else if (len & 0xc0) != 0 {
             return Err(ManganError::DnsWireError("invalid_dns_label_bits"));

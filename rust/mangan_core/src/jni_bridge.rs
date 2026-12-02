@@ -25,9 +25,15 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
     match res {
         Ok(Ok(v)) => {
             let v = Zeroizing::new(v);
-            out.reserve(v.len() + 1);
-            out.push(0);
-            out.extend_from_slice(&v);
+            if let Some(cap) = v.len().checked_add(1) {
+                if out.try_reserve_exact(cap).is_ok() {
+                    out.push(0);
+                    out.extend_from_slice(&v);
+                    return out;
+                }
+            }
+            out.push(1);
+            out.extend_from_slice(br#"{"code":"payload_too_large","reason":"frame_alloc_failed"}"#);
         }
         Ok(Err(e)) => {
             out.push(1);
@@ -42,6 +48,8 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
 }
 
 const MAX_JNI_PAYLOAD_BYTES: usize = crate::adblock_engine::MAX_FILTER_LIST_BYTES;
+const MAX_JNI_METHOD_BYTES: usize = 128;
+const MAX_JNI_JSON_BYTES: usize = 4 * 1024 * 1024;
 const WIPE_CHUNK_BYTES: usize = 4096;
 
 fn clear_jni_exception(env: &mut JNIEnv) {
@@ -61,19 +69,27 @@ fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
     }
 }
 
-fn jstr(env: &mut JNIEnv, s: &JString) -> String {
+fn jstr_bounded(env: &mut JNIEnv, s: &JString, max_bytes: usize) -> Result<Zeroizing<String>> {
     if s.is_null() {
-        return String::new();
+        return Ok(Zeroizing::new(String::new()));
     }
-    let out = match env.get_string(s) {
-        Ok(j) => j.into(),
+    let j = match env.get_string(s) {
+        Ok(j) => j,
         Err(_) => {
             clear_jni_exception(env);
-            String::new()
+            return Err(ManganError::InvalidInput("jni_string_read_failed"));
         }
     };
+    let bytes = j.to_bytes();
+    if bytes.len() > max_bytes {
+        clear_jni_exception(env);
+        return Err(ManganError::PayloadTooLarge("jni_string_too_long"));
+    }
+    let out = std::str::from_utf8(bytes)
+        .map(|v| Zeroizing::new(v.to_string()))
+        .map_err(|_| ManganError::InvalidInput("jni_string_invalid_utf8"))?;
     clear_jni_exception(env);
-    out
+    Ok(out)
 }
 
 fn wipe_java_byte_array(env: &mut JNIEnv, arr: &JByteArray, len: usize) {
@@ -382,7 +398,10 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
             let mut public_ips = Vec::new();
             for ip in ips {
                 if validate_resolved_ip(ip).is_ok() {
-                    public_ips.push(ip.to_string());
+                    let s = ip.to_string();
+                    if !public_ips.contains(&s) {
+                        public_ips.push(s);
+                    }
                 }
             }
             serde_json::to_vec(&serde_json::json!({ "ips": public_ips }))
@@ -394,9 +413,15 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
             if req.ips.is_empty() || req.ips.len() > 16 {
                 return Err(ManganError::InvalidInput("invalid_doh_ip_count"));
             }
-            let parsed: std::result::Result<Vec<_>, _> =
-                req.ips.iter().map(|s| s.parse()).collect();
-            let ips = parsed.map_err(|_| ManganError::InvalidInput("invalid_ip_string"))?;
+            let mut ips = Vec::with_capacity(req.ips.len());
+            for s in &req.ips {
+                let ip: std::net::IpAddr = s
+                    .parse()
+                    .map_err(|_| ManganError::InvalidInput("invalid_ip_string"))?;
+                if !ips.contains(&ip) {
+                    ips.push(ip);
+                }
+            }
             let rt = crate::runtime()?;
             let guard = rt
                 .proxy
@@ -412,6 +437,11 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
         "verifySha256ConstantTime" => {
             let req: ShaVerifyReq =
                 serde_json::from_str(json).map_err(|_| ManganError::InvalidInput("bad_json"))?;
+            if req.expected.chars().any(|c| c.is_control())
+                || req.actual.chars().any(|c| c.is_control())
+            {
+                return Err(ManganError::InvalidInput("invalid_sha256_input"));
+            }
             let ok = constant_time_sha256_eq(&req.expected, &req.actual);
             serde_json::to_vec(&serde_json::json!({ "match": ok }))
                 .map_err(|_| ManganError::Internal("json_encode_failed"))
@@ -430,11 +460,12 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_mangan_SsManganNativeBridg
     json: JString<'local>,
     payload: JByteArray<'local>,
 ) -> jbyteArray {
-    let m = jstr(&mut env, &method);
-    let j = Zeroizing::new(jstr(&mut env, &json));
-    let framed = match take_and_wipe_bytes(&mut env, &payload) {
-        Ok(p) => frame(std::panic::catch_unwind(|| dispatch(&m, &j, &p))),
-        Err(e) => frame(Ok(Err(e))),
-    };
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let p = take_and_wipe_bytes(&mut env, &payload)?;
+        let m = jstr_bounded(&mut env, &method, MAX_JNI_METHOD_BYTES)?;
+        let j = jstr_bounded(&mut env, &json, MAX_JNI_JSON_BYTES)?;
+        dispatch(&m, &j, &p)
+    }));
+    let framed = frame(res);
     to_java(&mut env, &framed)
 }

@@ -911,3 +911,162 @@ fn cycle3_security_regressions_archive_kdf_and_zip64() {
         [block0, block0, block1]
     ));
 }
+
+#[test]
+fn fix1200_agent_a_cycle02_rocintime_regressions() {
+    use rocintime_core::archive::{encode_archive_unpadded, validate_archive_item_name};
+    use rocintime_core::container::{scrub_and_repair_containers, unlock_and_decrypt_containers};
+    use rocintime_core::fec::{decode_or_merge_super_stripe, recover_tmr_hash_table};
+    use rocintime_core::kdf::{
+        derive_argon2id, format_recovery_sheet, parse_recovery_sheet, verify_recovery_quiz,
+    };
+    use rocintime_core::signing::{verify_wasm_for_embed, CTX_WASM_V1};
+    use rocintime_core::streaming::{
+        scrub_files_streaming, seal_files_streaming, unlock_files_streaming, StreamInputFile,
+        StreamSealOptions,
+    };
+    use rocintime_core::tlock_ibe::TimelockCiphertext;
+    use rocintime_core::zip64::Zip64Writer;
+    use sha2::{Digest, Sha512};
+
+    // [A-171][A-173] ZIP64 trailing CD bytes & unsupported/mismatched flags rejected
+    {
+        let mut raw = Vec::new();
+        let mut w = Zip64Writer::new(Cursor::new(&mut raw));
+        w.write_bytes_entry("a.txt", b"hello").unwrap();
+        let _ = w.finish().unwrap();
+        assert!(Zip64Reader::open(Cursor::new(&raw)).is_ok());
+
+        // Set unsupported flag bit 6 (strong encryption) in LFH -> rejected
+        let mut bad_flags = raw.clone();
+        bad_flags[6] |= 0x40;
+        assert!(Zip64Reader::open(Cursor::new(&bad_flags)).is_err());
+    }
+
+    // [A-177][A-178] FEC copy cap & total_shards cap
+    assert!(decode_or_merge_super_stripe(&vec![&[][..]; 33], 1, 1, 64, None).is_err());
+    assert!(recover_tmr_hash_table(&[], 300_000, None).is_err());
+
+    // [A-180][A-181][A-182] Argon2id m_kib >= 8 * p_lanes, recovery line length cap & quiz block length
+    let bad_a2 = Argon2Config {
+        m_kib: 64,
+        t_cost: 1,
+        p_lanes: 16,
+    };
+    assert!(bad_a2.validate().is_err());
+    assert!(derive_argon2id(
+        &vec![b'x'; 1024 * 1024 + 1],
+        &[1u8; 32],
+        Argon2Config::fast_test()
+    )
+    .is_err());
+    let huge_line = "-".repeat(1024) + "AAAA-BBBB-CCCC-DDDD";
+    let sheet = format_recovery_sheet(&[0x33; 32]);
+    let bad_sheet = [
+        huge_line,
+        sheet[1].clone(),
+        sheet[2].clone(),
+        sheet[3].clone(),
+    ];
+    assert!(parse_recovery_sheet(&bad_sheet).is_err());
+    let malformed_blocks_sheet = [
+        "AA-BBBBBB-CCCC-DDDD".to_string(),
+        sheet[1].clone(),
+        sheet[2].clone(),
+        sheet[3].clone(),
+    ];
+    assert!(!verify_recovery_quiz(
+        &malformed_blocks_sheet,
+        [0, 1, 2],
+        ["AA", "BBBBBB", "CCCC"]
+    ));
+
+    // [A-185] TimelockCiphertext::from_bytes rejects invalid/all-zero G2 point U
+    assert!(TimelockCiphertext::from_bytes(&[0u8; 160]).is_err());
+
+    // [A-187] Container copy count cap
+    assert!(scrub_and_repair_containers(&vec![&[][..]; 33]).is_err());
+    assert!(unlock_and_decrypt_containers(
+        &vec![&[][..]; 33],
+        &[1u8; 32],
+        None,
+        LockDuration::FixedTenYears
+    )
+    .is_err());
+
+    // [A-190] Archive rejects C1 Unicode control chars in names and bidi control in MIME
+    assert!(validate_archive_item_name("doc\u{0085}.txt").is_err());
+    let bad_mime_item = ArchiveInputItem {
+        entry_type: EntryType::TextUtf8,
+        name: "ok.txt".into(),
+        mime: "text/plain\u{202E}".into(),
+        data: b"x".to_vec(),
+    };
+    assert!(encode_archive_unpadded(&[bad_mime_item]).is_err());
+
+    // [A-192][A-193][A-194] DualPqKeypair redacted Debug, oversized JSON rejection, uppercase/non-hex SHA-512
+    let kp = DualPqKeypair::from_seeds(&[0x12; 32], &[0x34; 16], &[0x56; 16], &[0x78; 16]);
+    assert!(format!("{kp:?}").contains("REDACTED"));
+    let pk = kp.public_key();
+    let wasm = b"\x00asm\x01\x00\x00\x00cycle2-test";
+    let sha: [u8; 64] = Sha512::digest(wasm).into();
+    let sig = kp.sign_deterministic(wasm, CTX_WASM_V1).unwrap();
+    let upper_sha_json = serde_json::json!({
+        "wasm_sha512_hex": hex_encode(&sha).to_ascii_uppercase(),
+        "mldsa65_sig_hex": hex_encode(&sig.mldsa65_sig),
+        "slh_dsa_sha2_128s_sig_hex": hex_encode(&sig.slh_dsa_sig),
+    })
+    .to_string();
+    assert!(verify_wasm_for_embed(wasm, Some(&upper_sha_json), Some(&pk)).is_ok());
+    let non_hex_sha_json = serde_json::json!({
+        "wasm_sha512_hex": "z".repeat(128),
+        "mldsa65_sig_hex": hex_encode(&sig.mldsa65_sig),
+        "slh_dsa_sha2_128s_sig_hex": hex_encode(&sig.slh_dsa_sig),
+    })
+    .to_string();
+    assert!(verify_wasm_for_embed(wasm, Some(&non_hex_sha_json), Some(&pk)).is_err());
+
+    // [A-196] Streaming output-collides-with-input rejection & copy count cap
+    let tmp_dir = std::env::temp_dir().join("rocintime_cycle2_reg");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let in_file = tmp_dir.join("in.txt");
+    std::fs::write(&in_file, b"hello cycle 2").unwrap();
+    let res = seal_files_streaming(
+        &[StreamInputFile {
+            entry_type: EntryType::TextUtf8,
+            name: "in.txt".into(),
+            mime: "text/plain".into(),
+            path: in_file.clone(),
+        }],
+        &in_file,
+        StreamSealOptions {
+            current_round: 1000,
+            lock_duration: LockDuration::FixedTenYears,
+            secret: SealSecret::TimelockOnly {
+                acknowledge_non_pq_and_public_unlock: true,
+            },
+            beacon_pk_g2_override: None,
+            sanitize_media: false,
+            enforce_size_budget: false,
+            optional_wasm: None,
+            optional_wasm_sig: None,
+            auto_embed_wasm_within_budget: false,
+        },
+        None,
+    );
+    assert!(res.is_err());
+    let many_paths: Vec<&std::path::Path> = vec![in_file.as_path(); 33];
+    assert!(scrub_files_streaming(&many_paths, &tmp_dir.join("out.zip"), None).is_err());
+    assert!(unlock_files_streaming(
+        &many_paths,
+        &[0u8; 48],
+        UnlockSecret::TimelockOnly,
+        LockDuration::FixedTenYears,
+        None,
+        &tmp_dir,
+        None,
+    )
+    .is_err());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

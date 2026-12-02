@@ -46,7 +46,10 @@ class PassImportPreview {
 
   /// Over-long rows as one text file for the media vault (encrypted `.txt`), one-tap.
   String tooLongAsText() => [
-        for (final r in tooLong) r.title.isEmpty ? r.value : '${r.title}\t${r.value}',
+        for (final r in tooLong) () {
+          final safeTitle = r.title.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
+          return safeTitle.isEmpty ? r.value : '$safeTitle\t${r.value}';
+        }(),
       ].join('\n');
 }
 
@@ -93,11 +96,15 @@ PassImportPreview parsePassTxt(String text) {
   return PassImportPreview(rows: rows, format: 'txt');
 }
 
-String _pick(Map<String, Object?> m, List<String> keys) {
+String _pick(Map<String, Object?> m, List<String> keys, {bool trim = false}) {
   for (final k in keys) {
     final v = m[k];
-    if (v is String && v.isNotEmpty) return v;
-    if (v is num) return '$v';
+    if (v is String) {
+      final candidate = trim ? v.trim() : v;
+      if (candidate.isNotEmpty) return candidate;
+    } else if (v is num && v.isFinite) {
+      return '$v';
+    }
   }
   return '';
 }
@@ -120,14 +127,14 @@ PassImportPreview parsePassJson(String text) {
     }
     final value = _pick(item, const ['value', 'password', 'secret', 'pass']);
     final status = _statusOf(value);
-    final title = _pick(item, const ['title', 'name', 'label']);
+    final title = _pick(item, const ['title', 'name', 'label'], trim: true);
     rows.add(PassImportRow(
       lineNo: i + 1,
       title: title.isEmpty ? '取り込み ${i + 1}' : title,
       value: value,
-      username: _pick(item, const ['username', 'login', 'user', 'email']),
-      url: _pick(item, const ['url', 'uri', 'website']),
-      notes: _pick(item, const ['notes', 'note', 'memo']),
+      username: _pick(item, const ['username', 'login', 'user', 'email'], trim: true),
+      url: _pick(item, const ['url', 'uri', 'website'], trim: true),
+      notes: _pick(item, const ['notes', 'note', 'memo'], trim: true),
       status: status,
       reason: _reasonOf(status, value),
     ));

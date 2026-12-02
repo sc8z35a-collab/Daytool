@@ -264,9 +264,13 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             to_json(&json!({"mibPerSec": mibs}))
         }
         "setBlockWords" => {
+            const MAX_BLOCK_WORDS_BATCH: usize = 512;
             let words: Vec<String> =
                 serde_json::from_value(a.get("words").cloned().unwrap_or(Value::Null))
                     .unwrap_or_default();
+            if words.len() > MAX_BLOCK_WORDS_BATCH {
+                return Err(PassError::InvalidInput("too many block words".into()));
+            }
             let mut g = guard()?;
             let mut list = match g.session.as_ref().and_then(|s| s.block_list()) {
                 Some(l) if b(&a, "append", true) => l,
@@ -405,17 +409,19 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             to_json(&json!({"path": path.to_string_lossy()}))
         }
         "streamOpen" => {
+            const MAX_STREAMS: usize = 32;
             let mut g = guard()?;
             let sess = session(&mut g)?;
             let id = s(&a, "id")?;
             let rec = sess.media(id)?.clone();
+            let mut st_map = streams().lock().map_err(|_| PassError::Busy)?;
+            if st_map.len() >= MAX_STREAMS {
+                return Err(PassError::Busy);
+            }
             let reader = sess.open_blob(id)?;
             let size = reader.plaintext_len();
             let h = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-            streams()
-                .lock()
-                .map_err(|_| PassError::Busy)?
-                .insert(h, Arc::new(Mutex::new(reader)));
+            st_map.insert(h, Arc::new(Mutex::new(reader)));
             to_json(&json!({"handle": h, "size": size, "mime": rec.mime}))
         }
         "streamClose" => {
@@ -446,15 +452,24 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             to_json(&json!({"freedBytes": freed}))
         }
         "estimateImport" => {
+            const MAX_ESTIMATE_PATHS: usize = 4096;
             let paths: Vec<String> =
                 serde_json::from_value(a.get("paths").cloned().unwrap_or(Value::Null))
                     .unwrap_or_default();
+            if paths.len() > MAX_ESTIMATE_PATHS {
+                return Err(PassError::InvalidInput("too many estimate paths".into()));
+            }
             let mut total = 0u64;
             for p in &paths {
                 total = total.saturating_add(fs::metadata(p).map(|m| m.len()).unwrap_or(0));
             }
             let mibs = throughput_estimate();
-            let eta_ms = ((total as f64 / (1024.0 * 1024.0)) / mibs * 1000.0) as u64;
+            let eta_f = (total as f64 / (1024.0 * 1024.0)) / mibs * 1000.0;
+            let eta_ms = if eta_f.is_finite() && eta_f >= 0.0 {
+                eta_f.min(u64::MAX as f64) as u64
+            } else {
+                0
+            };
             to_json(&json!({"totalBytes": total, "mibPerSec": mibs, "etaMs": eta_ms}))
         }
 
@@ -646,11 +661,12 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     })?;
     let signed = hdr.sign(&signer)?;
     let mut g = guard()?;
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch {
+        return Err(PassError::Cancelled);
+    }
     let block = g.pending_block.take();
     let sess = Session::create(&dir, hdr, dek, block.as_ref())?;
-    if LOCK_EPOCH.load(Ordering::SeqCst) == epoch {
-        g.session = Some(sess);
-    }
+    g.session = Some(sess);
     let out = json!({"signedHeaderHex": hex(&signed), "recoveryCode": code.as_str()});
     to_json(&out)
 }
@@ -814,6 +830,9 @@ fn adopt_pending_records(sess: &mut Session) -> Result<usize> {
     Ok(adopted)
 }
 
+const MAX_ACTIVE_JOBS: usize = 32;
+const MAX_PENDING_LOGS: usize = 64;
+
 /// bins: [thumbnail jpeg (optional)]
 fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let path = PathBuf::from(s(a, "path")?);
@@ -822,6 +841,9 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     });
+    if jobs().lock().map_err(|_| PassError::Busy)?.len() >= MAX_ACTIVE_JOBS {
+        return Err(PassError::Busy);
+    }
     let mut g = guard()?;
     let sess = session(&mut g)?;
     let kind = media_job::probe_kind(&path, &name)?;
@@ -850,7 +872,12 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         .first()
         .filter(|t| !t.is_empty())
         .map(|t| Zeroizing::new(t.to_vec()));
-    jobs().lock().map_err(|_| PassError::Busy)?.insert(
+    let mut j = jobs().lock().map_err(|_| PassError::Busy)?;
+    if j.len() >= MAX_ACTIVE_JOBS {
+        let _ = fs::remove_file(&work.resume_path);
+        return Err(PassError::Busy);
+    }
+    j.insert(
         job_id.clone(),
         (
             shared,
@@ -975,6 +1002,9 @@ fn resume_inspect(bins: &[&[u8]]) -> Result<Vec<u8>> {
 }
 
 fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
+    if jobs().lock().map_err(|_| PassError::Busy)?.len() >= MAX_ACTIVE_JOBS {
+        return Err(PassError::Busy);
+    }
     let mut g = guard()?;
     let sess = session(&mut g)?;
     let root = media_job::meta_root(sess.root_dek());
@@ -997,7 +1027,11 @@ fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         .get(1)
         .filter(|t| !t.is_empty())
         .map(|t| Zeroizing::new(t.to_vec()));
-    jobs().lock().map_err(|_| PassError::Busy)?.insert(
+    let mut j = jobs().lock().map_err(|_| PassError::Busy)?;
+    if j.len() >= MAX_ACTIVE_JOBS {
+        return Err(PassError::Busy);
+    }
+    j.insert(
         job_id.clone(),
         (
             shared,
@@ -1070,6 +1104,10 @@ fn log_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         item_id: "N/A".into(),
     };
     let prepared = LogStore::new(&dir).prepare(event, &keys)?;
+    let mut p = pending_logs().lock().map_err(|_| PassError::Busy)?;
+    if p.len() >= MAX_PENDING_LOGS {
+        return Err(PassError::Busy);
+    }
     let id = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
     let out = json!({
         "pendingId": id,
@@ -1077,10 +1115,7 @@ fn log_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         "entryHashHex": prepared.entry_hash_hex,
         "checkpointHashHex": prepared.checkpoint_hash_hex,
     });
-    pending_logs()
-        .lock()
-        .map_err(|_| PassError::Busy)?
-        .insert(id, (prepared, keys));
+    p.insert(id, (prepared, keys));
     to_json(&out)
 }
 
@@ -1142,6 +1177,12 @@ fn backup_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let mut g = guard()?;
     let dir = vault_dir(&g)?;
     let sess = session(&mut g)?;
+    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
+    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+        return Err(PassError::InvalidInput(
+            "Backup Argon2id memory below the 64 MiB floor".into(),
+        ));
+    }
     // Bind the supplied signed header to the active unlocked vault so a foreign self-signed
     // header cannot bypass master-password re-authentication.
     let header = VaultHeader::parse_signed(signed, Some(&sess.header.mldsa_pk))?;

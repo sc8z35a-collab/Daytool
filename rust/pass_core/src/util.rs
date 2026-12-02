@@ -56,7 +56,8 @@ impl ByteWriter {
 
     /// u32 length + bytes.
     pub fn bytes32(&mut self, v: &[u8]) -> &mut Self {
-        self.u32(v.len() as u32);
+        let len = u32::try_from(v.len()).expect("bytes32 length exceeds u32::MAX");
+        self.u32(len);
         self.raw(v)
     }
 
@@ -99,15 +100,19 @@ impl<'a> ByteReader<'a> {
     }
 
     pub fn raw(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.remaining() < n {
-            return Err(PassError::Format(format!(
-                "truncated at {} (need {n}, have {})",
-                self.pos,
-                self.remaining()
-            )));
-        }
-        let out = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|&e| e <= self.data.len())
+            .ok_or_else(|| {
+                PassError::Format(format!(
+                    "truncated at {} (need {n}, have {})",
+                    self.pos,
+                    self.remaining()
+                ))
+            })?;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
         Ok(out)
     }
 
@@ -164,7 +169,11 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 pub fn unhex(s: &str) -> Result<Vec<u8>> {
+    const MAX_UNHEX_CHARS: usize = 32 * 1024 * 1024;
     let s = s.trim();
+    if s.len() > MAX_UNHEX_CHARS {
+        return Err(PassError::InvalidInput("hex string too long".into()));
+    }
     if s.len() % 2 != 0 {
         return Err(PassError::InvalidInput("odd hex length".into()));
     }
@@ -177,7 +186,9 @@ pub fn unhex(s: &str) -> Result<Vec<u8>> {
         }
     };
     let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len() / 2)
+        .map_err(|_| PassError::InvalidInput("hex allocation failed".into()))?;
     for pair in bytes.chunks(2) {
         out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
     }
@@ -215,15 +226,17 @@ pub fn now_ms() -> i64 {
 /// Writes `data` to `path` atomically: unique temp file in the same directory, fsync,
 /// rename, then fsync of the directory, so a crash leaves either the old or the new file.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| PassError::InvalidInput("path without file name".into()))?;
     let dir = path
         .parent()
         .ok_or_else(|| PassError::InvalidInput("path without parent".into()))?;
-    fs::create_dir_all(dir)?;
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+    }
     let suffix = new_id()?;
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
+    let mut name = file_name.to_os_string();
     name.push(format!(".{suffix}.tmp"));
     let tmp = path.with_file_name(name);
 
