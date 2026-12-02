@@ -15,6 +15,37 @@ import java.io.IOException
  */
 object MediaPathPolicy {
 
+    private fun isSameOrChild(path: String, rootPath: String): Boolean {
+        if (path == rootPath) return true
+        val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+        return path.startsWith(prefix)
+    }
+
+    private fun isSymbolicLinkSafe(file: File): Boolean {
+        return try {
+            java.nio.file.Files.isSymbolicLink(file.toPath())
+        } catch (_: LinkageError) {
+            try {
+                val st = android.system.Os.lstat(file.path)
+                android.system.OsConstants.S_ISLNK(st.st_mode)
+            } catch (_: Throwable) {
+                false
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun rejectSymlinkWithinRoot(canonicalTarget: File, canonicalRoot: File) {
+        var cursor: File? = canonicalTarget
+        while (cursor != null && cursor.path != canonicalRoot.path) {
+            if (isSymbolicLinkSafe(cursor)) {
+                throw SecurityException("シンボリックリンク経由のファイル書き込みを遮断しました")
+            }
+            cursor = cursor.parentFile
+        }
+    }
+
     /**
      * Resolves [target] and asserts its canonical path lies strictly within one of [allowedRoots].
      * Also verifies that neither [target] nor any existing ancestor inside the root is a symlink
@@ -38,7 +69,8 @@ object MediaPathPolicy {
                 continue
             }
             val rootPath = canonicalRoot.path
-            if (targetPath == rootPath || targetPath.startsWith(rootPath + File.separator)) {
+            if (isSameOrChild(targetPath, rootPath)) {
+                rejectSymlinkWithinRoot(canonicalTarget, canonicalRoot)
                 return canonicalTarget
             }
         }
@@ -65,13 +97,11 @@ object MediaPathPolicy {
         val candidatePath = canonicalCandidate.path
         val canonicalPrivateRoot = try {
             appPrivateDataRoot.canonicalFile.path
-        } catch (_: IOException) {
-            appPrivateDataRoot.absolutePath
+        } catch (e: IOException) {
+            throw SecurityException("アプリ保護領域パスの正規化に失敗しました: ${e.message}")
         }
 
-        val insidePrivateData =
-            candidatePath == canonicalPrivateRoot ||
-                candidatePath.startsWith(canonicalPrivateRoot + File.separator)
+        val insidePrivateData = isSameOrChild(candidatePath, canonicalPrivateRoot)
         if (!insidePrivateData) {
             return canonicalCandidate
         }
@@ -82,7 +112,7 @@ object MediaPathPolicy {
             } catch (_: IOException) {
                 continue
             }
-            if (candidatePath == allowedPath || candidatePath.startsWith(allowedPath + File.separator)) {
+            if (isSameOrChild(candidatePath, allowedPath)) {
                 return canonicalCandidate
             }
         }

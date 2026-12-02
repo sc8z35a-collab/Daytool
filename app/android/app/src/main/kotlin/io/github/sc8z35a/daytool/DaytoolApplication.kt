@@ -49,14 +49,23 @@ class DaytoolApplication : Application() {
                 val p = getProcessName()
                 if (!p.isNullOrBlank()) return p
             }
-            return try {
+            val cmdline = try {
                 File("/proc/self/cmdline").readText(Charsets.UTF_8)
                     .substringBefore('\u0000')
                     .trim()
-                    .ifEmpty { context.packageName }
             } catch (_: Throwable) {
-                context.packageName
+                ""
             }
+            if (cmdline.isNotEmpty()) return cmdline
+            val fromAm = try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val pid = android.os.Process.myPid()
+                am?.runningAppProcesses?.firstOrNull { it.pid == pid }?.processName?.trim().orEmpty()
+            } catch (_: Throwable) {
+                ""
+            }
+            // Fail closed: never misidentify an unknown/isolated worker process as the main process.
+            return fromAm
         }
     }
 

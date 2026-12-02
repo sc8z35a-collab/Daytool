@@ -29,6 +29,8 @@ class DeviceBindingKeys {
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val ALIAS = "daytool_device_binding_v1"
+        // Process-wide lock because multiple SecurityEngine instances share ALIAS.
+        private val keyLock = Any()
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -53,51 +55,55 @@ class DeviceBindingKeys {
         return builder.build()
     }
 
-    @Synchronized
     private fun generateKeyInternal(attestationChallenge: ByteArray?): Boolean {
-        val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
-        val attempts = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                add(Triple(true, true, attestationChallenge))
-                add(Triple(true, false, attestationChallenge))
-                add(Triple(false, true, attestationChallenge))
+        synchronized(keyLock) {
+            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
+            val attempts = buildList {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    add(Triple(true, true, attestationChallenge))
+                    add(Triple(true, false, attestationChallenge))
+                    add(Triple(false, true, attestationChallenge))
+                }
+                add(Triple(false, false, attestationChallenge))
             }
-            add(Triple(false, false, attestationChallenge))
-        }
-        for ((strongBox, requireUnlocked, challenge) in attempts) {
-            try {
-                generator.initialize(
-                    buildSpec(
-                        strongBox = strongBox,
-                        attestationChallenge = challenge,
-                        requireUnlocked = requireUnlocked,
-                    ),
-                )
-                generator.generateKeyPair()
-                return true
-            } catch (_: Throwable) {
-                // Fall back through hardware / unlocked-device tiers.
+            for ((strongBox, requireUnlocked, challenge) in attempts) {
+                try {
+                    generator.initialize(
+                        buildSpec(
+                            strongBox = strongBox,
+                            attestationChallenge = challenge,
+                            requireUnlocked = requireUnlocked,
+                        ),
+                    )
+                    generator.generateKeyPair()
+                    return true
+                } catch (_: Throwable) {
+                    // Fall back through hardware / unlocked-device tiers.
+                }
             }
+            return false
         }
-        return false
     }
 
-    @Synchronized
     private fun ensureKey() {
-        val ks = keyStore()
-        if (ks.containsAlias(ALIAS)) return
-        if (!generateKeyInternal(attestationChallenge = null)) {
-            error("unable to generate device binding key")
+        synchronized(keyLock) {
+            val ks = keyStore()
+            if (ks.containsAlias(ALIAS)) return
+            if (!generateKeyInternal(attestationChallenge = null)) {
+                error("unable to generate device binding key")
+            }
         }
     }
 
     /** Base64 (standard, no wrap) X.509 SubjectPublicKeyInfo of the device key; null on failure. */
-    fun publicKeySpkiBase64(): String? = try {
-        ensureKey()
-        val cert = keyStore().getCertificate(ALIAS) ?: error("no certificate")
-        Base64.encodeToString(cert.publicKey.encoded, Base64.NO_WRAP)
-    } catch (_: Throwable) {
-        null
+    fun publicKeySpkiBase64(): String? = synchronized(keyLock) {
+        try {
+            ensureKey()
+            val cert = keyStore().getCertificate(ALIAS) ?: error("no certificate")
+            Base64.encodeToString(cert.publicKey.encoded, Base64.NO_WRAP)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
@@ -108,36 +114,39 @@ class DeviceBindingKeys {
      * server can cryptographically verify that the exact key signing `deviceProof` and `DPoP`
      * was minted inside verified Android hardware for this app.
      */
-    @Synchronized
-    fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? = try {
-        require(challenge.size in 8..128) { "invalid attestation challenge length" }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
-        if (!generateKeyInternal(attestationChallenge = challenge)) return null
-        val chain = keyStore().getCertificateChain(ALIAS) ?: return null
-        if (chain.size < 2) return null
-        chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
-    } catch (_: Throwable) {
-        null
+    fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? = synchronized(keyLock) {
+        try {
+            require(challenge.size in 8..128) { "invalid attestation challenge length" }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+            if (!generateKeyInternal(attestationChallenge = challenge)) return null
+            val chain = keyStore().getCertificateChain(ALIAS) ?: return null
+            if (chain.size < 2) return null
+            chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
      * ECDSA P-256 / SHA-256 signature as base64url (no padding) of raw r||s; null on failure
      * or when [message] is not one of the two proof messages (the key signs nothing else).
      */
-    fun signProof(message: String): String? = try {
-        require(TeppekiCrypto.isProofMessage(message)) { "not a proof message" }
-        ensureKey()
-        val ks = keyStore()
-        val key = ks.getKey(ALIAS, null) as? PrivateKey ?: error("no device key")
-        val der = Signature.getInstance("SHA256withECDSA").run {
-            initSign(key)
-            update(message.toByteArray(Charsets.UTF_8))
-            sign()
+    fun signProof(message: String): String? = synchronized(keyLock) {
+        try {
+            require(TeppekiCrypto.isProofMessage(message)) { "not a proof message" }
+            ensureKey()
+            val ks = keyStore()
+            val key = ks.getKey(ALIAS, null) as? PrivateKey ?: error("no device key")
+            val der = Signature.getInstance("SHA256withECDSA").run {
+                initSign(key)
+                update(message.toByteArray(Charsets.UTF_8))
+                sign()
+            }
+            val raw = TeppekiCrypto.derSignatureToP1363(der)
+            TeppekiCrypto.base64UrlNoPad(raw)
+        } catch (_: Throwable) {
+            null
         }
-        val raw = TeppekiCrypto.derSignatureToP1363(der)
-        TeppekiCrypto.base64UrlNoPad(raw)
-    } catch (_: Throwable) {
-        null
     }
 
     /**
@@ -150,68 +159,72 @@ class DeviceBindingKeys {
         htu: String,
         ath: String? = null,
         allowInsecureLocalhost: Boolean = false,
-    ): String? = try {
-        require(TeppekiCrypto.isValidDpopRequest(htm, htu, ath, allowInsecureLocalhost)) {
-            "invalid DPoP request parameters"
-        }
-        ensureKey()
-        val ks = keyStore()
-        val key = ks.getKey(ALIAS, null) as? PrivateKey ?: error("no device key")
-        val pub = ks.getCertificate(ALIAS)?.publicKey as? ECPublicKey ?: error("no EC public key")
-        val jwkMap = TeppekiCrypto.ecPublicKeyToJwk(pub)
-        val jwkJson = JSONObject().apply {
-            jwkMap.forEach { (k, v) -> put(k, v) }
-        }
-        val header = JSONObject().apply {
-            put("typ", "dpop+jwt")
-            put("alg", "ES256")
-            put("jwk", jwkJson)
-        }
-        val payload = JSONObject().apply {
-            put("jti", UUID.randomUUID().toString())
-            put("htm", htm.trim().uppercase())
-            put("htu", htu.trim())
-            put("iat", System.currentTimeMillis() / 1000L)
-            if (!ath.isNullOrEmpty()) {
-                put("ath", ath)
+    ): String? = synchronized(keyLock) {
+        try {
+            require(TeppekiCrypto.isValidDpopRequest(htm, htu, ath, allowInsecureLocalhost)) {
+                "invalid DPoP request parameters"
             }
+            ensureKey()
+            val ks = keyStore()
+            val key = ks.getKey(ALIAS, null) as? PrivateKey ?: error("no device key")
+            val pub = ks.getCertificate(ALIAS)?.publicKey as? ECPublicKey ?: error("no EC public key")
+            val jwkMap = TeppekiCrypto.ecPublicKeyToJwk(pub)
+            val jwkJson = JSONObject().apply {
+                jwkMap.forEach { (k, v) -> put(k, v) }
+            }
+            val header = JSONObject().apply {
+                put("typ", "dpop+jwt")
+                put("alg", "ES256")
+                put("jwk", jwkJson)
+            }
+            val payload = JSONObject().apply {
+                put("jti", UUID.randomUUID().toString())
+                put("htm", htm.trim().uppercase())
+                put("htu", htu.trim())
+                put("iat", System.currentTimeMillis() / 1000L)
+                if (!ath.isNullOrEmpty()) {
+                    put("ath", ath)
+                }
+            }
+            val headerB64 = TeppekiCrypto.base64UrlNoPad(header.toString().toByteArray(Charsets.UTF_8))
+            val payloadB64 = TeppekiCrypto.base64UrlNoPad(payload.toString().toByteArray(Charsets.UTF_8))
+            val signingInput = "$headerB64.$payloadB64"
+            val der = Signature.getInstance("SHA256withECDSA").run {
+                initSign(key)
+                update(signingInput.toByteArray(Charsets.UTF_8))
+                sign()
+            }
+            val raw = TeppekiCrypto.derSignatureToP1363(der)
+            val sigB64 = TeppekiCrypto.base64UrlNoPad(raw)
+            "$signingInput.$sigB64"
+        } catch (_: Throwable) {
+            null
         }
-        val headerB64 = TeppekiCrypto.base64UrlNoPad(header.toString().toByteArray(Charsets.UTF_8))
-        val payloadB64 = TeppekiCrypto.base64UrlNoPad(payload.toString().toByteArray(Charsets.UTF_8))
-        val signingInput = "$headerB64.$payloadB64"
-        val der = Signature.getInstance("SHA256withECDSA").run {
-            initSign(key)
-            update(signingInput.toByteArray(Charsets.UTF_8))
-            sign()
-        }
-        val raw = TeppekiCrypto.derSignatureToP1363(der)
-        val sigB64 = TeppekiCrypto.base64UrlNoPad(raw)
-        "$signingInput.$sigB64"
-    } catch (_: Throwable) {
-        null
     }
 
     /** "StrongBox HSM" / "TEE ハードウェア保護" / "ソフトウェア" / null when there is no key yet. */
-    fun securityLevel(): String? = try {
-        val ks = keyStore()
-        val key = ks.getKey(ALIAS, null) as? PrivateKey
-        if (key == null) {
-            null
-        } else {
-            val info = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-                .getKeySpec(key, KeyInfo::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
-                    else -> "ソフトウェア"
-                }
+    fun securityLevel(): String? = synchronized(keyLock) {
+        try {
+            val ks = keyStore()
+            val key = ks.getKey(ALIAS, null) as? PrivateKey
+            if (key == null) {
+                null
             } else {
-                @Suppress("DEPRECATION")
-                if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア"
+                val info = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                    .getKeySpec(key, KeyInfo::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    when (info.securityLevel) {
+                        KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
+                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                        else -> "ソフトウェア"
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア"
+                }
             }
+        } catch (_: Throwable) {
+            null
         }
-    } catch (_: Throwable) {
-        null
     }
 }

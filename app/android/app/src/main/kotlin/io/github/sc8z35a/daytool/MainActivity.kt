@@ -30,12 +30,14 @@ import io.github.sc8z35a.daytool.media.MediaStoreExporter
 import io.github.sc8z35a.daytool.media.NativeVideoPlayerManager
 import io.github.sc8z35a.daytool.media.ThumbnailLoader
 import io.github.sc8z35a.daytool.pass.PassVaultChannelHandler
+import io.github.sc8z35a.daytool.pass.internal.PassSecureClipboard
 import io.github.sc8z35a.daytool.plugin.PluginPackageExporter
 import io.github.sc8z35a.daytool.radio.RadioChannelHandler
 import io.github.sc8z35a.daytool.rocintime.RocinTimeChannelHandler
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
 import io.github.sc8z35a.daytool.simbench.SimBenchChannelHandler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,7 +69,7 @@ class MainActivity : FlutterActivity() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var pendingClipboardClear: Runnable? = null
+    private var sensitiveClipboard: PassSecureClipboard? = null
     private var screenCaptureCallback: Any? = null
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -144,7 +146,8 @@ class MainActivity : FlutterActivity() {
 
     @Volatile
     private var isActivityResumed: Boolean = false
-    private var resumeWaiter: CompletableDeferred<Unit>? = null
+    private val resumeWaitersLock = Any()
+    private val resumeWaiters = mutableListOf<CompletableDeferred<Unit>>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -158,6 +161,9 @@ class MainActivity : FlutterActivity() {
         thumbnailLoader = ThumbnailLoader(applicationContext)
         mediaStoreExporter = MediaStoreExporter(applicationContext)
         securityEngine = SecurityEngine(applicationContext)
+        sensitiveClipboard?.release()
+        sensitiveClipboard = PassSecureClipboard(applicationContext)
+        videoPlayerManager?.disposeAll()
         videoPlayerManager = NativeVideoPlayerManager(applicationContext, flutterEngine.renderer)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -167,6 +173,7 @@ class MainActivity : FlutterActivity() {
         passHandler = PassVaultChannelHandler(this, messenger, flutterEngine.renderer, securityEngine)
         securityEngine.onCriticalDetected = { reason ->
             runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
                 SecurityEngine.setScreenProtection(this, true)
                 passHandler?.forceLockNow("security_lockdown:$reason")
                 itizuHandler?.onCriticalSecurityDetected(reason)
@@ -223,6 +230,8 @@ class MainActivity : FlutterActivity() {
                         try {
                             val data = withContext(Dispatchers.IO) { deviceSpecProber.probe() }
                             result.success(data)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("PROBE_FAILED", e.message, null)
                         }
@@ -241,11 +250,20 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     pendingPickerResult = result
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(
-                        mediaPickerHandler.buildOpenDocumentsIntent(),
-                        MediaPickerHandler.REQ_PICK_DOCUMENTS,
-                    )
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(
+                            mediaPickerHandler.buildOpenDocumentsIntent(),
+                            MediaPickerHandler.REQ_PICK_DOCUMENTS,
+                        )
+                    } catch (_: ActivityNotFoundException) {
+                        pendingPickerResult = null
+                        result.error("PICKER_UNAVAILABLE", "ファイル選択アプリが見つかりません", null)
+                    } catch (e: Exception) {
+                        pendingPickerResult = null
+                        CrashRecorder.recordNonFatal(applicationContext, "media_picker_launch_failed", e)
+                        result.error("PICKER_LAUNCH_FAILED", e.message, null)
+                    }
                 }
                 "pickFolderTree" -> {
                     if (pendingPickerResult != null) {
@@ -253,21 +271,36 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     pendingPickerResult = result
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(
-                        mediaPickerHandler.buildOpenTreeIntent(),
-                        MediaPickerHandler.REQ_PICK_TREE,
-                    )
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(
+                            mediaPickerHandler.buildOpenTreeIntent(),
+                            MediaPickerHandler.REQ_PICK_TREE,
+                        )
+                    } catch (_: ActivityNotFoundException) {
+                        pendingPickerResult = null
+                        result.error("PICKER_UNAVAILABLE", "フォルダ選択アプリが見つかりません", null)
+                    } catch (e: Exception) {
+                        pendingPickerResult = null
+                        CrashRecorder.recordNonFatal(applicationContext, "media_picker_launch_failed", e)
+                        result.error("PICKER_LAUNCH_FAILED", e.message, null)
+                    }
                 }
                 "readImportSessionPage" -> {
                     val sessionId = call.argument<String>("sessionId") ?: ""
                     val offset = call.argument<Int>("offset") ?: 0
                     val limit = call.argument<Int>("limit") ?: 200
                     scope.launch {
-                        val page = withContext(Dispatchers.IO) {
-                            mediaPickerHandler.readImportSessionPage(sessionId, offset, limit)
+                        try {
+                            val page = withContext(Dispatchers.IO) {
+                                mediaPickerHandler.readImportSessionPage(sessionId, offset, limit)
+                            }
+                            result.success(page)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("IMPORT_SESSION_ERROR", e.message, null)
                         }
-                        result.success(page)
                     }
                 }
                 "closeImportSession" -> {
@@ -285,6 +318,8 @@ class MainActivity : FlutterActivity() {
                                 mediaPickerHandler.listMediaBuckets()
                             }
                             result.success(buckets)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("MEDIASTORE_ERROR", e.message, null)
                         }
@@ -301,6 +336,8 @@ class MainActivity : FlutterActivity() {
                                 mediaPickerHandler.queryMediaStorePage(bucketId, mediaFilter, offset, limit)
                             }
                             result.success(page)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("MEDIASTORE_ERROR", e.message, null)
                         }
@@ -315,6 +352,8 @@ class MainActivity : FlutterActivity() {
                                 mediaPickerHandler.probeClipMetadata(uri, mediaTypeHint)
                             }
                             result.success(meta)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("PROBE_CLIP_FAILED", e.message, null)
                         }
@@ -330,6 +369,8 @@ class MainActivity : FlutterActivity() {
                                 mediaPickerHandler.predecodeImageToFile(uri, targetPath, maxDimension)
                             }
                             result.success(info)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("PREDECODE_FAILED", e.message, null)
                         }
@@ -355,6 +396,8 @@ class MainActivity : FlutterActivity() {
                                 )
                             }
                             result.success(info)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("PREPARE_INPUT_FAILED", e.message, null)
                         }
@@ -365,16 +408,28 @@ class MainActivity : FlutterActivity() {
                     val isVideo = call.argument<Boolean>("isVideo") ?: false
                     val sizePx = call.argument<Int>("sizePx") ?: 160
                     scope.launch {
-                        val bytes = withContext(thumbDispatcher) {
-                            thumbnailLoader.loadThumbnail(uri, isVideo, sizePx)
+                        try {
+                            val bytes = withContext(thumbDispatcher) {
+                                thumbnailLoader.loadThumbnail(uri, isVideo, sizePx)
+                            }
+                            result.success(bytes)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("THUMBNAIL_FAILED", e.message, null)
                         }
-                        result.success(bytes)
                     }
                 }
                 "clearThumbnailCache" -> {
                     scope.launch {
-                        withContext(Dispatchers.IO) { thumbnailLoader.clearCache() }
-                        result.success(null)
+                        try {
+                            withContext(Dispatchers.IO) { thumbnailLoader.clearCache() }
+                            result.success(null)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("THUMBNAIL_CACHE_FAILED", e.message, null)
+                        }
                     }
                 }
                 else -> result.notImplemented()
@@ -395,10 +450,19 @@ class MainActivity : FlutterActivity() {
                     scope.launch {
                         if (!isActivityResumed) {
                             val waiter = CompletableDeferred<Unit>()
-                            resumeWaiter = waiter
-                            withTimeoutOrNull(800L) { waiter.await() }
-                            if (resumeWaiter === waiter) {
-                                resumeWaiter = null
+                            synchronized(resumeWaitersLock) {
+                                if (!isActivityResumed) {
+                                    resumeWaiters.add(waiter)
+                                } else {
+                                    waiter.complete(Unit)
+                                }
+                            }
+                            try {
+                                withTimeoutOrNull(800L) { waiter.await() }
+                            } finally {
+                                synchronized(resumeWaitersLock) {
+                                    resumeWaiters.remove(waiter)
+                                }
                             }
                         }
                         if (!isActivityResumed) {
@@ -467,6 +531,8 @@ class MainActivity : FlutterActivity() {
                                     mediaStoreExporter.saveVideoToGallery(sourcePath, displayName, mimeType)
                                 }
                                 result.success(saved)
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 result.error("MEDIASTORE_SAVE_FAILED", e.message, null)
                             }
@@ -536,26 +602,44 @@ class MainActivity : FlutterActivity() {
                 }
                 "getDiagnostics" -> {
                     scope.launch {
-                        val data = withContext(Dispatchers.IO) {
-                            CrashRecorder.getDiagnostics(applicationContext)
+                        try {
+                            val data = withContext(Dispatchers.IO) {
+                                CrashRecorder.getDiagnostics(applicationContext)
+                            }
+                            result.success(data)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DIAGNOSTICS_FAILED", e.message, null)
                         }
-                        result.success(data)
                     }
                 }
                 "markCrashRead" -> {
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            CrashRecorder.markCrashRead(applicationContext)
+                        try {
+                            withContext(Dispatchers.IO) {
+                                CrashRecorder.markCrashRead(applicationContext)
+                            }
+                            result.success(true)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DIAGNOSTICS_FAILED", e.message, null)
                         }
-                        result.success(true)
                     }
                 }
                 "clearDiagnostics" -> {
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            CrashRecorder.clearDiagnostics(applicationContext)
+                        try {
+                            withContext(Dispatchers.IO) {
+                                CrashRecorder.clearDiagnostics(applicationContext)
+                            }
+                            result.success(true)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DIAGNOSTICS_FAILED", e.message, null)
                         }
-                        result.success(true)
                     }
                 }
                 "resetExportStageLog" -> {
@@ -598,6 +682,8 @@ class MainActivity : FlutterActivity() {
                                 }
                             }
                             result.success(report)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("SECURITY_AUDIT_FAILED", e.message, null)
                         }
@@ -611,6 +697,8 @@ class MainActivity : FlutterActivity() {
                                 securityEngine.runAudit(stepDelayMs = 0L, clientFacts = facts, onStepProgress = null)
                             }
                             result.success(report)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("SECURITY_AUDIT_FAILED", e.message, null)
                         }
@@ -623,6 +711,8 @@ class MainActivity : FlutterActivity() {
                                 securityEngine.getSecurityPostureSummary()
                             }
                             result.success(posture)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("SECURITY_POSTURE_FAILED", e.message, null)
                         }
@@ -635,43 +725,49 @@ class MainActivity : FlutterActivity() {
                 }
                 "getDeviceBindingPublicKey" -> {
                     scope.launch {
-                        val key = withContext(Dispatchers.IO) {
-                            securityEngine.deviceBinding.publicKeySpkiBase64()
+                        try {
+                            val key = withContext(Dispatchers.IO) {
+                                securityEngine.deviceBinding.publicKeySpkiBase64()
+                            }
+                            result.success(key)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DEVICE_KEY_FAILED", e.message, null)
                         }
-                        result.success(key)
                     }
                 }
                 "signDeviceProof" -> {
                     val message = call.argument<String>("message") ?: ""
                     scope.launch {
-                        val signature = withContext(Dispatchers.IO) {
-                            securityEngine.deviceBinding.signProof(message)
+                        try {
+                            val signature = withContext(Dispatchers.IO) {
+                                securityEngine.deviceBinding.signProof(message)
+                            }
+                            result.success(signature)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("SIGN_PROOF_FAILED", e.message, null)
                         }
-                        result.success(signature)
                     }
                 }
                 "copySensitiveText" -> {
                     // Secua Z2 L16: diagnostics copied to the clipboard are flagged sensitive
-                    // (hidden from Android 13+ preview overlay) and auto-cleared after 30s.
+                    // (hidden from Android 13+ preview overlay) and auto-cleared after 30s,
+                    // even if DAYTOOL is backgrounded on Android 10+.
                     val text = call.argument<String>("text") ?: ""
                     val label = call.argument<String>("label") ?: "DAYTOOL"
                     try {
-                        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText(label, text)
-                        clip.description.extras = PersistableBundle().apply {
-                            putBoolean(
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                    ClipDescription.EXTRA_IS_SENSITIVE
-                                } else {
-                                    "android.content.extra.IS_SENSITIVE"
-                                },
-                                true,
-                            )
+                        val cb = sensitiveClipboard ?: PassSecureClipboard(applicationContext).also {
+                            sensitiveClipboard = it
                         }
-                        clipboard.setPrimaryClip(clip)
-                        SecurityEngine.sensitiveClipboardGuardActive.set(true)
-                        scheduleSensitiveClipboardClear(clipboard, text)
-                        result.success(true)
+                        if (!cb.copy(text, label)) {
+                            result.error("CLIPBOARD_FAILED", "Clipboard service unavailable", null)
+                        } else {
+                            SecurityEngine.sensitiveClipboardGuardActive.set(true)
+                            result.success(true)
+                        }
                     } catch (e: Exception) {
                         result.error("CLIPBOARD_FAILED", e.message, null)
                     }
@@ -684,6 +780,8 @@ class MainActivity : FlutterActivity() {
                                 securityEngine.computeIntegrityHmac(payload)
                             }
                             result.success(mac)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("HMAC_SIGN_FAILED", e.message, null)
                         }
@@ -698,6 +796,8 @@ class MainActivity : FlutterActivity() {
                                 securityEngine.verifyIntegrityHmac(payload, expectedHex)
                             }
                             result.success(ok)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("HMAC_VERIFY_FAILED", e.message, null)
                         }
@@ -708,45 +808,69 @@ class MainActivity : FlutterActivity() {
                     val htu = call.argument<String>("htu") ?: ""
                     val ath = call.argument<String>("ath")
                     scope.launch {
-                        val proof = withContext(Dispatchers.IO) {
-                            securityEngine.deviceBinding.signDpopProof(
-                                htm = htm,
-                                htu = htu,
-                                ath = ath,
-                                allowInsecureLocalhost = BuildConfig.DEBUG,
-                            )
+                        try {
+                            val proof = withContext(Dispatchers.IO) {
+                                securityEngine.deviceBinding.signDpopProof(
+                                    htm = htm,
+                                    htu = htu,
+                                    ath = ath,
+                                    allowInsecureLocalhost = BuildConfig.DEBUG,
+                                )
+                            }
+                            result.success(proof)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DPOP_SIGN_FAILED", e.message, null)
                         }
-                        result.success(proof)
                     }
                 }
                 "exportAttestationChain" -> {
                     val challenge = call.argument<String>("challenge") ?: ""
                     scope.launch {
-                        val chain = withContext(Dispatchers.IO) {
-                            securityEngine.deviceBinding.generateAttestedKeyAndExportChain(
-                                challenge.toByteArray(Charsets.UTF_8),
-                            )
+                        try {
+                            val chain = withContext(Dispatchers.IO) {
+                                securityEngine.deviceBinding.generateAttestedKeyAndExportChain(
+                                    challenge.toByteArray(Charsets.UTF_8),
+                                )
+                            }
+                            result.success(chain)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("ATTESTATION_EXPORT_FAILED", e.message, null)
                         }
-                        result.success(chain)
                     }
                 }
                 "requestPlayIntegrityToken" -> {
                     val requestHash = call.argument<String>("requestHash") ?: ""
                     scope.launch {
-                        val token = withContext(Dispatchers.IO) {
-                            securityEngine.playIntegrity.requestToken(requestHash)
+                        try {
+                            val token = withContext(Dispatchers.IO) {
+                                securityEngine.playIntegrity.requestToken(requestHash)
+                            }
+                            result.success(token)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("PLAY_INTEGRITY_FAILED", e.message, null)
                         }
-                        result.success(token)
                     }
                 }
                 "derivePersistentSubkey" -> {
                     val ikmHex = call.argument<String>("ikmHex") ?: ""
                     val domain = call.argument<String>("domain") ?: ""
                     scope.launch {
-                        val derived = withContext(Dispatchers.IO) {
-                            securityEngine.derivePersistentSubkey(ikmHex, domain)
+                        try {
+                            val derived = withContext(Dispatchers.IO) {
+                                securityEngine.derivePersistentSubkey(ikmHex, domain)
+                            }
+                            result.success(derived)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("DERIVE_SUBKEY_FAILED", e.message, null)
                         }
-                        result.success(derived)
                     }
                 }
                 "appendSecuaAuditEvent" -> {
@@ -755,23 +879,35 @@ class MainActivity : FlutterActivity() {
                     val layer = call.argument<String>("layer") ?: "L22"
                     val detail = call.argument<String>("detail") ?: ""
                     scope.launch {
-                        val entry = withContext(Dispatchers.IO) {
-                            securityEngine.appendSecuaAuditEvent(
-                                eventCode = eventCode,
-                                severity = severity,
-                                layer = layer,
-                                detail = detail,
-                            )
+                        try {
+                            val entry = withContext(Dispatchers.IO) {
+                                securityEngine.appendSecuaAuditEvent(
+                                    eventCode = eventCode,
+                                    severity = severity,
+                                    layer = layer,
+                                    detail = detail,
+                                )
+                            }
+                            result.success(entry)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("AUDIT_APPEND_FAILED", e.message, null)
                         }
-                        result.success(entry)
                     }
                 }
                 "verifySecuaAuditChain" -> {
                     scope.launch {
-                        val report = withContext(Dispatchers.IO) {
-                            securityEngine.verifySecuaAuditChain()
+                        try {
+                            val report = withContext(Dispatchers.IO) {
+                                securityEngine.verifySecuaAuditChain()
+                            }
+                            result.success(report)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result.error("AUDIT_VERIFY_FAILED", e.message, null)
                         }
-                        result.success(report)
                     }
                 }
                 else -> result.notImplemented()
@@ -812,6 +948,8 @@ class MainActivity : FlutterActivity() {
                                     pluginExporter.saveZipToDownloads(bytes, fileName)
                                 }
                                 result.success(saved)
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 CrashRecorder.recordNonFatal(applicationContext, "plugin_zip_save_failed", e)
                                 result.error("PLUGIN_SAVE_FAILED", e.message, null)
@@ -847,8 +985,14 @@ class MainActivity : FlutterActivity() {
                             val chooser = withContext(Dispatchers.IO) {
                                 pluginExporter.prepareShareIntent(bytes, fileName, subject, text)
                             }
+                            if (isFinishing || isDestroyed) {
+                                result.error("PLUGIN_SHARE_FAILED", "画面が終了しました", null)
+                                return@launch
+                            }
                             startActivity(chooser)
                             result.success(true)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: ActivityNotFoundException) {
                             result.error("NO_SHARE_TARGET", "共有できるアプリが見つかりません", null)
                         } catch (e: Exception) {
@@ -875,6 +1019,8 @@ class MainActivity : FlutterActivity() {
                             // Decoder setup on an I/O thread, the Flutter texture on main
                             val info = manager.open(uri)
                             result.success(info)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             result.error("VIDEO_OPEN_FAILED", e.message, null)
                         }
@@ -923,7 +1069,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun handleMediaPermissionRequest(result: MethodChannel.Result) {
-        val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val fullPerms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO,
@@ -932,7 +1078,7 @@ class MainActivity : FlutterActivity() {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
 
-        val allGranted = perms.all {
+        val allGranted = fullPerms.all {
             ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
         if (allGranted) {
@@ -940,9 +1086,24 @@ class MainActivity : FlutterActivity() {
             return
         }
 
+        if (pendingPermissionResult != null) {
+            result.success(false)
+            return
+        }
+
+        val requestPerms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+        } else {
+            fullPerms
+        }
+
         pendingPermissionResult = result
         try {
-            ActivityCompat.requestPermissions(this, perms, REQ_MEDIA_PERMISSIONS)
+            ActivityCompat.requestPermissions(this, requestPerms, REQ_MEDIA_PERMISSIONS)
         } catch (t: Throwable) {
             pendingPermissionResult = null
             CrashRecorder.recordNonFatal(applicationContext, "media_permission_request_error", t)
@@ -1008,6 +1169,8 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     callback.success(res)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     callback.error("PICKER_PARSE_FAILED", e.message, null)
                 }
@@ -1027,7 +1190,12 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQ_MEDIA_PERMISSIONS) {
             val cb = pendingPermissionResult
             pendingPermissionResult = null
-            val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+            val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED } ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                    ) == PackageManager.PERMISSION_GRANTED)
             cb?.success(granted)
         } else if (requestCode == REQ_NOTIFICATION_PERMISSION) {
             val cb = pendingNotifPermissionResult
@@ -1055,8 +1223,12 @@ class MainActivity : FlutterActivity() {
         SecurityEngine.applyTapjackingDefense(this)
         SecurityEngine.applyOverlayHiding(this)
         SecurityEngine.refreshActivityWindowState(this)
-        resumeWaiter?.complete(Unit)
-        resumeWaiter = null
+        val toComplete = synchronized(resumeWaitersLock) {
+            val copy = resumeWaiters.toList()
+            resumeWaiters.clear()
+            copy
+        }
+        toComplete.forEach { it.complete(Unit) }
     }
 
     override fun onPause() {
@@ -1085,9 +1257,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
-        pendingClipboardClear = null
+        sensitiveClipboard?.clearIfOurs()
+        sensitiveClipboard?.release()
+        sensitiveClipboard = null
         unregisterScreenCaptureDetection()
+        if (::securityEngine.isInitialized) {
+            securityEngine.onCriticalDetected = null
+        }
         itizuHandler?.dispose()
         itizuHandler = null
         rocinTimeHandler?.dispose()
@@ -1103,37 +1279,43 @@ class MainActivity : FlutterActivity() {
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false
-        resumeWaiter?.cancel()
-        resumeWaiter = null
+        val toCancel = synchronized(resumeWaitersLock) {
+            val copy = resumeWaiters.toList()
+            resumeWaiters.clear()
+            copy
+        }
+        toCancel.forEach { it.cancel() }
+        pendingPickerResult?.let {
+            try {
+                it.error("ACTIVITY_DESTROYED", "画面が終了しました", null)
+            } catch (_: Throwable) {}
+        }
+        pendingPickerResult = null
+        pendingPermissionResult?.let {
+            try {
+                it.success(false)
+            } catch (_: Throwable) {}
+        }
+        pendingPermissionResult = null
+        pendingNotifPermissionResult?.let {
+            try {
+                it.success(false)
+            } catch (_: Throwable) {}
+        }
+        pendingNotifPermissionResult = null
+        pendingLegacyPermission?.let {
+            try {
+                it.onDenied()
+            } catch (_: Throwable) {}
+        }
+        pendingLegacyPermission = null
+        exportEventSink = null
         ExportForegroundService.onEventCallback = null
         securityEventSink = null
         videoPlayerManager?.disposeAll()
         videoPlayerManager = null
         scope.cancel()
         super.onDestroy()
-    }
-
-    /** Secua Z2 L16: schedules an automatic 30-second wipe of sensitive clipboard entries. */
-    private fun scheduleSensitiveClipboardClear(clipboard: ClipboardManager, expectedText: String) {
-        pendingClipboardClear?.let { mainHandler.removeCallbacks(it) }
-        val clearTask = Runnable {
-            try {
-                val current = clipboard.primaryClip
-                val matches = current != null &&
-                    current.itemCount > 0 &&
-                    current.getItemAt(0)?.text?.toString() == expectedText
-                if (matches) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        clipboard.clearPrimaryClip()
-                    } else {
-                        clipboard.setPrimaryClip(ClipData.newPlainText("", ""))
-                    }
-                }
-            } catch (_: Throwable) {}
-            pendingClipboardClear = null
-        }
-        pendingClipboardClear = clearTask
-        mainHandler.postDelayed(clearTask, CLIPBOARD_AUTO_CLEAR_MS)
     }
 
     /** Secua Z2 L16: registers Android 14+ ScreenCaptureCallback for zero-PII capture auditing. */
@@ -1181,7 +1363,7 @@ class MainActivity : FlutterActivity() {
             tlsPinningEnabled = call.argument<Boolean>("tlsPinning") ?: false,
             signedIn = call.argument<Boolean>("signedIn") ?: false,
             sessionDeviceBound = call.argument<Boolean>("sessionDeviceBound") ?: false,
-            encryptedDbActive = call.argument<Boolean>("encryptedDbActive") ?: true,
-            pluginManifestPinned = call.argument<Boolean>("pluginManifestPinned") ?: true,
+            encryptedDbActive = call.argument<Boolean>("encryptedDbActive") ?: false,
+            pluginManifestPinned = call.argument<Boolean>("pluginManifestPinned") ?: false,
         )
 }
