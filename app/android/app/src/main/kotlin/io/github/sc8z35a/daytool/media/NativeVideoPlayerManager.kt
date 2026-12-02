@@ -29,6 +29,7 @@ class NativeVideoPlayerManager(
     )
 
     private val players = ConcurrentHashMap<Long, PlayerEntry>()
+    private val lifecycleLock = Any()
 
     /** A decoder that is ready to play but not yet attached to a Flutter texture. */
     private class Prepared(
@@ -38,12 +39,27 @@ class NativeVideoPlayerManager(
         val durationMs: Int,
     ) {
         /** Set on the main thread once a [PlayerEntry] owns [player]. */
+        @Volatile
         var owned = false
     }
 
     /** Set by [disposeAll]: a preview still opening must not register a texture after it. */
     @Volatile
     private var closed = false
+
+    private fun resolveSafeLocalPath(uriString: String, uri: Uri): String {
+        val scheme = uri.scheme
+        val rawPath = when {
+            scheme == null -> uriString
+            scheme.equals("file", ignoreCase = true) -> uri.path ?: throw SecurityException("無効な file URI です")
+            else -> throw SecurityException("許可されていない URI スキームです: $scheme")
+        }
+        return MediaPathPolicy.requireSafeLocalInput(
+            candidate = java.io.File(rawPath),
+            appPrivateDataRoot = java.io.File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = listOfNotNull(context.cacheDir, context.externalCacheDir),
+        ).absolutePath
+    }
 
     /**
      * Opens [uriString] for preview.
@@ -54,25 +70,32 @@ class NativeVideoPlayerManager(
      * with "Methods marked with @UiThread must be executed on the main thread".
      */
     suspend fun open(uriString: String): Map<String, Any> {
-        val prepared = withContext(Dispatchers.IO) { prepare(uriString) }
+        check(!closed) { "video player closed" }
+        val preparedRef = java.util.concurrent.atomic.AtomicReference<Prepared?>(null)
         try {
+            val prepared = withContext(Dispatchers.IO) {
+                prepare(uriString).also { preparedRef.set(it) }
+            }
             return withContext(Dispatchers.Main) { attach(prepared) }
         } catch (t: Throwable) {
-            // Not handed to an entry (failure, or the activity went away): release it here
-            if (!prepared.owned) releaseQuietly(prepared.player)
+            // Not handed to an entry (failure, cancellation, or activity gone): release it here.
+            val p = preparedRef.getAndSet(null)
+            if (p != null && !p.owned) releaseQuietly(p.player)
             throw t
         }
     }
 
     /** I/O thread: data source, decoder and display size (rotation applied). */
     private fun prepare(uriString: String): Prepared {
+        check(!closed) { "video player closed" }
         val player = MediaPlayer()
         try {
+            player.setOnErrorListener { _, _, _ -> true }
             val uri = Uri.parse(uriString)
             if (uri.scheme.equals("content", ignoreCase = true)) {
                 player.setDataSource(context, uri)
             } else {
-                player.setDataSource(uri.path ?: uriString)
+                player.setDataSource(resolveSafeLocalPath(uriString, uri))
             }
             player.prepare()
 
@@ -98,41 +121,44 @@ class NativeVideoPlayerManager(
 
     /** Main thread: Flutter texture + Surface, attached to the prepared decoder. */
     private fun attach(prepared: Prepared): Map<String, Any> {
-        check(!closed) { "video player closed" }
-        val textureEntry = textureRegistry.createSurfaceTexture()
-        val surfaceTexture = textureEntry.surfaceTexture()
-        val surface = Surface(surfaceTexture)
-        try {
-            if (prepared.width > 0 && prepared.height > 0) {
-                surfaceTexture.setDefaultBufferSize(prepared.width, prepared.height)
+        synchronized(lifecycleLock) {
+            check(!closed) { "video player closed" }
+            val textureEntry = textureRegistry.createSurfaceTexture()
+            var surface: Surface? = null
+            try {
+                val surfaceTexture = textureEntry.surfaceTexture()
+                surface = Surface(surfaceTexture)
+                if (prepared.width > 0 && prepared.height > 0) {
+                    surfaceTexture.setDefaultBufferSize(prepared.width, prepared.height)
+                }
+                prepared.player.setSurface(surface)
+
+                val id = textureEntry.id()
+                players[id] = PlayerEntry(
+                    textureEntry = textureEntry,
+                    surface = surface,
+                    player = prepared.player,
+                    width = prepared.width,
+                    height = prepared.height,
+                    durationMs = prepared.durationMs,
+                )
+                prepared.owned = true
+
+                return mapOf(
+                    "textureId" to id,
+                    "width" to prepared.width,
+                    "height" to prepared.height,
+                    "durationMs" to prepared.durationMs,
+                )
+            } catch (t: Throwable) {
+                try {
+                    surface?.release()
+                } catch (_: Throwable) {}
+                try {
+                    textureEntry.release()
+                } catch (_: Throwable) {}
+                throw t
             }
-            prepared.player.setSurface(surface)
-
-            val id = textureEntry.id()
-            players[id] = PlayerEntry(
-                textureEntry = textureEntry,
-                surface = surface,
-                player = prepared.player,
-                width = prepared.width,
-                height = prepared.height,
-                durationMs = prepared.durationMs,
-            )
-            prepared.owned = true
-
-            return mapOf(
-                "textureId" to id,
-                "width" to prepared.width,
-                "height" to prepared.height,
-                "durationMs" to prepared.durationMs,
-            )
-        } catch (t: Throwable) {
-            try {
-                surface.release()
-            } catch (_: Throwable) {}
-            try {
-                textureEntry.release()
-            } catch (_: Throwable) {}
-            throw t
         }
     }
 
@@ -144,37 +170,51 @@ class NativeVideoPlayerManager(
 
     fun play(textureId: Long) {
         val entry = players[textureId] ?: return
-        if (!entry.player.isPlaying) {
-            entry.player.start()
-        }
+        try {
+            if (!entry.player.isPlaying) {
+                entry.player.start()
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun pause(textureId: Long) {
         val entry = players[textureId] ?: return
-        if (entry.player.isPlaying) {
-            entry.player.pause()
-        }
+        try {
+            if (entry.player.isPlaying) {
+                entry.player.pause()
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun seekTo(textureId: Long, positionMs: Int) {
         val entry = players[textureId] ?: return
-        val clamped = positionMs.coerceIn(0, entry.durationMs.coerceAtLeast(0))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+        val clamped = if (entry.durationMs > 0) {
+            positionMs.coerceIn(0, entry.durationMs)
         } else {
-            entry.player.seekTo(clamped)
+            positionMs.coerceAtLeast(0)
         }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                entry.player.seekTo(clamped)
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun setVolume(textureId: Long, volume: Float) {
         val entry = players[textureId] ?: return
-        val v = volume.coerceIn(0f, 1f)
-        entry.player.setVolume(v, v)
+        val v = if (volume.isNaN()) 1f else volume.coerceIn(0f, 1f)
+        try {
+            entry.player.setVolume(v, v)
+        } catch (_: IllegalStateException) {}
     }
 
     fun setLooping(textureId: Long, looping: Boolean) {
         val entry = players[textureId] ?: return
-        entry.player.isLooping = looping
+        try {
+            entry.player.isLooping = looping
+        } catch (_: IllegalStateException) {}
     }
 
     fun getStatus(textureId: Long): Map<String, Any> {
@@ -200,15 +240,20 @@ class NativeVideoPlayerManager(
     }
 
     fun dispose(textureId: Long) {
-        val entry = players.remove(textureId) ?: return
+        val entry = synchronized(lifecycleLock) { players.remove(textureId) } ?: return
         releaseEntry(entry)
     }
 
     fun disposeAll() {
-        closed = true
-        val all = players.values.toList()
-        players.clear()
-        for (entry in all) {
+        val toRelease = synchronized(lifecycleLock) {
+            closed = true
+            val drained = ArrayList<PlayerEntry>(players.size)
+            for (key in players.keys.toList()) {
+                players.remove(key)?.let(drained::add)
+            }
+            drained
+        }
+        for (entry in toRelease) {
             releaseEntry(entry)
         }
     }
@@ -235,7 +280,7 @@ class NativeVideoPlayerManager(
             if (uri.scheme.equals("content", ignoreCase = true)) {
                 retriever.setDataSource(context, uri)
             } else {
-                retriever.setDataSource(uri.path ?: uriString)
+                retriever.setDataSource(resolveSafeLocalPath(uriString, uri))
             }
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
         } catch (_: Throwable) {

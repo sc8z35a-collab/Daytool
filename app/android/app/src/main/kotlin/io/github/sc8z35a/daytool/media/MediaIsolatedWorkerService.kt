@@ -74,8 +74,13 @@ class MediaIsolatedWorkerService : Service() {
 
     private class IncomingHandler(looper: Looper) : Handler(looper) {
         override fun handleMessage(msg: Message) {
-            val replyTo = msg.replyTo ?: return
             val data = msg.data ?: Bundle()
+            val replyTo = msg.replyTo
+            if (replyTo == null) {
+                closeQuietly(getFd(data, EXTRA_INPUT_FD))
+                closeQuietly(getFd(data, EXTRA_OUTPUT_FD))
+                return
+            }
             val response = Bundle()
             try {
                 when (msg.what) {
@@ -83,6 +88,8 @@ class MediaIsolatedWorkerService : Service() {
                     MSG_PROBE_IMAGE -> handleProbeImage(data, response)
                     MSG_PREDECODE_IMAGE -> handlePredecodeImage(data, response)
                     else -> {
+                        closeQuietly(getFd(data, EXTRA_INPUT_FD))
+                        closeQuietly(getFd(data, EXTRA_OUTPUT_FD))
                         response.putBoolean(RESULT_OK, false)
                         response.putString(RESULT_ERROR, "unknown_op")
                     }
@@ -94,6 +101,12 @@ class MediaIsolatedWorkerService : Service() {
             try {
                 val reply = Message.obtain(null, msg.what).apply { this.data = response }
                 replyTo.send(reply)
+            } catch (_: Throwable) {}
+        }
+
+        private fun closeQuietly(pfd: ParcelFileDescriptor?) {
+            try {
+                pfd?.close()
             } catch (_: Throwable) {}
         }
 
@@ -120,14 +133,19 @@ class MediaIsolatedWorkerService : Service() {
                         ?.toIntOrNull() ?: 0
                     val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                         ?.toLongOrNull() ?: 0L
-                    val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != null
+                    val audioMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+                    val hasAudio = audioMeta != null && audioMeta.equals("yes", ignoreCase = true)
                     var isHdr = false
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         val colorTransfer = retriever
                             .extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_TRANSFER)
                             ?.toIntOrNull()
+                        val colorStandard = retriever
+                            .extractMetadata(MediaMetadataRetriever.METADATA_KEY_COLOR_STANDARD)
+                            ?.toIntOrNull()
                         if (colorTransfer == MediaFormat.COLOR_TRANSFER_ST2084 ||
-                            colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
+                            colorTransfer == MediaFormat.COLOR_TRANSFER_HLG ||
+                            colorStandard == MediaFormat.COLOR_STANDARD_BT2020
                         ) {
                             isHdr = true
                         }
@@ -156,7 +174,9 @@ class MediaIsolatedWorkerService : Service() {
                 try {
                     ParcelFileDescriptor.dup(fd.fileDescriptor).use { exifDup ->
                         FileInputStream(exifDup.fileDescriptor).use { fis ->
-                            fis.channel.position(0L)
+                            try {
+                                fis.channel.position(0L)
+                            } catch (_: Throwable) {}
                             orientation = ExifInterface(fis).getAttributeInt(
                                 ExifInterface.TAG_ORIENTATION,
                                 ExifInterface.ORIENTATION_NORMAL,
@@ -169,7 +189,9 @@ class MediaIsolatedWorkerService : Service() {
                 try {
                     ParcelFileDescriptor.dup(fd.fileDescriptor).use { dup ->
                         FileInputStream(dup.fileDescriptor).use { fis ->
-                            fis.channel.position(0L)
+                            try {
+                                fis.channel.position(0L)
+                            } catch (_: Throwable) {}
                             BitmapFactory.decodeStream(fis, null, opts)
                         }
                     }
@@ -188,7 +210,11 @@ class MediaIsolatedWorkerService : Service() {
                     w = h
                     h = tmp
                 }
-                out.putBoolean(RESULT_OK, true)
+                val ok = w > 0 && h > 0
+                out.putBoolean(RESULT_OK, ok)
+                if (!ok) {
+                    out.putString(RESULT_ERROR, "isolated image bounds decode returned 0x0")
+                }
                 out.putInt(RESULT_WIDTH, w)
                 out.putInt(RESULT_HEIGHT, h)
                 out.putInt(RESULT_ROTATION, rot)
@@ -214,15 +240,21 @@ class MediaIsolatedWorkerService : Service() {
 
         private fun handlePredecodeImage(data: Bundle, out: Bundle) {
             val inPfd = getFd(data, EXTRA_INPUT_FD)
-                ?: throw IllegalArgumentException("missing input_fd")
             val outPfd = getFd(data, EXTRA_OUTPUT_FD)
-                ?: throw IllegalArgumentException("missing output_fd")
+            if (inPfd == null || outPfd == null) {
+                closeQuietly(inPfd)
+                closeQuietly(outPfd)
+                throw IllegalArgumentException(if (inPfd == null) "missing input_fd" else "missing output_fd")
+            }
             val maxDim = data.getInt(EXTRA_MAX_DIMENSION, 0).takeIf { it > 0 }
 
             inPfd.use { inputFd ->
                 outPfd.use { outputFd ->
-                    val bytes = FileInputStream(inputFd.fileDescriptor).use {
-                        readBounded(it, 128 * 1024 * 1024)
+                    val bytes = FileInputStream(inputFd.fileDescriptor).use { fis ->
+                        try {
+                            fis.channel.position(0L)
+                        } catch (_: Throwable) {}
+                        readBounded(fis, 128 * 1024 * 1024)
                     }
                     val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         val source = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
@@ -243,36 +275,64 @@ class MediaIsolatedWorkerService : Service() {
                             }
                         }
                     } else {
-                        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            ?: throw IllegalStateException("isolated image decode failed")
-                        val orientation = try {
-                            ExifInterface(bytes.inputStream()).getAttributeInt(
-                                ExifInterface.TAG_ORIENTATION,
-                                ExifInterface.ORIENTATION_NORMAL,
-                            )
-                        } catch (_: Throwable) {
-                            ExifInterface.ORIENTATION_NORMAL
+                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                        val decodeOpts = BitmapFactory.Options()
+                        val effectiveCap = maxDim ?: 8192
+                        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                            var sample = 1
+                            var longest = maxOf(bounds.outWidth, bounds.outHeight)
+                            while (longest / 2 >= effectiveCap && sample < (1 shl 20)) {
+                                sample *= 2
+                                longest /= 2
+                            }
+                            decodeOpts.inSampleSize = sample
                         }
-                        val rotated = applyExifOrientation(raw, orientation)
-                        if (rotated !== raw) raw.recycle()
+                        val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                            ?: throw IllegalStateException("isolated image decode failed")
+                        val rotated = try {
+                            val orientation = try {
+                                ExifInterface(bytes.inputStream()).getAttributeInt(
+                                    ExifInterface.TAG_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL,
+                                )
+                            } catch (_: Throwable) {
+                                ExifInterface.ORIENTATION_NORMAL
+                            }
+                            applyExifOrientation(raw, orientation).also {
+                                if (it !== raw) raw.recycle()
+                            }
+                        } catch (t: Throwable) {
+                            raw.recycle()
+                            throw t
+                        }
                         if (maxDim != null && maxOf(rotated.width, rotated.height) > maxDim) {
-                            val scale = maxDim.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
-                            val scaled = Bitmap.createScaledBitmap(
-                                rotated,
-                                (rotated.width * scale).toInt().coerceAtLeast(2),
-                                (rotated.height * scale).toInt().coerceAtLeast(2),
-                                true,
-                            )
-                            if (scaled !== rotated) rotated.recycle()
-                            scaled
+                            try {
+                                val scale = maxDim.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
+                                val scaled = Bitmap.createScaledBitmap(
+                                    rotated,
+                                    (rotated.width * scale).toInt().coerceAtLeast(2),
+                                    (rotated.height * scale).toInt().coerceAtLeast(2),
+                                    true,
+                                )
+                                if (scaled !== rotated) rotated.recycle()
+                                scaled
+                            } catch (t: Throwable) {
+                                rotated.recycle()
+                                throw t
+                            }
                         } else {
                             rotated
                         }
                     }
                     try {
-                        FileOutputStream(outputFd.fileDescriptor).use { fos ->
-                            bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                        val compressed = FileOutputStream(outputFd.fileDescriptor).use { fos ->
+                            val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
                             fos.flush()
+                            ok
+                        }
+                        if (!compressed) {
+                            throw IllegalStateException("isolated PNG compression failed")
                         }
                         out.putBoolean(RESULT_OK, true)
                         out.putInt(RESULT_WIDTH, bitmap.width)

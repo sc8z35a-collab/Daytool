@@ -91,12 +91,18 @@ object TeppekiCrypto {
         if (chain.isEmpty()) return ChainStatus.INVALID
         return try {
             for (i in 0 until chain.size - 1) {
+                val subject = chain[i]
                 val issuer = chain[i + 1]
                 if (!isValidCaCertificate(issuer)) return ChainStatus.INVALID
-                chain[i].verify(issuer.publicKey)
+                // RFC 5280 §6.1.4(m): pathLenConstraint counts intermediate CA certs below issuer.
+                // Index i == 0 is the leaf; intermediates sit at 1..i, so i intermediate CAs precede issuer.
+                if (issuer.basicConstraints < i) return ChainStatus.INVALID
+                if (subject.issuerX500Principal != issuer.subjectX500Principal) return ChainStatus.INVALID
+                subject.verify(issuer.publicKey)
             }
             val root = chain.last()
             if (!isValidCaCertificate(root)) return ChainStatus.INVALID
+            if (root.issuerX500Principal != root.subjectX500Principal) return ChainStatus.INVALID
             root.verify(root.publicKey)
             val rootPin = sha256Hex(root.publicKey.encoded)
             if (rootPin in rkpRoots) {
@@ -119,23 +125,28 @@ object TeppekiCrypto {
         return true
     }
 
+    private fun normalizeSerialHex(raw: String): String {
+        val cleaned = raw.trim().lowercase().removePrefix("0x").replace(":", "").replace(" ", "")
+        return cleaned.trimStart('0').ifEmpty { "0" }
+    }
+
     /** Parses Google's bundled attestation revocation serial list (lowercase hex, no leading zeros). */
     fun parseRevocationSnapshot(text: String): Set<String> =
         text.lineSequence()
-            .map { it.trim().lowercase() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { it.trimStart('0').ifEmpty { "0" } }
+            .map { it.substringBefore('#').trim() }
+            .filter { it.isNotEmpty() }
+            .map { normalizeSerialHex(it) }
             .toHashSet()
 
     /** Returns true if any certificate serial in [serials] appears in [revoked]. */
     fun isCertificateRevoked(serials: List<String>, revoked: Set<String>): Boolean =
-        serials.any { s -> s.lowercase().trimStart('0').ifEmpty { "0" } in revoked }
+        serials.any { s -> normalizeSerialHex(s) in revoked }
 
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     fun readTlv(der: ByteArray, offset: Int, limit: Int = der.size): Tlv {
-        require(offset < limit) { "DER: no element at $offset" }
+        require(offset >= 0 && limit <= der.size && offset < limit) { "DER: no element at $offset" }
         var pos = offset
         val first = der[pos++].toInt() and 0xFF
         val tagClass = first ushr 6
@@ -164,8 +175,8 @@ object TeppekiCrypto {
                 length = (length shl 8) or (der[pos++].toInt() and 0xFF)
             }
         }
+        require(length >= 0 && length <= limit - pos) { "DER: truncated value" }
         val end = pos + length
-        require(length >= 0 && end <= limit) { "DER: truncated value" }
         return Tlv(tagClass, constructed, tagNumber, pos, end, end)
     }
 
@@ -284,7 +295,7 @@ object TeppekiCrypto {
         }
         if (expectedPackage !in record.applicationPackages) return false
         val normalizedSig = expectedSigningSha256.replace(":", "").trim().lowercase()
-        if (normalizedSig.length == 64 && record.applicationSignatureDigests.isNotEmpty()) {
+        if (normalizedSig.length == 64) {
             return normalizedSig in record.applicationSignatureDigests
         }
         return true
@@ -310,7 +321,7 @@ object TeppekiCrypto {
         appIdMatched: Boolean,
         revoked: Boolean,
     ): AttestationTrustVerdict {
-        if (record == null || chain == null) {
+        if (record == null && chain == null && !revoked) {
             return AttestationTrustVerdict(
                 chainTrusted = false,
                 hardwareTrusted = false,
@@ -332,6 +343,22 @@ object TeppekiCrypto {
                 hardwareTrusted = false,
                 severity = "critical",
                 detail = "ハードウェア証明チェーンの証明書が Google により失効済みです",
+            )
+        }
+        if (record != null && chain == null) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "critical",
+                detail = "発行者チェーンのない単独 Attestation 証明書を検知しました（偽装の可能性）",
+            )
+        }
+        if (record == null) {
+            return AttestationTrustVerdict(
+                chainTrusted = false,
+                hardwareTrusted = false,
+                severity = "warning",
+                detail = "証明書チェーンは存在しますが Attestation 拡張を解析できません",
             )
         }
         if (!challengeMatched) {
@@ -379,11 +406,12 @@ object TeppekiCrypto {
         val wrapper = readTlv(extensionValue, 0)
         require(wrapper.tagClass == CLASS_UNIVERSAL && wrapper.tagNumber == TAG_OCTET_STRING)
         val description = readTlv(extensionValue, wrapper.valueStart, wrapper.valueEnd)
-        require(description.constructed && description.tagNumber == TAG_SEQUENCE)
+        require(description.tagClass == CLASS_UNIVERSAL && description.constructed && description.tagNumber == TAG_SEQUENCE)
         val fields = children(extensionValue, description)
         require(fields.size >= 8)
-        require(fields[0].tagNumber == TAG_INTEGER && fields[1].tagNumber == TAG_ENUMERATED)
-        require(fields[4].tagNumber == TAG_OCTET_STRING)
+        require(fields[0].tagClass == CLASS_UNIVERSAL && fields[0].tagNumber == TAG_INTEGER)
+        require(fields[1].tagClass == CLASS_UNIVERSAL && fields[1].tagNumber == TAG_ENUMERATED)
+        require(fields[4].tagClass == CLASS_UNIVERSAL && fields[4].tagNumber == TAG_OCTET_STRING)
         val version = smallInt(extensionValue, fields[0])
         val level = when (smallInt(extensionValue, fields[1])) {
             0 -> SecurityLevel.SOFTWARE
@@ -395,12 +423,12 @@ object TeppekiCrypto {
 
         // fields[6] = softwareEnforced, fields[7] = hardwareEnforced (teeEnforced)
         val softwareListTlv = fields[6]
-        require(softwareListTlv.constructed && softwareListTlv.tagNumber == TAG_SEQUENCE)
+        require(softwareListTlv.tagClass == CLASS_UNIVERSAL && softwareListTlv.constructed && softwareListTlv.tagNumber == TAG_SEQUENCE)
         val softwareAuths = children(extensionValue, softwareListTlv)
         val (appPackages, appSigDigests) = parseApplicationId(extensionValue, softwareAuths)
 
         val hardwareList = fields[7]
-        require(hardwareList.constructed && hardwareList.tagNumber == TAG_SEQUENCE)
+        require(hardwareList.tagClass == CLASS_UNIVERSAL && hardwareList.constructed && hardwareList.tagNumber == TAG_SEQUENCE)
         val hwAuths = children(extensionValue, hardwareList)
         val rootOfTrust = hwAuths.firstOrNull {
             it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ROOT_OF_TRUST
@@ -412,11 +440,17 @@ object TeppekiCrypto {
         if (rootOfTrust != null) {
             // EXPLICIT tagging: the tagged element contains the RootOfTrust SEQUENCE
             val sequence = readTlv(extensionValue, rootOfTrust.valueStart, rootOfTrust.valueEnd)
-            require(sequence.constructed && sequence.tagNumber == TAG_SEQUENCE)
+            require(sequence.tagClass == CLASS_UNIVERSAL && sequence.constructed && sequence.tagNumber == TAG_SEQUENCE)
             val parts = children(extensionValue, sequence)
             require(parts.size >= 3)
-            require(parts[0].tagNumber == TAG_OCTET_STRING)
-            require(parts[1].tagNumber == TAG_BOOLEAN && parts[2].tagNumber == TAG_ENUMERATED)
+            require(parts[0].tagClass == CLASS_UNIVERSAL && !parts[0].constructed && parts[0].tagNumber == TAG_OCTET_STRING)
+            require(
+                parts[1].tagClass == CLASS_UNIVERSAL &&
+                    !parts[1].constructed &&
+                    parts[1].tagNumber == TAG_BOOLEAN &&
+                    parts[1].valueEnd - parts[1].valueStart == 1,
+            )
+            require(parts[2].tagClass == CLASS_UNIVERSAL && !parts[2].constructed && parts[2].tagNumber == TAG_ENUMERATED)
             bootKey = extensionValue.copyOfRange(parts[0].valueStart, parts[0].valueEnd)
             locked = extensionValue[parts[1].valueStart].toInt() != 0
             boot = when (smallInt(extensionValue, parts[2])) {
@@ -426,7 +460,7 @@ object TeppekiCrypto {
                 3 -> BootState.FAILED
                 else -> BootState.UNKNOWN
             }
-            if (parts.size >= 4 && parts[3].tagNumber == TAG_OCTET_STRING) {
+            if (parts.size >= 4 && parts[3].tagClass == CLASS_UNIVERSAL && !parts[3].constructed && parts[3].tagNumber == TAG_OCTET_STRING) {
                 bootHash = extensionValue.copyOfRange(parts[3].valueStart, parts[3].valueEnd)
             }
         }
@@ -461,17 +495,30 @@ object TeppekiCrypto {
      * fixed-size r||s form (IEEE P1363) that WebCrypto verifies on the server.
      */
     fun derSignatureToP1363(der: ByteArray, componentSize: Int = 32): ByteArray {
+        require(componentSize > 0) { "invalid component size" }
         val sequence = readTlv(der, 0)
-        require(sequence.constructed && sequence.tagNumber == TAG_SEQUENCE) { "not an ECDSA signature" }
+        require(
+            sequence.tagClass == CLASS_UNIVERSAL &&
+                sequence.constructed &&
+                sequence.tagNumber == TAG_SEQUENCE &&
+                sequence.next == der.size,
+        ) {
+            "not an ECDSA signature"
+        }
         val parts = children(der, sequence)
-        require(parts.size == 2 && parts.all { it.tagNumber == TAG_INTEGER }) { "not an ECDSA signature" }
+        require(
+            parts.size == 2 &&
+                parts.all { it.tagClass == CLASS_UNIVERSAL && !it.constructed && it.tagNumber == TAG_INTEGER },
+        ) { "not an ECDSA signature" }
         val out = ByteArray(componentSize * 2)
         for ((i, part) in parts.withIndex()) {
+            require(part.valueEnd > part.valueStart) { "empty signature component" }
+            require((der[part.valueStart].toInt() and 0x80) == 0) { "negative signature component" }
             var start = part.valueStart
             // Positive INTEGERs may carry a leading 0x00; drop leading zeros
             while (start < part.valueEnd - 1 && der[start].toInt() == 0) start++
             val len = part.valueEnd - start
-            require(len <= componentSize) { "signature component too long" }
+            require(len in 1..componentSize) { "signature component too long" }
             System.arraycopy(der, start, out, (i + 1) * componentSize - len, len)
         }
         return out
@@ -518,23 +565,62 @@ object TeppekiCrypto {
         if (method != "GET" && method != "POST") return false
         val trimmedUrl = htu.trim()
         if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
-        if (trimmedUrl.contains('?') || trimmedUrl.contains('#') || trimmedUrl.any { it.isWhitespace() }) {
+        if (trimmedUrl.contains('?') ||
+            trimmedUrl.contains('#') ||
+            trimmedUrl.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+        ) {
             return false
         }
-        val schemeOk = trimmedUrl.startsWith("https://") ||
-            (allowInsecureLocalhost &&
-                (trimmedUrl.startsWith("http://localhost:") ||
-                    trimmedUrl.startsWith("http://127.0.0.1:") ||
-                    trimmedUrl == "http://localhost" ||
-                    trimmedUrl == "http://127.0.0.1"))
+        val parsed = try {
+            java.net.URI(trimmedUrl)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = parsed.scheme?.lowercase() ?: return false
+        val host = parsed.host?.lowercase() ?: return false
+        if (host.isEmpty() || parsed.rawUserInfo != null || parsed.rawQuery != null || parsed.rawFragment != null) {
+            return false
+        }
+        val schemeOk = scheme == "https" ||
+            (allowInsecureLocalhost && scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
         if (!schemeOk) return false
         if (ath != null && !BASE64URL_SHA256.matches(ath)) return false
         return true
     }
 
-    /** Encodes bytes as RFC 4648 base64url without padding (pure JVM/Kotlin, no android.util.Base64). */
-    fun base64UrlNoPad(bytes: ByteArray): String =
-        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    private const val BASE64URL_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+    /** Encodes bytes as RFC 4648 base64url without padding (pure Kotlin, safe on API 24+ and JVM tests). */
+    fun base64UrlNoPad(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+        val out = StringBuilder((bytes.size * 4 + 2) / 3)
+        var i = 0
+        while (i + 3 <= bytes.size) {
+            val n = ((bytes[i].toInt() and 0xFF) shl 16) or
+                ((bytes[i + 1].toInt() and 0xFF) shl 8) or
+                (bytes[i + 2].toInt() and 0xFF)
+            out.append(BASE64URL_ALPHABET[(n ushr 18) and 0x3F])
+            out.append(BASE64URL_ALPHABET[(n ushr 12) and 0x3F])
+            out.append(BASE64URL_ALPHABET[(n ushr 6) and 0x3F])
+            out.append(BASE64URL_ALPHABET[n and 0x3F])
+            i += 3
+        }
+        val rem = bytes.size - i
+        if (rem == 1) {
+            val b0 = bytes[i].toInt() and 0xFF
+            out.append(BASE64URL_ALPHABET[b0 ushr 2])
+            out.append(BASE64URL_ALPHABET[(b0 shl 4) and 0x3F])
+        } else if (rem == 2) {
+            val b0 = bytes[i].toInt() and 0xFF
+            val b1 = bytes[i + 1].toInt() and 0xFF
+            val n = (b0 shl 8) or b1
+            out.append(BASE64URL_ALPHABET[(n ushr 10) and 0x3F])
+            out.append(BASE64URL_ALPHABET[(n ushr 4) and 0x3F])
+            out.append(BASE64URL_ALPHABET[(n shl 2) and 0x3F])
+        }
+        return out.toString()
+    }
 
     /**
      * Converts a NIST P-256 [java.security.interfaces.ECPublicKey] into an RFC 7517 public JWK map
@@ -578,22 +664,28 @@ object TeppekiCrypto {
         domain: String,
     ): ByteArray {
         require(ikm.size >= 16) { "ikm too short" }
-        require(domain.isNotEmpty() && domain.length <= 128) { "invalid domain" }
+        val domainBytes = domain.toByteArray(Charsets.UTF_8)
+        require(domainBytes.isNotEmpty() && domainBytes.size <= 128) { "invalid domain" }
         val contextString =
             "SECUA-Z2-PERSIST-v1|pin=${signingPinHex.trim().lowercase()}" +
                 "|locked=${if (deviceLocked) "1" else "0"}" +
                 "|boot=${bootState.trim().uppercase()}"
         val salt = MessageDigest.getInstance("SHA-256")
             .digest(contextString.toByteArray(Charsets.UTF_8))
+        var prk: ByteArray? = null
+        return try {
+            val extractMac = javax.crypto.Mac.getInstance("HmacSHA256")
+            extractMac.init(javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"))
+            prk = extractMac.doFinal(ikm)
 
-        val extractMac = javax.crypto.Mac.getInstance("HmacSHA256")
-        extractMac.init(javax.crypto.spec.SecretKeySpec(salt, "HmacSHA256"))
-        val prk = extractMac.doFinal(ikm)
-
-        val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
-        expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
-        expandMac.update(domain.toByteArray(Charsets.UTF_8))
-        expandMac.update(0x01.toByte())
-        return expandMac.doFinal()
+            val expandMac = javax.crypto.Mac.getInstance("HmacSHA256")
+            expandMac.init(javax.crypto.spec.SecretKeySpec(prk, "HmacSHA256"))
+            expandMac.update(domainBytes)
+            expandMac.update(0x01.toByte())
+            expandMac.doFinal()
+        } finally {
+            salt.fill(0)
+            prk?.fill(0)
+        }
     }
 }
