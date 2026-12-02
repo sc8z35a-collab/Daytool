@@ -2,7 +2,9 @@ package io.github.sc8z35a.daytool.security
 
 import java.security.MessageDigest
 import java.security.cert.X509Certificate
+import java.security.spec.ECPoint
 import java.util.Date
+import java.util.Locale
 
 /**
  * Pure-Kotlin helpers for Secua Z2 / TEPPEKI L8 & L17 (no Android dependencies, so they
@@ -32,6 +34,7 @@ object TeppekiCrypto {
     private const val TAG_ENUMERATED = 10
     private const val TAG_SEQUENCE = 16
     private const val TAG_SET = 17
+    private const val MAX_ATTESTATION_CHAIN_LEN = 16
 
     /** AuthorizationList tags (KeyMint / Keymaster attestation schema). */
     private const val TAG_ROOT_OF_TRUST = 704
@@ -88,8 +91,13 @@ object TeppekiCrypto {
         now: Date = Date(),
         rkpRoots: Set<String> = GOOGLE_RKP_ATTESTATION_ROOTS,
     ): ChainStatus {
-        if (chain.isEmpty()) return ChainStatus.INVALID
+        if (chain.isEmpty() || chain.size > MAX_ATTESTATION_CHAIN_LEN) return ChainStatus.INVALID
         return try {
+            val seenCerts = HashSet<String>(chain.size)
+            for (cert in chain) {
+                val encoded = cert.encoded ?: return ChainStatus.INVALID
+                if (!seenCerts.add(sha256Hex(encoded))) return ChainStatus.INVALID
+            }
             for (i in 0 until chain.size - 1) {
                 val subject = chain[i]
                 val issuer = chain[i + 1]
@@ -104,7 +112,8 @@ object TeppekiCrypto {
             if (!isValidCaCertificate(root)) return ChainStatus.INVALID
             if (root.issuerX500Principal != root.subjectX500Principal) return ChainStatus.INVALID
             root.verify(root.publicKey)
-            val rootPin = sha256Hex(root.publicKey.encoded)
+            val rootSpki = root.publicKey?.encoded ?: return ChainStatus.INVALID
+            val rootPin = sha256Hex(rootSpki)
             if (rootPin in rkpRoots) {
                 for (cert in chain) {
                     cert.checkValidity(now)
@@ -125,8 +134,17 @@ object TeppekiCrypto {
         return true
     }
 
-    private fun normalizeSerialHex(raw: String): String {
-        val cleaned = raw.trim().lowercase().removePrefix("0x").replace(":", "").replace(" ", "")
+    private val HEX_NON_EMPTY = Regex("^[0-9a-f]+$")
+
+    private fun normalizeSerialHexOrNull(raw: String): String? {
+        val cleaned = raw.trim()
+            .lowercase(Locale.ROOT)
+            .removePrefix("0x")
+            .replace(":", "")
+            .replace("-", "")
+            .replace(" ", "")
+            .replace("\t", "")
+        if (cleaned.isEmpty() || !HEX_NON_EMPTY.matches(cleaned)) return null
         return cleaned.trimStart('0').ifEmpty { "0" }
     }
 
@@ -134,16 +152,18 @@ object TeppekiCrypto {
     fun parseRevocationSnapshot(text: String): Set<String> =
         text.lineSequence()
             .map { it.substringBefore('#').trim() }
-            .filter { it.isNotEmpty() }
-            .map { normalizeSerialHex(it) }
+            .mapNotNull { normalizeSerialHexOrNull(it) }
             .toHashSet()
 
     /** Returns true if any certificate serial in [serials] appears in [revoked]. */
     fun isCertificateRevoked(serials: List<String>, revoked: Set<String>): Boolean =
-        serials.any { s -> normalizeSerialHex(s) in revoked }
+        serials.any { s ->
+            val norm = normalizeSerialHexOrNull(s)
+            norm != null && norm in revoked
+        }
 
     fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.ROOT, it) }
 
     fun readTlv(der: ByteArray, offset: Int, limit: Int = der.size): Tlv {
         require(offset >= 0 && limit <= der.size && offset < limit) { "DER: no element at $offset" }
@@ -153,16 +173,20 @@ object TeppekiCrypto {
         val constructed = (first and 0x20) != 0
         var tagNumber = first and 0x1F
         if (tagNumber == 0x1F) {
-            // High-tag-number form: base-128 with a continuation bit
+            // High-tag-number form (X.690 §8.1.2.4.2): base-128, no leading 0x00, value >= 31.
             tagNumber = 0
             var count = 0
             while (true) {
                 require(pos < limit && count < 4) { "DER: bad tag" }
                 val b = der[pos++].toInt() and 0xFF
+                if (count == 0) {
+                    require((b and 0x7F) != 0) { "DER: non-canonical high tag leading zero" }
+                }
                 tagNumber = (tagNumber shl 7) or (b and 0x7F)
                 count++
                 if (b and 0x80 == 0) break
             }
+            require(tagNumber >= 0x1F) { "DER: non-canonical high tag" }
         }
         require(pos < limit) { "DER: missing length" }
         var length = der[pos++].toInt() and 0xFF
@@ -170,10 +194,15 @@ object TeppekiCrypto {
             val bytes = length and 0x7F
             require(bytes in 1..3) { "DER: unsupported length" } // indefinite length is not DER
             length = 0
-            repeat(bytes) {
+            for (idx in 0 until bytes) {
                 require(pos < limit) { "DER: truncated length" }
-                length = (length shl 8) or (der[pos++].toInt() and 0xFF)
+                val lb = der[pos++].toInt() and 0xFF
+                if (idx == 0) {
+                    require(lb != 0) { "DER: non-canonical leading zero length" }
+                }
+                length = (length shl 8) or lb
             }
+            require(length >= 0x80) { "DER: non-canonical long-form length" }
         }
         require(length >= 0 && length <= limit - pos) { "DER: truncated value" }
         val end = pos + length
@@ -205,7 +234,7 @@ object TeppekiCrypto {
         val entry = authList.firstOrNull { it.tagClass == CLASS_CONTEXT && it.tagNumber == tagNum }
             ?: return null
         val inner = readTlv(der, entry.valueStart, entry.valueEnd)
-        require(inner.tagClass == CLASS_UNIVERSAL && inner.tagNumber == TAG_INTEGER)
+        require(inner.tagClass == CLASS_UNIVERSAL && inner.tagNumber == TAG_INTEGER && inner.next == entry.valueEnd)
         return smallInt(der, inner)
     }
 
@@ -217,9 +246,9 @@ object TeppekiCrypto {
             it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ATTESTATION_APPLICATION_ID
         } ?: return emptyList<String>() to emptyList()
         val octets = readTlv(der, entry.valueStart, entry.valueEnd)
-        require(octets.tagClass == CLASS_UNIVERSAL && octets.tagNumber == TAG_OCTET_STRING)
+        require(octets.tagClass == CLASS_UNIVERSAL && octets.tagNumber == TAG_OCTET_STRING && octets.next == entry.valueEnd)
         val appIdSeq = readTlv(der, octets.valueStart, octets.valueEnd)
-        require(appIdSeq.constructed && appIdSeq.tagNumber == TAG_SEQUENCE)
+        require(appIdSeq.constructed && appIdSeq.tagNumber == TAG_SEQUENCE && appIdSeq.next == octets.valueEnd)
         val parts = children(der, appIdSeq)
         require(parts.size >= 2)
         val packages = ArrayList<String>()
@@ -238,7 +267,7 @@ object TeppekiCrypto {
             for (digestTlv in children(der, parts[1])) {
                 if (digestTlv.tagNumber == TAG_OCTET_STRING) {
                     val dBytes = der.copyOfRange(digestTlv.valueStart, digestTlv.valueEnd)
-                    digests.add(dBytes.joinToString("") { "%02x".format(it) })
+                    digests.add(dBytes.joinToString("") { "%02x".format(Locale.ROOT, it) })
                 }
             }
         }
@@ -271,6 +300,39 @@ object TeppekiCrypto {
         val isHardwareBacked: Boolean
             get() = securityLevel == SecurityLevel.TRUSTED_ENVIRONMENT ||
                 securityLevel == SecurityLevel.STRONG_BOX
+
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is AttestationRecord) return false
+            return attestationVersion == other.attestationVersion &&
+                securityLevel == other.securityLevel &&
+                deviceLocked == other.deviceLocked &&
+                bootState == other.bootState &&
+                attestationChallenge.contentEquals(other.attestationChallenge) &&
+                (verifiedBootKey?.contentEquals(other.verifiedBootKey) ?: (other.verifiedBootKey == null)) &&
+                (verifiedBootHash?.contentEquals(other.verifiedBootHash) ?: (other.verifiedBootHash == null)) &&
+                osVersion == other.osVersion &&
+                osPatchLevel == other.osPatchLevel &&
+                bootPatchLevel == other.bootPatchLevel &&
+                applicationPackages == other.applicationPackages &&
+                applicationSignatureDigests == other.applicationSignatureDigests
+        }
+
+        override fun hashCode(): Int {
+            var result = attestationVersion
+            result = 31 * result + securityLevel.hashCode()
+            result = 31 * result + (deviceLocked?.hashCode() ?: 0)
+            result = 31 * result + bootState.hashCode()
+            result = 31 * result + attestationChallenge.contentHashCode()
+            result = 31 * result + (verifiedBootKey?.contentHashCode() ?: 0)
+            result = 31 * result + (verifiedBootHash?.contentHashCode() ?: 0)
+            result = 31 * result + (osVersion ?: 0)
+            result = 31 * result + (osPatchLevel ?: 0)
+            result = 31 * result + (bootPatchLevel ?: 0)
+            result = 31 * result + applicationPackages.hashCode()
+            result = 31 * result + applicationSignatureDigests.hashCode()
+            return result
+        }
     }
 
     /** Constant-time check that [record] carries the freshly generated [expectedChallenge]. */
@@ -294,8 +356,14 @@ object TeppekiCrypto {
             return !requirePresent
         }
         if (expectedPackage !in record.applicationPackages) return false
-        val normalizedSig = expectedSigningSha256.replace(":", "").trim().lowercase()
-        if (normalizedSig.length == 64) {
+        if (expectedSigningSha256.isNotBlank()) {
+            val normalizedSig = expectedSigningSha256
+                .replace(":", "")
+                .replace(" ", "")
+                .trim()
+                .lowercase(Locale.ROOT)
+            // Fail closed: if caller supplied a signing digest pin, it must be valid 64-hex and match.
+            if (!HEX_64.matches(normalizedSig)) return false
             return normalizedSig in record.applicationSignatureDigests
         }
         return true
@@ -407,12 +475,20 @@ object TeppekiCrypto {
         require(wrapper.tagClass == CLASS_UNIVERSAL && wrapper.tagNumber == TAG_OCTET_STRING)
         require(wrapper.next == extensionValue.size)
         val description = readTlv(extensionValue, wrapper.valueStart, wrapper.valueEnd)
-        require(description.tagClass == CLASS_UNIVERSAL && description.constructed && description.tagNumber == TAG_SEQUENCE)
+        require(
+            description.tagClass == CLASS_UNIVERSAL &&
+                description.constructed &&
+                description.tagNumber == TAG_SEQUENCE &&
+                description.next == wrapper.valueEnd,
+        )
         val fields = children(extensionValue, description)
         require(fields.size >= 8)
         require(fields[0].tagClass == CLASS_UNIVERSAL && fields[0].tagNumber == TAG_INTEGER)
         require(fields[1].tagClass == CLASS_UNIVERSAL && fields[1].tagNumber == TAG_ENUMERATED)
+        require(fields[2].tagClass == CLASS_UNIVERSAL && fields[2].tagNumber == TAG_INTEGER)
+        require(fields[3].tagClass == CLASS_UNIVERSAL && fields[3].tagNumber == TAG_ENUMERATED)
         require(fields[4].tagClass == CLASS_UNIVERSAL && fields[4].tagNumber == TAG_OCTET_STRING)
+        require(fields[5].tagClass == CLASS_UNIVERSAL && fields[5].tagNumber == TAG_OCTET_STRING)
         val version = smallInt(extensionValue, fields[0])
         val level = when (smallInt(extensionValue, fields[1])) {
             0 -> SecurityLevel.SOFTWARE
@@ -441,7 +517,12 @@ object TeppekiCrypto {
         if (rootOfTrust != null) {
             // EXPLICIT tagging: the tagged element contains the RootOfTrust SEQUENCE
             val sequence = readTlv(extensionValue, rootOfTrust.valueStart, rootOfTrust.valueEnd)
-            require(sequence.tagClass == CLASS_UNIVERSAL && sequence.constructed && sequence.tagNumber == TAG_SEQUENCE)
+            require(
+                sequence.tagClass == CLASS_UNIVERSAL &&
+                    sequence.constructed &&
+                    sequence.tagNumber == TAG_SEQUENCE &&
+                    sequence.next == rootOfTrust.valueEnd,
+            )
             val parts = children(extensionValue, sequence)
             require(parts.size >= 3)
             require(parts[0].tagClass == CLASS_UNIVERSAL && !parts[0].constructed && parts[0].tagNumber == TAG_OCTET_STRING)
@@ -513,13 +594,25 @@ object TeppekiCrypto {
         ) { "not an ECDSA signature" }
         val out = ByteArray(componentSize * 2)
         for ((i, part) in parts.withIndex()) {
-            require(part.valueEnd > part.valueStart) { "empty signature component" }
+            val partLen = part.valueEnd - part.valueStart
+            require(partLen > 0) { "empty signature component" }
             require((der[part.valueStart].toInt() and 0x80) == 0) { "negative signature component" }
-            var start = part.valueStart
-            // Positive INTEGERs may carry a leading 0x00; drop leading zeros
-            while (start < part.valueEnd - 1 && der[start].toInt() == 0) start++
+            // X.690 §8.3.2: a leading 0x00 is only legal in DER INTEGER when the next byte has bit 7 set.
+            if (partLen > 1 && der[part.valueStart].toInt() == 0) {
+                require((der[part.valueStart + 1].toInt() and 0x80) != 0) { "non-canonical signature padding" }
+            }
+            val start = if (partLen > 1 && der[part.valueStart].toInt() == 0) part.valueStart + 1 else part.valueStart
             val len = part.valueEnd - start
             require(len in 1..componentSize) { "signature component too long" }
+            // FIPS 186-4 / SEC 1: ECDSA signature components r and s must be strictly non-zero.
+            var allZero = true
+            for (k in start until part.valueEnd) {
+                if (der[k].toInt() != 0) {
+                    allZero = false
+                    break
+                }
+            }
+            require(!allZero) { "zero signature component" }
             System.arraycopy(der, start, out, (i + 1) * componentSize - len, len)
         }
         return out
@@ -536,7 +629,7 @@ object TeppekiCrypto {
     /**
      * The device key signs only the two proof messages
      * (`daytool-bind-v1` at sign-in, `daytool-refresh-v1` at refresh):
-     * prefix, a device ID of at most 128 characters, and a lowercase SHA-256 hex digest.
+     * prefix, a device ID of at most 128 printable ASCII characters, and a lowercase SHA-256 hex digest.
      * Code that can call the method channel cannot get a signature over anything else.
      */
     fun isProofMessage(message: String): Boolean {
@@ -545,16 +638,18 @@ object TeppekiCrypto {
         val (prefix, deviceId, digest) = parts
         return (prefix == REFRESH_PREFIX || prefix == SIGN_IN_PREFIX) &&
             deviceId.isNotEmpty() && deviceId.length <= 128 &&
+            deviceId.all { it.code in 0x21..0x7E } &&
             HEX_64.matches(digest)
     }
 
     // --- L17: RFC 9449 DPoP proof helpers ---
 
     private val BASE64URL_SHA256 = Regex("[A-Za-z0-9_-]{43}")
+    private val ENCODED_CTRL_OR_SEP = Regex("(?i)%(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c)")
 
     /**
      * Restricts DPoP signing to safe HTTP methods (`GET`/`POST`) and canonical `https://` URLs
-     * without query or fragment components (or localhost in debug mode).
+     * without query, fragment, traversal segments, or non-ASCII spoofing (or localhost in debug mode).
      */
     fun isValidDpopRequest(
         htm: String,
@@ -562,16 +657,17 @@ object TeppekiCrypto {
         ath: String? = null,
         allowInsecureLocalhost: Boolean = false,
     ): Boolean {
-        val method = htm.trim().uppercase()
+        val method = htm.trim().uppercase(Locale.ROOT)
         if (method != "GET" && method != "POST") return false
         if (htu.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmedUrl = htu.trim()
         if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
+        // Printable ASCII only (blocks spaces, C0/C1 controls, Unicode BiDi/homograph spoofing).
+        if (!trimmedUrl.all { it.code in 0x21..0x7E }) return false
         if (trimmedUrl.contains('?') ||
             trimmedUrl.contains('#') ||
             trimmedUrl.contains('\\') ||
-            trimmedUrl.contains('@') ||
-            trimmedUrl.any { it.isWhitespace() }
+            trimmedUrl.contains('@')
         ) {
             return false
         }
@@ -580,17 +676,37 @@ object TeppekiCrypto {
         } catch (_: Exception) {
             return false
         }
-        val scheme = parsed.scheme?.lowercase() ?: return false
-        val host = parsed.host?.lowercase() ?: return false
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return false
+        val host = parsed.host?.lowercase(Locale.ROOT) ?: return false
         if (host.isEmpty() || parsed.rawUserInfo != null || parsed.rawQuery != null || parsed.rawFragment != null) {
             return false
         }
         if (parsed.port != -1 && parsed.port !in 1..65535) return false
+        val rawPath = parsed.rawPath.orEmpty()
+        if (rawPath.contains("//") || ENCODED_CTRL_OR_SEP.containsMatchIn(rawPath)) {
+            return false
+        }
+        if (rawPath.isNotEmpty()) {
+            val segments = rawPath.split('/')
+            if (segments.any { it == "." || it == ".." }) return false
+        }
         val schemeOk = scheme == "https" ||
             (allowInsecureLocalhost && scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
         if (!schemeOk) return false
         if (ath != null && !BASE64URL_SHA256.matches(ath)) return false
         return true
+    }
+
+    /** Canonicalizes a validated DPoP `htu` by lowercasing ASCII scheme and host per RFC 9449 §4.2. */
+    fun canonicalizeDpopHtu(htu: String): String {
+        val trimmed = htu.trim()
+        val parsed = java.net.URI(trimmed)
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT) ?: return trimmed
+        val host = parsed.host?.lowercase(Locale.ROOT) ?: return trimmed
+        val isDefaultPort = (scheme == "https" && parsed.port == 443) || (scheme == "http" && parsed.port == 80)
+        val portPart = if (parsed.port != -1 && !isDefaultPort) ":${parsed.port}" else ""
+        val pathPart = parsed.rawPath.orEmpty()
+        return "$scheme://$host$portPart$pathPart"
     }
 
     private const val BASE64URL_ALPHABET =
@@ -633,6 +749,8 @@ object TeppekiCrypto {
      */
     fun ecPublicKeyToJwk(publicKey: java.security.interfaces.ECPublicKey): Map<String, String> {
         val w = publicKey.w
+        require(w != ECPoint.POINT_INFINITY) { "EC public key is point at infinity" }
+        require(publicKey.params.curve.field.fieldSize == 256) { "EC public key is not P-256" }
         val x = bigIntToFixedUnsigned(w.affineX, 32)
         val y = bigIntToFixedUnsigned(w.affineY, 32)
         return linkedMapOf(
@@ -644,6 +762,7 @@ object TeppekiCrypto {
     }
 
     private fun bigIntToFixedUnsigned(value: java.math.BigInteger, size: Int): ByteArray {
+        require(value.signum() >= 0) { "EC coordinate must be non-negative" }
         val raw = value.toByteArray()
         val out = ByteArray(size)
         var srcStart = 0
@@ -672,9 +791,9 @@ object TeppekiCrypto {
         val domainBytes = domain.toByteArray(Charsets.UTF_8)
         require(domainBytes.isNotEmpty() && domainBytes.size <= 128) { "invalid domain" }
         val contextString =
-            "SECUA-Z2-PERSIST-v1|pin=${signingPinHex.trim().lowercase()}" +
+            "SECUA-Z2-PERSIST-v1|pin=${signingPinHex.trim().lowercase(Locale.ROOT)}" +
                 "|locked=${if (deviceLocked) "1" else "0"}" +
-                "|boot=${bootState.trim().uppercase()}"
+                "|boot=${bootState.trim().uppercase(Locale.ROOT)}"
         val salt = MessageDigest.getInstance("SHA-256")
             .digest(contextString.toByteArray(Charsets.UTF_8))
         var prk: ByteArray? = null

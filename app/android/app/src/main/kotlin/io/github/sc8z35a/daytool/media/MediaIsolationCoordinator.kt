@@ -6,10 +6,12 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.os.ParcelFileDescriptor
@@ -29,6 +31,9 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object MediaIsolationCoordinator {
 
+    private const val MIN_TIMEOUT_MS = 500L
+    private const val MAX_TIMEOUT_MS = 30_000L
+
     private val isolatedDispatchCount = AtomicInteger(0)
 
     data class IsolationPosture(
@@ -38,14 +43,27 @@ object MediaIsolationCoordinator {
         val detailJa: String,
     )
 
+    internal fun isExpectedHwWorkerProcess(processName: String?, mainPackage: String): Boolean {
+        if (mainPackage.isBlank()) return false
+        return processName == "$mainPackage:media_worker"
+    }
+
+    private fun getServiceInfoCompat(pm: PackageManager, component: ComponentName): ServiceInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getServiceInfo(component, PackageManager.ComponentInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getServiceInfo(component, 0)
+        }
+
     fun verifyManifestIsolation(context: Context): IsolationPosture {
         val pm = context.packageManager
         val pkg = context.packageName
 
         val tier1Ok = try {
-            val info = pm.getServiceInfo(
+            val info = getServiceInfoCompat(
+                pm,
                 ComponentName(pkg, MediaIsolatedWorkerService::class.java.name),
-                0,
             )
             !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
         } catch (_: Throwable) {
@@ -53,12 +71,11 @@ object MediaIsolationCoordinator {
         }
 
         val tier2Ok = try {
-            val info = pm.getServiceInfo(
+            val info = getServiceInfoCompat(
+                pm,
                 ComponentName(pkg, MediaHwWorkerService::class.java.name),
-                0,
             )
-            val proc = info.processName.orEmpty()
-            !info.exported && proc.endsWith(":media_worker") && proc != pkg
+            !info.exported && isExpectedHwWorkerProcess(info.processName, pkg)
         } catch (_: Throwable) {
             false
         }
@@ -80,10 +97,17 @@ object MediaIsolationCoordinator {
         )
     }
 
+    private fun isMainThread(): Boolean = try {
+        val main = Looper.getMainLooper()
+        main != null && Looper.myLooper() === main
+    } catch (_: Throwable) {
+        false
+    }
+
     /**
      * Executes a single disposable isolated-process IPC request with read-only [inputFd]
      * (and optional write-only [outputFd]), closing and unbinding immediately on completion.
-     * Returns null if binding or IPC times out so the caller can decide fallback policy.
+     * Returns null if called on the main thread or if binding/IPC times out so the caller can decide fallback policy.
      */
     fun runIsolatedJob(
         context: Context,
@@ -93,7 +117,10 @@ object MediaIsolationCoordinator {
         maxDimension: Int? = null,
         timeoutMs: Long = 8_000L,
     ): Bundle? {
-        val appContext = context.applicationContext
+        if (isMainThread()) return null
+        val boundedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs)
+        val appContext = context.applicationContext ?: context
         val replyThread = HandlerThread("daytool-isolated-reply").apply { start() }
         val connectedLatch = CountDownLatch(1)
         val replyLatch = CountDownLatch(1)
@@ -119,16 +146,19 @@ object MediaIsolationCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
             }
 
             override fun onBindingDied(name: ComponentName?) {
+                serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
             }
 
             override fun onNullBinding(name: ComponentName?) {
+                serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
             }
@@ -139,7 +169,8 @@ object MediaIsolationCoordinator {
         return try {
             bindCalled = true
             val bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
+            val connectBudgetMs = (boundedTimeoutMs / 2).coerceAtLeast(100L)
+            if (!bound || !connectedLatch.await(connectBudgetMs, TimeUnit.MILLISECONDS)) {
                 return null
             }
             val remote = serviceRef.get() ?: return null
@@ -157,7 +188,8 @@ object MediaIsolationCoordinator {
                 replyTo = replyMessenger
             }
             remote.send(msg)
-            if (!replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+            if (remainingMs <= 0L || !replyLatch.await(remainingMs, TimeUnit.MILLISECONDS)) {
                 return null
             }
             val res = resultRef.get()
