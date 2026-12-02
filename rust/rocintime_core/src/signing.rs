@@ -175,12 +175,11 @@ impl DualPqKeypair {
             .sign_randomized(msg, ctx, &mut rng)
             .map_err(|_| RocinError::Crypto("ML-DSA-65 sign failed"))?;
 
-        let mut opt_rand: [u8; 16] = random_array()?;
+        let opt_rand = zeroize::Zeroizing::new(random_array::<16>()?);
         let slh_sig = self
             .slh
-            .try_sign_with_context(msg, ctx, Some(&opt_rand))
+            .try_sign_with_context(msg, ctx, Some(&*opt_rand))
             .map_err(|_| RocinError::Crypto("SLH-DSA sign failed"))?;
-        opt_rand.zeroize();
 
         Ok(DualPqSignature {
             mldsa65_sig: ml_sig.encode().to_vec(),
@@ -270,33 +269,69 @@ pub fn verify_wasm_for_embed(
         ));
     }
 
-    let parsed_sig: Option<(Option<String>, crate::capsule::DualPqSigHex)> = match sig_json {
+    let parsed_sig: Option<(
+        Option<String>,
+        crate::capsule::DualPqSigHex,
+        DualPqSignature,
+    )> = match sig_json {
         Some(raw) if !raw.trim().is_empty() => {
             let v: serde_json::Value = serde_json::from_str(raw)
                 .map_err(|e| RocinError::Format(format!("invalid wasm sig json: {e}")))?;
-            let ml_hex = v["mldsa65_sig_hex"]
-                .as_str()
+            let obj = v
+                .as_object()
+                .ok_or_else(|| RocinError::Format("wasm sig json must be an object".into()))?;
+            let ml_hex = obj
+                .get("mldsa65_sig_hex")
+                .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| RocinError::Format("missing mldsa65_sig_hex".into()))?
                 .to_string();
-            let slh_hex = v["slh_dsa_sha2_128s_sig_hex"]
-                .as_str()
+            let slh_hex = obj
+                .get("slh_dsa_sha2_128s_sig_hex")
+                .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| RocinError::Format("missing slh_dsa_sha2_128s_sig_hex".into()))?
                 .to_string();
-            let sha_opt = v["wasm_sha512_hex"].as_str().map(str::to_string);
+            let mldsa65_sig = crate::capsule::hex_decode(&ml_hex)?;
+            let slh_dsa_sig = crate::capsule::hex_decode(&slh_hex)?;
+            if mldsa65_sig.len() != MLDSA65_SIG_LEN
+                || slh_dsa_sig.len() != SLH_DSA_SHA2_128S_SIG_LEN
+            {
+                return Err(RocinError::SignatureInvalid(
+                    "bundled decryptor.wasm PQC signature length mismatch",
+                ));
+            }
+            let sha_opt = match obj.get("wasm_sha512_hex") {
+                Some(val) => {
+                    let s = val.as_str().ok_or_else(|| {
+                        RocinError::Format("wasm_sha512_hex must be a string".into())
+                    })?;
+                    if s.len() != 128 {
+                        return Err(RocinError::SignatureInvalid(
+                            "bundled decryptor.wasm SHA-512 hex length invalid",
+                        ));
+                    }
+                    Some(s.to_string())
+                }
+                None => None,
+            };
             Some((
                 sha_opt,
                 crate::capsule::DualPqSigHex {
                     mldsa65_sig_hex: ml_hex,
                     slh_dsa_sha2_128s_sig_hex: slh_hex,
                 },
+                DualPqSignature {
+                    mldsa65_sig,
+                    slh_dsa_sig,
+                },
             ))
         }
         _ => None,
     };
 
-    if let Some((Some(expected_sha), _)) = &parsed_sig {
+    if let Some((Some(expected_sha), _, _)) = &parsed_sig {
         let actual_sha: [u8; 64] = Sha512::digest(wasm_bytes).into();
-        if crate::capsule::hex_encode(&actual_sha) != *expected_sha {
+        let actual_hex = crate::capsule::hex_encode(&actual_sha);
+        if !daytool_crypto_common::secure::ct_eq(actual_hex.as_bytes(), expected_sha.as_bytes()) {
             return Err(RocinError::SignatureInvalid(
                 "bundled decryptor.wasm SHA-512 mismatch",
             ));
@@ -305,13 +340,9 @@ pub fn verify_wasm_for_embed(
 
     match pinned_pk {
         Some(pk) => {
-            let (_, sig_hex) = parsed_sig.ok_or(RocinError::SignatureInvalid(
+            let (_, sig_hex, sig) = parsed_sig.ok_or(RocinError::SignatureInvalid(
                 "pinned release build requires Dual PQC signature for decryptor.wasm",
             ))?;
-            let sig = DualPqSignature {
-                mldsa65_sig: crate::capsule::hex_decode(&sig_hex.mldsa65_sig_hex)?,
-                slh_dsa_sig: crate::capsule::hex_decode(&sig_hex.slh_dsa_sha2_128s_sig_hex)?,
-            };
             if !pk.verify(wasm_bytes, CTX_WASM_V1, &sig) {
                 return Err(RocinError::SignatureInvalid(
                     "bundled decryptor.wasm Dual PQC signature verification failed",
@@ -319,7 +350,7 @@ pub fn verify_wasm_for_embed(
             }
             Ok(Some(sig_hex))
         }
-        None => Ok(parsed_sig.map(|(_, s)| s)),
+        None => Ok(parsed_sig.map(|(_, s, _)| s)),
     }
 }
 

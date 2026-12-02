@@ -607,6 +607,8 @@ def hash_to_g1(msg: bytes, dst: bytes = QUICKNET_G1_DST) -> Tuple[Fp, Fp]:
 # HKDF-SHA-512, Dual-AEAD, Crockford Recovery Sheet, IBE Unseal
 # ============================================================================
 def hkdf_sha512(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
+    if length < 0 or length > 255 * 64:
+        raise ValueError(f"HKDF-SHA-512 output length out of bounds: {length}")
     prk = hmac.new(salt, ikm, hashlib.sha512).digest()
     okm = bytearray()
     t = b""
@@ -619,6 +621,10 @@ def hkdf_sha512(salt: bytes, ikm: bytes, info: bytes, length: int) -> bytes:
 
 
 def dual_open(key_mat_72: bytes, counter: int, aad: bytes, ct: bytes) -> bytes:
+    if len(key_mat_72) != 72:
+        raise ValueError("Dual-AEAD key material must be 72 bytes")
+    if len(ct) < 32:
+        raise ValueError("Dual-AEAD ciphertext shorter than 32-byte tags")
     k_aes = key_mat_72[0:32]
     k_chacha = key_mat_72[32:64]
     n_aes = key_mat_72[64:68] + struct.pack(">Q", counter)
@@ -628,6 +634,10 @@ def dual_open(key_mat_72: bytes, counter: int, aad: bytes, ct: bytes) -> bytes:
 
 
 def ibe_unseal(pk_g2_bytes: bytes, round_num: int, sig_g1_bytes: bytes, u_bytes: bytes, v_bytes: bytes, w_bytes: bytes) -> bytes:
+    if round_num < 1:
+        raise ValueError("IBE round must be >= 1")
+    if len(v_bytes) != 32 or len(w_bytes) != 32:
+        raise ValueError("IBE ciphertext V and W must each be 32 bytes")
     pk_g2 = decode_g2(pk_g2_bytes)
     sig_g1 = decode_g1(sig_g1_bytes)
     u_pt = decode_g2(u_bytes)
@@ -683,7 +693,10 @@ def parse_recovery_sheet(lines: list[str]) -> bytes:
         bits = 0
         out = bytearray()
         for ch in cleaned:
-            bit_buf = (bit_buf << 5) | CROCKFORD_MAP[ch]
+            val = CROCKFORD_MAP.get(ch)
+            if val is None:
+                raise ValueError(f"Line {idx + 1} contains invalid Crockford character: {ch!r}")
+            bit_buf = (bit_buf << 5) | val
             bits += 5
             if bits >= 8:
                 bits -= 8
@@ -704,35 +717,79 @@ TIER_PARAMS = {
     1: (64 * 1024, 64 * 1024 + 64, 16 * 1024, 4),
     2: (256 * 1024, 256 * 1024 + 64, 64 * 1024, 4),
 }
+MAX_ARGON2_M_KIB = 1024 * 1024
+MAX_ARGON2_T_COST = 32
+MAX_ARGON2_P_LANES = 32
+MAX_ARCHIVE_ENTRIES = 1024
+MAX_NAME_LEN = 255
+DRAND_CHAIN_HASH = bytes.fromhex(
+    "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
+)
+
+
+def _validate_archive_filename(name: str) -> str:
+    if not name or len(name.encode("utf-8")) > MAX_NAME_LEN:
+        raise ValueError("Invalid archive item filename length")
+    if (
+        name in (".", "..")
+        or name.endswith(".")
+        or name.endswith(" ")
+        or "/" in name
+        or "\\" in name
+        or ":" in name
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in name)
+        or any(c in '*?"<>|' for c in name)
+    ):
+        raise ValueError(f"Unsafe archive filename: {name!r}")
+    return name
 
 
 def parse_superblock_body(body: bytes) -> dict:
-    if hashlib.sha512(body[:-64]).digest() != body[-64:]:
+    if len(body) < 128:
+        raise ValueError("Superblock body too short")
+    if not hmac.compare_digest(hashlib.sha512(body[:-64]).digest(), body[-64:]):
         raise ValueError("Superblock SHA-512 mismatch")
     b = body[:-64]
     p = 0
 
     def take(n: int) -> bytes:
         nonlocal p
+        if n < 0 or p + n > len(b):
+            raise ValueError("Truncated Superblock body")
         s = b[p : p + n]
         p += n
         return s
 
     fmt_ver = struct.unpack(">H", take(2))[0]
+    if fmt_ver != 1:
+        raise ValueError(f"Unsupported Superblock format version: {fmt_ver}")
     layer_depth = take(1)[0]
     outer_wrap_flags = struct.unpack(">I", take(4))[0]
     decoy_slot_flags = struct.unpack(">I", take(4))[0]
+    if layer_depth != 0 or outer_wrap_flags != 0 or decoy_slot_flags != 0:
+        raise ValueError("Unsupported non-zero v1.0 Superblock extension flags")
     mode = take(1)[0]
-    is_test = take(1)[0] != 0
+    if mode not in (1, 2):
+        raise ValueError(f"Invalid Superblock protection mode: {mode}")
+    is_test_raw = take(1)[0]
+    if is_test_raw not in (0, 1):
+        raise ValueError(f"Invalid Superblock domain flag: {is_test_raw}")
+    is_test = is_test_raw != 0
     tier = take(1)[0]
+    if tier not in TIER_PARAMS:
+        raise ValueError(f"Invalid Superblock tier: {tier}")
     padded_plain_len = struct.unpack(">Q", take(8))[0]
     capsule_id = take(16)
     capsule_salt = take(32)
     created_round = struct.unpack(">Q", take(8))[0]
     unlock_round = struct.unpack(">Q", take(8))[0]
     unlock_utc = struct.unpack(">Q", take(8))[0]
+    if unlock_round == 0:
+        raise ValueError("Superblock unlock_round must be >= 1")
 
     slot_count = take(1)[0]
+    if slot_count == 0 or slot_count > 8:
+        raise ValueError(f"Invalid timelock_slots count: {slot_count}")
     slots = []
     for _ in range(slot_count):
         st = take(1)[0]
@@ -741,12 +798,22 @@ def parse_superblock_body(body: bytes) -> dict:
         u = take(96)
         v = take(32)
         w = take(32)
+        if st != 1 or not hmac.compare_digest(ch, DRAND_CHAIN_HASH) or sr != unlock_round:
+            raise ValueError("Superblock timelock slot inconsistent with drand quicknet header")
         slots.append({"slot_type": st, "chain_hash": ch, "unlock_round": sr, "u": u, "v": v, "w": w})
 
     has_user = take(1)[0]
+    if has_user not in (0, 1):
+        raise ValueError(f"Invalid user_slots presence flag: {has_user}")
     user_slots = None
     if has_user == 1:
         m_kib, t_cost, p_lanes = struct.unpack(">III", take(12))
+        if not (
+            64 <= m_kib <= MAX_ARGON2_M_KIB
+            and 1 <= t_cost <= MAX_ARGON2_T_COST
+            and 1 <= p_lanes <= MAX_ARGON2_P_LANES
+        ):
+            raise ValueError(f"Argon2id params out of bounds: m={m_kib} t={t_cost} p={p_lanes}")
         pw_salt = take(32)
         rc_salt = take(32)
         pw_wrap = take(64)
@@ -760,10 +827,24 @@ def parse_superblock_body(body: bytes) -> dict:
             "pw_wrap": pw_wrap,
             "rc_wrap": rc_wrap,
         }
+    if (mode == 1 and user_slots is None) or (mode == 2 and user_slots is not None):
+        raise ValueError("Superblock protection mode inconsistent with user_slots")
 
     root_count = struct.unpack(">I", take(4))[0]
+    if root_count == 0 or root_count > 10_000:
+        raise ValueError(f"Invalid super_stripe_roots count: {root_count}")
     ss_roots = [take(32) for _ in range(root_count)]
     merkle_root = take(32)
+    if p != len(b):
+        raise ValueError("Trailing bytes in Superblock body")
+
+    cm = hashlib.sha256()
+    cm.update(b"RT1/capsule-merkle/v1")
+    cm.update(struct.pack(">Q", len(ss_roots)))
+    for r in ss_roots:
+        cm.update(r)
+    if not hmac.compare_digest(cm.digest(), merkle_root):
+        raise ValueError("Superblock capsule_merkle_root inconsistent with super_stripe_roots")
 
     # Recompute header_core_hash identically to SPEC_V1.md / Superblock::header_core_hash
     hc = hashlib.sha256()
@@ -800,6 +881,8 @@ def parse_superblock_body(body: bytes) -> dict:
 
 
 def extract_rtime_and_superblock(zip_path: str) -> Tuple[bytes, dict]:
+    import zlib
+
     with open(zip_path, "rb") as f:
         raw_blob = f.read()
     rtime = None
@@ -815,18 +898,40 @@ def extract_rtime_and_superblock(zip_path: str) -> Tuple[bytes, dict]:
         hit = blob.find(SUPERBLOCK_MAGIC, pos)
         if hit == -1:
             raise ValueError("No valid Rocin'Time Superblock found")
+        if hit + 64 > len(blob):
+            raise ValueError("No valid Rocin'Time Superblock found")
         hdr = blob[hit : hit + 64]
+        expected_crc = struct.unpack(">I", hdr[60:64])[0]
+        if (zlib.crc32(hdr[:60]) & 0xFFFFFFFF) != expected_crc:
+            pos = hit + 1
+            continue
         tier = hdr[18]
         sb_len = struct.unpack(">I", hdr[20:24])[0]
         sb_off = struct.unpack(">Q", hdr[24:32])[0]
         total_len = struct.unpack(">Q", hdr[32:40])[0]
         body_len = struct.unpack(">I", hdr[40:44])[0]
+        if tier not in TIER_PARAMS or sb_len != TIER_PARAMS[tier][2] or hit + sb_len > len(blob):
+            pos = hit + 1
+            continue
         slice_len = (sb_len - 192) // 32
-        data_bytes = blob[hit + 192 : hit + 192 + 16 * slice_len]
+        data_capacity = 16 * slice_len
+        if body_len < 128 or body_len > data_capacity or hit < sb_off:
+            pos = hit + 1
+            continue
+        rtime_start = hit - sb_off
+        if total_len < sb_len or rtime_start + total_len > len(blob):
+            pos = hit + 1
+            continue
+        data_bytes = blob[hit + 192 : hit + 192 + data_capacity]
         body = data_bytes[:body_len]
+        if not hmac.compare_digest(hashlib.sha256(body).digest()[:16], hdr[44:60]):
+            pos = hit + 1
+            continue
         try:
             sb = parse_superblock_body(body)
-            rtime_start = hit - sb_off
+            if sb["tier"] != tier:
+                pos = hit + 1
+                continue
             return blob[rtime_start : rtime_start + total_len], sb
         except Exception:
             pos = hit + 1
@@ -886,9 +991,14 @@ def decrypt_capsule_file(
     root_dek = hkdf_sha512(sb["capsule_salt"], ikm, domain + sb["header_core_hash"], 64)
 
     chunk_plain_len, shard_len, sb_len, interleave = TIER_PARAMS[sb["tier"]]
+    unit = chunk_plain_len * interleave
+    if sb["padded_plain_len"] == 0 or sb["padded_plain_len"] % unit != 0:
+        raise ValueError("Superblock padded_plain_len not aligned to tier geometry")
     total_chunks = sb["padded_plain_len"] // chunk_plain_len
     max_per_ss = interleave * 64
     ss_count = (total_chunks + max_per_ss - 1) // max_per_ss
+    if ss_count != len(sb["ss_roots"]):
+        raise ValueError("Superblock super_stripe_roots count mismatch")
     mid_after = ss_count // 2 if ss_count >= 2 else ss_count
 
     cursor = sb_len
@@ -901,8 +1011,11 @@ def decrypt_capsule_file(
         total_shards = interleave * 2 * k
         data_region = total_shards * shard_len
         tmr_len = 3 * total_shards * 32
-        ss_bytes = rtime[cursor : cursor + data_region + tmr_len]
-        cursor += data_region + tmr_len
+        ss_len = data_region + tmr_len
+        if cursor + ss_len > len(rtime):
+            raise ValueError(f"Super-Stripe {ss_idx} truncated")
+        ss_bytes = rtime[cursor : cursor + ss_len]
+        cursor += ss_len
         if ss_idx + 1 == mid_after:
             cursor += sb_len
 
@@ -911,11 +1024,13 @@ def decrypt_capsule_file(
             for s in range(interleave):
                 flat = slot * interleave + s
                 shard = ss_bytes[flat * shard_len : (flat + 1) * shard_len]
+                if len(shard) != shard_len:
+                    raise ValueError("Truncated shard")
                 c_idx = global_chunk + slot * interleave + s
                 is_final = 1 if (c_idx + 1 == total_chunks) else 0
                 c_salt = shard[0:16]
                 p_len = struct.unpack(">I", shard[16:20])[0]
-                if p_len != chunk_plain_len or shard[20] != is_final:
+                if p_len != chunk_plain_len or shard[20] != is_final or shard[21:32] != b"\x00" * 11:
                     raise ValueError(f"Chunk {c_idx} header mismatch")
                 ck = hkdf_sha512(c_salt, root_dek, b"RT1/chunk" + struct.pack(">Q", c_idx), 72)
                 aad = b"RTIME1\x00\x00" + sb["capsule_id"] + bytes([sb["layer_depth"]]) + struct.pack(">QBI", c_idx, is_final, p_len)
@@ -924,31 +1039,55 @@ def decrypt_capsule_file(
         global_chunk += n_chunks
 
     # Decode inner TLV archive (SPEC_V1.md §5)
-    if padded_plain[0:8] != ARCHIVE_MAGIC:
+    if len(padded_plain) < 20 or padded_plain[0:8] != ARCHIVE_MAGIC:
         raise ValueError("Invalid inner TLV magic")
     count = struct.unpack(">I", padded_plain[8:12])[0]
     raw_end = struct.unpack(">Q", padded_plain[12:20])[0]
+    if count == 0 or count > MAX_ARCHIVE_ENTRIES:
+        raise ValueError(f"Invalid inner TLV entry count: {count}")
+    if raw_end < 20 or raw_end > len(padded_plain):
+        raise ValueError("Inner archive raw_end out of bounds")
     os.makedirs(out_dir, exist_ok=True)
     pos = 20
     extracted = []
+    seen_names: set[str] = set()
     for _ in range(count):
-        pos += 1  # entry_type
+        if pos + 3 > raw_end:
+            raise ValueError("Truncated inner TLV entry header")
+        entry_type = padded_plain[pos]
+        if entry_type not in (1, 2, 3):
+            raise ValueError(f"Unknown inner TLV entry_type: {entry_type}")
+        pos += 1
         nlen = struct.unpack(">H", padded_plain[pos : pos + 2])[0]
         pos += 2
-        name = os.path.basename(padded_plain[pos : pos + nlen].decode("utf-8"))
+        if nlen == 0 or nlen > MAX_NAME_LEN or pos + nlen + 2 > raw_end:
+            raise ValueError("Invalid inner TLV filename length")
+        name = _validate_archive_filename(bytes(padded_plain[pos : pos + nlen]).decode("utf-8"))
+        if name in seen_names:
+            raise ValueError(f"Duplicate inner TLV filename: {name}")
+        seen_names.add(name)
         pos += nlen
         mlen = struct.unpack(">H", padded_plain[pos : pos + 2])[0]
-        pos += 2 + mlen
+        pos += 2
+        if mlen > MAX_NAME_LEN or pos + mlen + 8 > raw_end:
+            raise ValueError("Invalid inner TLV mime length")
+        pos += mlen
         dlen = struct.unpack(">Q", padded_plain[pos : pos + 8])[0]
         pos += 8
+        if pos + dlen + 32 > raw_end:
+            raise ValueError("Truncated inner TLV entry payload")
         data = bytes(padded_plain[pos : pos + dlen])
         pos += dlen
         want_sha = bytes(padded_plain[pos : pos + 32])
         pos += 32
-        if hashlib.sha256(data).digest() != want_sha:
+        if not hmac.compare_digest(hashlib.sha256(data).digest(), want_sha):
             raise ValueError(f"SHA-256 mismatch for {name}")
         out_p = os.path.join(out_dir, name)
-        with open(out_p, "wb") as f:
+        if os.path.islink(out_p):
+            raise ValueError(f"Refusing to overwrite symlink: {out_p}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(out_p, flags, 0o600)
+        with os.fdopen(fd, "wb") as f:
             f.write(data)
         extracted.append(out_p)
     if pos != raw_end:

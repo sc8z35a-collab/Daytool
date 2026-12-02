@@ -26,7 +26,11 @@ use rocintime_core::streaming::{
 };
 use rocintime_core::tlock_ibe::{BlsfulBackend, PairingBackend};
 use sha2::{Digest, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_CLI_WASM_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CLI_JSON_BYTES: u64 = 1024 * 1024;
+const MAX_CLI_RECOVERY_BYTES: u64 = 64 * 1024;
 
 fn usage() {
     eprintln!(
@@ -41,6 +45,21 @@ fn usage() {
          \x20 verify-wasm --pub <pub.json> --wasm <rocintime_wasm.wasm> --sig <sig.json>\n\
          \x20 kat"
     );
+}
+
+fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    fs::read(path).map_err(|e| e.to_string())
+}
+
+fn read_bounded_string(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let bytes = read_bounded(path, max_bytes, label)?;
+    String::from_utf8(bytes).map_err(|e| format!("{label} invalid UTF-8: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -77,7 +96,7 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut kind_str = String::from("text");
     let mut current_round: Option<u64> = None;
-    let mut passphrase: Option<String> = None;
+    let mut passphrase: Option<Zeroizing<String>> = None;
     let mut timelock_only = false;
     let mut fast_kdf = false;
     let mut enforce_budget = false;
@@ -112,7 +131,9 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
             }
             "--passphrase" => {
                 i += 1;
-                passphrase = Some(args.get(i).ok_or("--passphrase requires value")?.clone());
+                passphrase = Some(Zeroizing::new(
+                    args.get(i).ok_or("--passphrase requires value")?.clone(),
+                ));
             }
             "--wasm" => {
                 i += 1;
@@ -139,6 +160,10 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if timelock_only && passphrase.is_some() {
+        return Err("cannot combine --timelock-only and --passphrase".into());
+    }
+
     let in_p = in_path.ok_or("missing --in")?;
     let out_p = out_path.ok_or("missing --out")?;
     let round = current_round.ok_or("missing --round")?;
@@ -155,7 +180,7 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
         .to_string();
 
     let wasm_bytes: Option<Vec<u8>> = match wasm_path {
-        Some(ref p) => Some(fs::read(p).map_err(|e| e.to_string())?),
+        Some(ref p) => Some(read_bounded(p, MAX_CLI_WASM_BYTES, "--wasm")?),
         None => None,
     };
     let wasm_sig_raw: Option<String> = match wasm_sig_path {
@@ -163,7 +188,11 @@ fn cmd_seal(args: &[String]) -> Result<(), String> {
             if wasm_bytes.is_none() {
                 return Err("--wasm-sig-json requires --wasm".into());
             }
-            Some(fs::read_to_string(p).map_err(|e| e.to_string())?)
+            Some(read_bounded_string(
+                p,
+                MAX_CLI_JSON_BYTES,
+                "--wasm-sig-json",
+            )?)
         }
         None => None,
     };
@@ -239,9 +268,12 @@ fn cmd_health(args: &[String]) -> Result<(), String> {
     let mut in_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--in" {
-            i += 1;
-            in_path = Some(PathBuf::from(args.get(i).ok_or("--in requires path")?));
+        match args[i].as_str() {
+            "--in" => {
+                i += 1;
+                in_path = Some(PathBuf::from(args.get(i).ok_or("--in requires path")?));
+            }
+            other => return Err(format!("unknown flag: {other}")),
         }
         i += 1;
     }
@@ -297,7 +329,7 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut sig_hex: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
-    let mut passphrase: Option<String> = None;
+    let mut passphrase: Option<Zeroizing<String>> = None;
     let mut recovery_file: Option<PathBuf> = None;
     let mut pk_override: Option<[u8; 96]> = None;
 
@@ -318,7 +350,9 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
             }
             "--passphrase" => {
                 i += 1;
-                passphrase = Some(args.get(i).ok_or("--passphrase requires value")?.clone());
+                passphrase = Some(Zeroizing::new(
+                    args.get(i).ok_or("--passphrase requires value")?.clone(),
+                ));
             }
             "--recovery-file" => {
                 i += 1;
@@ -340,29 +374,43 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
     if inputs.is_empty() {
         return Err("missing --in".into());
     }
+    if passphrase.is_some() && recovery_file.is_some() {
+        return Err("cannot combine --passphrase and --recovery-file".into());
+    }
     let sig_bytes: [u8; 48] = hex_decode(&sig_hex.ok_or("missing --sig-hex")?)
         .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|_| "--sig-hex must decode to 48 bytes")?;
     let out_d = out_dir.ok_or("missing --out-dir")?;
 
-    let sheet_lines: Option<[String; 4]> = if let Some(rf) = recovery_file {
-        let text = fs::read_to_string(rf).map_err(|e| e.to_string())?;
-        let lines: Vec<String> = text
+    let mut sheet_lines: Option<[String; 4]> = if let Some(rf) = recovery_file {
+        let text = Zeroizing::new(read_bounded_string(
+            &rf,
+            MAX_CLI_RECOVERY_BYTES,
+            "--recovery-file",
+        )?);
+        let mut lines: Vec<String> = text
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(str::to_string)
             .collect();
         if lines.len() != 4 {
+            for l in &mut lines {
+                l.zeroize();
+            }
             return Err("recovery file must contain exactly 4 lines".into());
         }
-        Some([
+        let arr = [
             lines[0].clone(),
             lines[1].clone(),
             lines[2].clone(),
             lines[3].clone(),
-        ])
+        ];
+        for l in &mut lines {
+            l.zeroize();
+        }
+        Some(arr)
     } else {
         None
     };
@@ -376,7 +424,7 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
     };
 
     let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    let unlocked = unlock_files_streaming(
+    let unlock_res = unlock_files_streaming(
         &refs,
         &sig_bytes,
         secret,
@@ -384,8 +432,13 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
         pk_override,
         &out_d,
         None,
-    )
-    .map_err(|e| e.to_string())?;
+    );
+    if let Some(ref mut arr) = sheet_lines {
+        for s in arr.iter_mut() {
+            s.zeroize();
+        }
+    }
+    let unlocked = unlock_res.map_err(|e| e.to_string())?;
 
     println!(
         "{}",
@@ -423,7 +476,7 @@ fn cmd_keygen_pqc(args: &[String]) -> Result<(), String> {
     let pub_p = out_pub.ok_or("missing --out-pub")?;
 
     let (kp, raw_seed) = DualPqKeypair::generate_with_packed_seed().map_err(|e| e.to_string())?;
-    let seed = zeroize::Zeroizing::new(raw_seed);
+    let seed = Zeroizing::new(raw_seed);
     {
         use std::io::Write as _;
         let mut opts = fs::OpenOptions::new();
@@ -484,18 +537,27 @@ fn cmd_sign_wasm(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let mut raw_seed = fs::read(seed_path.ok_or("missing --seed")?).map_err(|e| e.to_string())?;
-    if raw_seed.len() != DUAL_PQ_PACKED_SEED_LEN {
-        raw_seed.zeroize();
+    let sp = seed_path.ok_or("missing --seed")?;
+    let seed_meta = fs::metadata(&sp).map_err(|e| e.to_string())?;
+    if seed_meta.len() != DUAL_PQ_PACKED_SEED_LEN as u64 {
         return Err("seed file must be exactly 80 bytes".into());
     }
-    let mut seed_arr = [0u8; DUAL_PQ_PACKED_SEED_LEN];
+    let raw_seed = Zeroizing::new(fs::read(&sp).map_err(|e| e.to_string())?);
+    if raw_seed.len() != DUAL_PQ_PACKED_SEED_LEN {
+        return Err("seed file must be exactly 80 bytes".into());
+    }
+    let mut seed_arr = Zeroizing::new([0u8; DUAL_PQ_PACKED_SEED_LEN]);
     seed_arr.copy_from_slice(&raw_seed);
-    raw_seed.zeroize();
     let kp = DualPqKeypair::from_packed_seed(&seed_arr);
-    seed_arr.zeroize();
 
-    let wasm = fs::read(wasm_path.ok_or("missing --wasm")?).map_err(|e| e.to_string())?;
+    let wasm = read_bounded(
+        &wasm_path.ok_or("missing --wasm")?,
+        MAX_CLI_WASM_BYTES,
+        "--wasm",
+    )?;
+    if wasm.len() < 8 || &wasm[0..4] != b"\x00asm" {
+        return Err("WASM file missing WebAssembly magic header".into());
+    }
     let sha512: [u8; 64] = Sha512::digest(&wasm).into();
     let sig = kp.sign(&wasm, CTX_WASM_V1).map_err(|e| e.to_string())?;
     let out_p = out_sig.ok_or("missing --out-sig")?;
@@ -544,15 +606,23 @@ fn cmd_verify_wasm(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let pub_val: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(pub_path.ok_or("missing --pub")?).map_err(|e| e.to_string())?,
-    )
+    let pub_val: serde_json::Value = serde_json::from_str(&read_bounded_string(
+        &pub_path.ok_or("missing --pub")?,
+        MAX_CLI_JSON_BYTES,
+        "--pub",
+    )?)
     .map_err(|e| e.to_string())?;
-    let sig_val: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(sig_path.ok_or("missing --sig")?).map_err(|e| e.to_string())?,
-    )
+    let sig_val: serde_json::Value = serde_json::from_str(&read_bounded_string(
+        &sig_path.ok_or("missing --sig")?,
+        MAX_CLI_JSON_BYTES,
+        "--sig",
+    )?)
     .map_err(|e| e.to_string())?;
-    let wasm = fs::read(wasm_path.ok_or("missing --wasm")?).map_err(|e| e.to_string())?;
+    let wasm = read_bounded(
+        &wasm_path.ok_or("missing --wasm")?,
+        MAX_CLI_WASM_BYTES,
+        "--wasm",
+    )?;
 
     let expected_sha = sig_val["wasm_sha512_hex"]
         .as_str()
@@ -602,20 +672,39 @@ fn cmd_kat() -> Result<(), String> {
         serde_json::from_str(EMBEDDED_KAT_VECTORS_JSON).map_err(|e| e.to_string())?;
     let ibe = &v["drand_quicknet_round_1000_ibe"];
     let round = ibe["round"].as_u64().ok_or("missing round")?;
-    let sig: [u8; 48] = hex_decode(ibe["signature_g1_hex"].as_str().unwrap())
-        .map_err(|e| e.to_string())?
-        .try_into()
-        .map_err(|_| "bad sig len")?;
-    let k_time: [u8; 32] = hex_decode(ibe["k_time_hex"].as_str().unwrap())
+    let sig: [u8; 48] = hex_decode(
+        ibe["signature_g1_hex"]
+            .as_str()
+            .ok_or("missing signature_g1_hex")?,
+    )
+    .map_err(|e| e.to_string())?
+    .try_into()
+    .map_err(|_| "bad sig len")?;
+    let k_time: [u8; 32] = hex_decode(ibe["k_time_hex"].as_str().ok_or("missing k_time_hex")?)
         .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|_| "bad k_time len")?;
-    let sigma: [u8; 32] = hex_decode(ibe["sigma_hex"].as_str().unwrap())
+    let sigma: [u8; 32] = hex_decode(ibe["sigma_hex"].as_str().ok_or("missing sigma_hex")?)
         .map_err(|e| e.to_string())?
         .try_into()
         .map_err(|_| "bad sigma len")?;
+    let expected_u = ibe["expected_u_g2_hex"]
+        .as_str()
+        .ok_or("missing expected_u_g2_hex")?;
+    let expected_v = ibe["expected_v_hex"]
+        .as_str()
+        .ok_or("missing expected_v_hex")?;
+    let expected_w = ibe["expected_w_hex"]
+        .as_str()
+        .ok_or("missing expected_w_hex")?;
     let ct = BlsfulBackend::ibe_seal_deterministic(&DRAND_PUBLIC_KEY_G2, round, &k_time, &sigma)
         .map_err(|e| e.to_string())?;
+    if hex_encode(&ct.u) != expected_u
+        || hex_encode(&ct.v) != expected_v
+        || hex_encode(&ct.w) != expected_w
+    {
+        return Err("KAT IBE ciphertext mismatch".into());
+    }
     let dec = BlsfulBackend::ibe_unseal(&DRAND_PUBLIC_KEY_G2, round, &sig, &ct)
         .map_err(|e| e.to_string())?;
     if dec.as_slice() != k_time {

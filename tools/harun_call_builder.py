@@ -68,6 +68,8 @@ def encode_png_rgb_bytepack(raw_bytes: bytes) -> bytes:
     Header (12 bytes): MAGIC('HBP1', 4B) | byte_len(u32_le) | crc32(u32_le)
     Alpha=255 avoids any Canvas premultiplied-alpha rounding loss during getImageData().
     """
+    if len(raw_bytes) > 0xFFFFFFFF:
+        raise ValueError(f"HBP1 payload too large for u32 length: {len(raw_bytes)}")
     crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
     framed = PACK_MAGIC + struct.pack("<II", len(raw_bytes), crc) + raw_bytes
     num_pixels = (len(framed) + 2) // 3
@@ -97,9 +99,15 @@ def decode_png_rgb_bytepack(png_bytes: bytes) -> bytes:
     rgb[0::3] = rgba[0::4]
     rgb[1::3] = rgba[1::4]
     rgb[2::3] = rgba[2::4]
+    if len(rgb) < 12:
+        raise ValueError("Truncated HBP1 PNG byte-pack header")
     if bytes(rgb[:4]) != PACK_MAGIC:
         raise ValueError("Invalid HBP1 PNG byte-pack magic")
     byte_len, expected_crc = struct.unpack("<II", bytes(rgb[4:12]))
+    if 12 + byte_len > len(rgb):
+        raise ValueError(
+            f"Truncated HBP1 PNG byte-pack payload: declared {byte_len} bytes, available {len(rgb) - 12}"
+        )
     payload = bytes(rgb[12 : 12 + byte_len])
     actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
     if actual_crc != expected_crc:

@@ -154,14 +154,64 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
     }
     if name == "."
         || name == ".."
+        || name.ends_with('.')
+        || name.ends_with(' ')
         || name.contains('/')
         || name.contains('\\')
         || name.contains(':')
+        || name
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || is_bidi_control(c))
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(RocinError::InvalidInput(format!(
             "unsafe archive item name: {name}"
         )));
+    }
+    let stem = name.split('.').next().unwrap_or("");
+    let stem_upper = stem.to_ascii_uppercase();
+    if matches!(
+        stem_upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(RocinError::InvalidInput(format!(
+            "unsafe reserved archive item name: {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn validate_mime(mime: &str) -> Result<()> {
+    if mime.len() > MAX_NAME_LEN || mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RocinError::InvalidInput("item mime invalid".into()));
     }
     Ok(())
 }
@@ -170,6 +220,7 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
 /// validates UTF-8 for Text) using the shared zero-network `daytool_crypto_common::media_sanitize`.
 pub fn sanitize_item(item: &ArchiveInputItem) -> Result<ArchiveInputItem> {
     validate_archive_item_name(&item.name)?;
+    validate_mime(&item.mime)?;
     let mut sanitized = Vec::with_capacity(item.data.len());
     let mut sink = |chunk: &[u8]| -> daytool_crypto_common::Result<()> {
         sanitized.extend_from_slice(chunk);
@@ -241,13 +292,20 @@ pub fn encode_archive_unpadded(items: &[ArchiveInputItem]) -> Result<Vec<u8>> {
         ));
     }
     let mut total_est = 20usize;
+    let mut seen_names = std::collections::HashSet::with_capacity(items.len());
     for it in items {
         validate_archive_item_name(&it.name)?;
-        if it.mime.len() > MAX_NAME_LEN {
-            return Err(RocinError::InvalidInput("item mime length invalid".into()));
+        if !seen_names.insert(it.name.as_str()) {
+            return Err(RocinError::InvalidInput(format!(
+                "duplicate archive item name: {}",
+                it.name
+            )));
         }
+        validate_mime(&it.mime)?;
         total_est = total_est
-            .checked_add(1 + 2 + it.name.len() + 2 + it.mime.len() + 8 + it.data.len() + 32)
+            .checked_add(1 + 2 + it.name.len() + 2 + it.mime.len() + 8)
+            .and_then(|v| v.checked_add(it.data.len()))
+            .and_then(|v| v.checked_add(32))
             .ok_or_else(|| RocinError::Format("archive size overflow".into()))?;
     }
 
@@ -307,6 +365,7 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
 
     let mut pos = 20usize;
     let mut items = Vec::with_capacity(entry_count);
+    let mut seen_names = std::collections::HashSet::with_capacity(entry_count);
     for _ in 0..entry_count {
         if pos.checked_add(3).is_none_or(|e| e > raw_end) {
             return Err(RocinError::Tampered("truncated archive entry".into()));
@@ -330,6 +389,11 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             .to_string();
         validate_archive_item_name(&name)
             .map_err(|_| RocinError::Tampered("unsafe archive entry name".into()))?;
+        if !seen_names.insert(name.clone()) {
+            return Err(RocinError::Tampered(format!(
+                "duplicate archive item name: {name}"
+            )));
+        }
         pos += name_len;
 
         let mime_len = u16::from_be_bytes(padded[pos..pos + 2].try_into().unwrap()) as usize;
@@ -345,6 +409,8 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
         let mime = std::str::from_utf8(&padded[pos..pos + mime_len])
             .map_err(|_| RocinError::Tampered("non-UTF-8 entry mime".into()))?
             .to_string();
+        validate_mime(&mime)
+            .map_err(|_| RocinError::Tampered("invalid archive entry mime".into()))?;
         pos += mime_len;
 
         let data_len_u64 = u64::from_be_bytes(padded[pos..pos + 8].try_into().unwrap());
@@ -366,7 +432,7 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
         pos = sha_end;
 
         let actual_sha: [u8; 32] = Sha256::digest(&data).into();
-        if actual_sha != expected_sha {
+        if !daytool_crypto_common::secure::ct_eq(&actual_sha, &expected_sha) {
             return Err(RocinError::Tampered(format!(
                 "SHA-256 mismatch for recovered item {name}"
             )));

@@ -359,7 +359,10 @@ impl CapsuleGeometry {
                 } else {
                     256 * MIB
                 };
-                archive_raw_len.div_ceil(step) * step
+                archive_raw_len
+                    .div_ceil(step)
+                    .checked_mul(step)
+                    .ok_or_else(|| RocinError::Format("padded_plain_len overflow".into()))?
             }
         };
 
@@ -372,7 +375,9 @@ impl CapsuleGeometry {
         const MAX_SUPER_STRIPES: u64 = 10_000;
         let chunk_plain_len = tier.chunk_plain_len();
         let interleave_stripes = tier.interleave_stripes();
-        let unit = (chunk_plain_len as u64) * (interleave_stripes as u64);
+        let unit = (chunk_plain_len as u64)
+            .checked_mul(interleave_stripes as u64)
+            .ok_or_else(|| RocinError::Format("geometry unit overflow".into()))?;
         if padded_plain_len == 0 || padded_plain_len % unit != 0 {
             return Err(RocinError::Format(format!(
                 "padded_plain_len {padded_plain_len} not aligned to {unit} bytes for tier {}",
@@ -381,7 +386,9 @@ impl CapsuleGeometry {
         }
         let total_data_chunks = padded_plain_len / (chunk_plain_len as u64);
         let max_k_per_stripe = tier.max_k_per_stripe();
-        let max_chunks_per_super = (interleave_stripes * max_k_per_stripe) as u64;
+        let max_chunks_per_super = (interleave_stripes as u64)
+            .checked_mul(max_k_per_stripe as u64)
+            .ok_or_else(|| RocinError::Format("max_chunks_per_super overflow".into()))?;
         let super_stripe_count = total_data_chunks.div_ceil(max_chunks_per_super);
         if super_stripe_count == 0 || super_stripe_count > MAX_SUPER_STRIPES {
             return Err(RocinError::Format(format!(
@@ -409,8 +416,13 @@ impl CapsuleGeometry {
             return Err(RocinError::Format("super-stripe index out of range".into()));
         }
         let max_chunks_per_super = (self.interleave_stripes * self.max_k_per_stripe) as u64;
-        let start_chunk = super_stripe_idx * max_chunks_per_super;
-        let remaining = self.total_data_chunks - start_chunk;
+        let start_chunk = super_stripe_idx
+            .checked_mul(max_chunks_per_super)
+            .ok_or_else(|| RocinError::Format("start_chunk overflow".into()))?;
+        let remaining = self
+            .total_data_chunks
+            .checked_sub(start_chunk)
+            .ok_or_else(|| RocinError::Format("remaining chunks underflow".into()))?;
         let super_chunks = remaining.min(max_chunks_per_super) as usize;
         if super_chunks == 0 || super_chunks % self.interleave_stripes != 0 {
             return Err(RocinError::Format(
@@ -425,10 +437,21 @@ impl CapsuleGeometry {
     /// interleaved shards `(interleave * 2 * k * shard_len)` + 3x TMR shard hash table `(3 * (interleave * 2 * k * 32))`.
     pub fn super_stripe_wire_len(&self, super_stripe_idx: u64) -> Result<u64> {
         let (k, m) = self.super_stripe_km(super_stripe_idx)?;
-        let total_shards = (self.interleave_stripes * (k + m)) as u64;
-        let shards_bytes = total_shards * (self.shard_len as u64);
-        let tmr_hash_bytes = 3 * total_shards * 32;
-        Ok(shards_bytes + tmr_hash_bytes)
+        let total_shards =
+            (self.interleave_stripes as u64)
+                .checked_mul((k as u64).checked_add(m as u64).ok_or_else(|| {
+                    RocinError::Format("super-stripe shard count overflow".into())
+                })?)
+                .ok_or_else(|| RocinError::Format("super-stripe shard count overflow".into()))?;
+        let shards_bytes = total_shards
+            .checked_mul(self.shard_len as u64)
+            .ok_or_else(|| RocinError::Format("super-stripe shards_bytes overflow".into()))?;
+        let tmr_hash_bytes = total_shards
+            .checked_mul(3 * 32)
+            .ok_or_else(|| RocinError::Format("super-stripe tmr_hash_bytes overflow".into()))?;
+        shards_bytes
+            .checked_add(tmr_hash_bytes)
+            .ok_or_else(|| RocinError::Format("super-stripe wire length overflow".into()))
     }
 
     /// Returns the index of the Super-Stripe after which Superblock Copy #1 is placed.

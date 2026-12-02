@@ -58,11 +58,29 @@ class Variant:
 
 
 def source_files() -> list[str]:
+    import os
+
     files = []
-    for p in sorted(SRC.rglob("*")):
-        if p.is_file() and not (set(p.relative_to(SRC).parts) & EXCLUDE_PARTS):
-            files.append(p.relative_to(SRC).as_posix())
-    return files
+    for root, dirs, fnames in os.walk(SRC, followlinks=False):
+        root_p = Path(root)
+        rel_root = root_p.relative_to(SRC)
+        if set(rel_root.parts) & EXCLUDE_PARTS:
+            dirs[:] = []
+            continue
+        for d in list(dirs):
+            dp = root_p / d
+            if dp.is_symlink():
+                raise ValueError(f"Symlinked directory forbidden in plugin source: {dp}")
+        dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_PARTS)
+        for fname in sorted(fnames):
+            if fname in EXCLUDE_PARTS:
+                continue
+            p = root_p / fname
+            if p.is_symlink():
+                raise ValueError(f"Symlinked file forbidden in plugin source: {p}")
+            if p.is_file():
+                files.append(p.relative_to(SRC).as_posix())
+    return sorted(files, key=lambda s: Path(s).parts)
 
 
 def _common(path: str) -> bool:
@@ -223,13 +241,55 @@ def manifest_bytes(manifest: dict) -> bytes:
     return (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
+def _safe_extract_zip(zf: zipfile.ZipFile, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    for info in zf.infolist():
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise ValueError(f"Refusing to extract symlink from ZIP: {info.filename}")
+        fname = info.filename
+        if not fname or fname.startswith("/") or "\\" in fname:
+            raise ValueError(f"Unsafe ZIP entry path: {fname!r}")
+        parts = Path(fname).parts
+        if any(part in ("..", "") for part in parts):
+            raise ValueError(f"Zip-Slip traversal detected: {fname!r}")
+        target = (dest_resolved / fname).resolve()
+        if target != dest_resolved and dest_resolved not in target.parents:
+            raise ValueError(f"Zip-Slip escape detected: {fname!r}")
+        if info.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(zf.read(info))
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    import os
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def validate_layouts(zips: dict[str, bytes]) -> list[str]:
     errors = []
     with tempfile.TemporaryDirectory(prefix="apf-validate-") as tmp:
         for v in VARIANTS:
             dest = Path(tmp) / v.id
             with zipfile.ZipFile(io.BytesIO(zips[v.id])) as zf:
-                zf.extractall(dest)
+                _safe_extract_zip(zf, dest)
             root = dest / TOP
             script = next(root.glob("**/skills/android-play-forge/scripts/validate_plugin_integrity.py"))
             cmd = [sys.executable, str(script), "--root", str(root), "--layout", v.layout]
@@ -267,13 +327,12 @@ def cmd_build(skip_validate: bool) -> int:
             return 1
     OUT.mkdir(parents=True, exist_ok=True)
     for v in VARIANTS:
-        (OUT / v.file_name).write_bytes(zips[v.id])
+        _atomic_write_bytes(OUT / v.file_name, zips[v.id])
     raw_manifest = manifest_bytes(manifest)
-    (OUT / "manifest.json").write_bytes(raw_manifest)
-    (OUT / "MANUAL_JA.md").write_bytes(manual)
+    _atomic_write_bytes(OUT / "manifest.json", raw_manifest)
+    _atomic_write_bytes(OUT / "MANUAL_JA.md", manual)
     manifest_digest = sha256(raw_manifest)
-    PIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PIN_FILE.write_text(manifest_pin_dart(manifest_digest), encoding="utf-8")
+    _atomic_write_bytes(PIN_FILE, manifest_pin_dart(manifest_digest).encode("utf-8"))
     for p in manifest["packages"]:
         print(f"  {p['fileName']}: {p['sizeBytes']:,} bytes, {p['fileCount']} files, sha256 {p['sha256'][:16]}…")
     print(f"  manifest.json pin: {manifest_digest[:16]}… → {PIN_FILE.relative_to(REPO)}")
@@ -289,7 +348,14 @@ def cmd_verify(skip_validate: bool) -> int:
         print("manifest.json is missing — run: python3 scripts/package_plugin.py", file=sys.stderr)
         return 1
     committed_manifest_bytes = committed_manifest_path.read_bytes()
-    committed_manifest = json.loads(committed_manifest_bytes.decode("utf-8"))
+    try:
+        committed_manifest = json.loads(committed_manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"manifest.json is corrupt: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(committed_manifest, dict):
+        print("manifest.json root must be a JSON object", file=sys.stderr)
+        return 1
 
     # Compare ZIPs by content. Compressed bytes may legitimately differ between zlib builds,
     # so the expected manifest adopts the committed hash/size when the contents are identical.
@@ -314,10 +380,20 @@ def cmd_verify(skip_validate: bool) -> int:
         problems.append(f"{PIN_FILE.relative_to(REPO)} does not match committed manifest.json SHA-256")
     if not (OUT / "MANUAL_JA.md").is_file() or (OUT / "MANUAL_JA.md").read_bytes() != manual:
         problems.append("MANUAL_JA.md differs from plugins/android-play-forge/docs/MANUAL_JA.md")
-    for pkg in committed_manifest.get("packages", []):
-        f = OUT / pkg.get("fileName", "")
-        if f.is_file() and sha256(f.read_bytes()) != pkg.get("sha256"):
-            problems.append(f"{pkg['fileName']} does not match its manifest SHA-256 (tampered or stale)")
+    committed_pkgs = committed_manifest.get("packages", [])
+    if not isinstance(committed_pkgs, list):
+        problems.append("manifest.json packages field must be a list")
+    else:
+        for pkg in committed_pkgs:
+            fname = pkg.get("fileName", "") if isinstance(pkg, dict) else ""
+            if not isinstance(fname, str) or not fname or "/" in fname or "\\" in fname or fname in (".", ".."):
+                problems.append(f"invalid package fileName in manifest.json: {fname!r}")
+                continue
+            f = OUT / fname
+            if not f.is_file():
+                problems.append(f"missing package referenced by manifest.json: {fname}")
+            elif sha256(f.read_bytes()) != pkg.get("sha256"):
+                problems.append(f"{fname} does not match its manifest SHA-256 (tampered or stale)")
 
     if not skip_validate and not problems:
         print("validating packaged layouts:")

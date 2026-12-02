@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import struct
 import subprocess
@@ -45,6 +46,7 @@ from rdpk_builder import (  # noqa: E402
     REGION_STRUCT,
     SAMPLE_RATE_HZ,
     align_up,
+    encode_utf8_fixed_name,
 )
 
 # ---------------------------------------------------------------------------
@@ -240,6 +242,24 @@ class SourceRegion:
     tune_cents: int = 0
 
 
+def _normalize_repo_relpath(parts: Sequence[str]) -> Optional[str]:
+    """Normalizes POSIX path segments while rejecting any leading '/' or '..' escaping repo root."""
+    joined = "/".join(p.replace("\\", "/") for p in parts if p)
+    if not joined or joined.startswith("/"):
+        return None
+    norm_parts: List[str] = []
+    for seg in joined.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not norm_parts:
+                return None
+            norm_parts.pop()
+        else:
+            norm_parts.append(seg)
+    return "/".join(norm_parts) if norm_parts else None
+
+
 def preprocess_sfz(repo_dir: Path, sfz_rel: str, defines: Optional[Dict[str, str]] = None, depth: int = 0) -> str:
     """Expands SFZ #include and #define directives safely from git HEAD."""
     if depth > 6:
@@ -263,13 +283,15 @@ def preprocess_sfz(repo_dir: Path, sfz_rel: str, defines: Optional[Dict[str, str
         m_inc = re.match(r'^#include\s+"([^"]+)"', no_comment)
         if m_inc:
             inc_rel = m_inc.group(1).replace("\\", "/")
-            full_inc = f"{sfz_dir}/{inc_rel}" if sfz_dir else inc_rel
+            full_inc = _normalize_repo_relpath([sfz_dir, inc_rel])
+            if not full_inc:
+                continue
             try:
                 out_lines.append(preprocess_sfz(repo_dir, full_inc, defines, depth + 1))
             except subprocess.CalledProcessError:
                 pass
             continue
-        for k, v in defines.items():
+        for k, v in sorted(defines.items(), key=lambda kv: len(kv[0]), reverse=True):
             if k in no_comment:
                 no_comment = no_comment.replace(k, v)
         out_lines.append(no_comment)
@@ -352,19 +374,10 @@ def parse_sfz_text(repo: str, sfz_rel: str, text: str) -> List[SourceRegion]:
                 continue
             if "rel" in Path(samp).name.lower() and "release" in samp.lower():
                 continue
-            # Resolve relative path
-            parts = [p for p in [sfz_dir, default_path, samp] if p]
-            rel_path = "/".join(parts)
-            # Normalize ../ segments
-            norm_parts: List[str] = []
-            for p in rel_path.split("/"):
-                if p in ("", "."):
-                    continue
-                if p == ".." and norm_parts:
-                    norm_parts.pop()
-                else:
-                    norm_parts.append(p)
-            rel_path = "/".join(norm_parts)
+            # Resolve relative path and block traversal escaping repository root
+            rel_path = _normalize_repo_relpath([sfz_dir, default_path, samp])
+            if not rel_path:
+                continue
 
             key = parse_note_value(merged["key"]) if "key" in merged else None
             pkc = parse_note_value(merged["pitch_keycenter"]) if "pitch_keycenter" in merged else key
@@ -378,12 +391,21 @@ def parse_sfz_text(repo: str, sfz_rel: str, text: str) -> List[SourceRegion]:
                 lokey = pkc
             if hikey is None:
                 hikey = pkc
+            lokey = max(0, min(127, lokey))
+            hikey = max(0, min(127, hikey))
+            if lokey > hikey:
+                lokey, hikey = hikey, lokey
             lovel = int(merged.get("lovel", 0)) if merged.get("lovel", "0").isdigit() else 0
             hivel = int(merged.get("hivel", 127)) if merged.get("hivel", "127").isdigit() else 127
+            lovel = max(0, min(127, lovel))
+            hivel = max(0, min(127, hivel))
+            if lovel > hivel:
+                lovel, hivel = hivel, lovel
             tune = 0
             if "tune" in merged:
                 try:
-                    tune = int(round(float(merged["tune"])))
+                    tune_f = float(merged["tune"])
+                    tune = int(round(tune_f)) if math.isfinite(tune_f) else 0
                 except ValueError:
                     tune = 0
             regions.append(
@@ -391,10 +413,10 @@ def parse_sfz_text(repo: str, sfz_rel: str, text: str) -> List[SourceRegion]:
                     repo=repo,
                     rel_path=rel_path,
                     pitch_keycenter=pkc,
-                    lokey=max(0, min(127, lokey)),
-                    hikey=max(0, min(127, hikey)),
-                    lovel=max(0, min(127, lovel)),
-                    hivel=max(0, min(127, hivel)),
+                    lokey=lokey,
+                    hikey=hikey,
+                    lovel=lovel,
+                    hivel=hivel,
                     tune_cents=max(-200, min(200, tune)),
                 )
             )
@@ -730,7 +752,12 @@ def process_audio_region(
 ) -> Tuple[np.ndarray, int, int, int]:
     """Loads, resamples to 48 kHz stereo float32, trims leading silence, normalizes,
     and optionally bakes a clickless equal-power crossfade sustain loop."""
+    if not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0:
+        raise ValueError(f"max_duration_sec must be finite and positive, got {max_duration_sec!r}")
     data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    if sr <= 0 or data.size == 0 or len(data) == 0:
+        raise ValueError(f"{audio_path}: empty audio or invalid sample rate ({sr} Hz)")
+    data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
     if data.shape[1] == 1:
         # Preserve mono faithfully as dual-mono stereo
         data = np.repeat(data, 2, axis=1)
@@ -740,6 +767,7 @@ def process_audio_region(
     if sr != SAMPLE_RATE_HZ:
         g = math.gcd(SAMPLE_RATE_HZ, sr)
         data = resample_poly(data, SAMPLE_RATE_HZ // g, sr // g, axis=0).astype(np.float32)
+        data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
 
     # Remove DC offset
     data = data - np.mean(data, axis=0, keepdims=True)
@@ -763,15 +791,15 @@ def process_audio_region(
             data = data[:end_idx]
 
     # Clamp maximum duration for tier budget
-    max_frames = int(round(max_duration_sec * SAMPLE_RATE_HZ))
-    min_frames = max(hot_head_frames + 2048, 8192)
+    max_frames = max(1, int(round(max_duration_sec * SAMPLE_RATE_HZ)))
     if len(data) > max_frames:
         data = data[:max_frames].copy()
         # Smooth 40 ms tail fade-out on truncated non-looped tails
         if not sustained_loop:
             fade_n = min(1920, len(data) // 4)
-            ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
-            data[-fade_n:] *= ramp[:, None]
+            if fade_n > 0:
+                ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade_n, dtype=np.float32)))
+                data[-fade_n:] *= ramp[:, None]
 
     # Gentle warm roll-off for Celesta derived from Glockenspiel metal bars
     if warm_lowpass and len(data) > 16:
@@ -826,7 +854,8 @@ def process_audio_region(
 
 def encode_pcm_fast(frames_f32: np.ndarray, sample_format: int) -> bytes:
     """Vectorized NumPy stereo 16-bit / 24-bit little-endian PCM encoder."""
-    clamped = np.clip(frames_f32, -1.0, 1.0)
+    clean = np.nan_to_num(frames_f32, nan=0.0, posinf=1.0, neginf=-1.0)
+    clamped = np.clip(clean, -1.0, 1.0)
     if sample_format == FMT_PCM16_STEREO:
         q = np.rint(clamped * 32767.0).astype("<i2")
         return q.tobytes()
@@ -945,7 +974,7 @@ def build_pack_tier(
             )
             region_cursor += 1
 
-        name_bytes = name.encode("utf-8")[:31].ljust(32, b"\x00")
+        name_bytes = encode_utf8_fixed_name(name)
         inst_entries.append(
             INST_STRUCT.pack(
                 inst_id,
@@ -1010,18 +1039,23 @@ def build_pack_tier(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     file_sha = hashlib.sha256()
-    with out_path.open("wb") as f:
-        for chunk in (
-            header,
-            inst_table,
-            reg_table,
-            b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table))),
-            hot_blob,
-            b"\x00" * (body_offset - (hot_offset + len(hot_blob))),
-            body_blob,
-        ):
-            f.write(chunk)
-            file_sha.update(chunk)
+    tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    try:
+        with tmp_out.open("wb") as f:
+            for chunk in (
+                header,
+                inst_table,
+                reg_table,
+                b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table))),
+                hot_blob,
+                b"\x00" * (body_offset - (hot_offset + len(hot_blob))),
+                body_blob,
+            ):
+                f.write(chunk)
+                file_sha.update(chunk)
+        os.replace(tmp_out, out_path)
+    finally:
+        tmp_out.unlink(missing_ok=True)
 
     return {
         "tier": tier_name,
@@ -1160,7 +1194,12 @@ def main() -> int:
     if args.manifest_out:
         mp_out = Path(args.manifest_out)
         mp_out.parent.mkdir(parents=True, exist_ok=True)
-        mp_out.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp_mp = mp_out.with_name(f".{mp_out.name}.{os.getpid()}.tmp")
+        try:
+            tmp_mp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_mp, mp_out)
+        finally:
+            tmp_mp.unlink(missing_ok=True)
 
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     return 0

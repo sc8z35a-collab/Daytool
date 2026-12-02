@@ -13,7 +13,7 @@
 set -euo pipefail
 umask 077
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$(dirname "${BASH_SOURCE[0]}")/..")"
 PACK_TOOL="${ROOT}/scripts/build_aichi_offline_pack.py"
 SPOTS_JSON="${ROOT}/app/assets/itizu/aichi_spots_v1.json"
 
@@ -25,13 +25,18 @@ case "${cmd}" in
       echo "Usage: $0 keygen <offline_dir_outside_repo>" >&2
       exit 2
     fi
-    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "${OUT_DIR}")"
+    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${OUT_DIR}")"
     if [[ "${ABS_OUT}" == "${ROOT}" || "${ABS_OUT}" == "${ROOT}/"* ]]; then
       echo "ERROR (Q16:A): Refusing to write Ed25519 private seed inside git repository (${ROOT})." >&2
       exit 1
     fi
     mkdir -p "${ABS_OUT}"
-    if [[ -e "${ABS_OUT}/itizu_pack_ed25519.seed" ]]; then
+    ABS_OUT="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${ABS_OUT}")"
+    if [[ "${ABS_OUT}" == "${ROOT}" || "${ABS_OUT}" == "${ROOT}/"* ]]; then
+      echo "ERROR (Q16:A): Refusing to write Ed25519 private seed inside git repository (${ROOT})." >&2
+      exit 1
+    fi
+    if [[ -e "${ABS_OUT}/itizu_pack_ed25519.seed" || -L "${ABS_OUT}/itizu_pack_ed25519.seed" ]]; then
       echo "ERROR: ${ABS_OUT}/itizu_pack_ed25519.seed already exists; refusing to overwrite." >&2
       exit 1
     fi
@@ -47,7 +52,7 @@ case "${cmd}" in
     OUT_ZIP="${3:-}"
     OSM_INPUT="${4:-}"
     PMTILES_INPUT="${5:-}"
-    if [[ -z "${SEED_FILE}" || ! -f "${SEED_FILE}" || -z "${OUT_ZIP}" ]]; then
+    if [[ -z "${SEED_FILE}" || ! -f "${SEED_FILE}" || -L "${SEED_FILE}" || -z "${OUT_ZIP}" ]]; then
       echo "Usage: $0 build-pack <seed_file> <out_zip> [osm_pbf_or_geojson] [pmtiles_path]" >&2
       exit 2
     fi
@@ -114,8 +119,21 @@ PY
       echo "Usage: $0 extract-pmtiles <out_aichi_vector.pmtiles> [maxzoom=14]" >&2
       exit 2
     fi
+    if ! [[ "${MAX_ZOOM}" =~ ^[0-9]+$ ]] || (( MAX_ZOOM < 0 || MAX_ZOOM > 20 )); then
+      echo "ERROR: maxzoom must be an integer in [0, 20], got '${MAX_ZOOM}'" >&2
+      exit 2
+    fi
     command -v pmtiles >/dev/null || { echo "ERROR: go-pmtiles ('pmtiles' CLI) is required on PATH" >&2; exit 1; }
-    LATEST_KEY="$(curl -fsSL "https://build-metadata.protomaps.dev/builds.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["key"])')"
+    LATEST_KEY="$(curl -fsSL "https://build-metadata.protomaps.dev/builds.json" | python3 -c '
+import json, re, sys
+builds = json.load(sys.stdin)
+if not isinstance(builds, list) or not builds or not isinstance(builds[-1], dict):
+    raise SystemExit("Invalid Protomaps builds.json payload")
+key = builds[-1].get("key", "")
+if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._/-]+", key) or key.startswith("/") or ".." in key.split("/"):
+    raise SystemExit(f"Unsafe Protomaps build key: {key!r}")
+print(key)
+')"
     SRC_URL="https://build.protomaps.com/${LATEST_KEY}"
     echo "Extracting Aichi BBOX (136.65,34.55,137.85,35.43, z0..${MAX_ZOOM}) from ${SRC_URL}..."
     pmtiles extract "${SRC_URL}" "${OUT_PMTILES}" \

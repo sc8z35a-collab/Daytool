@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -74,16 +75,36 @@ def compute_dem_horizon_36(
     Sky-Masking (Idea #1).
     """
     rows = len(dem_grid)
-    cols = len(dem_grid[0]) if rows > 0 else 0
-    if rows == 0 or cols == 0 or cell_step_deg <= 0:
+    if (
+        rows == 0
+        or radial_steps <= 0
+        or not all(
+            math.isfinite(v)
+            for v in (
+                origin_lat,
+                origin_lon,
+                cell_step_deg,
+                observer_lat,
+                observer_lon,
+                observer_height_m,
+                max_radius_m,
+            )
+        )
+        or cell_step_deg <= 0.0
+        or max_radius_m <= 0.0
+    ):
+        return [0.0] * HORIZON_BIN_COUNT
+    if any(len(row) == 0 for row in dem_grid):
         return [0.0] * HORIZON_BIN_COUNT
 
     def sample_elev(lat: float, lon: float) -> float:
         r = int(round((lat - origin_lat) / cell_step_deg))
-        c = int(round((lon - origin_lon) / cell_step_deg))
         r = max(0, min(rows - 1, r))
-        c = max(0, min(cols - 1, c))
-        return float(dem_grid[r][c])
+        row = dem_grid[r]
+        c = int(round((lon - origin_lon) / cell_step_deg))
+        c = max(0, min(len(row) - 1, c))
+        val = float(row[c])
+        return val if math.isfinite(val) else 0.0
 
     obs_elev = sample_elev(observer_lat, observer_lon) + observer_height_m
     earth_r = 6371008.8
@@ -104,7 +125,7 @@ def compute_dem_horizon_36(
             curvature_drop_m = (dist_m * dist_m) / (2.0 * earth_r)
             dh = (terrain_elev - curvature_drop_m) - obs_elev
             angle_deg = math.degrees(math.atan2(dh, dist_m))
-            if angle_deg > max_angle_deg:
+            if math.isfinite(angle_deg) and angle_deg > max_angle_deg:
                 max_angle_deg = angle_deg
         horizons.append(round(max(0.0, min(75.0, max_angle_deg)), 2))
     return horizons
@@ -124,6 +145,8 @@ def encode_horizon_table(entries: list[tuple[int, int, list[float]]]) -> bytes:
             raise ValueError("Each horizon entry must have 36 angles")
         out.extend(struct.pack(">ii", lat_e4, lon_e4))
         for deg in angles:
+            if isinstance(deg, bool) or not isinstance(deg, (int, float)) or not math.isfinite(deg):
+                raise ValueError(f"Non-finite horizon angle: {deg!r}")
             q = max(0, min(150, int(round(deg * 2.0))))
             out.append(q)
     return bytes(out)
@@ -141,7 +164,12 @@ def decode_horizon_table(blob: bytes) -> list[tuple[int, int, list[float]]]:
     for _ in range(count):
         lat_e4, lon_e4 = struct.unpack(">ii", blob[pos : pos + 8])
         pos += 8
-        angles = [blob[pos + i] / 2.0 for i in range(HORIZON_BIN_COUNT)]
+        angles: list[float] = []
+        for i in range(HORIZON_BIN_COUNT):
+            raw_q = blob[pos + i]
+            if raw_q > 150:
+                raise ValueError(f"Quantized horizon angle out of bounds [0..150]: {raw_q}")
+            angles.append(raw_q / 2.0)
         pos += HORIZON_BIN_COUNT
         result.append((lat_e4, lon_e4, angles))
     return result
@@ -170,10 +198,25 @@ def keygen_ed25519(out_dir: Path) -> tuple[Path, Path, str]:
 
     seed_path = out_dir / "itizu_pack_ed25519.seed"
     pub_path = out_dir / "itizu_pack_ed25519.pub.json"
-    seed_path.write_bytes(seed)
+    # Create seed file atomically with 0600 permissions (no world-readable window or overwrite).
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(seed_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(seed)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        try:
+            seed_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     os.chmod(seed_path, 0o600)
     pub_hex = pub.hex()
-    pub_path.write_text(
+    pub_payload = (
         json.dumps(
             {
                 "algorithm": "Ed25519",
@@ -182,9 +225,14 @@ def keygen_ed25519(out_dir: Path) -> tuple[Path, Path, str]:
             },
             indent=2,
         )
-        + "\n",
-        encoding="utf-8",
+        + "\n"
     )
+    tmp_pub = out_dir / f".itizu_pub_{os.getpid()}.tmp"
+    try:
+        tmp_pub.write_text(pub_payload, encoding="utf-8")
+        os.replace(tmp_pub, pub_path)
+    finally:
+        tmp_pub.unlink(missing_ok=True)
     return seed_path, pub_path, pub_hex
 
 
@@ -262,8 +310,33 @@ def build_signed_pack(
     return manifest
 
 
+def _read_zip_entry_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    max_bytes: int,
+) -> bytes:
+    """Reads a ZIP entry streaming in chunks so spoofed ZIP header sizes cannot trigger zip bombs."""
+    chunks: list[bytes] = []
+    read_total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            read_total += len(chunk)
+            if read_total > max_bytes:
+                raise ValueError(
+                    f"Archive entry {info.filename!r} exceeded decompressed size budget ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
-    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(expected_pubkey_hex))
+    norm_pub_hex = expected_pubkey_hex.strip().lower()
+    if len(norm_pub_hex) != 64:
+        raise ValueError("Expected Ed25519 public key hex to be exactly 64 hex characters")
+    pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(norm_pub_hex))
     with zipfile.ZipFile(zip_path, "r") as zf:
         infos = zf.infolist()
         if len(infos) > MAX_PACK_ENTRY_COUNT:
@@ -279,6 +352,8 @@ def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
             safe_name = validate_safe_relpath(info.filename)
             if safe_name in by_name:
                 raise ValueError(f"Duplicate archive entry: {safe_name}")
+            if info.file_size < 0:
+                raise ValueError(f"Negative entry size in archive: {safe_name}")
             total_uncompressed += info.file_size
             if total_uncompressed > MAX_PACK_TOTAL_UNCOMPRESSED_BYTES:
                 raise ValueError("Archive uncompressed size exceeds safety limit")
@@ -287,26 +362,54 @@ def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
         if MANIFEST_NAME not in by_name or SIGNATURE_NAME not in by_name:
             raise ValueError("Pack missing manifest or Ed25519 signature")
 
-        manifest_bytes = zf.read(by_name[MANIFEST_NAME])
-        sig_bytes = zf.read(by_name[SIGNATURE_NAME])
+        remaining_budget = MAX_PACK_TOTAL_UNCOMPRESSED_BYTES
+        manifest_bytes = _read_zip_entry_bounded(
+            zf, by_name[MANIFEST_NAME], min(remaining_budget, 4 * 1024 * 1024)
+        )
+        remaining_budget -= len(manifest_bytes)
+        sig_bytes = _read_zip_entry_bounded(zf, by_name[SIGNATURE_NAME], 128)
+        remaining_budget -= len(sig_bytes)
         if len(sig_bytes) != 64:
             raise ValueError("Invalid Ed25519 signature length")
 
         # Fail-Close Ed25519 verification before parsing untrusted payload files
         pub.verify(sig_bytes, manifest_bytes)
         manifest = json.loads(manifest_bytes.decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("Manifest JSON root must be an object")
+        manifest_pub_hex = manifest.get("signingPublicKeyHex")
+        if not isinstance(manifest_pub_hex, str) or not hmac.compare_digest(
+            manifest_pub_hex.lower(), norm_pub_hex
+        ):
+            raise ValueError("Manifest signingPublicKeyHex does not match pinned verifier key")
 
-        listed_files = manifest.get("files", [])
+        listed_files = manifest.get("files")
+        if not isinstance(listed_files, list):
+            raise ValueError("Manifest 'files' must be a list")
         expected_paths = {MANIFEST_NAME, SIGNATURE_NAME}
         for item in listed_files:
-            rel = validate_safe_relpath(item["path"])
+            if not isinstance(item, dict):
+                raise ValueError("Manifest file entry must be an object")
+            rel = validate_safe_relpath(str(item.get("path", "")))
+            if rel in expected_paths:
+                raise ValueError(f"Duplicate or reserved manifest file entry: {rel}")
+            expected_size = item.get("sizeBytes")
+            expected_sha = item.get("sha256")
+            if isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0:
+                raise ValueError(f"Invalid sizeBytes for {rel}")
+            if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+                raise ValueError(f"Invalid sha256 for {rel}")
             expected_paths.add(rel)
             if rel not in by_name:
                 raise ValueError(f"Manifest file missing in archive: {rel}")
-            payload = zf.read(by_name[rel])
-            if len(payload) != item["sizeBytes"]:
+            payload = _read_zip_entry_bounded(
+                zf, by_name[rel], min(remaining_budget, expected_size)
+            )
+            remaining_budget -= len(payload)
+            if len(payload) != expected_size:
                 raise ValueError(f"Size mismatch for {rel}")
-            if hashlib.sha256(payload).hexdigest() != item["sha256"]:
+            actual_sha = hashlib.sha256(payload).hexdigest()
+            if not hmac.compare_digest(actual_sha, expected_sha.lower()):
                 raise ValueError(f"SHA-256 mismatch for {rel}")
 
         extra_entries = set(by_name.keys()) - expected_paths
@@ -346,6 +449,8 @@ def extract_osm_bicycle_graph_from_geojson(
 
     Strictly filters out motorways, motorroads, steps, ferries, private ways, and bicycle=no.
     """
+    if isinstance(max_nodes, bool) or max_nodes <= 0:
+        raise ValueError(f"max_nodes must be a positive integer, got {max_nodes!r}")
     node_key_to_id: dict[tuple[int, int], int] = {}
     nodes: list[dict] = []
     edges: list[dict] = []
@@ -362,13 +467,17 @@ def extract_osm_bicycle_graph_from_geojson(
         return nid
 
     def process_feature(feat: dict) -> None:
+        if not isinstance(feat, dict):
+            return
         geom = feat.get("geometry") or {}
-        if geom.get("type") != "LineString":
+        if not isinstance(geom, dict) or geom.get("type") != "LineString":
             return
         coords = geom.get("coordinates") or []
-        if len(coords) < 2:
+        if not isinstance(coords, list) or len(coords) < 2:
             return
         props = feat.get("properties") or {}
+        if not isinstance(props, dict):
+            return
         highway = str(props.get("highway", "")).lower().strip()
         if not highway or highway in FORBIDDEN_BIKE_HIGHWAYS or highway not in ALLOWED_BIKE_HIGHWAYS:
             return
@@ -384,23 +493,33 @@ def extract_osm_bicycle_graph_from_geojson(
         elev_val = 0.0
         try:
             if "ele" in props:
-                elev_val = float(str(props["ele"]).split()[0])
+                tokens = str(props["ele"]).split()
+                if tokens:
+                    cand_elev = float(tokens[0])
+                    if math.isfinite(cand_elev):
+                        elev_val = cand_elev
         except ValueError:
             elev_val = 0.0
 
         # Simplify long polylines by retaining endpoints and every ~100m vertex
         kept_pts: list[tuple[float, float]] = []
-        for pt in coords:
+        last_idx = len(coords) - 1
+        for idx, pt in enumerate(coords):
             if not isinstance(pt, (list, tuple)) or len(pt) < 2:
                 continue
-            lon, lat = float(pt[0]), float(pt[1])
+            try:
+                lon, lat = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lon) and math.isfinite(lat)):
+                continue
             if not (min_lat <= lat <= max_lat and min_lon <= lon <= max_lon):
                 continue
             if not kept_pts:
                 kept_pts.append((lon, lat))
             else:
                 plon, plat = kept_pts[-1]
-                if abs(lat - plat) + abs(lon - plon) >= 0.0008 or pt is coords[-1]:
+                if abs(lat - plat) + abs(lon - plon) >= 0.0008 or idx == last_idx:
                     kept_pts.append((lon, lat))
         if len(kept_pts) < 2 or len(nodes) >= max_nodes:
             return
@@ -423,22 +542,32 @@ def extract_osm_bicycle_graph_from_geojson(
                 )
                 prev_id = cur_id
 
-    raw_text = geojson_path.read_text(encoding="utf-8")
-    stripped = raw_text.lstrip()
-    if stripped.startswith("{") and '"FeatureCollection"' in stripped[:200]:
-        doc = json.loads(raw_text)
-        for feat in doc.get("features", []):
-            process_feature(feat)
-    else:
-        for line in raw_text.splitlines():
-            clean = line.lstrip("\x1e").strip()
-            if not clean:
-                continue
-            process_feature(json.loads(clean))
+    with geojson_path.open("r", encoding="utf-8") as fh:
+        head = fh.read(512)
+        stripped = head.lstrip()
+        fh.seek(0)
+        if stripped.startswith("{") and '"FeatureCollection"' in stripped[:200]:
+            doc = json.load(fh)
+            for feat in doc.get("features", []):
+                process_feature(feat)
+        else:
+            for line in fh:
+                clean = line.lstrip("\x1e").strip()
+                if not clean:
+                    continue
+                process_feature(json.loads(clean))
 
     graph = {"schemaVersion": 1, "region": "Aichi", "nodes": nodes, "edges": edges}
     out_graph_path.parent.mkdir(parents=True, exist_ok=True)
-    out_graph_path.write_text(json.dumps(graph, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp_graph = out_graph_path.with_name(f".{out_graph_path.name}.{os.getpid()}.tmp")
+    try:
+        tmp_graph.write_text(
+            json.dumps(graph, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp_graph, out_graph_path)
+    finally:
+        tmp_graph.unlink(missing_ok=True)
     return graph
 
 

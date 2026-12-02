@@ -91,10 +91,23 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
     out
 }
 
+const MAX_PASSPHRASE_BYTES: usize = 1024 * 1024;
+const MAX_JNI_COPY_PATHS: usize = 16;
+const MAX_WASM_SIG_JSON_BYTES: u64 = 256 * 1024;
+
+fn clear_exception(env: &mut JNIEnv) {
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
     match env.byte_array_from_slice(bytes) {
         Ok(a) => a.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => {
+            clear_exception(env);
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -102,20 +115,74 @@ fn jstr(env: &mut JNIEnv, s: &JString) -> String {
     if s.is_null() {
         return String::new();
     }
-    env.get_string(s).map(|j| j.into()).unwrap_or_default()
+    match env.get_string(s) {
+        Ok(j) => j.into(),
+        Err(_) => {
+            clear_exception(env);
+            String::new()
+        }
+    }
 }
 
-/// Copies a Java byte array into zeroizing Rust memory and immediately wipes the Java array.
-fn take_secret_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Zeroizing<Vec<u8>> {
+fn jstr_zeroizing(env: &mut JNIEnv, s: &JString) -> Zeroizing<String> {
+    Zeroizing::new(jstr(env, s))
+}
+
+/// Copies a Java byte array into zeroizing Rust memory and immediately wipes the Java array
+/// in bounded 4 KiB chunks.
+fn take_secret_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Result<Zeroizing<Vec<u8>>> {
     if arr.is_null() {
-        return Zeroizing::new(Vec::new());
+        return Ok(Zeroizing::new(Vec::new()));
     }
-    let v = Zeroizing::new(env.convert_byte_array(arr).unwrap_or_default());
-    if !v.is_empty() {
-        let zeros = vec![0i8; v.len()];
-        let _ = env.set_byte_array_region(arr, 0, &zeros);
+    let len = match env.get_array_length(arr) {
+        Ok(l) => l,
+        Err(_) => {
+            clear_exception(env);
+            return Err(RocinError::InvalidInput(
+                "failed to inspect passphrase byte array".into(),
+            ));
+        }
+    };
+    if len < 0 || (len as usize) > MAX_PASSPHRASE_BYTES {
+        // Wipe bounded prefix if positive before rejecting.
+        if len > 0 {
+            let zeros = [0i8; 4096];
+            let mut off = 0i32;
+            while off < len {
+                let n = (len - off).min(zeros.len() as i32) as usize;
+                if env.set_byte_array_region(arr, off, &zeros[..n]).is_err() {
+                    clear_exception(env);
+                    break;
+                }
+                off += n as i32;
+            }
+        }
+        return Err(RocinError::InvalidInput(
+            "passphrase exceeds safety limit".into(),
+        ));
     }
-    v
+    let v = match env.convert_byte_array(arr) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            clear_exception(env);
+            return Err(RocinError::InvalidInput(
+                "failed to read passphrase byte array".into(),
+            ));
+        }
+    };
+    if len > 0 {
+        let zeros = [0i8; 4096];
+        let mut off = 0i32;
+        while off < len {
+            let n = (len - off).min(zeros.len() as i32) as usize;
+            if env.set_byte_array_region(arr, off, &zeros[..n]).is_err() {
+                clear_exception(env);
+                break;
+            }
+            off += n as i32;
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize)]
@@ -187,12 +254,16 @@ struct UnlockReqDto {
 pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNativeBridge_nativeVersion<
     'l,
 >(
-    env: JNIEnv<'l>,
+    mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    env.new_string(NATIVE_VERSION)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(NATIVE_VERSION) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            clear_exception(&mut env);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -212,7 +283,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
 pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNativeBridge_nativeGetProgress<
     'l,
 >(
-    env: JNIEnv<'l>,
+    mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
     let payload = serde_json::json!({
@@ -221,9 +292,13 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
         "cancelled": CANCEL_REQUESTED.load(Ordering::Relaxed),
     })
     .to_string();
-    env.new_string(payload)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    match env.new_string(payload) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            clear_exception(&mut env);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 #[allow(unsafe_code)]
@@ -239,6 +314,11 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
     let out = frame(std::panic::catch_unwind(|| -> Result<Vec<u8>> {
         let req: QuorumReqDto = serde_json::from_str(&raw)
             .map_err(|e| RocinError::InvalidInput(format!("bad quorum json: {e}")))?;
+        if req.observations.len() > 32 {
+            return Err(RocinError::InvalidInput(
+                "too many quorum observations".into(),
+            ));
+        }
         let mut obs: Vec<(u64, [u8; 48])> = Vec::with_capacity(req.observations.len());
         for o in req.observations {
             let bytes = hex_decode(&o.sig_hex)?;
@@ -296,38 +376,60 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
     indices_json: JString<'l>,
     answers_json: JString<'l>,
 ) -> jboolean {
-    let s_raw = jstr(&mut env, &sheet_json);
+    let s_raw = jstr_zeroizing(&mut env, &sheet_json);
     let i_raw = jstr(&mut env, &indices_json);
-    let a_raw = jstr(&mut env, &answers_json);
+    let a_raw = jstr_zeroizing(&mut env, &answers_json);
     let ok = std::panic::catch_unwind(|| -> bool {
-        let sheet: Vec<String> = match serde_json::from_str(&s_raw) {
+        let mut sheet: Vec<String> = match serde_json::from_str(&s_raw) {
             Ok(v) => v,
             Err(_) => return false,
         };
         let indices: Vec<usize> = match serde_json::from_str(&i_raw) {
             Ok(v) => v,
-            Err(_) => return false,
+            Err(_) => {
+                for s in &mut sheet {
+                    zeroize::Zeroize::zeroize(s);
+                }
+                return false;
+            }
         };
-        let answers: Vec<String> = match serde_json::from_str(&a_raw) {
+        let mut answers: Vec<String> = match serde_json::from_str(&a_raw) {
             Ok(v) => v,
-            Err(_) => return false,
+            Err(_) => {
+                for s in &mut sheet {
+                    zeroize::Zeroize::zeroize(s);
+                }
+                return false;
+            }
         };
-        if sheet.len() != 4 || indices.len() != 3 || answers.len() != 3 {
-            return false;
+        let res = if sheet.len() == 4 && indices.len() == 3 && answers.len() == 3 {
+            let mut sheet_arr: [String; 4] = [
+                sheet[0].clone(),
+                sheet[1].clone(),
+                sheet[2].clone(),
+                sheet[3].clone(),
+            ];
+            let idx_arr = [indices[0], indices[1], indices[2]];
+            let ans_arr = [
+                answers[0].as_str(),
+                answers[1].as_str(),
+                answers[2].as_str(),
+            ];
+            let matched = verify_recovery_quiz(&sheet_arr, idx_arr, ans_arr);
+            for s in &mut sheet_arr {
+                zeroize::Zeroize::zeroize(s);
+            }
+            matched
+        } else {
+            false
+        };
+        for s in &mut sheet {
+            zeroize::Zeroize::zeroize(s);
         }
-        let sheet_arr: [String; 4] = [
-            sheet[0].clone(),
-            sheet[1].clone(),
-            sheet[2].clone(),
-            sheet[3].clone(),
-        ];
-        let idx_arr = [indices[0], indices[1], indices[2]];
-        let ans_arr = [
-            answers[0].as_str(),
-            answers[1].as_str(),
-            answers[2].as_str(),
-        ];
-        verify_recovery_quiz(&sheet_arr, idx_arr, ans_arr)
+        for a in &mut answers {
+            zeroize::Zeroize::zeroize(a);
+        }
+        res
     })
     .unwrap_or(false);
     if ok {
@@ -348,11 +450,19 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
     passphrase: JByteArray<'l>,
 ) -> jbyteArray {
     let raw = jstr(&mut env, &json);
-    let pw = take_secret_bytes(&mut env, &passphrase);
+    let pw = match take_secret_bytes(&mut env, &passphrase) {
+        Ok(v) => v,
+        Err(e) => return to_java(&mut env, &frame(Ok(Err(e)))),
+    };
     reset_progress();
     let out = frame(std::panic::catch_unwind(|| -> Result<Vec<u8>> {
         let req: SealReqDto = serde_json::from_str(&raw)
             .map_err(|e| RocinError::InvalidInput(format!("bad seal json: {e}")))?;
+        if req.out_zip_path.trim().is_empty() {
+            return Err(RocinError::InvalidInput(
+                "outZipPath must not be empty".into(),
+            ));
+        }
         let mut files = Vec::with_capacity(req.items.len());
         for it in req.items {
             let et = EntryType::from_u8(it.entry_type)?;
@@ -400,7 +510,15 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
             }
             let bytes = std::fs::read(wp)?;
             let sig_json = match req.wasm_sig_json_path {
-                Some(ref sp) if !sp.is_empty() => Some(std::fs::read_to_string(sp)?),
+                Some(ref sp) if !sp.is_empty() => {
+                    let smeta = std::fs::metadata(sp)?;
+                    if smeta.len() > MAX_WASM_SIG_JSON_BYTES {
+                        return Err(RocinError::InvalidInput(
+                            "wasm sig json exceeds safety limit".into(),
+                        ));
+                    }
+                    Some(std::fs::read_to_string(sp)?)
+                }
                 _ => None,
             };
             let pinned = crate::signing::pinned_release_public_key_checked()?;
@@ -482,8 +600,18 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
     let out_path = jstr(&mut env, &out_zip_path);
     reset_progress();
     let out = frame(std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+        if out_path.trim().is_empty() {
+            return Err(RocinError::InvalidInput(
+                "outZipPath must not be empty".into(),
+            ));
+        }
         let paths: Vec<String> = serde_json::from_str(&raw_paths)
             .map_err(|e| RocinError::InvalidInput(format!("bad paths json: {e}")))?;
+        if paths.is_empty() || paths.len() > MAX_JNI_COPY_PATHS {
+            return Err(RocinError::InvalidInput(
+                "paths count out of bounds (1..=16)".into(),
+            ));
+        }
         let path_refs: Vec<&Path> = paths.iter().map(Path::new).collect();
         let res =
             scrub_files_streaming(&path_refs, Path::new(&out_path), Some(&progress_callback))?;
@@ -510,30 +638,48 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
     json: JString<'l>,
     passphrase: JByteArray<'l>,
 ) -> jbyteArray {
-    let raw = jstr(&mut env, &json);
-    let pw = take_secret_bytes(&mut env, &passphrase);
+    let raw = jstr_zeroizing(&mut env, &json);
+    let pw = match take_secret_bytes(&mut env, &passphrase) {
+        Ok(v) => v,
+        Err(e) => return to_java(&mut env, &frame(Ok(Err(e)))),
+    };
     reset_progress();
     let out = frame(std::panic::catch_unwind(|| -> Result<Vec<u8>> {
-        let req: UnlockReqDto = serde_json::from_str(&raw)
+        let mut req: UnlockReqDto = serde_json::from_str(&raw)
             .map_err(|e| RocinError::InvalidInput(format!("bad unlock json: {e}")))?;
+        if req.out_dir.trim().is_empty() {
+            return Err(RocinError::InvalidInput("outDir must not be empty".into()));
+        }
+        if req.paths.is_empty() || req.paths.len() > MAX_JNI_COPY_PATHS {
+            return Err(RocinError::InvalidInput(
+                "paths count out of bounds (1..=16)".into(),
+            ));
+        }
         let sig_bytes: [u8; 48] = hex_decode(&req.sig_hex)?
             .try_into()
             .map_err(|_| RocinError::InvalidInput("signature must decode to 48 bytes".into()))?;
         let path_refs: Vec<&Path> = req.paths.iter().map(Path::new).collect();
 
-        let sheet_arr: Option<[String; 4]> = match req.recovery_lines {
-            Some(lines) if !lines.is_empty() => {
+        let mut sheet_arr: Option<[String; 4]> = match req.recovery_lines.take() {
+            Some(mut lines) if !lines.is_empty() => {
                 if lines.len() != 4 {
+                    for l in &mut lines {
+                        zeroize::Zeroize::zeroize(l);
+                    }
                     return Err(RocinError::InvalidInput(
                         "recoveryLines must have exactly 4 lines".into(),
                     ));
                 }
-                Some([
+                let arr = [
                     lines[0].clone(),
                     lines[1].clone(),
                     lines[2].clone(),
                     lines[3].clone(),
-                ])
+                ];
+                for l in &mut lines {
+                    zeroize::Zeroize::zeroize(l);
+                }
+                Some(arr)
             }
             _ => None,
         };
@@ -546,7 +692,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
             UnlockSecret::TimelockOnly
         };
 
-        let res = unlock_files_streaming(
+        let unlock_res = unlock_files_streaming(
             &path_refs,
             &sig_bytes,
             secret,
@@ -554,7 +700,13 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_rocintime_jni_RocinTimeNat
             None,
             Path::new(&req.out_dir),
             Some(&progress_callback),
-        )?;
+        );
+        if let Some(ref mut arr) = sheet_arr {
+            for s in arr.iter_mut() {
+                zeroize::Zeroize::zeroize(s);
+            }
+        }
+        let res = unlock_res?;
 
         let resp = serde_json::json!({
             "extractedFiles": res.extracted_files,
