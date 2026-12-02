@@ -52,11 +52,12 @@ app/android/app/release/
 __pycache__/
 *.pyc
 
-# Rust (Bucket PASS 2026, SS Mangan & Rocin'Time v1.0 native cores)
+# Rust (Bucket PASS 2026, SS Mangan, Rocin'Time v1.0 & SimBench v1.0 native cores)
 rust/daytool_crypto_common/target/
 rust/pass_core/target/
 rust/mangan_core/target/
 rust/rocintime_core/target/
+rust/sim_codec/target/
 # Offline PQC & Country Itizu Ed25519 signing seeds (NEVER commit private keys/seeds)
 *.pqc.seed
 *.ed25519.seed
@@ -68,6 +69,7 @@ aichi_offline_pack*.zip
 app/android/app/src/main/jniLibs/
 app/android/app/src/main/assets/rocintime/
 cpp/radio_core/build*/
+cpp/sim_core/build*/
 # Large DAYTOOL Radio studio .rdpk packs (Standard 132 MB / Ultra 463 MB) fetched from GitHub Release radio-packs-v1 for full offline APK builds
 app/android/app/src/main/assets/radio/daytool_radio_standard_*.rdpk
 app/android/app/src/main/assets/radio/daytool_radio_ultra_*.rdpk

@@ -35,6 +35,7 @@ import io.github.sc8z35a.daytool.radio.RadioChannelHandler
 import io.github.sc8z35a.daytool.rocintime.RocinTimeChannelHandler
 import io.github.sc8z35a.daytool.security.SecurityEngine
 import io.github.sc8z35a.daytool.service.ExportForegroundService
+import io.github.sc8z35a.daytool.simbench.SimBenchChannelHandler
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +98,9 @@ class MainActivity : FlutterActivity() {
 
     /** SS Mangan (Security Secret Mangan) isolated ephemeral search & WebView channel (:ss_mangan). */
     private var ssManganHandler: SsManganChannelHandler? = null
+
+    /** SimBench v1.0 (Tool #9) isolated 2D physics/fluid/optics sandbox channel (:sim_worker). */
+    private var simBenchHandler: SimBenchChannelHandler? = null
 
     /** Work waiting for the API 24-28 WRITE_EXTERNAL_STORAGE permission dialog. */
     private class PendingLegacyPermission(val onGranted: () -> Unit, val onDenied: () -> Unit)
@@ -168,6 +172,7 @@ class MainActivity : FlutterActivity() {
                 itizuHandler?.onCriticalSecurityDetected(reason)
                 cashDriveHandler?.forceTerminateForSecurityLockdown(reason)
                 ssManganHandler?.forceTerminateForSecurityLockdown(reason)
+                simBenchHandler?.forceTerminateForSecurityLockdown(reason)
             }
         }
 
@@ -195,6 +200,15 @@ class MainActivity : FlutterActivity() {
         // 0f. SS Mangan (Security Secret Mangan: isolated :ss_mangan ephemeral search + Airlock + isolatedProcess quarantine)
         ssManganHandler?.dispose()
         ssManganHandler = SsManganChannelHandler(
+            activity = this,
+            messenger = messenger,
+            securityEngine = securityEngine,
+            lockPassVaultNow = { reason -> passHandler?.forceLockNow(reason) },
+        )
+
+        // 0g. SimBench v1.0 (Tool #9: isolated :sim_worker 2D physics/fluid/optics + isolatedProcess quarantine)
+        simBenchHandler?.dispose()
+        simBenchHandler = SimBenchChannelHandler(
             activity = this,
             messenger = messenger,
             securityEngine = securityEngine,
@@ -1084,6 +1098,8 @@ class MainActivity : FlutterActivity() {
         cashDriveHandler = null
         ssManganHandler?.dispose()
         ssManganHandler = null
+        simBenchHandler?.dispose()
+        simBenchHandler = null
         passHandler?.dispose()
         passHandler = null
         isActivityResumed = false

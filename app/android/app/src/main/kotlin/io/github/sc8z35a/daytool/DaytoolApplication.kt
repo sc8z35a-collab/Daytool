@@ -22,6 +22,7 @@ class DaytoolApplication : Application() {
     companion object {
         const val CASH_DRIVE_PROCESS_SUFFIX = ":cash_drive"
         const val SS_MANGAN_PROCESS_SUFFIX = ":ss_mangan"
+        const val SIM_WORKER_PROCESS_SUFFIX = ":sim_worker"
 
         /** True when the main process successfully disabled WebView initialization (API 28+). */
         @Volatile
@@ -36,6 +37,11 @@ class DaytoolApplication : Application() {
         /** True when `:ss_mangan` configured its dedicated WebView data directory suffix. */
         @Volatile
         var ssManganWebViewSuffixApplied: Boolean = false
+            private set
+
+        /** True when `:sim_worker` disabled WebView initialization (API 28+). */
+        @Volatile
+        var simWorkerWebViewDisabled: Boolean = false
             private set
 
         fun currentProcessName(context: Context): String {
@@ -59,6 +65,7 @@ class DaytoolApplication : Application() {
         val isMainProcess = procName == packageName
         val isCashDriveProcess = procName == "$packageName$CASH_DRIVE_PROCESS_SUFFIX"
         val isSsManganProcess = procName == "$packageName$SS_MANGAN_PROCESS_SUFFIX"
+        val isSimWorkerProcess = procName == "$packageName$SIM_WORKER_PROCESS_SUFFIX"
 
         if (isMainProcess) {
             CrashRecorder.installUncaughtExceptionHandler(this)
@@ -66,6 +73,8 @@ class DaytoolApplication : Application() {
             CrashRecorder.installCashDriveUncaughtExceptionHandler(this)
         } else if (isSsManganProcess) {
             CrashRecorder.installSsManganUncaughtExceptionHandler(this)
+        } else if (isSimWorkerProcess) {
+            CrashRecorder.installSimWorkerUncaughtExceptionHandler(this)
         }
         super.onCreate()
 
@@ -77,6 +86,13 @@ class DaytoolApplication : Application() {
                     mainProcessWebViewDisabled = true
                 } catch (_: Throwable) {
                     mainProcessWebViewDisabled = false
+                }
+            } else if (isSimWorkerProcess) {
+                try {
+                    WebView.disableWebView()
+                    simWorkerWebViewDisabled = true
+                } catch (_: Throwable) {
+                    simWorkerWebViewDisabled = false
                 }
             } else if (isCashDriveProcess) {
                 try {

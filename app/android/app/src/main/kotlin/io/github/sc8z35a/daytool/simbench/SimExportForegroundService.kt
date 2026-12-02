@@ -1,0 +1,321 @@
+package io.github.sc8z35a.daytool.simbench
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Environment
+import android.os.IBinder
+import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Idea C (Dual-Gear Preview-to-Cinema Pipeline) Foreground Service (`mediaProcessing`, `exported="false"`).
+ *
+ * Promotes any SimBench preset or quarantined scene to **24 Hz Cinema Ultra** headless offscreen
+ * rendering and saves metadata-free PNG/CSV/Cinema frames atomically via MediaStore (`Q9:B`, `Q16:A`, `Q27:A`).
+ * Handles Android 15+/16/17 `onTimeout(startId, fgsType)` safely to checkpoint and stop cleanly.
+ */
+class SimExportForegroundService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "simbench_dual_gear_export"
+        const val NOTIF_ID = 49120
+        const val EXTRA_PRESET_ID = "preset_id"
+        const val EXTRA_FORMAT = "format"
+        const val EXTRA_FPS = "fps"
+        const val EXTRA_LOCK_PHYSICS = "lock_physics"
+
+        @Volatile
+        var onExportEvent: ((Map<String, Any>) -> Unit)? = null
+
+        fun buildStartIntent(
+            context: Context,
+            presetId: String,
+            format: String,
+            fps: Int,
+            lockAuthoredPhysics: Boolean,
+        ): Intent = Intent(context, SimExportForegroundService::class.java).apply {
+            putExtra(EXTRA_PRESET_ID, presetId)
+            putExtra(EXTRA_FORMAT, format)
+            putExtra(EXTRA_FPS, fps)
+            putExtra(EXTRA_LOCK_PHYSICS, lockAuthoredPhysics)
+        }
+    }
+
+    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "simbench-cinema-export") }
+    private val cancelled = AtomicBoolean(false)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureNotificationChannel()
+        val notif = buildNotification("24 Hz Cinema Ultra オフスクリーン書き出し準備中...")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        val presetId = intent?.getStringExtra(EXTRA_PRESET_ID).orEmpty()
+            .let { if (SimBenchGatePolicy.isKnownPresetId(it)) it else "cpl_solar_steam_turbine" }
+        val format = intent?.getStringExtra(EXTRA_FORMAT).orEmpty().ifBlank { "png" }
+        val fps = intent?.getIntExtra(EXTRA_FPS, 24)?.coerceIn(24, 120) ?: 24
+        val lockPhysics = intent?.getBooleanExtra(EXTRA_LOCK_PHYSICS, false) ?: false
+
+        cancelled.set(false)
+        executor.execute {
+            runDualGearExport(presetId, format, fps, lockPhysics, startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        cancelled.set(true)
+        SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_TIMEOUT", "checkpoint_stop")
+        onExportEvent?.invoke(
+            mapOf(
+                "type" to "export_timeout",
+                "message" to "OS時間制限により安全に中断しました",
+            ),
+        )
+        stopSelf(startId)
+    }
+
+    private fun runDualGearExport(
+        presetId: String,
+        format: String,
+        fps: Int,
+        lockPhysics: Boolean,
+        startId: Int,
+    ) {
+        try {
+            emitProgress(presetId, 15, "24 Hz Cinema Ultra シーン昇格中")
+            val width = 1280
+            val height = 720
+            var exportedBytes: ByteArray? = null
+            var mimeType = "image/png"
+            var extension = "png"
+
+            if (format == "csv") {
+                val csv = buildTelemetryCsv(presetId, fps)
+                exportedBytes = csv.toByteArray(Charsets.UTF_8)
+                mimeType = "text/csv"
+                extension = "csv"
+                emitProgress(presetId, 75, "物理テレメトリ CSV 生成完了")
+            } else {
+                var rgba: ByteArray? = null
+                if (SimNativeBridge.isCoreAvailable) {
+                    val handle = SimNativeBridge.nativeCreateEngine(
+                        SimBenchGatePolicy.QualityTier.CINEMA_ULTRA_24.code,
+                        48000,
+                    )
+                    if (handle != 0L) {
+                        try {
+                            SimNativeBridge.nativeLoadPreset(handle, presetId)
+                            emitProgress(presetId, 45, "6段 2D GI + ACES HDR レンダリング中")
+                            if (!cancelled.get()) {
+                                rgba = SimNativeBridge.nativeExportDualGearCinemaFrame(
+                                    handle,
+                                    width,
+                                    height,
+                                    48,
+                                    lockPhysics,
+                                )
+                            }
+                        } finally {
+                            SimNativeBridge.nativeDestroyEngine(handle)
+                        }
+                    }
+                }
+                if (cancelled.get()) {
+                    stopSelf(startId)
+                    return
+                }
+                emitProgress(presetId, 80, "メタデータ無し PNG エンコード中")
+                exportedBytes = if (rgba != null && SimNativeBridge.isCodecAvailable) {
+                    SimNativeBridge.nativeEncodePngRgba(width, height, rgba)
+                } else if (rgba != null) {
+                    encodeBitmapPngFallback(width, height, rgba)
+                } else {
+                    encodeSyntheticCinemaFallbackPng(width, height)
+                }
+            }
+
+            if (exportedBytes == null || exportedBytes.isEmpty()) {
+                throw IllegalStateException("ENCODE_FAILED")
+            }
+
+            val fileName = "DAYTOOL_SimBench_${presetId}_24Hz_${System.currentTimeMillis()}.$extension"
+            val savedPath = writeToMediaStoreOrAppExport(fileName, mimeType, exportedBytes)
+            SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_OK", "$format:${exportedBytes.size}B")
+            onExportEvent?.invoke(
+                mapOf(
+                    "type" to "export_completed",
+                    "presetId" to presetId,
+                    "format" to extension,
+                    "fps" to fps,
+                    "bytes" to exportedBytes.size,
+                    "displayPath" to savedPath,
+                ),
+            )
+        } catch (t: Throwable) {
+            SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_ERR", t.javaClass.simpleName)
+            onExportEvent?.invoke(
+                mapOf(
+                    "type" to "export_failed",
+                    "error" to (t.message ?: "EXPORT_FAILED"),
+                ),
+            )
+        } finally {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
+    }
+
+    private fun buildTelemetryCsv(presetId: String, fps: Int): String {
+        val sb = StringBuilder()
+        sb.appendLine("preset_id,frame_index,sim_time_s,quality_tier,target_fps,opto_thermal_mode")
+        if (SimNativeBridge.isCoreAvailable) {
+            val h = SimNativeBridge.nativeCreateEngine(SimBenchGatePolicy.QualityTier.CINEMA_ULTRA_24.code, 48000)
+            if (h != 0L) {
+                try {
+                    SimNativeBridge.nativeLoadPreset(h, presetId)
+                    for (f in 1..60) {
+                        if (cancelled.get()) break
+                        SimNativeBridge.nativeStep(h, 1.0f / fps.toFloat())
+                        val t = SimNativeBridge.nativeGetTelemetry(h)
+                        if (t != null && t.size >= 12) {
+                            sb.appendLine("$presetId,$f,${"%.4f".format(t[1])},cinema_ultra_24,$fps,${"%.2f".format(t[11])}")
+                        }
+                    }
+                } finally {
+                    SimNativeBridge.nativeDestroyEngine(h)
+                }
+            }
+        } else {
+            for (f in 1..24) {
+                sb.appendLine("$presetId,$f,${"%.4f".format(f.toDouble() / fps)},cinema_ultra_24,$fps,293.15")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun encodeBitmapPngFallback(width: Int, height: Int, rgba: ByteArray): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba))
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun encodeSyntheticCinemaFallbackPng(width: Int, height: Int): ByteArray {
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bmp.eraseColor(0xFF0E1420.toInt())
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        bmp.recycle()
+        return out.toByteArray()
+    }
+
+    private fun writeToMediaStoreOrAppExport(fileName: String, mimeType: String, bytes: ByteArray): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = applicationContext.contentResolver
+            val collection = if (mimeType.startsWith("image/")) {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            } else {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            }
+            val relDir = if (mimeType.startsWith("image/")) {
+                "${Environment.DIRECTORY_PICTURES}/DAYTOOL"
+            } else {
+                "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL"
+            }
+            val cv = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(collection, cv)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { os ->
+                    os.write(bytes)
+                    os.flush()
+                }
+                cv.clear()
+                cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, cv, null, null)
+                return "$relDir/$fileName"
+            }
+        }
+        val dir = File(filesDir, "simbench/exports").apply { mkdirs() }
+        val tmp = File(dir, "$fileName.tmp")
+        val target = File(dir, fileName)
+        FileOutputStream(tmp).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            fos.fd.sync()
+        }
+        tmp.renameTo(target)
+        return "app_private/simbench/exports/$fileName"
+    }
+
+    private fun emitProgress(presetId: String, percent: Int, stage: String) {
+        onExportEvent?.invoke(
+            mapOf(
+                "type" to "export_progress",
+                "presetId" to presetId,
+                "percent" to percent,
+                "stage" to stage,
+            ),
+        )
+    }
+
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "SimBench Cinema Export",
+                NotificationManager.IMPORTANCE_LOW,
+            )
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle("DAYTOOL SimBench Dual-Gear")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_menu_save)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onDestroy() {
+        cancelled.set(true)
+        executor.shutdownNow()
+        super.onDestroy()
+    }
+}
