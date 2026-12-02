@@ -89,6 +89,15 @@ class RocinTimeChannelHandler(
     }
 
     fun dispose() {
+        eventSink = null
+        pendingPickerResult?.let { cb ->
+            pendingPickerResult = null
+            runCatching { cb.error("DISPOSED", "チャンネルが終了しました", null) }
+        }
+        pendingDeleteResult?.let { cb ->
+            pendingDeleteResult = null
+            runCatching { cb.success(false) }
+        }
         RocinTimeForegroundService.onTimeoutCallback = null
         RocinTimeForegroundService.stopSafely(context)
         if (RocinTimeNativeBridge.isAvailable) {
@@ -109,22 +118,26 @@ class RocinTimeChannelHandler(
                     return true
                 }
                 val uris = collectUris(data)
-                worker.execute {
-                    try {
-                        val items = uris.map { uri ->
-                            val info = storage.queryUriMetadata(uri)
-                            mapOf(
-                                "uri" to info.uriString,
-                                "name" to info.displayName,
-                                "mime" to info.mimeType,
-                                "sizeBytes" to info.sizeBytes,
-                                "entryType" to info.entryType,
-                            )
+                try {
+                    worker.execute {
+                        try {
+                            val items = uris.map { uri ->
+                                val info = storage.queryUriMetadata(uri)
+                                mapOf(
+                                    "uri" to info.uriString,
+                                    "name" to info.displayName,
+                                    "mime" to info.mimeType,
+                                    "sizeBytes" to info.sizeBytes,
+                                    "entryType" to info.entryType,
+                                )
+                            }
+                            main.post { cb.success(items) }
+                        } catch (t: Throwable) {
+                            main.post { cb.error("PICK_FAILED", t.message, null) }
                         }
-                        main.post { cb.success(items) }
-                    } catch (t: Throwable) {
-                        main.post { cb.error("PICK_FAILED", t.message, null) }
                     }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    main.post { cb.error("DISPOSED", "チャンネルが終了しました", null) }
                 }
                 return true
             }
@@ -183,7 +196,7 @@ class RocinTimeChannelHandler(
             "reasons" to outcome.reasons,
             "thermalStatus" to thermal.label,
             "thermalShouldThrottle" to thermal.shouldThrottle,
-            "freeSpaceBytes" to storage.availableSpaceBytes(),
+            "freeSpaceBytes" to storage.availableSpaceBytes().coerceAtLeast(0L),
         )
     }
 
@@ -199,38 +212,39 @@ class RocinTimeChannelHandler(
 
     private fun startProgressPoller(opName: String, fgsTitle: String): ScheduledFuture<*> {
         return poller.scheduleAtFixedRate({
-            val prog = RocinTimeNative.progress()
-            val done = prog.optLong("done", 0L)
-            val total = prog.optLong("total", 0L)
-            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
-            val thermal = RocinTimeForegroundService.readThermalStatus(context)
-            RocinTimeForegroundService.updateProgressSafely(
-                context,
-                fgsTitle,
-                if (thermal.shouldThrottle) "発熱抑制中 (${thermal.label})" else "Super-Stripe $done / $total",
-                pct,
-            )
-            emit(
-                mapOf(
-                    "type" to "progress",
-                    "operation" to opName,
-                    "done" to done,
-                    "total" to total,
-                    "percent" to pct,
-                    "thermalStatus" to thermal.label,
-                    "thermalShouldThrottle" to thermal.shouldThrottle,
-                ),
-            )
+            try {
+                val prog = RocinTimeNative.progress()
+                val done = prog.optLong("done", 0L)
+                val total = prog.optLong("total", 0L)
+                val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                val thermal = RocinTimeForegroundService.readThermalStatus(context)
+                RocinTimeForegroundService.updateProgressSafely(
+                    context,
+                    fgsTitle,
+                    if (thermal.shouldThrottle) "発熱抑制中 (${thermal.label})" else "Super-Stripe $done / $total",
+                    pct,
+                )
+                emit(
+                    mapOf(
+                        "type" to "progress",
+                        "operation" to opName,
+                        "done" to done,
+                        "total" to total,
+                        "percent" to pct,
+                        "thermalStatus" to thermal.label,
+                        "thermalShouldThrottle" to thermal.shouldThrottle,
+                    ),
+                )
+            } catch (_: Throwable) {
+                // Keep scheduled task alive across transient poll errors
+            }
         }, 250L, 450L, TimeUnit.MILLISECONDS)
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "checkEnvironment" -> {
-                worker.execute {
-                    val env = evaluateEnvironment()
-                    main.post { result.success(env) }
-                }
+                runAsync(result) { evaluateEnvironment() }
             }
             "enterRocinTime" -> {
                 SecurityEngine.setScreenProtection(activity, true)
@@ -240,7 +254,7 @@ class RocinTimeChannelHandler(
             "leaveRocinTime" -> {
                 activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 SecurityEngine.setScreenProtection(activity, false)
-                worker.execute { storage.cleanWorkDir() }
+                runCatching { worker.execute { storage.cleanWorkDir() } }
                 result.success(true)
             }
             "pickMediaFiles" -> {
@@ -258,8 +272,13 @@ class RocinTimeChannelHandler(
                     )
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_PICK_MEDIA)
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(intent, REQ_PICK_MEDIA)
+                } catch (t: Throwable) {
+                    pendingPickerResult = null
+                    result.error("PICKER_LAUNCH_FAILED", t.message, null)
+                }
             }
             "pickCapsuleZips" -> {
                 if (pendingPickerResult != null) {
@@ -273,8 +292,13 @@ class RocinTimeChannelHandler(
                     putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/octet-stream", "*/*"))
                     putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 }
-                @Suppress("DEPRECATION")
-                activity.startActivityForResult(intent, REQ_PICK_CAPSULES)
+                try {
+                    @Suppress("DEPRECATION")
+                    activity.startActivityForResult(intent, REQ_PICK_CAPSULES)
+                } catch (t: Throwable) {
+                    pendingPickerResult = null
+                    result.error("PICKER_LAUNCH_FAILED", t.message, null)
+                }
             }
             "diagnoseMediaCompat" -> {
                 val uriStr = call.argument<String>("uri") ?: ""
@@ -334,7 +358,7 @@ class RocinTimeChannelHandler(
                 val sanitizeMedia = call.argument<Boolean>("sanitizeMedia") ?: true
                 val passphrase = call.argument<ByteArray>("passphrase")
 
-                runAsync(result) {
+                runAsync(result, onRejected = { passphrase?.fill(0) }) {
                     try {
                         enforceRuntimeGate()
                         val work = File(storage.workDir(), "seal_${System.nanoTime()}").apply { mkdirs() }
@@ -476,7 +500,9 @@ class RocinTimeChannelHandler(
                         pollFuture = startProgressPoller("scrub", "Rocin'Time 非復号修復中")
 
                         val res = RocinTimeNative.scrubRepair(paths, outTmp.absolutePath)
-                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).apply {
+                            timeZone = TimeZone.getTimeZone("UTC")
+                        }.format(Date())
                         val saved = storage.exportFileToDownloads(
                             outTmp,
                             "RocinTime_Repaired_${ts}.zip",
@@ -497,7 +523,7 @@ class RocinTimeChannelHandler(
                 val sigHex = call.argument<String>("sigHex") ?: ""
                 val recoveryLines = call.argument<List<String>>("recoveryLines")
                 val passphrase = call.argument<ByteArray>("passphrase")
-                runAsync(result) {
+                runAsync(result, onRejected = { passphrase?.fill(0) }) {
                     try {
                         enforceRuntimeGate()
                         require(uris.isNotEmpty()) { "解錠するカプセルZIPを選択してください" }
@@ -523,7 +549,9 @@ class RocinTimeChannelHandler(
                             pollFuture = startProgressPoller("unlock", "Rocin'Time 解錠中")
 
                             val res = RocinTimeNative.unlockStreaming(req, passphrase)
-                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).apply {
+                                timeZone = TimeZone.getTimeZone("UTC")
+                            }.format(Date())
                             val subDir = "DAYTOOL/RocinTime_Unlocked_$ts"
                             val exportedFiles = mutableListOf<Map<String, Any>>()
                             extractDir.listFiles()?.sortedBy { it.name }?.forEach { f ->
@@ -557,16 +585,25 @@ class RocinTimeChannelHandler(
         }
     }
 
-    private fun runAsync(result: MethodChannel.Result, block: () -> Any?) {
-        worker.execute {
-            try {
-                val value = block()
-                main.post { result.success(value) }
-            } catch (e: RocinTimeNativeException) {
-                main.post { result.error(e.code.uppercase(Locale.US), e.message, null) }
-            } catch (t: Throwable) {
-                main.post { result.error("ROCINTIME_ERROR", t.message ?: t.javaClass.simpleName, null) }
+    private fun runAsync(
+        result: MethodChannel.Result,
+        onRejected: (() -> Unit)? = null,
+        block: () -> Any?,
+    ) {
+        try {
+            worker.execute {
+                try {
+                    val value = block()
+                    main.post { result.success(value) }
+                } catch (e: RocinTimeNativeException) {
+                    main.post { result.error(e.code.uppercase(Locale.US), e.message, null) }
+                } catch (t: Throwable) {
+                    main.post { result.error("ROCINTIME_ERROR", t.message ?: t.javaClass.simpleName, null) }
+                }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            runCatching { onRejected?.invoke() }
+            main.post { result.error("DISPOSED", "チャンネルが終了しました", null) }
         }
     }
 
@@ -612,25 +649,19 @@ class RocinTimeChannelHandler(
         return Pair(wasmOut, if (hasSig) sigOut else null)
     }
 
+    private fun jsonToPlain(v: Any?): Any? = when (v) {
+        null, JSONObject.NULL -> null
+        is JSONObject -> jsonToMap(v)
+        is JSONArray -> (0 until v.length()).map { i -> jsonToPlain(v.opt(i)) }
+        else -> v
+    }
+
     private fun jsonToMap(obj: JSONObject): Map<String, Any?> {
         val out = LinkedHashMap<String, Any?>()
         val it = obj.keys()
         while (it.hasNext()) {
             val k = it.next()
-            val v = obj.opt(k)
-            out[k] = when (v) {
-                null, JSONObject.NULL -> null
-                is JSONObject -> jsonToMap(v)
-                is JSONArray -> (0 until v.length()).map { i ->
-                    val el = v.opt(i)
-                    when (el) {
-                        null, JSONObject.NULL -> null
-                        is JSONObject -> jsonToMap(el)
-                        else -> el
-                    }
-                }
-                else -> v
-            }
+            out[k] = jsonToPlain(obj.opt(k))
         }
         return out
     }

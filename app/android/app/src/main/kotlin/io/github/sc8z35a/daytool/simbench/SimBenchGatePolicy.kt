@@ -1,7 +1,10 @@
 package io.github.sc8z35a.daytool.simbench
 
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.Locale
 
 /**
  * Pure JVM-testable security, quality-tier, thermal-downgrade, memory-cap,
@@ -18,6 +21,8 @@ object SimBenchGatePolicy {
     const val MAX_BLUEPRINT_JSON_BYTES = 2 * 1024 * 1024 // 2 MiB
     const val MAX_JSON_NESTING_DEPTH = 24
     const val SESSION_NONCE_TTL_MS = 15_000L
+
+    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
 
     enum class QualityTier(
         val code: Int,
@@ -176,8 +181,11 @@ object SimBenchGatePolicy {
         if (!is64Bit) {
             reasons += "REQUIRES_64BIT_ABI"
         }
-        if (trustTier.equals("tier_d", ignoreCase = true)) {
+        val normalizedTier = trustTier.trim().lowercase(Locale.US)
+        if (normalizedTier == "tier_d") {
             reasons += "SECUA_Z2_TIER_D_LOCKDOWN"
+        } else if (normalizedTier !in ALLOWED_TRUST_TIERS) {
+            reasons += "SECUA_Z2_UNKNOWN_TIER"
         }
         if (!debugBuild && !deviceSecure) {
             reasons += "DEVICE_CREDENTIAL_REQUIRED"
@@ -224,7 +232,11 @@ object SimBenchGatePolicy {
             }
         }
         val text = try {
-            String(rawBytes, Charsets.UTF_8)
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(rawBytes))
+                .toString()
         } catch (_: Throwable) {
             return QuarantineInspection(false, sha, rawBytes.size, "INVALID_UTF8")
         }
@@ -236,6 +248,14 @@ object SimBenchGatePolicy {
         var depth = 0
         var inString = false
         var escaped = false
+        val bareIdent = StringBuilder()
+        fun checkBareIdent(): Boolean {
+            if (bareIdent.isEmpty()) return true
+            val token = bareIdent.toString()
+            bareIdent.setLength(0)
+            return !token.equals("NaN", ignoreCase = true) &&
+                !token.equals("Infinity", ignoreCase = true)
+        }
         for (ch in trimmed) {
             if (inString) {
                 if (escaped) {
@@ -246,6 +266,12 @@ object SimBenchGatePolicy {
                     inString = false
                 }
                 continue
+            }
+            if (ch in 'A'..'Z' || ch in 'a'..'z') {
+                bareIdent.append(ch)
+                continue
+            } else if (!checkBareIdent()) {
+                return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
             }
             when (ch) {
                 '"' -> inString = true
@@ -263,8 +289,14 @@ object SimBenchGatePolicy {
                 }
             }
         }
+        if (!checkBareIdent()) {
+            return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
+        }
         if (depth != 0 || inString) {
             return QuarantineInspection(false, sha, rawBytes.size, "TRUNCATED_JSON")
+        }
+        if (trimmed.contains("<script", ignoreCase = true)) {
+            return QuarantineInspection(false, sha, rawBytes.size, "EMBEDDED_SCRIPT_FORBIDDEN")
         }
         if (trimmed.contains("glsl", ignoreCase = true) || trimmed.contains("spirv", ignoreCase = true)) {
             return QuarantineInspection(false, sha, rawBytes.size, "CUSTOM_SHADER_FORBIDDEN")
@@ -276,14 +308,14 @@ object SimBenchGatePolicy {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
-            sb.append(String.format("%02x", b.toInt() and 0xFF))
+            sb.append(String.format(Locale.US, "%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
     }
 
     fun constantTimeSha256Equals(a: String, b: String): Boolean {
-        val la = a.trim().lowercase()
-        val lb = b.trim().lowercase()
+        val la = a.trim().lowercase(Locale.US)
+        val lb = b.trim().lowercase(Locale.US)
         if (la.length != 64 || lb.length != 64) return false
         var diff = 0
         for (i in 0 until 64) {
@@ -305,14 +337,15 @@ object SimBenchGatePolicy {
     }
 
     /** Zero-PII 256-entry ring buffer for SimBench operational diagnostics. */
-    class ZeroPiiDiagBuffer(private val maxEntries: Int = 256) {
-        private val deque = ArrayDeque<DiagEntry>(maxEntries)
+    class ZeroPiiDiagBuffer(maxEntries: Int = 256) {
+        private val safeMaxEntries = maxEntries.coerceAtLeast(1)
+        private val deque = ArrayDeque<DiagEntry>(safeMaxEntries)
 
         @Synchronized
         fun record(code: String, detail: String = "") {
             val safeCode = code.replace(Regex("[^A-Za-z0-9_:-]"), "_").take(48)
             val safeDetail = detail.replace(Regex("[^A-Za-z0-9_.:,=/-]"), "_").take(96)
-            if (deque.size >= maxEntries) {
+            while (deque.size >= safeMaxEntries) {
                 deque.removeFirst()
             }
             deque.addLast(DiagEntry(System.currentTimeMillis(), safeCode, safeDetail))

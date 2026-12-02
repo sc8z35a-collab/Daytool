@@ -72,7 +72,8 @@ class NativeVideoPlayerManager(
             if (uri.scheme.equals("content", ignoreCase = true)) {
                 player.setDataSource(context, uri)
             } else {
-                player.setDataSource(uri.path ?: uriString)
+                val safeFile = requireSafeLocalFile(uri.path ?: uriString)
+                player.setDataSource(safeFile.absolutePath)
             }
             player.prepare()
 
@@ -95,6 +96,13 @@ class NativeVideoPlayerManager(
             throw t
         }
     }
+
+    private fun requireSafeLocalFile(rawPath: String): java.io.File =
+        MediaPathPolicy.requireSafeLocalInput(
+            candidate = java.io.File(rawPath),
+            appPrivateDataRoot = java.io.File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = listOfNotNull(context.cacheDir, context.externalCacheDir),
+        )
 
     /** Main thread: Flutter texture + Surface, attached to the prepared decoder. */
     private fun attach(prepared: Prepared): Map<String, Any> {
@@ -144,37 +152,47 @@ class NativeVideoPlayerManager(
 
     fun play(textureId: Long) {
         val entry = players[textureId] ?: return
-        if (!entry.player.isPlaying) {
-            entry.player.start()
-        }
+        try {
+            if (!entry.player.isPlaying) {
+                entry.player.start()
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun pause(textureId: Long) {
         val entry = players[textureId] ?: return
-        if (entry.player.isPlaying) {
-            entry.player.pause()
-        }
+        try {
+            if (entry.player.isPlaying) {
+                entry.player.pause()
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun seekTo(textureId: Long, positionMs: Int) {
         val entry = players[textureId] ?: return
         val clamped = positionMs.coerceIn(0, entry.durationMs.coerceAtLeast(0))
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
-        } else {
-            entry.player.seekTo(clamped)
-        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                entry.player.seekTo(clamped)
+            }
+        } catch (_: IllegalStateException) {}
     }
 
     fun setVolume(textureId: Long, volume: Float) {
         val entry = players[textureId] ?: return
-        val v = volume.coerceIn(0f, 1f)
-        entry.player.setVolume(v, v)
+        val v = if (volume.isFinite()) volume.coerceIn(0f, 1f) else 1f
+        try {
+            entry.player.setVolume(v, v)
+        } catch (_: IllegalStateException) {}
     }
 
     fun setLooping(textureId: Long, looping: Boolean) {
         val entry = players[textureId] ?: return
-        entry.player.isLooping = looping
+        try {
+            entry.player.isLooping = looping
+        } catch (_: IllegalStateException) {}
     }
 
     fun getStatus(textureId: Long): Map<String, Any> {
@@ -235,7 +253,8 @@ class NativeVideoPlayerManager(
             if (uri.scheme.equals("content", ignoreCase = true)) {
                 retriever.setDataSource(context, uri)
             } else {
-                retriever.setDataSource(uri.path ?: uriString)
+                val safeFile = requireSafeLocalFile(uri.path ?: uriString)
+                retriever.setDataSource(safeFile.absolutePath)
             }
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
         } catch (_: Throwable) {

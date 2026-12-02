@@ -62,10 +62,14 @@ class SsManganWebViewHost(
             onUnsupported()
             return
         }
-        val proxyConfig = ProxyConfig.Builder()
-            .addProxyRule("http://127.0.0.1:$localProxyPort")
-            .build()
-        ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor, onApplied)
+        try {
+            val proxyConfig = ProxyConfig.Builder()
+                .addProxyRule("http://127.0.0.1:$localProxyPort")
+                .build()
+            ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor, onApplied)
+        } catch (_: Throwable) {
+            onUnsupported()
+        }
     }
 
     fun installServiceWorkerFilter() {
@@ -75,7 +79,7 @@ class SsManganWebViewHost(
             swCtrl.setServiceWorkerClient(object : ServiceWorkerClientCompat() {
                 override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
                     val url = request.url?.toString().orEmpty()
-                    if (!url.startsWith("https://")) return blockedEmptyResponse()
+                    if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) return blockedEmptyResponse()
                     val verdict = SsManganNativeBridge.checkRequest(url, url, "other")
                     if (verdict != null && !verdict.optBoolean("allowed", false)) {
                         onDiag(SsManganGatePolicy.DiagEventCode.TRACKER_BLOCKED, 0, 1)
@@ -154,6 +158,13 @@ class SsManganWebViewHost(
                 request.deny()
             }
 
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: android.webkit.GeolocationPermissions.Callback?,
+            ) {
+                callback?.invoke(origin, false, false)
+            }
+
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 onNavigationChanged(view?.url.orEmpty(), title.orEmpty())
             }
@@ -199,7 +210,7 @@ class SsManganWebViewHost(
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val reqUrl = request.url?.toString().orEmpty()
-                if (!reqUrl.startsWith("https://")) {
+                if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(reqUrl)) {
                     return blockedEmptyResponse()
                 }
                 // Block automatic favicon tracking requests (Q15:A)

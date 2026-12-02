@@ -9,12 +9,28 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.UUID
 
 /**
  * Exports finalized video files into Android's public Movies/DAYTOOL/ directory
  * with instant Gallery visibility via MediaStore IS_PENDING (API 29+) or MediaScanner (API 24-28).
  */
 class MediaStoreExporter(private val context: Context) {
+
+    companion object {
+        fun sanitizeDisplayName(raw: String): String {
+            val cleaned = raw.trim()
+                .replace('/', '_')
+                .replace('\\', '_')
+                .replace("\u0000", "")
+                .filter { it.code >= 0x20 && it.code != 0x7F }
+                .trimStart('.')
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == ".." || cleaned.contains("..")) {
+                return "DAYTOOL_export.mp4"
+            }
+            return cleaned.take(180)
+        }
+    }
 
     /** API 24-28 writes the public Movies directory directly and needs WRITE_EXTERNAL_STORAGE. */
     fun requiresLegacyWritePermission(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
@@ -24,17 +40,23 @@ class MediaStoreExporter(private val context: Context) {
         displayName: String,
         mimeType: String,
     ): Map<String, Any> {
-        val sourceFile = File(sourceFilePath)
+        val allowedRoots = listOfNotNull(context.cacheDir, context.externalCacheDir)
+        val sourceFile = MediaPathPolicy.requireSafeLocalInput(
+            candidate = File(sourceFilePath),
+            appPrivateDataRoot = File(context.applicationInfo.dataDir),
+            allowedPrivateSubdirs = allowedRoots,
+        )
         require(sourceFile.exists() && sourceFile.isFile) {
             "出力ファイルが見つかりません: $sourceFilePath"
         }
+        val safeDisplayName = sanitizeDisplayName(displayName)
 
         val sizeBytes = sourceFile.length()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.DISPLAY_NAME, safeDisplayName)
                 put(MediaStore.Video.Media.MIME_TYPE, mimeType)
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/DAYTOOL")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
@@ -67,7 +89,7 @@ class MediaStoreExporter(private val context: Context) {
                     )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
                 } catch (_: Exception) {
                     null
-                } ?: displayName
+                } ?: safeDisplayName
 
                 return mapOf(
                     "uri" to itemUri.toString(),
@@ -87,7 +109,10 @@ class MediaStoreExporter(private val context: Context) {
             val targetDir = File(moviesDir, "DAYTOOL").apply { mkdirs() }
             // Never overwrite an earlier export that has the same name (custom patterns
             // without {time} repeat): add " (n)" like MediaStore does on API 29+.
-            val destFile = uniqueFile(targetDir, displayName)
+            val destFile = MediaPathPolicy.requireContainedWithin(
+                target = uniqueFile(targetDir, safeDisplayName),
+                allowedRoots = listOf(targetDir),
+            )
 
             try {
                 FileInputStream(sourceFile).use { input ->
@@ -126,6 +151,9 @@ class MediaStoreExporter(private val context: Context) {
         while (candidate.exists() && n < 10000) {
             candidate = File(dir, "$base ($n)$ext")
             n++
+        }
+        if (candidate.exists()) {
+            candidate = File(dir, "${base}_${UUID.randomUUID().toString().take(8)}$ext")
         }
         return candidate
     }

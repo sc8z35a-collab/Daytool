@@ -115,6 +115,17 @@ object MediaIsolationCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                connectedLatch.countDown()
                 replyLatch.countDown()
             }
         }
@@ -151,6 +162,9 @@ object MediaIsolationCoordinator {
             } else {
                 null
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
         } catch (_: Throwable) {
             null
         } finally {

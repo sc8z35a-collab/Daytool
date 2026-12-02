@@ -21,14 +21,21 @@ object PathPolicy {
 
     fun isWithin(root: String, candidate: String): Boolean {
         val r = root.trimEnd('/')
-        return candidate == r || candidate.startsWith("$r/")
+        if (r.isEmpty()) return false
+        val c = candidate.trimEnd('/')
+        if (c.isEmpty()) return false
+        return c == r || c.startsWith("$r/")
     }
 
-    fun depth(root: String, candidate: String): Int =
-        candidate.removePrefix(root.trimEnd('/')).split('/').count { it.isNotEmpty() }
+    fun depth(root: String, candidate: String): Int {
+        if (!isWithin(root, candidate)) return Int.MAX_VALUE
+        return candidate.trimEnd('/').removePrefix(root.trimEnd('/')).split('/').count { it.isNotEmpty() }
+    }
 
     fun isForbidden(root: String, candidate: String): Boolean {
-        val rel = candidate.removePrefix(root.trimEnd('/')).trimStart('/').lowercase()
+        val r = root.trimEnd('/')
+        if (r.isEmpty()) return true
+        val rel = candidate.trimEnd('/').removePrefix(r).trimStart('/').lowercase()
         return rel == "android/data" || rel.startsWith("android/data/") ||
             rel == "android/obb" || rel.startsWith("android/obb/")
     }
@@ -162,9 +169,16 @@ class PassFileBrowser(private val context: Context) {
     /** Magic-byte check of a file chosen for import. */
     fun verify(path: String): Map<String, Any> {
         val f = resolve(path)
+        if (!f.exists() || !f.isFile || !f.canRead()) {
+            return mapOf("ok" to false, "reason" to "ファイルを読み取れません")
+        }
         val kind = PathPolicy.kindByExtension(f.name) ?: return mapOf("ok" to false, "reason" to "対応していない形式です")
         val head = ByteArray(32)
-        val n = f.inputStream().use { it.read(head) }
+        val n = try {
+            f.inputStream().use { it.read(head) }
+        } catch (_: Throwable) {
+            return mapOf("ok" to false, "reason" to "ファイルの読み込みに失敗しました")
+        }
         val ok = n > 0 && PathPolicy.magicMatches(kind, head.copyOf(n.coerceAtLeast(0)))
         return mapOf("ok" to ok, "kind" to kind, "size" to f.length(), "reason" to if (ok) "" else "中身が拡張子と一致しません")
     }

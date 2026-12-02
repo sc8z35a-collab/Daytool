@@ -76,7 +76,7 @@ class CashDriveQuarantineService : Service() {
                                     if (verdict.valid) {
                                         val sha = java.security.MessageDigest.getInstance("SHA-256")
                                             .digest(headerAndCheck)
-                                            .joinToString("") { "%02x".format(it) }
+                                            .joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
                                         out.putString(RESULT_SHA256, sha)
                                     }
                                 }
@@ -137,6 +137,7 @@ object CashDriveQuarantineCoordinator {
         readOnlyFd: ParcelFileDescriptor,
         timeoutMs: Long = 8_000L,
     ): QuarantineVerdict {
+        val safeTimeoutMs = timeoutMs.coerceAtLeast(200L)
         val appContext = context.applicationContext
         val replyThread = HandlerThread("cashdrive-quarantine-reply").apply { start() }
         val connectedLatch = CountDownLatch(1)
@@ -160,6 +161,17 @@ object CashDriveQuarantineCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                connectedLatch.countDown()
                 replyLatch.countDown()
             }
         }
@@ -168,7 +180,7 @@ object CashDriveQuarantineCoordinator {
         var bound = false
         return try {
             bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
+            if (!bound || !connectedLatch.await(safeTimeoutMs / 2, TimeUnit.MILLISECONDS)) {
                 return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_BIND_FAILED")
             }
             val remote = serviceRef.get()
@@ -180,7 +192,7 @@ object CashDriveQuarantineCoordinator {
                 replyTo = replyMessenger
             }
             remote.send(msg)
-            if (!replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (!replyLatch.await(safeTimeoutMs, TimeUnit.MILLISECONDS)) {
                 return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_TIMEOUT")
             }
             val res = resultRef.get()
@@ -192,6 +204,9 @@ object CashDriveQuarantineCoordinator {
                 sha256 = res.getString(CashDriveQuarantineService.RESULT_SHA256, ""),
                 error = res.getString(CashDriveQuarantineService.RESULT_ERROR, ""),
             )
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_INTERRUPTED")
         } catch (_: Throwable) {
             QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_EXCEPTION")
         } finally {

@@ -7,15 +7,14 @@ import android.security.keystore.KeyProperties
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Hardware-backed encrypted store (`StrongBox` preferred, TEE fallback) for SimBench v1.0:
@@ -36,7 +35,11 @@ class SimBenchVaultStore(private val context: Context) {
         private const val PCACHE_FILE = "vk_pipeline_cache.sealed"
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
+        private val VALID_EXPORT_FORMATS = setOf("mp4", "webm", "apng", "png", "csv")
+        private val VALID_EXPORT_FPS = setOf(24, 30, 60, 120)
     }
+
+    private val ioLock = Any()
 
     data class Config(
         val qualityTierId: String = SimBenchGatePolicy.QualityTier.BALANCED_60.id,
@@ -71,45 +74,56 @@ class SimBenchVaultStore(private val context: Context) {
         if (!file.exists()) return Config()
         return runCatching {
             val plaintext = decryptAesGcm(file.readBytes(), aad = "SIMBENCH_CFG_V1")
-            val json = JSONObject(String(plaintext, Charsets.UTF_8))
-            plaintext.fill(0)
+            val json = try {
+                JSONObject(String(plaintext, Charsets.UTF_8))
+            } finally {
+                plaintext.fill(0)
+            }
             val tierId = SimBenchGatePolicy.QualityTier.fromId(json.optString("qualityTierId")).id
             val preset = json.optString("lastPresetId").let {
                 if (SimBenchGatePolicy.isKnownPresetId(it)) it else "cpl_solar_steam_turbine"
             }
+            val rawScale = json.optDouble("slowMotionScale", 1.0)
+            val safeScale = if (rawScale.isFinite()) rawScale.coerceIn(0.1, 2.0) else 1.0
             Config(
                 qualityTierId = tierId,
                 optoThermalEnabled = json.optBoolean("optoThermalEnabled", true),
                 modalAudioEnabled = json.optBoolean("modalAudioEnabled", true),
                 lockAuthoredPhysics = json.optBoolean("lockAuthoredPhysics", false),
-                slowMotionScale = json.optDouble("slowMotionScale", 1.0).coerceIn(0.1, 2.0),
+                slowMotionScale = safeScale,
                 lastPresetId = preset,
                 exportFormat = json.optString("exportFormat", "mp4").let {
-                    if (it in setOf("mp4", "webm", "apng", "png", "csv")) it else "mp4"
+                    if (it in VALID_EXPORT_FORMATS) it else "mp4"
                 },
                 exportFps = json.optInt("exportFps", 24).let {
-                    if (it in setOf(24, 30, 60, 120)) it else 24
+                    if (it in VALID_EXPORT_FPS) it else 24
                 },
             )
         }.getOrElse { Config() }
     }
 
     fun saveConfig(config: Config) {
+        val safeScale = if (config.slowMotionScale.isFinite()) config.slowMotionScale.coerceIn(0.1, 2.0) else 1.0
+        val safeFormat = if (config.exportFormat in VALID_EXPORT_FORMATS) config.exportFormat else "mp4"
+        val safeFps = if (config.exportFps in VALID_EXPORT_FPS) config.exportFps else 24
         val json = JSONObject()
             .put("qualityTierId", SimBenchGatePolicy.QualityTier.fromId(config.qualityTierId).id)
             .put("optoThermalEnabled", config.optoThermalEnabled)
             .put("modalAudioEnabled", config.modalAudioEnabled)
             .put("lockAuthoredPhysics", config.lockAuthoredPhysics)
-            .put("slowMotionScale", config.slowMotionScale.coerceIn(0.1, 2.0))
+            .put("slowMotionScale", safeScale)
             .put(
                 "lastPresetId",
                 if (SimBenchGatePolicy.isKnownPresetId(config.lastPresetId)) config.lastPresetId else "cpl_solar_steam_turbine",
             )
-            .put("exportFormat", config.exportFormat)
-            .put("exportFps", config.exportFps)
+            .put("exportFormat", safeFormat)
+            .put("exportFps", safeFps)
         val raw = json.toString().toByteArray(Charsets.UTF_8)
-        val sealed = encryptAesGcm(raw, aad = "SIMBENCH_CFG_V1")
-        raw.fill(0)
+        val sealed = try {
+            encryptAesGcm(raw, aad = "SIMBENCH_CFG_V1")
+        } finally {
+            raw.fill(0)
+        }
         atomicWrite(File(rootDir, CONFIG_FILE), sealed)
     }
 
@@ -124,6 +138,7 @@ class SimBenchVaultStore(private val context: Context) {
 
     fun readQuarantinedBlueprint(id: String): ByteArray? {
         val safeId = id.replace(Regex("[^A-Za-z0-9_-]"), "_").take(64)
+        if (safeId.isEmpty()) return null
         val target = File(vaultDir, "$safeId.sbvt1")
         if (!target.exists()) return null
         return runCatching {
@@ -193,23 +208,23 @@ class SimBenchVaultStore(private val context: Context) {
     }
 
     /** Startup orphan sweep (`Q27:A`): removes half-written `.tmp` files across SimBench storage. */
-    fun sweepOrphanTempFiles(): Int {
+    fun sweepOrphanTempFiles(): Int = synchronized(ioLock) {
         var removed = 0
         fun sweep(dir: File) {
             dir.listFiles()?.forEach { child ->
                 if (child.isDirectory) {
                     sweep(child)
-                } else if (child.name.endsWith(".tmp") || child.name.endsWith(".part")) {
+                } else if (child.name.endsWith(".tmp") || child.name.endsWith(".part") || child.name.endsWith(".bak")) {
                     if (child.delete()) removed += 1
                 }
             }
         }
         if (rootDir.exists()) sweep(rootDir)
-        return removed
+        removed
     }
 
     /** Full crypto-shred wipe: destroys encrypted data and removes hardware Keystore keys. */
-    fun wipeAllData() {
+    fun wipeAllData() = synchronized(ioLock) {
         runCatching {
             fun shred(f: File) {
                 if (f.isDirectory) {
@@ -238,20 +253,30 @@ class SimBenchVaultStore(private val context: Context) {
         }
     }
 
-    private fun atomicWrite(target: File, data: ByteArray) {
+    private fun atomicWrite(target: File, data: ByteArray) = synchronized(ioLock) {
         target.parentFile?.mkdirs()
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        FileOutputStream(tmp).use { fos ->
-            fos.write(data)
-            fos.flush()
-            fos.fd.sync()
-        }
-        if (!tmp.renameTo(target)) {
-            target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.delete()
-                throw IllegalStateException("atomic rename failed for ${target.name}")
+        val nonce = System.nanoTime()
+        val tmp = File(target.parentFile, "${target.name}.$nonce.tmp")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(data)
+                fos.flush()
+                fos.fd.sync()
             }
+            if (tmp.renameTo(target)) return@synchronized
+            val backup = File(target.parentFile, "${target.name}.$nonce.bak")
+            val backedUp = target.exists() && target.renameTo(backup)
+            if (tmp.renameTo(target)) {
+                if (backedUp) backup.delete()
+                return@synchronized
+            }
+            if (backedUp) {
+                backup.renameTo(target)
+            }
+            throw IOException("atomic rename failed for ${target.name}")
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
     }
 
@@ -278,6 +303,7 @@ class SimBenchVaultStore(private val context: Context) {
         return cipher.doFinal(ct)
     }
 
+    @Synchronized
     private fun getOrCreateAesKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (ks.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -300,13 +326,12 @@ class SimBenchVaultStore(private val context: Context) {
 
         return runCatching { generate(useStrongBox = true) }
             .recoverCatching { generate(useStrongBox = false) }
-            .getOrElse {
-                // Non-Android / emulator fallback only when Keystore is unavailable
-                val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
-                SecretKeySpec(raw, "AES")
+            .getOrElse { err ->
+                throw SecurityException("AndroidKeyStore AES key unavailable", err)
             }
     }
 
+    @Synchronized
     private fun getOrCreateHmacKey(): SecretKey {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (ks.getKey(HMAC_KEY_ALIAS, null) as? SecretKey)?.let { return it }
@@ -319,9 +344,8 @@ class SimBenchVaultStore(private val context: Context) {
             ).setKeySize(256).build()
             kg.init(spec)
             kg.generateKey()
-        }.getOrElse {
-            val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            SecretKeySpec(raw, "HmacSHA256")
+        }.getOrElse { err ->
+            throw SecurityException("AndroidKeyStore HMAC key unavailable", err)
         }
     }
 }

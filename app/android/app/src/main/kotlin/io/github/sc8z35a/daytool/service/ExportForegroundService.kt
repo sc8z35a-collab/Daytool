@@ -107,7 +107,7 @@ class ExportForegroundService : Service() {
 
             val mins = (elapsedSec.coerceAtLeast(0)) / 60
             val secs = (elapsedSec.coerceAtLeast(0)) % 60
-            val elapsedStr = "%02d:%02d".format(mins, secs)
+            val elapsedStr = java.util.Locale.US.let { loc -> String.format(loc, "%02d:%02d", mins, secs) }
             val clamped = progress.coerceIn(0, 100)
             val detail = if (subtitle.isNotBlank()) {
                 "$subtitle  •  $clamped%  •  $elapsedStr"
@@ -180,7 +180,7 @@ class ExportForegroundService : Service() {
          * even if the service has already stopped or the app is backgrounded.
          */
         fun dispatchCancelRequested(context: Context) {
-            onEventCallback?.invoke(mapOf("type" to "cancel_requested"))
+            runCatching { onEventCallback?.invoke(mapOf("type" to "cancel_requested")) }
             if (!isForegroundActive) return
             try {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -296,6 +296,7 @@ class ExportForegroundService : Service() {
         }
     }
 
+    private val wakeLockMonitor = Any()
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
@@ -338,12 +339,14 @@ class ExportForegroundService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15 (API 35+) enforces a runtime ceiling on mediaProcessing FGS.
-        onEventCallback?.invoke(
-            mapOf(
-                "type" to "fgs_timeout",
-                "fgsType" to fgsType,
-            ),
-        )
+        runCatching {
+            onEventCallback?.invoke(
+                mapOf(
+                    "type" to "fgs_timeout",
+                    "fgsType" to fgsType,
+                ),
+            )
+        }
         stopForegroundAndCleanup()
     }
 
@@ -459,25 +462,29 @@ class ExportForegroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) return
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:ExportWakeLock").apply {
-                setReferenceCounted(false)
-                // Safety ceiling 6 hours (matches Android 15 mediaProcessing quota)
-                acquire(6L * 60L * 60L * 1000L)
+        synchronized(wakeLockMonitor) {
+            try {
+                if (wakeLock?.isHeld == true) return
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:ExportWakeLock").apply {
+                    setReferenceCounted(false)
+                    // Safety ceiling 6 hours (matches Android 15 mediaProcessing quota)
+                    acquire(6L * 60L * 60L * 1000L)
+                }
+            } catch (t: Throwable) {
+                CrashRecorder.recordNonFatal(this, "fgs_wakelock_acquire_error", t)
             }
-        } catch (t: Throwable) {
-            CrashRecorder.recordNonFatal(this, "fgs_wakelock_acquire_error", t)
         }
     }
 
     private fun releaseWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-        } catch (_: Throwable) {}
-        wakeLock = null
+        synchronized(wakeLockMonitor) {
+            try {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
+            } catch (_: Throwable) {}
+            wakeLock = null
+        }
     }
 }

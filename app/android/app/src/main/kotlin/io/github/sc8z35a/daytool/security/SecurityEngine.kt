@@ -64,6 +64,9 @@ class SecurityEngine(private val context: Context) {
     @Volatile
     private var hmacKeyCreatedThisProcess = false
 
+    /** Serializes Secua Z2 audit chain appends and verifications to prevent torn seq marker reads. */
+    private val auditFileLock = Any()
+
     /** TEPPEKI L15 / L17: hardware key that binds this device's sign-in and DPoP proofs. */
     val deviceBinding = DeviceBindingKeys()
 
@@ -575,7 +578,9 @@ class SecurityEngine(private val context: Context) {
             if (stepDelayMs > 0L) {
                 try {
                     Thread.sleep(stepDelayMs)
-                } catch (_: InterruptedException) {}
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
             val result = combine(layer, findings)
             val map = result.toMap(i + 1, total)
@@ -854,7 +859,11 @@ class SecurityEngine(private val context: Context) {
             } else {
                 null
             } ?: TeppekiCrypto.derivePersistentKey(ikm, pin, locked, boot, domain)
-            PassNative.bytesToHex(derived)
+            try {
+                PassNative.bytesToHex(derived)
+            } finally {
+                derived.fill(0)
+            }
         } catch (_: Throwable) {
             null
         } finally {
@@ -882,10 +891,10 @@ class SecurityEngine(private val context: Context) {
         layer: String,
         detail: String,
         passAnchorHex: String = "",
-    ): Map<String, Any>? {
+    ): Map<String, Any>? = synchronized(auditFileLock) {
         if (!PassNativeBridge.isAvailable) return null
         val key = secuaAuditHmacKeyBytes() ?: return null
-        return try {
+        try {
             val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
             val jsonStr = PassNativeBridge.nativeSecuaAuditAppend(
                 path = auditFile.absolutePath,
@@ -904,7 +913,19 @@ class SecurityEngine(private val context: Context) {
             if (seq > 0L) {
                 val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
                 val mac = computeIntegrityHmac("secua_audit_seq:$seq")
-                seqFile.writeText("$seq|$mac")
+                val tmp = File(context.filesDir, "$SECUA_AUDIT_SEQ_FILE_NAME.tmp.${System.nanoTime()}")
+                try {
+                    java.io.FileOutputStream(tmp).use { fos ->
+                        fos.write("$seq|$mac".toByteArray(Charsets.UTF_8))
+                        fos.flush()
+                        runCatching { fos.fd.sync() }
+                    }
+                    if (!tmp.renameTo(seqFile)) {
+                        seqFile.writeText("$seq|$mac", Charsets.UTF_8)
+                    }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
+                }
             }
             mapOf(
                 "seqNo" to seq,
@@ -922,7 +943,7 @@ class SecurityEngine(private val context: Context) {
      * Novel Idea #3 (L22): verifies the entire Secua Z2 audit chain, monotonic sequence high-water
      * mark, and optional PASS cross-anchor hash.
      */
-    fun verifySecuaAuditChain(expectedPassAnchorHex: String = ""): Map<String, Any> {
+    fun verifySecuaAuditChain(expectedPassAnchorHex: String = ""): Map<String, Any> = synchronized(auditFileLock) {
         val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
         if (!auditFile.exists()) {
             val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
@@ -936,7 +957,7 @@ class SecurityEngine(private val context: Context) {
         }
         val key = secuaAuditHmacKeyBytes()
             ?: return mapOf("ok" to false, "count" to 0L, "breakReason" to "hmac_key_unavailable")
-        return try {
+        try {
             var minSeq = 0L
             val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
             if (seqFile.exists()) {
@@ -2153,8 +2174,9 @@ class SecurityEngine(private val context: Context) {
      * every one of these checks passes.
      */
     private fun probeAttestation(): AttestationProbe {
+        val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        var ks: KeyStore? = null
         return try {
-            val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
             val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
             generator.initialize(
                 KeyGenParameterSpec.Builder(ATTESTATION_PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
@@ -2164,14 +2186,12 @@ class SecurityEngine(private val context: Context) {
                     .build(),
             )
             generator.generateKeyPair()
-            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val chain = ks.getCertificateChain(ATTESTATION_PROBE_ALIAS)
+            val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            ks = store
+            val chain = store.getCertificateChain(ATTESTATION_PROBE_ALIAS)
                 ?.mapNotNull { it as? X509Certificate }
                 .orEmpty()
             val extension = chain.firstOrNull()?.getExtensionValue(TeppekiCrypto.KEY_ATTESTATION_OID)
-            try {
-                ks.deleteEntry(ATTESTATION_PROBE_ALIAS)
-            } catch (_: Throwable) {}
             val record = extension?.let { TeppekiCrypto.parseAttestation(it) }
             val chainStatus = if (chain.size >= 2) TeppekiCrypto.verifyAttestationChain(chain) else null
             val serials = chain.map { it.serialNumber.toString(16).lowercase() }
@@ -2194,6 +2214,12 @@ class SecurityEngine(private val context: Context) {
             )
         } catch (_: Throwable) {
             AttestationProbe(record = null, chain = null)
+        } finally {
+            try {
+                (ks ?: KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) })
+                    .deleteEntry(ATTESTATION_PROBE_ALIAS)
+            } catch (_: Throwable) {}
+            challenge.fill(0)
         }
     }
 
@@ -2503,21 +2529,29 @@ class SecurityEngine(private val context: Context) {
     private fun readSystemProperties(keys: List<String>): Map<String, String> {
         val values = HashMap<String, String>()
         for (key in keys) {
+            var process: Process? = null
             try {
-                val process = ProcessBuilder("getprop", key).redirectErrorStream(true).start()
-                val value = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                process = ProcessBuilder("getprop", key).redirectErrorStream(true).start()
+                val value = process.inputStream.bufferedReader().use { it.readLine() }.orEmpty().trim()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     if (!process.waitFor(800, TimeUnit.MILLISECONDS)) {
-                        process.destroy()
+                        process.destroyForcibly()
                         continue
                     }
-                    process.inputStream.bufferedReader().use { it.readText() }.trim()
-                } else {
-                    // waitFor(timeout) is API 26+; getprop prints one line and exits
-                    process.inputStream.bufferedReader().use { it.readLine() }.orEmpty().trim()
-                        .also { process.destroy() }
                 }
                 if (value.isNotEmpty()) values[key] = value
-            } catch (_: Throwable) {}
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            } catch (_: Throwable) {
+            } finally {
+                if (process != null) {
+                    runCatching { process.inputStream.close() }
+                    runCatching { process.outputStream.close() }
+                    runCatching { process.errorStream.close() }
+                    runCatching { process.destroy() }
+                }
+            }
         }
         return values
     }

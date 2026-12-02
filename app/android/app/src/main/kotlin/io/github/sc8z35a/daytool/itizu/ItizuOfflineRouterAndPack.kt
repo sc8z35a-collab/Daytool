@@ -330,97 +330,118 @@ object ItizuOfflinePackVerifier {
         stagingDir.deleteRecursively()
         stagingDir.mkdirs()
 
-        val canonicalStaging = stagingDir.canonicalFile
-        val extracted = HashMap<String, Pair<Long, String>>() // path -> (size, sha256)
-        var entryCount = 0
-        var totalBytes = 0L
+        try {
+            val canonicalStaging = stagingDir.canonicalFile
+            val extracted = HashMap<String, Pair<Long, String>>() // path -> (size, sha256)
+            var entryCount = 0
+            var totalBytes = 0L
 
-        ZipInputStream(zipStream).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                if (!entry.isDirectory) {
-                    entryCount++
-                    require(entryCount <= MAX_ENTRIES) { "Too many entries in offline pack" }
-                    val safeRel = validateSafeRelativePath(entry.name)
-                    require(safeRel !in extracted) { "Duplicate pack entry: $safeRel" }
+            ZipInputStream(zipStream).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory) {
+                        entryCount++
+                        require(entryCount <= MAX_ENTRIES) { "Too many entries in offline pack" }
+                        val safeRel = validateSafeRelativePath(entry.name)
+                        require(safeRel !in extracted) { "Duplicate pack entry: $safeRel" }
 
-                    val dest = File(canonicalStaging, safeRel).canonicalFile
-                    require(dest.path.startsWith(canonicalStaging.path + File.separator)) {
-                        "Zip-Slip traversal blocked: $safeRel"
-                    }
-                    dest.parentFile?.mkdirs()
-
-                    val md = MessageDigest.getInstance("SHA-256")
-                    var entrySize = 0L
-                    dest.outputStream().use { out ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
-                            val n = zis.read(buf)
-                            if (n <= 0) break
-                            entrySize += n
-                            totalBytes += n
-                            require(totalBytes <= MAX_TOTAL_BYTES) { "Offline pack size bomb rejected" }
-                            md.update(buf, 0, n)
-                            out.write(buf, 0, n)
+                        val dest = File(canonicalStaging, safeRel).canonicalFile
+                        require(dest.path.startsWith(canonicalStaging.path + File.separator)) {
+                            "Zip-Slip traversal blocked: $safeRel"
                         }
-                        out.fd.sync()
+                        dest.parentFile?.mkdirs()
+
+                        val md = MessageDigest.getInstance("SHA-256")
+                        var entrySize = 0L
+                        dest.outputStream().use { out ->
+                            val buf = ByteArray(16 * 1024)
+                            while (true) {
+                                val n = zis.read(buf)
+                                if (n <= 0) break
+                                entrySize += n
+                                totalBytes += n
+                                require(totalBytes <= MAX_TOTAL_BYTES) { "Offline pack size bomb rejected" }
+                                md.update(buf, 0, n)
+                                out.write(buf, 0, n)
+                            }
+                            out.fd.sync()
+                        }
+                        val sha = md.digest().joinToString("") { String.format(java.util.Locale.US, "%02x", it) }
+                        extracted[safeRel] = entrySize to sha
                     }
-                    val sha = md.digest().joinToString("") { "%02x".format(it) }
-                    extracted[safeRel] = entrySize to sha
+                    zis.closeEntry()
+                    entry = zis.nextEntry
                 }
-                zis.closeEntry()
-                entry = zis.nextEntry
             }
+
+            val manifestFile = File(canonicalStaging, "pack_manifest.json")
+            val sigFile = File(canonicalStaging, "pack_manifest.sig")
+            require(manifestFile.isFile && sigFile.isFile) { "Offline pack missing manifest or signature" }
+
+            val manifestBytes = manifestFile.readBytes()
+            val sigBytes = sigFile.readBytes()
+            require(verifyEd25519Signature(manifestBytes, sigBytes, pinnedPubKeyHex)) {
+                "Ed25519 offline pack signature verification failed"
+            }
+
+            val manifest = JSONObject(String(manifestBytes, Charsets.UTF_8))
+            val filesArr = manifest.getJSONArray("files")
+            val expectedSet = HashSet<String>().apply {
+                add("pack_manifest.json")
+                add("pack_manifest.sig")
+            }
+            var verifiedPayloadBytes = 0L
+            for (i in 0 until filesArr.length()) {
+                val item = filesArr.getJSONObject(i)
+                val safePath = validateSafeRelativePath(item.getString("path"))
+                val expectedSize = item.getLong("sizeBytes")
+                require(expectedSize >= 0L) { "Negative sizeBytes for $safePath" }
+                val expectedSha = item.getString("sha256").trim().lowercase(java.util.Locale.US)
+                require(expectedSha.length == 64) { "Invalid SHA-256 length for $safePath" }
+                expectedSet.add(safePath)
+                val actual = extracted[safePath] ?: error("Manifest entry missing in archive: $safePath")
+                require(actual.first == expectedSize) { "Size mismatch for $safePath" }
+                require(
+                    MessageDigest.isEqual(
+                        actual.second.toByteArray(Charsets.US_ASCII),
+                        expectedSha.toByteArray(Charsets.US_ASCII),
+                    ),
+                ) { "SHA-256 mismatch for $safePath" }
+                verifiedPayloadBytes += actual.first
+            }
+            val extra = extracted.keys - expectedSet
+            require(extra.isEmpty()) { "Unsigned extra files rejected: $extra" }
+
+            // Atomic swap into active directory with rollback on activation failure
+            val backupDir = File(activeDir.parentFile, "${activeDir.name}.old")
+            backupDir.deleteRecursively()
+            val hadActive = activeDir.exists()
+            val backedUp = hadActive && activeDir.renameTo(backupDir)
+            if (hadActive && !backedUp) {
+                throw IllegalStateException("Failed to back up active offline pack")
+            }
+            if (!canonicalStaging.renameTo(activeDir)) {
+                if (backedUp) {
+                    backupDir.renameTo(activeDir)
+                }
+                throw IllegalStateException("Failed to activate verified offline pack")
+            }
+            backupDir.deleteRecursively()
+
+            val license = manifest.optJSONObject("license")
+            return VerifiedPackResult(
+                packId = manifest.optString("packId", "aichi_offline_pack"),
+                packVersion = manifest.optString("packVersion", "unknown"),
+                osmSnapshotDate = manifest.optString("osmSnapshotDate", ""),
+                attribution = license?.optString("attribution", "© OpenStreetMap contributors")
+                    ?: "© OpenStreetMap contributors",
+                fileCount = filesArr.length(),
+                totalBytes = verifiedPayloadBytes,
+            )
+        } catch (t: Throwable) {
+            stagingDir.deleteRecursively()
+            throw t
         }
-
-        val manifestFile = File(canonicalStaging, "pack_manifest.json")
-        val sigFile = File(canonicalStaging, "pack_manifest.sig")
-        require(manifestFile.isFile && sigFile.isFile) { "Offline pack missing manifest or signature" }
-
-        val manifestBytes = manifestFile.readBytes()
-        val sigBytes = sigFile.readBytes()
-        require(verifyEd25519Signature(manifestBytes, sigBytes, pinnedPubKeyHex)) {
-            "Ed25519 offline pack signature verification failed"
-        }
-
-        val manifest = JSONObject(String(manifestBytes, Charsets.UTF_8))
-        val filesArr = manifest.getJSONArray("files")
-        val expectedSet = HashSet<String>().apply {
-            add("pack_manifest.json")
-            add("pack_manifest.sig")
-        }
-        var verifiedPayloadBytes = 0L
-        for (i in 0 until filesArr.length()) {
-            val item = filesArr.getJSONObject(i)
-            val safePath = validateSafeRelativePath(item.getString("path"))
-            val expectedSize = item.getLong("sizeBytes")
-            val expectedSha = item.getString("sha256").lowercase()
-            expectedSet.add(safePath)
-            val actual = extracted[safePath] ?: error("Manifest entry missing in archive: $safePath")
-            require(actual.first == expectedSize) { "Size mismatch for $safePath" }
-            require(actual.second == expectedSha) { "SHA-256 mismatch for $safePath" }
-            verifiedPayloadBytes += actual.first
-        }
-        val extra = extracted.keys - expectedSet
-        require(extra.isEmpty()) { "Unsigned extra files rejected: $extra" }
-
-        // Atomic swap into active directory
-        val backupDir = File(activeDir.parentFile, "${activeDir.name}.old")
-        backupDir.deleteRecursively()
-        if (activeDir.exists()) activeDir.renameTo(backupDir)
-        require(canonicalStaging.renameTo(activeDir)) { "Failed to activate verified offline pack" }
-        backupDir.deleteRecursively()
-
-        val license = manifest.optJSONObject("license")
-        return VerifiedPackResult(
-            packId = manifest.optString("packId", "aichi_offline_pack"),
-            packVersion = manifest.optString("packVersion", "unknown"),
-            osmSnapshotDate = manifest.optString("osmSnapshotDate", ""),
-            attribution = license?.optString("attribution", "© OpenStreetMap contributors")
-                ?: "© OpenStreetMap contributors",
-            fileCount = filesArr.length(),
-            totalBytes = verifiedPayloadBytes,
-        )
     }
 }
 
@@ -442,8 +463,9 @@ object ItizuPrivacyExporter {
         points: List<TrackSample>,
         trimMeters: Double = DEFAULT_START_PRIVACY_TRIM_M,
     ): List<TrackSample> {
-        if (trimMeters <= 0.0 || points.isEmpty()) return points
-        return points.filter { it.cumulativeDistanceM >= trimMeters }
+        val safeTrim = if (trimMeters.isFinite()) trimMeters else DEFAULT_START_PRIVACY_TRIM_M
+        if (safeTrim <= 0.0 || points.isEmpty()) return points
+        return points.filter { it.cumulativeDistanceM.isFinite() && it.cumulativeDistanceM >= safeTrim }
     }
 
     fun toGpx11(
@@ -452,18 +474,22 @@ object ItizuPrivacyExporter {
         applyPrivacyTrim: Boolean = true,
         trimMeters: Double = DEFAULT_START_PRIVACY_TRIM_M,
     ): String {
-        val kept = if (applyPrivacyTrim) trimStartZone(points, trimMeters) else points
+        val safeTrim = if (trimMeters.isFinite() && trimMeters >= 0.0) trimMeters else DEFAULT_START_PRIVACY_TRIM_M
+        val kept = (if (applyPrivacyTrim) trimStartZone(points, safeTrim) else points)
+            .filter { it.lat.isFinite() && it.lon.isFinite() && it.lat in -90.0..90.0 && it.lon in -180.0..180.0 }
         val escaped = trackName
             .replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
         val sb = StringBuilder()
         sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
         sb.appendLine("""<gpx version="1.1" creator="DAYTOOL Country Itizu" xmlns="http://www.topografix.com/GPX/1/1">""")
         sb.appendLine("  <metadata>")
         sb.appendLine("    <name>$escaped</name>")
         if (applyPrivacyTrim) {
-            sb.appendLine("    <desc>Start privacy mask applied (${trimMeters.toInt()}m trimmed)</desc>")
+            sb.appendLine("    <desc>Start privacy mask applied (${safeTrim.toInt()}m trimmed)</desc>")
         }
         sb.appendLine("  </metadata>")
         sb.appendLine("  <trk>")
@@ -474,8 +500,12 @@ object ItizuPrivacyExporter {
         }
         for (p in kept) {
             val iso = isoFmt.format(java.util.Date(p.timestampUtcMs))
-            sb.appendLine("""      <trkpt lat="${"%.6f".format(p.lat)}" lon="${"%.6f".format(p.lon)}">""")
-            sb.appendLine("""        <ele>${"%.1f".format(p.elevationM)}</ele>""")
+            val safeEle = if (p.elevationM.isFinite()) p.elevationM else 0.0
+            val latStr = String.format(java.util.Locale.US, "%.6f", p.lat)
+            val lonStr = String.format(java.util.Locale.US, "%.6f", p.lon)
+            val eleStr = String.format(java.util.Locale.US, "%.1f", safeEle)
+            sb.appendLine("""      <trkpt lat="$latStr" lon="$lonStr">""")
+            sb.appendLine("""        <ele>$eleStr</ele>""")
             sb.appendLine("""        <time>$iso</time>""")
             sb.appendLine("      </trkpt>")
         }

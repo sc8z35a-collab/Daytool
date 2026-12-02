@@ -50,6 +50,7 @@ class SsManganChannelHandler(
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "ss-mangan-main-worker") }
     private val configStore = SsManganConfigStore(context, securityEngine)
     private var eventSink: EventChannel.EventSink? = null
+    private var activeAuthCancel: CancellationSignal? = null
 
     private val stateListener: () -> Unit = {
         emit(mapOf("type" to "mangan_state_changed"))
@@ -67,8 +68,10 @@ class SsManganChannelHandler(
             }
         })
         SsManganBrokerService.registerStateChangeListener(stateListener)
-        worker.execute {
-            runCatching { SsManganBrokerService.sweepResidualWebViewDataDir(context) }
+        runCatching {
+            worker.execute {
+                runCatching { SsManganBrokerService.sweepResidualWebViewDataDir(context) }
+            }
         }
     }
 
@@ -81,8 +84,19 @@ class SsManganChannelHandler(
     }
 
     fun dispose() {
+        eventSink = null
+        activeAuthCancel?.let { runCatching { it.cancel() } }
+        activeAuthCancel = null
         SsManganBrokerService.unregisterStateChangeListener(stateListener)
         worker.shutdownNow()
+    }
+
+    private fun runWorker(result: MethodChannel.Result, block: () -> Unit) {
+        try {
+            worker.execute(block)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { result.error("DISPOSED", "SS Mangan チャンネルは終了しています", null) }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -98,7 +112,7 @@ class SsManganChannelHandler(
             }
             "probeEnvironment" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
-                worker.execute {
+                runWorker(result) {
                     try {
                         val env = buildEnvironmentMap(trustTier)
                         main.post { result.success(env) }
@@ -108,7 +122,7 @@ class SsManganChannelHandler(
                 }
             }
             "saveConfig" -> {
-                worker.execute {
+                runWorker(result) {
                     try {
                         val existing = configStore.readConfig()
                         val braveRaw = call.argument<String>("braveApiKey")
@@ -140,7 +154,7 @@ class SsManganChannelHandler(
                 }
             }
             "wipeAllData" -> {
-                worker.execute {
+                runWorker(result) {
                     try {
                         SsManganBrokerService.terminateAllActiveSessions("user_wipe_all")
                         configStore.wipeAllStoredConfig()
@@ -212,44 +226,48 @@ class SsManganChannelHandler(
 
     private fun handleLaunchSession(trustTier: String, result: MethodChannel.Result) {
         lockPassVaultNow("launch_ss_mangan")
-        worker.execute {
-            val posture = SsManganIsolationVerifier.verify(context)
-            val cfg = configStore.readConfig()
-            val vpnActive = SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
-            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            val deviceSecure = km?.isDeviceSecure == true
+        runWorker(result) {
+            try {
+                val posture = SsManganIsolationVerifier.verify(context)
+                val cfg = configStore.readConfig()
+                val vpnActive = SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
+                val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                val deviceSecure = km?.isDeviceSecure == true
 
-            val gate = SsManganGatePolicy.evaluate(
-                SsManganGatePolicy.GateInput(
-                    apiLevel = Build.VERSION.SDK_INT,
-                    is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty(),
-                    trustTier = trustTier,
-                    mainProcessWebViewDisabled = posture.mainProcessWebViewDisabled,
-                    runnerProcessVerified = posture.runnerProcessVerified,
-                    brokerServiceVerified = posture.brokerServiceVerified,
-                    quarantineServiceVerified = posture.quarantineIsolatedProcessVerified,
-                    vpnActive = vpnActive,
-                    externalProxyConfigured = cfg.hasExternalProxy,
-                    deviceLockSecure = deviceSecure,
-                    isDebugBuild = BuildConfig.DEBUG,
-                ),
-            )
-            if (!gate.launchAllowed) {
-                main.post {
-                    result.error(
-                        "GATE_BLOCKED",
-                        gate.reasons.firstOrNull() ?: "SS Mangan 起動条件を満たしていません",
-                        null,
-                    )
+                val gate = SsManganGatePolicy.evaluate(
+                    SsManganGatePolicy.GateInput(
+                        apiLevel = Build.VERSION.SDK_INT,
+                        is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty(),
+                        trustTier = trustTier,
+                        mainProcessWebViewDisabled = posture.mainProcessWebViewDisabled,
+                        runnerProcessVerified = posture.runnerProcessVerified,
+                        brokerServiceVerified = posture.brokerServiceVerified,
+                        quarantineServiceVerified = posture.quarantineIsolatedProcessVerified,
+                        vpnActive = vpnActive,
+                        externalProxyConfigured = cfg.hasExternalProxy,
+                        deviceLockSecure = deviceSecure,
+                        isDebugBuild = BuildConfig.DEBUG,
+                    ),
+                )
+                if (!gate.launchAllowed) {
+                    main.post {
+                        result.error(
+                            "GATE_BLOCKED",
+                            gate.reasons.firstOrNull() ?: "SS Mangan 起動条件を満たしていません",
+                            null,
+                        )
+                    }
+                    return@runWorker
                 }
-                return@execute
-            }
 
-            // Fail-safe sweep of any residual `:ss_mangan` WebView data before launch
-            SsManganBrokerService.sweepResidualWebViewDataDir(context)
+                // Fail-safe sweep of any residual `:ss_mangan` WebView data before launch
+                SsManganBrokerService.sweepResidualWebViewDataDir(context)
 
-            main.post {
-                authenticateAndStartActivity(cfg, result)
+                main.post {
+                    authenticateAndStartActivity(cfg, result)
+                }
+            } catch (t: Throwable) {
+                main.post { result.error("LAUNCH_FAILED", t.message ?: t.javaClass.simpleName, null) }
             }
         }
     }
@@ -259,8 +277,23 @@ class SsManganChannelHandler(
         cfg: SsManganConfigStore.Config,
         result: MethodChannel.Result,
     ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.error("ACTIVITY_UNAVAILABLE", "画面が終了しているため起動できません", null)
+            return
+        }
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun replySuccess(value: Any?) {
+            if (replied.compareAndSet(false, true)) result.success(value)
+        }
+        fun replyError(code: String, message: String?) {
+            if (replied.compareAndSet(false, true)) result.error(code, message, null)
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
+                activeAuthCancel?.let { runCatching { it.cancel() } }
+                val signal = CancellationSignal()
+                activeAuthCancel = signal
                 val prompt = BiometricPrompt.Builder(activity)
                     .setTitle("SS Mangan を起動")
                     .setSubtitle("セキュリティー・シークレット・マンガン（全揮発セッション）")
@@ -270,30 +303,41 @@ class SsManganChannelHandler(
                     )
                     .build()
                 prompt.authenticate(
-                    CancellationSignal(),
+                    signal,
                     activity.mainExecutor,
                     object : BiometricPrompt.AuthenticationCallback() {
                         override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
-                            startIsolatedActivity(cfg, result)
+                            if (activeAuthCancel === signal) activeAuthCancel = null
+                            startIsolatedActivity(cfg, ::replySuccess, ::replyError)
                         }
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                            result.error("AUTH_CANCELLED", errString?.toString() ?: "認証がキャンセルされました", null)
+                            if (activeAuthCancel === signal) activeAuthCancel = null
+                            replyError("AUTH_CANCELLED", errString?.toString() ?: "認証がキャンセルされました")
                         }
                     },
                 )
                 return
             } catch (_: Throwable) {
+                activeAuthCancel = null
                 if (!BuildConfig.DEBUG) {
-                    result.error("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした", null)
+                    replyError("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした")
                     return
                 }
             }
         }
-        startIsolatedActivity(cfg, result)
+        startIsolatedActivity(cfg, ::replySuccess, ::replyError)
     }
 
-    private fun startIsolatedActivity(cfg: SsManganConfigStore.Config, result: MethodChannel.Result) {
+    private fun startIsolatedActivity(
+        cfg: SsManganConfigStore.Config,
+        onSuccess: (Any?) -> Unit,
+        onError: (String, String?) -> Unit,
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onError("ACTIVITY_UNAVAILABLE", "画面が終了しているため起動できません")
+            return
+        }
         try {
             val nonce = SsManganBrokerService.issueLaunchNonce(cfg)
             val intent = Intent(activity, SsManganActivity::class.java).apply {
@@ -301,9 +345,9 @@ class SsManganChannelHandler(
                 addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             }
             activity.startActivity(intent)
-            result.success(true)
+            onSuccess(true)
         } catch (t: Throwable) {
-            result.error("LAUNCH_FAILED", t.message, null)
+            onError("LAUNCH_FAILED", t.message)
         }
     }
 }

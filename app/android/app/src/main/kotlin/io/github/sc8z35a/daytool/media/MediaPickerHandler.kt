@@ -45,6 +45,9 @@ class MediaPickerHandler(private val context: Context) {
 
         private const val EXPORT_COPY_BUFFER_BYTES = 256 * 1024
         private const val MIN_FREE_STORAGE_MARGIN_BYTES = 64L * 1024L * 1024L
+        private const val MAX_TREE_SCAN_ITEMS = 10_000
+        private const val MAX_TREE_SESSIONS = 16
+        private const val TREE_SESSION_TTL_MS = 15L * 60L * 1000L
 
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif",
@@ -61,9 +64,22 @@ class MediaPickerHandler(private val context: Context) {
 
     private data class TreeScanSession(
         val items: List<Map<String, Any?>>,
+        val createdAtMs: Long = System.currentTimeMillis(),
     )
 
     private val treeSessions = ConcurrentHashMap<String, TreeScanSession>()
+
+    private fun putSessionBounded(items: List<Map<String, Any?>>): String {
+        val now = System.currentTimeMillis()
+        treeSessions.entries.removeIf { now - it.value.createdAtMs > TREE_SESSION_TTL_MS }
+        while (treeSessions.size >= MAX_TREE_SESSIONS) {
+            val oldestKey = treeSessions.entries.minByOrNull { it.value.createdAtMs }?.key ?: break
+            treeSessions.remove(oldestKey)
+        }
+        val sessionId = UUID.randomUUID().toString()
+        treeSessions[sessionId] = TreeScanSession(items, now)
+        return sessionId
+    }
 
     fun buildOpenDocumentsIntent(): Intent {
         return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -109,8 +125,7 @@ class MediaPickerHandler(private val context: Context) {
             if (meta != null) items.add(meta)
         }
 
-        val sessionId = UUID.randomUUID().toString()
-        treeSessions[sessionId] = TreeScanSession(items)
+        val sessionId = putSessionBounded(items)
         return mapOf(
             "sessionId" to sessionId,
             "totalCount" to items.size,
@@ -130,7 +145,9 @@ class MediaPickerHandler(private val context: Context) {
         val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
         val collected = ArrayList<Map<String, Any?>>()
         val stack = ArrayDeque<String>()
+        val visitedDocIds = HashSet<String>()
         stack.addLast(rootDocId)
+        visitedDocIds.add(rootDocId)
 
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -140,7 +157,7 @@ class MediaPickerHandler(private val context: Context) {
         )
 
         val resolver = context.contentResolver
-        while (stack.isNotEmpty()) {
+        while (stack.isNotEmpty() && collected.size < MAX_TREE_SCAN_ITEMS) {
             val parentDocId = stack.removeFirst()
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
             try {
@@ -150,14 +167,17 @@ class MediaPickerHandler(private val context: Context) {
                     val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
                     val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
 
-                    while (cursor.moveToNext()) {
+                    while (cursor.moveToNext() && collected.size < MAX_TREE_SCAN_ITEMS) {
                         val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
+                        if (docId.isNullOrEmpty()) continue
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "media" else "media"
                         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            stack.addLast(docId)
+                            if (visitedDocIds.add(docId)) {
+                                stack.addLast(docId)
+                            }
                             continue
                         }
 
@@ -191,8 +211,7 @@ class MediaPickerHandler(private val context: Context) {
         // Deterministic sort by display name so numbered image sequences stay ordered
         collected.sortBy { (it["displayName"] as? String)?.lowercase() ?: "" }
 
-        val sessionId = UUID.randomUUID().toString()
-        treeSessions[sessionId] = TreeScanSession(collected)
+        val sessionId = putSessionBounded(collected)
         return mapOf(
             "sessionId" to sessionId,
             "totalCount" to collected.size,
@@ -653,7 +672,7 @@ class MediaPickerHandler(private val context: Context) {
                 if (dataIdx < 0 || cursor.isNull(dataIdx)) return null
                 val dataPath = cursor.getString(dataIdx)
                 if (dataPath.isNullOrBlank()) return null
-                val candidate = File(dataPath)
+                val candidate = requireSafeLocalInputFile(dataPath)
                 if (canOpenFileDirectly(candidate)) candidate else null
             }
         } catch (_: Throwable) {
@@ -780,29 +799,46 @@ class MediaPickerHandler(private val context: Context) {
                     decodeOpts.inSampleSize = sampleSize
                 }
             }
-            val raw = openInputStream(uri, isContentUri)?.use {
+            var raw: Bitmap? = openInputStream(uri, isContentUri)?.use {
                 BitmapFactory.decodeStream(it, null, decodeOpts)
             } ?: throw IllegalStateException("画像をデコードできませんでした: $uriString")
-            val orientation = openInputStream(uri, isContentUri)?.use {
-                ExifInterface(it).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL,
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
-            val rotated = applyExifOrientation(raw, orientation)
-            if (rotated !== raw) raw.recycle()
-            if (maxDimension != null && maxDimension > 0 && maxOf(rotated.width, rotated.height) > maxDimension) {
-                val scale = maxDimension.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
-                val scaled = Bitmap.createScaledBitmap(
-                    rotated,
-                    (rotated.width * scale).toInt().coerceAtLeast(2),
-                    (rotated.height * scale).toInt().coerceAtLeast(2),
-                    true,
-                )
-                if (scaled !== rotated) rotated.recycle()
-                scaled
-            } else {
-                rotated
+            var rotated: Bitmap? = null
+            try {
+                val orientation = try {
+                    openInputStream(uri, isContentUri)?.use {
+                        ExifInterface(it).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL,
+                        )
+                    } ?: ExifInterface.ORIENTATION_NORMAL
+                } catch (_: Throwable) {
+                    ExifInterface.ORIENTATION_NORMAL
+                }
+                rotated = applyExifOrientation(raw!!, orientation)
+                if (rotated !== raw) {
+                    raw.recycle()
+                    raw = null
+                }
+                val finalBmp = if (maxDimension != null && maxDimension > 0 && maxOf(rotated.width, rotated.height) > maxDimension) {
+                    val scale = maxDimension.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
+                    val scaled = Bitmap.createScaledBitmap(
+                        rotated,
+                        (rotated.width * scale).toInt().coerceAtLeast(2),
+                        (rotated.height * scale).toInt().coerceAtLeast(2),
+                        true,
+                    )
+                    if (scaled !== rotated) rotated.recycle()
+                    scaled
+                } else {
+                    rotated
+                }
+                rotated = null
+                raw = null
+                finalBmp
+            } catch (t: Throwable) {
+                if (rotated != null && !rotated.isRecycled) rotated.recycle()
+                if (raw != null && raw !== rotated && !raw.isRecycled) raw.recycle()
+                throw t
             }
         }
 
