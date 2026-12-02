@@ -22,6 +22,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__) || defined(__ANDROID__)
+#include <unistd.h>
+#endif
+
 // Thread-local allocation hook verifying strictly ZERO heap allocations during RT audio render.
 namespace {
 thread_local bool g_rt_alloc_guard = false;
@@ -593,6 +597,235 @@ void testBag500Cycle04Regressions() {
     }
 }
 
+void testFix1200AgentACycle03Regressions() {
+    // [A-204] [A-207] DualEntropySource recovers after wipeState() and LockFreeSpscRing emptyApprox().
+    {
+        DualEntropySource rng(0x13579BDFULL);
+        rng.wipeState();
+        const uint64_t v1 = rng.nextU64();
+        const uint64_t v2 = rng.nextU64();
+        CHECK(v1 != 0ULL || v2 != 0ULL);
+
+        LockFreeSpscRing<uint32_t, 8> ring;
+        CHECK(ring.emptyApprox());
+        CHECK(ring.tryPush(7U));
+        CHECK(!ring.emptyApprox());
+        ring.resetAndZero();
+        CHECK(ring.emptyApprox());
+    }
+
+    // [A-208]..[A-224] RDPK strict descriptor/alignment validation, zero-alloc mincore, and 64-bit Markov cap.
+    {
+        auto valid = buildValidTestRdpk();
+        RdpkHeader hdr{};
+        std::memcpy(&hdr, valid.data(), sizeof(hdr));
+
+        // Out-of-range instrument category / pan must be rejected.
+        auto bad_cat = valid;
+        RdpkInstrumentDesc inst{};
+        std::memcpy(&inst, bad_cat.data() + hdr.instruments_offset, sizeof(inst));
+        inst.category = 99U;
+        std::memcpy(bad_cat.data() + hdr.instruments_offset, &inst, sizeof(inst));
+        CHECK(!RdpkLoader::validateBuffer(bad_cat.data(), bad_cat.size()).ok);
+
+        auto bad_pan = valid;
+        std::memcpy(&inst, bad_pan.data() + hdr.instruments_offset, sizeof(inst));
+        inst.default_pan = 200U;
+        std::memcpy(bad_pan.data() + hdr.instruments_offset, &inst, sizeof(inst));
+        CHECK(!RdpkLoader::validateBuffer(bad_pan.data(), bad_pan.size()).ok);
+
+        // Short loop (<= 4 frames) and non-frame-aligned PCM byte offset must be rejected.
+        auto bad_loop = valid;
+        RdpkRegionDesc reg{};
+        std::memcpy(&reg, bad_loop.data() + hdr.regions_offset, sizeof(reg));
+        reg.loop_end_frame = reg.loop_start_frame + 4U;
+        std::memcpy(bad_loop.data() + hdr.regions_offset, &reg, sizeof(reg));
+        CHECK(!RdpkLoader::validateBuffer(bad_loop.data(), bad_loop.size()).ok);
+
+        auto bad_off = valid;
+        std::memcpy(&reg, bad_off.data() + hdr.regions_offset, sizeof(reg));
+        reg.body_byte_offset = 1U; // misaligned for 6-byte Pcm24Stereo
+        std::memcpy(bad_off.data() + hdr.regions_offset, &reg, sizeof(reg));
+        CHECK(!RdpkLoader::validateBuffer(bad_off.data(), bad_off.size()).ok);
+
+        auto bad_art = valid;
+        std::memcpy(&reg, bad_art.data() + hdr.regions_offset, sizeof(reg));
+        reg.articulation = 7U;
+        std::memcpy(bad_art.data() + hdr.regions_offset, &reg, sizeof(reg));
+        CHECK(!RdpkLoader::validateBuffer(bad_art.data(), bad_art.size()).ok);
+
+        // Disk-backed mmap bank: measureResidentMmapKb and runMarkovPrefetch(UINT32_MAX) must not alloc or overflow.
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "daytool_radio_cycle03_rdpk";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        {
+            std::ofstream ofs(tmp_dir / "c3_test.rdpk", std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(valid.data()), static_cast<std::streamsize>(valid.size()));
+        }
+        auto bank = RdpkLoader::loadDirectoryOrBuiltin(tmp_dir.string(), 48000, 320, true);
+        CHECK(bank != nullptr && bank->isFromDiskPack());
+        g_rt_alloc_count = 0;
+        g_rt_alloc_guard = true;
+        (void)bank->measureResidentMmapKb();
+        RdpkLoader::runMarkovPrefetch(*bank, 0U, std::numeric_limits<uint32_t>::max());
+        bank->adviseEvictInstrument(0U);
+        g_rt_alloc_guard = false;
+        CHECK(g_rt_alloc_count == 0);
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // [A-225]..[A-235] RadioSynthCore clamps out-of-range MIDI/bend, handles UINT64_MAX-2 frame and sample-rate reset.
+    {
+        auto bank = RdpkLoader::buildBuiltinBank(48000, false);
+        RadioSynthCore synth(48000);
+        NoteEvent ev{};
+        ev.start_frame = UINT64_MAX - 2ULL;
+        ev.duration_frames = 1000U;
+        ev.instrument_id = 0U;
+        ev.midi_note = 250U;
+        ev.velocity = 200U;
+        ev.pitch_bend_cents = 30000;
+        ev.role = 99U;
+        ev.pan = 200U;
+        ev.reverb_send = 200U;
+        synth.triggerNote(bank.get(), ev);
+        std::array<std::array<float, 64 * 2>, RadioSynthCore::kBusCount> buses{};
+        std::array<float, 64 * 2> rev{};
+        float* ptrs[RadioSynthCore::kBusCount] = {
+            buses[0].data(), buses[1].data(), buses[2].data(), buses[3].data(), buses[4].data()
+        };
+        CHECK(synth.renderBuses(bank.get(), UINT64_MAX - 2ULL, 64, ptrs, rev.data()) <= RadioSynthCore::kMaxVoices);
+        for (const auto& b : buses) {
+            for (float s : b) CHECK(std::isfinite(s));
+        }
+        for (float s : rev) CHECK(std::isfinite(s));
+        synth.setSampleRate(44100U);
+        CHECK(synth.activeVoiceCount() == 0U);
+    }
+
+    // [A-236]..[A-245] AutoSpatialMixer safely clamps invalid C-ABI enum values.
+    {
+        AutoSpatialMixer mixer(48000);
+        mixer.setThermalTier(static_cast<RadioThermalTier>(99));
+        mixer.setQualityTier(static_cast<RadioQualityTier>(99));
+        std::vector<float> out(64 * 2, 0.0f);
+        mixer.processBlock(nullptr, nullptr, 64, out.data());
+        for (float s : out) CHECK(std::isfinite(s));
+    }
+
+    // [A-246]..[A-260] AircheckFlacRecorder rejects non-seekable fd, handles invalid UTF-8 tags,
+    // enforces 16 KB padding budget under 120 long chapters, and quiesces concurrent RT pushes cleanly.
+    {
+#if defined(__linux__) || defined(__ANDROID__)
+        int pfd[2] = {-1, -1};
+        if (::pipe(pfd) == 0) {
+            AircheckFlacRecorder pipe_rec;
+            CHECK(!pipe_rec.startFromFd(pfd[1], 48000, 0ULL, "PipeTest"));
+            ::close(pfd[0]);
+            ::close(pfd[1]);
+        }
+#endif
+        AircheckFlacRecorder nul_rec;
+        std::string nul_path = "/tmp/daytool_bad";
+        nul_path.push_back('\0');
+        nul_path += ".flac";
+        CHECK(!nul_rec.startFromPath(nul_path, 48000, 0ULL, "NulPath"));
+
+        const auto flac_path = std::filesystem::temp_directory_path() / "daytool_radio_cycle03_utf8_budget.flac";
+        std::filesystem::remove(flac_path);
+        AircheckFlacRecorder rec;
+        // Include invalid UTF-8 bytes (\xFF\xFE\xC0\xAF) and control chars in station label.
+        static constexpr char kDirtyLabel[] = "Jazz\xFF\xFE\xC0\xAF\x07Lounge";
+        const std::string dirty_label(kDirtyLabel, sizeof(kDirtyLabel) - 1);
+        CHECK(rec.startFromPath(flac_path.string(), 48000, 0ULL, dirty_label));
+
+        // Flood 120 max-length chapters (>= 2 s apart) to exercise exact 16 KB Vorbis padding budget.
+        for (uint64_t i = 1; i <= 120; ++i) {
+            AircheckChapterEvent ch{};
+            ch.frame_position = i * 48000ULL * 3ULL;
+            std::memset(ch.title, 'A', sizeof(ch.title) - 1);
+            ch.title[0] = '\xFF';
+            ch.title[sizeof(ch.title) - 1] = '\0';
+            rec.pushChapterRt(ch);
+        }
+
+        std::atomic<bool> stop_rt{false};
+        std::thread rt_pusher([&]() {
+            std::vector<float> pcm(256 * 2, 0.05f);
+            while (!stop_rt.load(std::memory_order_acquire)) {
+                rec.pushAudioRt(pcm.data(), 256);
+                std::this_thread::yield();
+            }
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        // Finalize WHILE RT thread is actively calling pushAudioRt (verifies rt_in_flight_ sync).
+        const bool ok = rec.stopAndFinalize();
+        stop_rt.store(true, std::memory_order_release);
+        rt_pusher.join();
+        CHECK(ok);
+        std::filesystem::remove(flac_path);
+    }
+
+    // [A-267]..[A-289] MacroFormPlanner null safety, OnnxMicroRunner NaN/huge bar_index safety,
+    // and EnsemblePitController high cursor frame safety.
+    {
+        MacroFormPlanner::fillScalePitchClasses(25U, ScaleMode::Major, nullptr);
+        OnnxMicroRunner runner;
+        BarPlan bad_bar{};
+        bad_bar.bar_index = UINT64_MAX - 5ULL;
+        bad_bar.bpm = std::numeric_limits<float>::quiet_NaN();
+        bad_bar.energy = std::numeric_limits<float>::infinity();
+        SymbolicStepLogits logits{};
+        runner.inferStepLogits(bad_bar, 99U, TrackRole::Lead, 200U, logits);
+        for (float v : logits.pitch_class_logits) CHECK(std::isfinite(v));
+        for (float v : logits.duration_logits) CHECK(std::isfinite(v));
+        for (float v : logits.velocity_logits) CHECK(std::isfinite(v));
+
+        DualEntropySource rng(0xC3C3ULL);
+        EnsemblePitController pit;
+        pit.reset(0, UINT64_MAX - 10000ULL, rng);
+        GeneratedBarOutput out{};
+        pit.generateNextBar(runner, rng, 0xFFFFULL, 48000U, RADIO_QUALITY_ULTRA, RADIO_THERMAL_NORMAL, out);
+        CHECK(!out.notes.empty());
+        CHECK(out.next_bar_start_frame == UINT64_MAX);
+    }
+
+    // [A-290]..[A-298] RadioOrchestrator invalid quality rejection, lock-free 0-alloc pollTelemetry,
+    // and full telemetry reset on stopAndPurge.
+    {
+        RadioEngineConfig cfg{};
+        cfg.sample_rate_hz = 48000;
+        cfg.initial_quality = RADIO_QUALITY_STANDARD;
+        cfg.deterministic_seed = 0x3333ULL;
+        cfg.headless_mode = 1;
+
+        RadioOrchestrator orch(cfg);
+        CHECK(orch.setQuality(static_cast<RadioQualityTier>(42)) == -1);
+        CHECK(orch.startAircheckFd(-1, "BadFd") == -1);
+        CHECK(orch.start() == 0);
+
+        std::vector<float> buf(512 * 2, 0.0f);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(orch.renderOfflineBlock(buf.data(), 512) == 0);
+        }
+
+        RadioTelemetrySnapshot snap{};
+        g_rt_alloc_count = 0;
+        g_rt_alloc_guard = true;
+        CHECK(orch.pollTelemetry(snap) == 0);
+        g_rt_alloc_guard = false;
+        CHECK(g_rt_alloc_count == 0);
+        CHECK(snap.pit_ready_instrument_count == kCanonicalInstrumentCount);
+
+        CHECK(orch.stopAndPurge() == 0);
+        CHECK(orch.pollTelemetry(snap) == 0);
+        CHECK(snap.active_voices == 0U);
+        CHECK(snap.last_infer_ms == 0U);
+        CHECK(snap.short_term_lufs == -24.0f);
+        CHECK(snap.active_instrument_ids[0] == 0xFFU);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -606,11 +839,12 @@ int main() {
     testOnnxRuntimeRealInference();
     testBag500Cycle02Regressions();
     testBag500Cycle04Regressions();
+    testFix1200AgentACycle03Regressions();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "radio_core_tests FAILED (%d failures)\n", g_failures);
         return 1;
     }
-    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT + Cycle02/Cycle04 regressions)\n");
+    std::printf("radio_core_tests PASSED (all checks + 50,000 ASan/UBSan RDPK fuzz mutations + 0 RT heap allocs + ORT + Cycle02/Cycle04/1200FIX-Cycle03 regressions)\n");
     return 0;
 }
