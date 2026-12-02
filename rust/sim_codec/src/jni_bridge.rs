@@ -7,25 +7,56 @@ mod android {
     use jni::objects::{JByteArray, JClass, JString};
     use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
     use jni::JNIEnv;
+    use zeroize::Zeroizing;
 
-    use crate::export::encode_png_rgba;
-    use crate::schema::quarantine_blueprint_json;
+    use crate::export::{encode_png_rgba, MAX_EXPORT_DIM};
+    use crate::schema::{quarantine_blueprint_json, MAX_BLUEPRINT_JSON_BYTES};
     use crate::signing::constant_time_sha256_hex_eq;
-    use crate::vault::{seal_pipeline_cache, verify_pipeline_cache};
+    use crate::vault::{seal_pipeline_cache, verify_pipeline_cache, MAX_PIPELINE_CACHE_BYTES};
+
+    const MAX_IKM_BYTES: usize = 4_096;
+    // magic(5) + ver(1) + uuid(16) + vid(4) + did(4) + drv(4) + len(4) + hmac(32)
+    const PCACHE_ENVELOPE_OVERHEAD: usize = 70;
+
+    fn clear_pending_exception(env: &mut JNIEnv<'_>) {
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+    }
+
+    fn checked_byte_array<'local>(
+        env: &mut JNIEnv<'local>,
+        arr: &JByteArray<'local>,
+        min_len: usize,
+        max_len: usize,
+    ) -> Option<Vec<u8>> {
+        if arr.is_null() {
+            return None;
+        }
+        let len = env.get_array_length(arr).ok()?;
+        let len_usize = usize::try_from(len).ok()?;
+        if len_usize < min_len || len_usize > max_len {
+            return None;
+        }
+        env.convert_byte_array(arr).ok()
+    }
 
     #[no_mangle]
     pub extern "system" fn Java_io_github_sc8z35a_daytool_simbench_SimNativeBridge_nativeQuarantineBlueprintJson<
         'local,
     >(
-        env: JNIEnv<'local>,
+        mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         raw_json: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            let bytes = env.convert_byte_array(raw_json).ok()?;
+            let bytes = checked_byte_array(&mut env, &raw_json, 1, MAX_BLUEPRINT_JSON_BYTES)?;
             let report = quarantine_blueprint_json(&bytes).ok()?;
             // Prefix: [signed_verified: u8][sha256_ascii: 64B][sbir_bytes...]
-            let mut out = Vec::with_capacity(1 + 64 + report.sbir_bytes.len());
+            let total = 1usize
+                .checked_add(64)?
+                .checked_add(report.sbir_bytes.len())?;
+            let mut out = Vec::with_capacity(total);
             out.push(u8::from(report.signed_verified));
             out.extend_from_slice(report.sha256_hex.as_bytes());
             out.extend_from_slice(&report.sbir_bytes);
@@ -33,7 +64,10 @@ mod android {
         }));
         match res {
             Ok(Some(arr)) => arr,
-            _ => JByteArray::default(),
+            _ => {
+                clear_pending_exception(&mut env);
+                JByteArray::default()
+            }
         }
     }
 
@@ -47,17 +81,26 @@ mod android {
         b: JString<'local>,
     ) -> jboolean {
         let res = catch_unwind(AssertUnwindSafe(|| -> bool {
+            if a.is_null() || b.is_null() {
+                return false;
+            }
             let Ok(sa) = env.get_string(&a) else {
                 return false;
             };
             let Ok(sb) = env.get_string(&b) else {
                 return false;
             };
-            constant_time_sha256_hex_eq(sa.to_str().unwrap_or(""), sb.to_str().unwrap_or(""))
+            let (Ok(str_a), Ok(str_b)) = (sa.to_str(), sb.to_str()) else {
+                return false;
+            };
+            constant_time_sha256_hex_eq(str_a, str_b)
         }));
         match res {
             Ok(true) => JNI_TRUE,
-            _ => JNI_FALSE,
+            _ => {
+                clear_pending_exception(&mut env);
+                JNI_FALSE
+            }
         }
     }
 
@@ -65,23 +108,29 @@ mod android {
     pub extern "system" fn Java_io_github_sc8z35a_daytool_simbench_SimNativeBridge_nativeEncodePngRgba<
         'local,
     >(
-        env: JNIEnv<'local>,
+        mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         width: jint,
         height: jint,
         rgba: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            if width <= 0 || height <= 0 {
+            let w = u32::try_from(width).ok()?;
+            let h = u32::try_from(height).ok()?;
+            if w == 0 || h == 0 || w > MAX_EXPORT_DIM || h > MAX_EXPORT_DIM {
                 return None;
             }
-            let buf = env.convert_byte_array(rgba).ok()?;
-            let png = encode_png_rgba(width as u32, height as u32, &buf).ok()?;
+            let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+            let buf = checked_byte_array(&mut env, &rgba, expected, expected)?;
+            let png = encode_png_rgba(w, h, &buf).ok()?;
             env.byte_array_from_slice(&png).ok()
         }));
         match res {
             Ok(Some(arr)) => arr,
-            _ => JByteArray::default(),
+            _ => {
+                clear_pending_exception(&mut env);
+                JByteArray::default()
+            }
         }
     }
 
@@ -89,7 +138,7 @@ mod android {
     pub extern "system" fn Java_io_github_sc8z35a_daytool_simbench_SimNativeBridge_nativeSealPipelineCache<
         'local,
     >(
-        env: JNIEnv<'local>,
+        mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         ikm: JByteArray<'local>,
         uuid: JByteArray<'local>,
@@ -99,9 +148,9 @@ mod android {
         raw_cache: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            let ikm_b = env.convert_byte_array(ikm).ok()?;
-            let uuid_b = env.convert_byte_array(uuid).ok()?;
-            let raw_b = env.convert_byte_array(raw_cache).ok()?;
+            let ikm_b = Zeroizing::new(checked_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?);
+            let uuid_b = checked_byte_array(&mut env, &uuid, 16, 16)?;
+            let raw_b = checked_byte_array(&mut env, &raw_cache, 1, MAX_PIPELINE_CACHE_BYTES)?;
             let uuid_arr: [u8; 16] = uuid_b.try_into().ok()?;
             let sealed = seal_pipeline_cache(
                 &ikm_b,
@@ -116,7 +165,10 @@ mod android {
         }));
         match res {
             Ok(Some(arr)) => arr,
-            _ => JByteArray::default(),
+            _ => {
+                clear_pending_exception(&mut env);
+                JByteArray::default()
+            }
         }
     }
 
@@ -124,7 +176,7 @@ mod android {
     pub extern "system" fn Java_io_github_sc8z35a_daytool_simbench_SimNativeBridge_nativeVerifyPipelineCache<
         'local,
     >(
-        env: JNIEnv<'local>,
+        mut env: JNIEnv<'local>,
         _class: JClass<'local>,
         ikm: JByteArray<'local>,
         uuid: JByteArray<'local>,
@@ -134,9 +186,11 @@ mod android {
         sealed: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            let ikm_b = env.convert_byte_array(ikm).ok()?;
-            let uuid_b = env.convert_byte_array(uuid).ok()?;
-            let sealed_b = env.convert_byte_array(sealed).ok()?;
+            let ikm_b = Zeroizing::new(checked_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?);
+            let uuid_b = checked_byte_array(&mut env, &uuid, 16, 16)?;
+            let max_sealed = MAX_PIPELINE_CACHE_BYTES.checked_add(PCACHE_ENVELOPE_OVERHEAD)?;
+            let sealed_b =
+                checked_byte_array(&mut env, &sealed, PCACHE_ENVELOPE_OVERHEAD + 1, max_sealed)?;
             let uuid_arr: [u8; 16] = uuid_b.try_into().ok()?;
             let raw = verify_pipeline_cache(
                 &ikm_b,
@@ -151,7 +205,10 @@ mod android {
         }));
         match res {
             Ok(Some(arr)) => arr,
-            _ => JByteArray::default(),
+            _ => {
+                clear_pending_exception(&mut env);
+                JByteArray::default()
+            }
         }
     }
 }

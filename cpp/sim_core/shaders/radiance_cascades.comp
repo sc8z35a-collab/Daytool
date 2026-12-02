@@ -28,38 +28,48 @@ void main() {
 
     vec2 origin = vec2(gid) + vec2(0.5);
     vec3 accumRadiance = vec3(0.0);
-    float rayCount = float(max(pc.angularRays, 4u));
+    uint safeRays = clamp(pc.angularRays, 4u, 64u);
+    float rayCount = float(safeRays);
+    float rayStart = max(0.0, pc.rayStart);
+    float rayEnd = max(rayStart, pc.rayEnd);
 
-    for (uint i = 0u; i < max(pc.angularRays, 4u); ++i) {
-        float angle = (float(i) + 0.5) / rayCount * TWO_PI;
-        vec2 dir = vec2(cos(angle), sin(angle));
-        float t = pc.rayStart;
-        float transmittance = 1.0;
+    if (rayEnd > rayStart) {
+        for (uint i = 0u; i < safeRays; ++i) {
+            float angle = (float(i) + 0.5) / rayCount * TWO_PI;
+            vec2 dir = vec2(cos(angle), sin(angle));
+            float t = rayStart;
+            float transmittance = 1.0;
 
-        for (int stepIdx = 0; stepIdx < 24 && t < pc.rayEnd; ++stepIdx) {
-            vec2 samplePos = origin + dir * t;
-            ivec2 ipos = ivec2(samplePos);
-            if (ipos.x < 0 || ipos.y < 0 || ipos.x >= int(pc.resolution.x) || ipos.y >= int(pc.resolution.y)) {
-                break;
+            for (int stepIdx = 0; stepIdx < 24 && t < rayEnd; ++stepIdx) {
+                vec2 samplePos = origin + dir * t;
+                ivec2 ipos = ivec2(samplePos);
+                if (ipos.x < 0 || ipos.y < 0 || ipos.x >= int(pc.resolution.x) || ipos.y >= int(pc.resolution.y)) {
+                    break;
+                }
+                vec4 emSdf = imageLoad(sceneEmissiveSdf, ipos);
+                if (any(isnan(emSdf)) || any(isinf(emSdf))) {
+                    break;
+                }
+                accumRadiance += max(emSdf.rgb, vec3(0.0)) * transmittance * 0.15;
+                float sdf = emSdf.a;
+                if (sdf <= 0.5) {
+                    transmittance *= 0.2;
+                    break;
+                }
+                t += max(1.0, sdf * 0.75);
             }
-            vec4 emSdf = imageLoad(sceneEmissiveSdf, ipos);
-            accumRadiance += emSdf.rgb * transmittance * 0.15;
-            float sdf = emSdf.a;
-            if (sdf <= 0.5) {
-                transmittance *= 0.2;
-                break;
-            }
-            t += max(1.0, sdf * 0.75);
         }
     }
 
-    vec3 avgRad = min(accumRadiance / rayCount, vec3(16.0));
+    vec3 avgRad = clamp(accumRadiance / rayCount, vec3(0.0), vec3(16.0));
     imageStore(cascadeOut, ivec2(gid), vec4(avgRad, 1.0));
 
-    // Idea A: Deposit clamped radiative thermal flux into thermal field
-    if (pc.optoThermalGain > 0.0) {
+    // Idea A: Deposit clamped radiative thermal flux into thermal field (or clear when disabled)
+    float watts = 0.0;
+    if (pc.optoThermalGain > 0.0 && pc.maxCellWatts > 0.0 &&
+        !isnan(pc.optoThermalGain) && !isnan(pc.maxCellWatts)) {
         float luma = dot(avgRad, vec3(0.2126, 0.7152, 0.0722));
-        float watts = clamp(luma * pc.optoThermalGain, 0.0, pc.maxCellWatts);
-        imageStore(optoThermalFluxOut, ivec2(gid), vec4(watts, 0.0, 0.0, 0.0));
+        watts = clamp(luma * pc.optoThermalGain, 0.0, pc.maxCellWatts);
     }
+    imageStore(optoThermalFluxOut, ivec2(gid), vec4(watts, 0.0, 0.0, 0.0));
 }

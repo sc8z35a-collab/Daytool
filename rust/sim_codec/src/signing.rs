@@ -17,6 +17,12 @@ pub struct BlueprintSigner {
     sk: MlDsaSigningKey<MlDsa65>,
 }
 
+impl std::fmt::Debug for BlueprintSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BlueprintSigner(<redacted>)")
+    }
+}
+
 impl BlueprintSigner {
     pub fn generate() -> Result<Self> {
         let mut seed: [u8; 32] = random_array()?;
@@ -26,9 +32,10 @@ impl BlueprintSigner {
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        Self {
-            sk: MlDsaSigningKey::<MlDsa65>::from_seed(&(*seed).into()),
-        }
+        let mut seed_copy = *seed;
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_copy.into());
+        seed_copy.zeroize();
+        Self { sk }
     }
 
     pub fn public_key_hex(&self) -> String {
@@ -46,10 +53,15 @@ impl BlueprintSigner {
 }
 
 pub fn verify_blueprint_mldsa65_hex(canonical_sbir: &[u8], pk_hex: &str, sig_hex: &str) -> bool {
-    let Ok(pk) = hex_decode(pk_hex) else {
+    let pk_clean = pk_hex.trim();
+    let sig_clean = sig_hex.trim();
+    if pk_clean.len() != MLDSA65_PK_LEN * 2 || sig_clean.len() != MLDSA65_SIG_LEN * 2 {
+        return false;
+    }
+    let Ok(pk) = hex_decode(pk_clean) else {
         return false;
     };
-    let Ok(sig_bytes) = hex_decode(sig_hex) else {
+    let Ok(sig_bytes) = hex_decode(sig_clean) else {
         return false;
     };
     if pk.len() != MLDSA65_PK_LEN || sig_bytes.len() != MLDSA65_SIG_LEN {
@@ -68,12 +80,25 @@ pub fn verify_blueprint_mldsa65_hex(canonical_sbir: &[u8], pk_hex: &str, sig_hex
 }
 
 pub fn constant_time_sha256_hex_eq(a: &str, b: &str) -> bool {
-    let a_low = a.trim().to_ascii_lowercase();
-    let b_low = b.trim().to_ascii_lowercase();
-    if a_low.len() != 64 || b_low.len() != 64 {
+    let a_bytes = a.trim().as_bytes();
+    let b_bytes = b.trim().as_bytes();
+    if a_bytes.len() != 64 || b_bytes.len() != 64 {
         return false;
     }
-    ct_eq(a_low.as_bytes(), b_low.as_bytes())
+    let mut a_decoded = [0u8; 32];
+    let mut b_decoded = [0u8; 32];
+    let mut valid = true;
+    for i in 0..32 {
+        match (hex_nibble(a_bytes[i * 2]), hex_nibble(a_bytes[i * 2 + 1])) {
+            (Ok(hi), Ok(lo)) => a_decoded[i] = (hi << 4) | lo,
+            _ => valid = false,
+        }
+        match (hex_nibble(b_bytes[i * 2]), hex_nibble(b_bytes[i * 2 + 1])) {
+            (Ok(hi), Ok(lo)) => b_decoded[i] = (hi << 4) | lo,
+            _ => valid = false,
+        }
+    }
+    valid && ct_eq(&a_decoded, &b_decoded)
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {

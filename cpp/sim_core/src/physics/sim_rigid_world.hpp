@@ -24,6 +24,7 @@ struct RigidBodyState {
     float inv_mass = 0.0f;
     float inv_inertia = 0.0f;
     float mass = 0.0f;
+    float density = 1000.0f;
     float friction = 0.4f;
     float restitution = 0.35f;
     float refractive_index = 1.0f;
@@ -37,6 +38,7 @@ struct JointState {
     int32_t idx_a = -1;
     int32_t idx_b = -1;
     float rest_length = 0.0f;
+    float rest_angle = 0.0f;
     float local_ax = 0.0f;
     float local_ay = 0.0f;
     float local_bx = 0.0f;

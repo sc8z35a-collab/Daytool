@@ -33,42 +33,86 @@ layout(push_constant) uniform SimPush {
 
 void main() {
     uint idx = gl_GlobalInvocationID.x;
-    if (idx >= pc.particleCount) {
+    if (idx >= pc.particleCount || pc.gridDim.x == 0u || pc.gridDim.y == 0u ||
+        pc.worldSize.x <= 0.0 || pc.worldSize.y <= 0.0 ||
+        isnan(pc.dt) || isinf(pc.dt) || pc.dt <= 0.0) {
         return;
     }
 
+    float dt = clamp(pc.dt, 1.0 / 480.0, 1.0 / 15.0);
     GpuParticle p = particles[idx];
+    if (any(isnan(p.pos)) || any(isinf(p.pos))) {
+        p.pos = vec2(0.0);
+    }
+    if (any(isnan(p.vel)) || any(isinf(p.vel))) {
+        p.vel = vec2(0.0);
+    }
+    if (isnan(p.tempK) || isinf(p.tempK)) {
+        p.tempK = clamp(pc.ambientTempK, 50.0, 3500.0);
+    }
+
     vec2 halfWorld = pc.worldSize * 0.5;
-    vec2 uv = clamp((p.pos + halfWorld) / pc.worldSize, vec2(0.0), vec2(0.9999));
-    uvec2 cell = uvec2(uv * vec2(pc.gridDim));
+    vec2 uv = clamp((p.pos + halfWorld) / pc.worldSize, vec2(0.0), vec2(0.999999));
+    uvec2 cell = min(uvec2(uv * vec2(pc.gridDim)), pc.gridDim - uvec2(1u));
     uint cellIdx = cell.y * pc.gridDim.x + cell.x;
 
     // Thermal exchange with Opto-Thermal Coupled grid (Idea A)
-    float gridT = clamp(cellTempK[cellIdx], 50.0, 3500.0);
+    float rawGridT = cellTempK[cellIdx];
+    float gridT = (isnan(rawGridT) || isinf(rawGridT)) ? pc.ambientTempK : clamp(rawGridT, 50.0, 3500.0);
     p.tempK = clamp(mix(p.tempK, gridT, 0.35), 50.0, 3500.0);
 
-    // Phase-change transitions
+    // Phase-change transitions (matching CPU FluidThermalWorld)
     if (p.kind == 6u && p.tempK >= 273.15) {
         p.kind = 0u;
         p.density = 1000.0;
+        p.viscosity = 0.3;
+    } else if (p.kind == 0u && p.tempK <= 271.0) {
+        p.kind = 6u;
+        p.density = 917.0;
+        p.viscosity = 12.0;
     } else if (p.kind == 0u && p.tempK >= 373.15) {
         p.kind = 5u;
         p.density = 1.2;
+        p.viscosity = 0.08;
         p.vel.y += 4.5;
     } else if (p.kind == 5u && p.tempK <= 365.0) {
         p.kind = 0u;
         p.density = 1000.0;
+        p.viscosity = 0.3;
+    } else if (p.kind == 3u && p.tempK <= 950.0) {
+        p.kind = 4u;
+        p.density = 1600.0;
+        p.viscosity = 15.0;
+    } else if (p.kind == 4u && p.tempK >= 1250.0) {
+        p.kind = 3u;
+        p.density = 2800.0;
+        p.viscosity = 8.0;
     }
 
     if (p.kind == 5u) {
-        float buoy = clamp((p.tempK - pc.ambientTempK) * 0.06, 3.0, 18.0);
-        p.vel.y += buoy * pc.dt;
+        float gMag = length(pc.gravity);
+        float gScale = clamp(gMag / 9.81, 0.0, 3.0);
+        float buoy = clamp((p.tempK - pc.ambientTempK) * 0.06, 3.0, 18.0) * gScale;
+        if (gMag > 1e-4) {
+            p.vel += (-pc.gravity / gMag) * buoy * dt;
+        }
     } else {
         float gScale = (p.kind == 1u) ? 0.82 : ((p.kind == 2u) ? 1.35 : 1.0);
-        p.vel += pc.gravity * gScale * pc.dt;
+        p.vel += pc.gravity * gScale * dt;
     }
 
     p.vel = clamp(p.vel * 0.996, vec2(-45.0), vec2(45.0));
-    p.pos = clamp(p.pos + p.vel * pc.dt, -halfWorld + 0.05, halfWorld - 0.05);
+    vec2 minPos = -halfWorld + vec2(0.05);
+    vec2 maxPos = halfWorld - vec2(0.05);
+    p.pos = clamp(p.pos + p.vel * dt, minPos, maxPos);
+
+    if (p.pos.x <= minPos.x + 0.01 && p.vel.x < 0.0) p.vel.x = -p.vel.x * 0.35;
+    if (p.pos.x >= maxPos.x - 0.01 && p.vel.x > 0.0) p.vel.x = -p.vel.x * 0.35;
+    if (p.pos.y <= minPos.y + 0.01 && p.vel.y < 0.0) {
+        p.vel.y = -p.vel.y * 0.25;
+        p.vel.x *= 0.88;
+    }
+    if (p.pos.y >= maxPos.y - 0.01 && p.vel.y > 0.0) p.vel.y = -p.vel.y * 0.35;
+
     particles[idx] = p;
 }

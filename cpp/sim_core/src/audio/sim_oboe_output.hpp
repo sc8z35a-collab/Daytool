@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -14,12 +15,20 @@ public:
     OboeAudioOutput() = default;
     ~OboeAudioOutput();
 
+    OboeAudioOutput(const OboeAudioOutput&) = delete;
+    OboeAudioOutput& operator=(const OboeAudioOutput&) = delete;
+    OboeAudioOutput(OboeAudioOutput&&) = delete;
+    OboeAudioOutput& operator=(OboeAudioOutput&&) = delete;
+
     bool Start(ModalAudioSynth* synth, std::mutex* synth_mutex, uint32_t sample_rate_hz);
     void Stop();
-    bool IsRunning() const { return running_; }
+    bool IsRunning() const { return running_.load(std::memory_order_acquire); }
 
 private:
-    bool running_ = false;
+    void StopLocked();
+
+    mutable std::mutex lifecycle_mutex_;
+    std::atomic<bool> running_{false};
 #if defined(SIM_HAS_OBOE)
     struct Impl;
     Impl* impl_ = nullptr;
