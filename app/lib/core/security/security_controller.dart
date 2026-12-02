@@ -76,40 +76,62 @@ class SecurityState {
 class SecurityController extends Notifier<SecurityState> {
   StreamSubscription<SecurityAuditProgressEvent>? _progressSub;
   bool _disposed = false;
+  int _auditEpoch = 0;
 
   @override
   SecurityState build() {
     _disposed = false;
+    _auditEpoch++;
+    _silentInFlight = null;
+    _forcedInFlight = null;
     ref.onDispose(() {
       _disposed = true;
-      _progressSub?.cancel();
+      _auditEpoch++;
+      unawaited(_progressSub?.cancel());
+      _progressSub = null;
     });
     Future.microtask(runSilentCheck);
     return const SecurityState();
   }
 
-  static SecurityAuditReport _noopSafeReport() => const SecurityAuditReport(
-        overallStatus: SecurityThreatLevel.safe,
-        isDebugBuild: true,
+  static SecurityAuditReport _abortedAuditReport(String reason) =>
+      SecurityAuditReport(
+        overallStatus: SecurityThreatLevel.critical,
+        trustTier: 'tier_d',
+        isDebugBuild: false,
         totalChecks: SecuaZ1.layerCount,
-        passedChecks: SecuaZ1.layerCount,
+        passedChecks: 0,
         elapsedMs: 0,
-        checkedAtMs: 0,
+        checkedAtMs: DateTime.now().millisecondsSinceEpoch,
         distributionChannel: 'owner_direct',
         installerPackage: '',
         signingFingerprintShort: '—',
-        keystoreHardwareLevel: 'AndroidKeyStore',
+        keystoreHardwareLevel: 'Unavailable',
         cleartextBlocked: true,
         playIntegrityConfigured: false,
-        steps: [],
+        steps: [
+          SecurityCheckStep(
+            index: 1,
+            total: SecuaZ1.layerCount,
+            id: 'security_audit_aborted',
+            layer: SecuaZ1.defenseName,
+            labelJa: 'セキュリティ監査',
+            passed: false,
+            severity: SecurityThreatLevel.critical,
+            detail: reason,
+          ),
+        ],
       );
 
   /// A silent check already running: callers share it. Resume events come in bursts
   /// (permission dialogs, the file picker), and each one started another full audit.
   Future<SecurityAuditReport>? _silentInFlight;
+  Future<SecurityAuditReport>? _forcedInFlight;
 
   /// Fast zero-delay silent audit invoked at startup and on foreground resume.
   Future<SecurityAuditReport> runSilentCheck() {
+    final forced = _forcedInFlight;
+    if (forced != null) return forced;
     final running = _silentInFlight;
     if (running != null) return running;
     final next = _runSilentCheck();
@@ -135,23 +157,51 @@ class SecurityController extends Notifier<SecurityState> {
   }
 
   Future<SecurityAuditReport> _runSilentCheck() async {
-    if (_disposed || state.auditing) return state.lastReport ?? _noopSafeReport();
+    if (_disposed) {
+      return _abortedAuditReport('セキュリティコントローラが破棄されました');
+    }
+    if (state.auditing) {
+      return _forcedInFlight ??
+          state.lastReport ??
+          _abortedAuditReport('監査が既に進行中です');
+    }
+    final epoch = ++_auditEpoch;
     final channel = ref.read(securityChannelProvider);
     final session = await _sessionFacts();
-    if (_disposed) return state.lastReport ?? _noopSafeReport();
-    final report = await channel.runQuickSilentAudit(session: session);
-    if (_disposed || state.auditing) return report;
-    await _applyTieredResponse(report);
+    if (_disposed || epoch != _auditEpoch || state.auditing) {
+      return state.lastReport ?? _abortedAuditReport('サイレント監査が中断されました');
+    }
+    SecurityAuditReport report;
+    try {
+      report = await channel.runQuickSilentAudit(session: session);
+    } catch (e) {
+      report = _abortedAuditReport('サイレント監査に失敗しました (${e.runtimeType})');
+    }
+    if (_disposed || epoch != _auditEpoch || state.auditing) return report;
+    await _applyTieredResponse(report, epoch: epoch);
     return report;
   }
 
   /// User-initiated forced multi-layer Security Audit with live step streaming.
-  Future<SecurityAuditReport> runForcedAudit({int stepDelayMs = 45}) async {
-    if (_disposed) return _noopSafeReport();
-    if (state.auditing) {
-      return state.lastReport ?? await ref.read(securityChannelProvider).runQuickSilentAudit();
+  Future<SecurityAuditReport> runForcedAudit({int stepDelayMs = 45}) {
+    if (_disposed) {
+      return Future.value(_abortedAuditReport('セキュリティコントローラが破棄されました'));
+    }
+    final running = _forcedInFlight;
+    if (running != null) return running;
+    final next = _runForcedAudit(stepDelayMs: stepDelayMs);
+    _forcedInFlight = next;
+    return next.whenComplete(() {
+      if (identical(_forcedInFlight, next)) _forcedInFlight = null;
+    });
+  }
+
+  Future<SecurityAuditReport> _runForcedAudit({int stepDelayMs = 45}) async {
+    if (_disposed) {
+      return _abortedAuditReport('セキュリティコントローラが破棄されました');
     }
 
+    final epoch = ++_auditEpoch;
     final channel = ref.read(securityChannelProvider);
     state = state.copyWith(
       auditing: true,
@@ -160,38 +210,48 @@ class SecurityController extends Notifier<SecurityState> {
       currentStepLabel: '${SecuaZ1.systemName} を起動中...',
     );
 
-    unawaited(_progressSub?.cancel());
-    _progressSub = channel.progressEvents.listen(
-      (event) {
-        if (_disposed || !state.auditing) return;
-        state = state.copyWith(
-          currentStepIndex: event.index,
-          totalSteps: event.total > 0 ? event.total : SecuaZ1.layerCount,
-          currentStepLabel: event.labelJa,
-        );
-      },
-      onError: (_) {},
-    );
-
     try {
+      unawaited(_progressSub?.cancel());
+      _progressSub = channel.progressEvents.listen(
+        (event) {
+          if (_disposed || epoch != _auditEpoch || !state.auditing) return;
+          state = state.copyWith(
+            currentStepIndex: event.index,
+            totalSteps: event.total > 0 ? event.total : SecuaZ1.layerCount,
+            currentStepLabel: event.labelJa,
+          );
+        },
+        onError: (_) {},
+      );
+
       final session = await _sessionFacts();
-      if (_disposed) return _noopSafeReport();
-      final report = await channel.runFullAudit(stepDelayMs: stepDelayMs, session: session);
-      if (_disposed) return report;
-      await _applyTieredResponse(report);
+      if (_disposed || epoch != _auditEpoch) {
+        return _abortedAuditReport('セキュリティ監査が中断されました');
+      }
+      SecurityAuditReport report;
+      try {
+        report = await channel.runFullAudit(stepDelayMs: stepDelayMs, session: session);
+      } catch (e) {
+        report = _abortedAuditReport('強制監査の実行に失敗しました (${e.runtimeType})');
+      }
+      if (_disposed || epoch != _auditEpoch) return report;
+      await _applyTieredResponse(report, epoch: epoch);
       return report;
     } finally {
       unawaited(_progressSub?.cancel());
       _progressSub = null;
-      if (!_disposed) {
+      if (!_disposed && epoch == _auditEpoch && state.auditing) {
         state = state.copyWith(auditing: false);
       }
     }
   }
 
   /// Evaluates an audit report and executes tiered active countermeasures.
-  Future<void> _applyTieredResponse(SecurityAuditReport report) async {
-    if (_disposed) return;
+  Future<void> _applyTieredResponse(
+    SecurityAuditReport report, {
+    required int epoch,
+  }) async {
+    if (_disposed || epoch != _auditEpoch) return;
     final channel = ref.read(securityChannelProvider);
     final mitigations = <String>[];
 
@@ -205,15 +265,21 @@ class SecurityController extends Notifier<SecurityState> {
         mitigations.add('認証トークン・セッション情報を即時隔離消去しました');
       } catch (_) {}
 
+      if (_disposed || epoch != _auditEpoch) return;
+
       // 2. Enforce OS FLAG_SECURE screen blackout / screenshot & screen-record block
-      await channel.setScreenProtection(true);
-      mitigations.add('画面キャプチャ・録画防止 (FLAG_SECURE) を強制有効化しました');
+      var screenProtected = false;
+      try {
+        await channel.setScreenProtection(true);
+        screenProtected = true;
+        mitigations.add('画面キャプチャ・録画防止 (FLAG_SECURE) を強制有効化しました');
+      } catch (_) {}
 
       // 3. Halt all outbound cloud sync / API requests
       mitigations.add('クラウド通信およびトークン送信を完全遮断しました');
       mitigations.add('アプリを安全なロックダウン状態へ移行しました');
 
-      if (_disposed) return;
+      if (_disposed || epoch != _auditEpoch) return;
       state = state.copyWith(
         level: SecurityThreatLevel.critical,
         auditing: false,
@@ -222,7 +288,7 @@ class SecurityController extends Notifier<SecurityState> {
         lastReport: report,
         lockedDown: true,
         cloudSyncBlocked: true,
-        screenProtected: true,
+        screenProtected: screenProtected,
         tokensQuarantined: quarantined,
         mitigationSummary: mitigations,
       );
@@ -235,12 +301,14 @@ class SecurityController extends Notifier<SecurityState> {
       // FLAG_SECURE stays off: blocking screenshots app-wide on rooted phones protects
       // nothing (no secret is on screen) and breaks normal use. Only lockdown sets it.
       if (state.screenProtected) {
-        await channel.setScreenProtection(false);
+        try {
+          await channel.setScreenProtection(false);
+        } catch (_) {}
       }
       mitigations.add('クラウド同期・認証トークン送信を一時遮断しました');
       mitigations.add('端末内完結のオフライン動画編集機能は安全に利用可能です');
 
-      if (_disposed) return;
+      if (_disposed || epoch != _auditEpoch) return;
       state = state.copyWith(
         level: SecurityThreatLevel.warning,
         auditing: false,
@@ -258,9 +326,11 @@ class SecurityController extends Notifier<SecurityState> {
 
     // Safe environment
     if (state.screenProtected) {
-      await channel.setScreenProtection(false);
+      try {
+        await channel.setScreenProtection(false);
+      } catch (_) {}
     }
-    if (_disposed) return;
+    if (_disposed || epoch != _auditEpoch) return;
     state = state.copyWith(
       level: SecurityThreatLevel.safe,
       auditing: false,

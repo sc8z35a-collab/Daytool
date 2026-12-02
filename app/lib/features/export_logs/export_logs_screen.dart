@@ -14,12 +14,13 @@ final exportLogsStreamProvider = StreamProvider<List<ExportLogsTableData>>((ref)
 });
 
 String formatBytesCompact(int bytes) {
-  if (bytes < 1024) return '$bytes B';
-  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-  if (bytes < 1024 * 1024 * 1024) {
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  final safe = bytes < 0 ? 0 : bytes;
+  if (safe < 1024) return '$safe B';
+  if (safe < 1024 * 1024) return '${(safe / 1024).toStringAsFixed(1)} KB';
+  if (safe < 1024 * 1024 * 1024) {
+    return '${(safe / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
-  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+  return '${(safe / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
 }
 
 /// "AAC 192k" / "FLAC" / "音声なし" for a logged audio codec id (null for pre-v2 logs).
@@ -32,10 +33,11 @@ String? formatLoggedAudio(String? codecId, int audioBitrateBps) {
 }
 
 String formatDurationMs(int ms) {
-  final totalSec = ms ~/ 1000;
+  final safeMs = ms < 0 ? 0 : ms;
+  final totalSec = safeMs ~/ 1000;
   final mins = totalSec ~/ 60;
   final secs = totalSec % 60;
-  final tenths = (ms % 1000) ~/ 100;
+  final tenths = (safeMs % 1000) ~/ 100;
   if (mins >= 60) {
     final hrs = mins ~/ 60;
     final remMins = mins % 60;
@@ -98,6 +100,8 @@ class _ExportLogTile extends ConsumerWidget {
   /// The trash icon deleted at once (also from the other devices, via sync) with a
   /// 24 px target and no way back; a database error became a false crash report.
   Future<void> _confirmAndDelete(BuildContext context, WidgetRef ref) async {
+    final db = ref.read(appDatabaseProvider);
+    final sync = ref.read(syncServiceProvider);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dlgCtx) => AlertDialog(
@@ -123,18 +127,20 @@ class _ExportLogTile extends ConsumerWidget {
         ],
       ),
     );
-    if (confirmed != true || !context.mounted) return;
+    if (confirmed != true) return;
     try {
-      await ref.read(appDatabaseProvider).softDeleteExportLog(log.id);
-      final sync = ref.read(syncServiceProvider);
-      await sync.refreshPendingCount();
-      unawaited(sync.syncIfPossible());
+      await db.softDeleteExportLog(log.id);
     } catch (_) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(content: Text('履歴を削除できませんでした。もう一度お試しください')),
       );
+      return;
     }
+    try {
+      await sync.refreshPendingCount();
+      unawaited(sync.syncIfPossible());
+    } catch (_) {}
   }
 
   @override

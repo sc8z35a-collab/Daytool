@@ -140,6 +140,14 @@ class PluginCatalog {
   final String basePath;
   final String _expectedManifestSha256;
 
+  static bool _isSafeAssetFileName(String fileName) {
+    if (fileName.isEmpty || fileName == '.' || fileName == '..') return false;
+    if (fileName.contains('/') || fileName.contains('\\') || fileName.contains('..')) {
+      return false;
+    }
+    return true;
+  }
+
   /// Loads `manifest.json` only if its raw bytes match the build-time pinned SHA-256
   /// root hash (`kExpectedPluginManifestSha256`, Secua Z2 L15 / Q24:A).
   Future<PluginManifest> loadManifest() async {
@@ -150,11 +158,18 @@ class PluginCatalog {
       throw PluginIntegrityException('manifest.json', _expectedManifestSha256, actual);
     }
     final text = utf8.decode(bytes);
-    return PluginManifest.fromJson(jsonDecode(text) as Map<String, dynamic>);
+    final decoded = jsonDecode(text);
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Plugin manifest must be a JSON object');
+    }
+    return PluginManifest.fromJson(decoded);
   }
 
   /// Returns the ZIP bytes only if size and SHA-256 match the manifest.
   Future<Uint8List> loadVerifiedPackage(PluginPackageInfo pkg) async {
+    if (!_isSafeAssetFileName(pkg.fileName)) {
+      throw PluginIntegrityException(pkg.fileName, pkg.sha256, 'invalid_file_name');
+    }
     final data = await _bundle.load('$basePath/${pkg.fileName}');
     final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
     final actual = sha256Hex(bytes);
@@ -165,10 +180,17 @@ class PluginCatalog {
   }
 
   Future<String> loadManual(PluginManifest manifest) async {
+    if (!_isSafeAssetFileName(manifest.manualFileName)) {
+      throw PluginIntegrityException(
+        manifest.manualFileName,
+        manifest.manualSha256,
+        'invalid_file_name',
+      );
+    }
     final data = await _bundle.load('$basePath/${manifest.manualFileName}');
     final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
     final actual = sha256Hex(bytes);
-    if (actual != manifest.manualSha256) {
+    if (bytes.length != manifest.manualSizeBytes || actual != manifest.manualSha256) {
       throw PluginIntegrityException(manifest.manualFileName, manifest.manualSha256, actual);
     }
     return utf8.decode(bytes);
@@ -197,9 +219,15 @@ enum ProjectDomainHint {
 class PluginPromptBuilder {
   const PluginPromptBuilder._();
 
-  static final RegExp _github = RegExp(r'^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?/?$');
+  static final RegExp _github = RegExp(r'^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$');
 
-  static bool isGitHubUrl(String value) => _github.hasMatch(value.trim());
+  static bool isGitHubUrl(String value) {
+    final m = _github.firstMatch(value.trim());
+    if (m == null) return false;
+    final owner = m.group(1)!;
+    final repo = m.group(2)!;
+    return owner != '.' && owner != '..' && repo != '.' && repo != '..';
+  }
 
   /// Removes control characters / newlines so a pasted target cannot inject extra instructions.
   static String sanitizeTarget(String raw) {
@@ -250,7 +278,8 @@ class PluginPromptBuilder {
 }
 
 String formatPluginBytes(int bytes) {
-  if (bytes >= 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
-  if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
-  return '$bytes B';
+  final safe = bytes < 0 ? 0 : bytes;
+  if (safe >= 1024 * 1024) return '${(safe / (1024 * 1024)).toStringAsFixed(2)} MB';
+  if (safe >= 1024) return '${(safe / 1024).toStringAsFixed(0)} KB';
+  return '$safe B';
 }

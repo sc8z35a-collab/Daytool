@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -26,6 +27,8 @@ class FileLocalPrefsStore implements LocalPrefsStore {
 
   static const _envelopeVersion = 2;
   static const _macDomain = 'daytool-local-prefs-v2:';
+  static final Map<String, Future<void>> _writeQueues = {};
+  static int _tmpCounter = 0;
 
   /// Conservative Fail-Close defaults returned if a sealed preferences file fails MAC check.
   static const Map<String, Object?> failClosedDefaults = {
@@ -48,41 +51,78 @@ class FileLocalPrefsStore implements LocalPrefsStore {
     return '$_macDomain$seq:${jsonEncode(canonical)}';
   }
 
+  static Future<T> _serializePath<T>(String path, Future<T> Function() action) {
+    final previous = _writeQueues[path] ?? Future<void>.value();
+    final completer = Completer<T>();
+    final next = previous.catchError((_) {}).then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    _writeQueues[path] = next.whenComplete(() {
+      if (identical(_writeQueues[path], next)) {
+        _writeQueues.remove(path);
+      }
+    });
+    return completer.future;
+  }
+
   @override
   Future<Map<String, Object?>> read() async {
     try {
       final f = await _file();
-      if (!await f.exists()) return const {};
-      final decoded = jsonDecode(await f.readAsString());
-      if (decoded is! Map<String, Object?>) return failClosedDefaults;
+      return await _serializePath(f.path, () async {
+        if (!await f.exists()) return const <String, Object?>{};
+        final decoded = jsonDecode(await f.readAsString());
+        if (decoded is! Map<String, Object?>) return failClosedDefaults;
 
-      final version = decoded['v'];
-      if (version == _envelopeVersion) {
-        final seq = decoded['seq'];
-        final payload = decoded['payload'];
-        final mac = decoded['mac'];
-        if (seq is! int || payload is! Map<String, Object?> || mac is! String || mac.isEmpty) {
-          return failClosedDefaults;
-        }
-        final channel = _securityChannel;
-        if (channel != null) {
-          final ok = await channel.verifyIntegrityHmac(
-            _canonicalPayload(payload, seq),
-            mac,
-          );
-          if (!ok) {
-            // Tamper detected: fail closed (disable cloud sync rather than trusting altered prefs).
+        final version = decoded['v'];
+        if (version == _envelopeVersion) {
+          final seq = decoded['seq'];
+          final payload = decoded['payload'];
+          final mac = decoded['mac'];
+          if (seq is! int ||
+              seq < 1 ||
+              payload is! Map<String, Object?> ||
+              mac is! String ||
+              mac.isEmpty) {
             return failClosedDefaults;
           }
+          final channel = _securityChannel;
+          if (channel != null) {
+            final ok = await channel.verifyIntegrityHmac(
+              _canonicalPayload(payload, seq),
+              mac,
+            );
+            if (!ok) {
+              // Tamper detected: fail closed (disable cloud sync rather than trusting altered prefs).
+              return failClosedDefaults;
+            }
+          }
+          return Map<String, Object?>.of(payload);
         }
-        return Map<String, Object?>.of(payload);
-      }
 
-      // Legacy v1 unsealed file: return once and transparently migrate to v2 sealed envelope.
-      if (_securityChannel != null) {
-        await write(decoded);
-      }
-      return decoded;
+        // Reject tampered/downgraded v2 envelopes (e.g. altered version or stripped fields).
+        if (decoded.containsKey('v') ||
+            decoded.containsKey('mac') ||
+            decoded.containsKey('seq') ||
+            decoded.containsKey('payload')) {
+          return failClosedDefaults;
+        }
+
+        // Legacy v1 unsealed file: never allow an unsealed file to act as a signing oracle
+        // to enable cloud sync when hardware sealing is active; only fail-safe (false)
+        // legacy entries migrate cleanly to a v2 sealed envelope.
+        if (_securityChannel != null) {
+          if (decoded[CloudSyncPreference.key] != false) {
+            return failClosedDefaults;
+          }
+          await _writeUnlocked(f, decoded);
+        }
+        return Map<String, Object?>.of(decoded);
+      });
     } catch (_) {
       return failClosedDefaults;
     }
@@ -92,13 +132,23 @@ class FileLocalPrefsStore implements LocalPrefsStore {
   Future<void> write(Map<String, Object?> values) async {
     try {
       final f = await _file();
+      await _serializePath(f.path, () => _writeUnlocked(f, values));
+    } catch (_) {}
+  }
+
+  Future<void> _writeUnlocked(File f, Map<String, Object?> values) async {
+    File? tmp;
+    try {
       await f.parent.create(recursive: true);
       var nextSeq = 1;
       if (await f.exists()) {
         try {
           final prev = jsonDecode(await f.readAsString());
           if (prev is Map<String, Object?> && prev['seq'] is int) {
-            nextSeq = (prev['seq'] as int) + 1;
+            final prevSeq = prev['seq'] as int;
+            if (prevSeq >= 1) {
+              nextSeq = prevSeq + 1;
+            }
           }
         } catch (_) {}
       }
@@ -121,10 +171,17 @@ class FileLocalPrefsStore implements LocalPrefsStore {
         encoded = jsonEncode(values);
       }
 
-      final tmp = File('${f.path}.tmp');
+      final nonce = ++_tmpCounter;
+      tmp = File('${f.path}.${DateTime.now().microsecondsSinceEpoch}.$nonce.tmp');
       await tmp.writeAsString(encoded, flush: true);
       await tmp.rename(f.path);
-    } catch (_) {}
+    } catch (_) {
+      if (tmp != null) {
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+      }
+    }
   }
 }
 
@@ -155,24 +212,52 @@ final localPrefsStoreProvider = Provider<LocalPrefsStore>((ref) {
 class CloudSyncPreference extends Notifier<bool> {
   static const key = 'cloudSyncEnabled';
 
+  Future<bool>? _loadFuture;
+  bool _hasLocalOverride = false;
+  Future<void> _writeChain = Future<void>.value();
+
   @override
   bool build() {
-    Future.microtask(_load);
+    _hasLocalOverride = false;
+    _loadFuture = null;
+    _writeChain = Future<void>.value();
+    Future.microtask(ensureLoaded);
     return true;
   }
 
-  Future<void> _load() async {
-    final values = await ref.read(localPrefsStoreProvider).read();
+  /// Waits for the initial disk/HMAC read to complete and returns the authoritative setting.
+  Future<bool> ensureLoaded() {
+    final existing = _loadFuture;
+    if (existing != null) return existing;
+    final next = _load();
+    _loadFuture = next;
+    return next;
+  }
+
+  Future<bool> _load() async {
+    if (!ref.mounted) return false;
+    final store = ref.read(localPrefsStoreProvider);
+    final values = await store.read();
+    if (!ref.mounted) return false;
     final v = values[key];
-    if (v is bool && v != state) state = v;
+    if (!_hasLocalOverride && v is bool && v != state) {
+      state = v;
+    }
+    return state;
   }
 
   Future<void> setEnabled(bool enabled) async {
+    if (!ref.mounted) return;
+    _hasLocalOverride = true;
     state = enabled;
     final store = ref.read(localPrefsStoreProvider);
-    final values = Map<String, Object?>.of(await store.read());
-    values[key] = enabled;
-    await store.write(values);
+    final nextWrite = _writeChain.catchError((_) {}).then((_) async {
+      final values = Map<String, Object?>.of(await store.read());
+      values[key] = enabled;
+      await store.write(values);
+    });
+    _writeChain = nextWrite;
+    await nextWrite;
   }
 }
 

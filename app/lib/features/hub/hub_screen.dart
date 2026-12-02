@@ -82,6 +82,7 @@ class HubScreen extends ConsumerWidget {
       },
     );
     final auth = ref.watch(authControllerProvider);
+    final cloudSyncEnabled = ref.watch(cloudSyncEnabledProvider);
     final syncAsync = ref.watch(syncStatusProvider);
     final sync = syncAsync.asData?.value ?? const SyncStatusState(phase: SyncPhase.idle);
     final job = ref.watch(exportJobControllerProvider);
@@ -257,12 +258,14 @@ class HubScreen extends ConsumerWidget {
                 case 'sync':
                   await ref.read(syncServiceProvider).syncIfPossible(force: true);
                 case 'cloud_sync_toggle':
-                  final enabled = ref.read(cloudSyncEnabledProvider);
-                  await ref.read(cloudSyncEnabledProvider.notifier).setEnabled(!enabled);
+                  final prefsNotifier = ref.read(cloudSyncEnabledProvider.notifier);
+                  final syncService = ref.read(syncServiceProvider);
+                  final enabled = await prefsNotifier.ensureLoaded();
+                  await prefsNotifier.setEnabled(!enabled);
                   if (!enabled) {
-                    await ref.read(syncServiceProvider).syncIfPossible(force: true);
+                    await syncService.syncIfPossible(force: true);
                   } else {
-                    await ref.read(syncServiceProvider).syncIfPossible();
+                    await syncService.syncIfPossible();
                   }
                   if (context.mounted) {
                     final messenger = ScaffoldMessenger.maybeOf(context);
@@ -280,6 +283,7 @@ class HubScreen extends ConsumerWidget {
                 case 'reauth':
                   await ref.read(authControllerProvider.notifier).signInWithGoogle();
                 case 'logout':
+                  final authNotifier = ref.read(authControllerProvider.notifier);
                   final confirmed = await showDialog<bool>(
                     context: context,
                     builder: (dlgCtx) => AlertDialog(
@@ -307,7 +311,7 @@ class HubScreen extends ConsumerWidget {
                     ),
                   );
                   if (confirmed == true) {
-                    await ref.read(authControllerProvider.notifier).signOut();
+                    await authNotifier.signOut();
                   }
               }
             },
@@ -372,7 +376,7 @@ class HubScreen extends ConsumerWidget {
                 key: const ValueKey('hub_cloud_sync_toggle'),
                 value: 'cloud_sync_toggle',
                 child: Text(
-                  ref.read(cloudSyncEnabledProvider)
+                  cloudSyncEnabled
                       ? 'クラウド同期をオフにする'
                       : 'クラウド同期をオンにする',
                 ),

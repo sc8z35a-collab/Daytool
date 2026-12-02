@@ -149,27 +149,45 @@ class TimelineController extends Notifier<TimelineState> {
   Future<void> startFreshSession({bool resetSettings = true}) async {
     if (_disposed) return;
     _draftSaveTimer?.cancel();
-    if (state.clips.isNotEmpty) {
-      await _persistAutoSaveSnapshot(state.clips);
-      if (_disposed) return;
-    }
+    final prevClips = state.clips;
+    final prevDraftId = _activeSessionDraftId;
+    final prevSettings = ref.read(exportSettingsControllerProvider);
 
+    endEditGesture();
     _undoStack.clear();
     _redoStack.clear();
-    _activeSessionDraftId =
-        '$_autosavePrefix${DateTime.now().millisecondsSinceEpoch}';
+    var nextMs = DateTime.now().millisecondsSinceEpoch;
+    if ('$_autosavePrefix$nextMs' == prevDraftId) {
+      nextMs++;
+    }
+    _activeSessionDraftId = '$_autosavePrefix$nextMs';
 
     if (resetSettings) {
       ref.read(exportSettingsControllerProvider.notifier).resetToForcedDefaults();
     }
 
-    final summaries = await _queryAutoSaveSummaries();
-    if (_disposed) return;
+    // Clear active state before awaiting persistence so clips added immediately
+    // after entering Media Concat are not overwritten when persistence completes.
     state = state.copyWith(
       clips: const [],
       selectedIds: const {},
       canUndo: false,
       canRedo: false,
+      draftLoaded: true,
+    );
+
+    if (prevClips.isNotEmpty) {
+      await _persistAutoSaveSnapshot(
+        prevClips,
+        draftId: prevDraftId,
+        settingsOverride: prevSettings,
+      );
+      if (_disposed) return;
+    }
+
+    final summaries = await _queryAutoSaveSummaries();
+    if (_disposed) return;
+    state = state.copyWith(
       availableAutoSaves: summaries,
       draftLoaded: true,
     );
@@ -432,6 +450,7 @@ class TimelineController extends Notifier<TimelineState> {
   Future<List<MediaClip>> probeAllUnprobedBeforeExport({
     List<MediaClip>? targetClips,
     void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
   }) async {
     final source = targetClips ?? state.clips;
     final unprobed = source.where((c) => !c.metadataProbed).toList();
@@ -442,6 +461,7 @@ class TimelineController extends Notifier<TimelineState> {
     var done = 0;
 
     for (final clip in unprobed) {
+      if (_disposed || (isCancelled?.call() ?? false)) break;
       try {
         final probed = await picker.probeClipMetadata(
           clip.uri,
@@ -455,8 +475,10 @@ class TimelineController extends Notifier<TimelineState> {
       onProgress?.call(done, unprobed.length);
     }
 
-    final mergedAll = state.clips.map((c) => updatedById[c.id] ?? c).toList();
-    _commitClips(mergedAll, recordHistory: false);
+    if (!_disposed && updatedById.isNotEmpty) {
+      final mergedAll = state.clips.map((c) => updatedById[c.id] ?? c).toList();
+      _commitClips(mergedAll, recordHistory: false);
+    }
     return source.map((c) => updatedById[c.id] ?? c).toList();
   }
 
@@ -592,11 +614,16 @@ class TimelineController extends Notifier<TimelineState> {
     });
   }
 
-  Future<void> _persistAutoSaveSnapshot(List<MediaClip> clips) async {
+  Future<void> _persistAutoSaveSnapshot(
+    List<MediaClip> clips, {
+    String? draftId,
+    ExportSettings? settingsOverride,
+  }) async {
     if (clips.isEmpty) return;
     try {
       final db = ref.read(appDatabaseProvider);
-      final settings = ref.read(exportSettingsControllerProvider);
+      final ExportSettings settings =
+          settingsOverride ?? ref.read(exportSettingsControllerProvider);
       final totalMs = clips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs);
       final metaJson = jsonEncode({
         'clipCount': clips.length,
@@ -606,7 +633,7 @@ class TimelineController extends Notifier<TimelineState> {
       });
       final entries = clips.map((c) => MapEntry(c.id, c.encode())).toList();
       await db.saveTimelineDraft(
-        draftId: _activeSessionDraftId,
+        draftId: draftId ?? _activeSessionDraftId,
         title: clips.first.displayName,
         settingsJson: metaJson,
         orderedClipJsonEntries: entries,

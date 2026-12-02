@@ -89,7 +89,9 @@ List<MdBlock> parseMarkdownLite(String source) {
         if (!RegExp(r'^\|[\s:\-|]+\|$').hasMatch(row)) rows.add(row);
         i++;
       }
-      blocks.add(MdBlock(MdBlockType.table, rows));
+      if (rows.isNotEmpty) {
+        blocks.add(MdBlock(MdBlockType.table, rows));
+      }
       continue;
     }
     if (trimmed.startsWith('>')) {
@@ -123,10 +125,19 @@ List<MdBlock> parseMarkdownLite(String source) {
   return blocks;
 }
 
+bool _hasUnescapedTrailingPipe(String text) {
+  if (!text.endsWith('|')) return false;
+  var backslashes = 0;
+  for (var idx = text.length - 2; idx >= 0 && text.codeUnitAt(idx) == 0x5c; idx--) {
+    backslashes++;
+  }
+  return backslashes.isEven;
+}
+
 List<String> splitTableRow(String row) {
   var r = row.trim();
   if (r.startsWith('|')) r = r.substring(1);
-  if (r.endsWith('|')) r = r.substring(0, r.length - 1);
+  if (_hasUnescapedTrailingPipe(r)) r = r.substring(0, r.length - 1);
   return r.split(RegExp(r'(?<!\\)\|')).map((c) => c.trim().replaceAll(r'\|', '|')).toList();
 }
 
@@ -183,8 +194,9 @@ class _BlockView extends StatelessWidget {
         );
       case MdBlockType.bullet:
       case MdBlockType.numbered:
+        final indentLevel = block.level.clamp(0, 6);
         return Padding(
-          padding: EdgeInsets.only(left: 4.0 + block.level * 14, bottom: 4),
+          padding: EdgeInsets.only(left: 4.0 + indentLevel * 14, bottom: 4),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -225,6 +237,9 @@ class _BlockView extends StatelessWidget {
       case MdBlockType.table:
         final rows = block.lines.map(splitTableRow).toList();
         final columns = rows.fold<int>(0, (m, r) => r.length > m ? r.length : m);
+        if (rows.isEmpty || columns == 0) {
+          return const SizedBox.shrink();
+        }
         return Container(
           margin: const EdgeInsets.only(bottom: 12),
           decoration: BoxDecoration(

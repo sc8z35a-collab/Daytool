@@ -65,6 +65,9 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
       if (mounted) setState(() => _verified[pkg.id] = false);
       _snack('改ざんまたは破損を検出したため、保存・共有を中止しました（SHA-256 不一致）', error: true);
       return null;
+    } catch (_) {
+      _snack('プラグインパッケージの読み込みに失敗しました', error: true);
+      return null;
     }
   }
 
@@ -80,7 +83,7 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
 
   Future<void> _save(PluginPackageInfo pkg) => _run('save', () async {
         final bytes = await _loadVerified(pkg);
-        if (bytes == null) return;
+        if (bytes == null || !mounted) return;
         try {
           final saved = await ref.read(pluginExporterChannelProvider).saveToDownloads(bytes: bytes, fileName: pkg.fileName);
           _snack('保存しました: ${saved.relativePath}');
@@ -91,7 +94,7 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
 
   Future<void> _share(PluginPackageInfo pkg, PluginManifest manifest) => _run('share', () async {
         final bytes = await _loadVerified(pkg);
-        if (bytes == null) return;
+        if (bytes == null || !mounted) return;
         try {
           await ref.read(pluginExporterChannelProvider).share(
                 bytes: bytes,
@@ -105,9 +108,14 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
       });
 
   Future<void> _copyPrompt(String prompt) async {
-    await Clipboard.setData(ClipboardData(text: prompt));
-    HapticFeedback.selectionClick();
-    _snack('起動プロンプトをコピーしました。AI のチャットに貼り付けてください');
+    try {
+      await Clipboard.setData(ClipboardData(text: prompt));
+      if (!mounted) return;
+      HapticFeedback.selectionClick();
+      _snack('起動プロンプトをコピーしました。AI のチャットに貼り付けてください');
+    } catch (_) {
+      _snack('クリップボードへのコピーに失敗しました', error: true);
+    }
   }
 
   void _openManual() {

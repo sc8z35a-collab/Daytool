@@ -258,11 +258,13 @@ class SecurityChannel {
   static const _methodChannel = MethodChannel('io.github.sc8z35a.daytool/security');
   static const _eventChannel = EventChannel('io.github.sc8z35a.daytool/security_events');
 
-  Stream<SecurityAuditProgressEvent> get progressEvents =>
+  static final Stream<SecurityAuditProgressEvent> _progressStream =
       _eventChannel.receiveBroadcastStream().map((dynamic raw) {
         final map = raw is Map<Object?, Object?> ? raw : const <Object?, Object?>{};
         return SecurityAuditProgressEvent.fromMap(map);
       });
+
+  Stream<SecurityAuditProgressEvent> get progressEvents => _progressStream;
 
   Future<SecurityAuditReport> runFullAudit({
     int stepDelayMs = 45,
@@ -418,7 +420,12 @@ class SecurityChannel {
         {'challenge': challenge},
       );
       if (raw == null || raw.isEmpty) return null;
-      return raw.whereType<String>().toList(growable: false);
+      final chain = <String>[];
+      for (final item in raw) {
+        if (item is! String || item.isEmpty) return null;
+        chain.add(item);
+      }
+      return List<String>.unmodifiable(chain);
     } catch (_) {
       return null;
     }
