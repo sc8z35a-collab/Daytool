@@ -106,7 +106,11 @@ class _SecurityLockdownScreenState extends ConsumerState<SecurityLockdownScreen>
                             Padding(
                               padding: const EdgeInsets.only(bottom: 5),
                               child: Text(
-                                '• [${step.layer}] ${step.detail}',
+                                step.layer.trim().isNotEmpty
+                                    ? '• [${step.layer}] ${step.detail}'
+                                    : (step.labelJa.trim().isNotEmpty
+                                        ? '• ${step.labelJa}: ${step.detail}'
+                                        : '• ${step.detail}'),
                                 style: const TextStyle(
                                   fontSize: 11,
                                   height: 1.4,
@@ -158,7 +162,11 @@ class _SecurityLockdownScreenState extends ConsumerState<SecurityLockdownScreen>
                   FilledButton.icon(
                     onPressed: busy ? null : _recheck,
                     icon: const Icon(Icons.shield_outlined, size: 17),
-                    label: Text(busy ? '再検証中...' : '環境を再検証'),
+                    label: Text(
+                      busy ? '再検証中...' : '環境を再検証',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                   ),
                 ],
               ),

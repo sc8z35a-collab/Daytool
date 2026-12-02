@@ -16,28 +16,36 @@ void main() {
   // Persist unhandled Flutter/Dart exceptions to last_crash.txt alongside native crashes.
   final previousFlutterError = FlutterError.onError;
   FlutterError.onError = (details) {
-    unawaited(
-      diagnostics.recordDartFatal(
-        source: 'FlutterError',
-        error: details.exceptionAsString(),
-        stack: details.stack?.toString() ?? '',
-      ),
-    );
+    try {
+      unawaited(
+        diagnostics.recordDartFatal(
+          source: 'FlutterError',
+          error: details.exceptionAsString(),
+          stack: details.stack?.toString() ?? '',
+        ),
+      );
+    } catch (_) {}
     previousFlutterError?.call(details);
   };
 
+  final previousPlatformError = PlatformDispatcher.instance.onError;
   PlatformDispatcher.instance.onError = (error, stack) {
-    unawaited(
-      diagnostics.recordDartFatal(
-        source: 'PlatformDispatcher',
-        error: error.toString(),
-        stack: stack.toString(),
-      ),
-    );
+    try {
+      unawaited(
+        diagnostics.recordDartFatal(
+          source: 'PlatformDispatcher',
+          error: error.toString(),
+          stack: stack.toString(),
+        ),
+      );
+    } catch (_) {}
+    if (previousPlatformError != null) {
+      return previousPlatformError(error, stack);
+    }
     return false;
   };
 
   // Clean up any temp directories orphaned by an unexpected OS process kill.
-  unawaited(BatchExportPipeline.cleanupOrphanedTempDirs());
+  unawaited(BatchExportPipeline.cleanupOrphanedTempDirs().catchError((_) {}));
   runApp(const ProviderScope(child: DaytoolApp()));
 }

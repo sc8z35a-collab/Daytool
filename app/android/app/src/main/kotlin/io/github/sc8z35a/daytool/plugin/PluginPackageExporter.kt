@@ -10,7 +10,9 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
+import io.github.sc8z35a.daytool.media.MediaPathPolicy
 import java.io.File
+import java.io.FileOutputStream
 
 /**
  * Dedicated FileProvider subclass: a unique class name avoids manifest-merger conflicts with
@@ -35,7 +37,13 @@ class PluginPackageExporter(private val context: Context) {
         const val MIME_MARKDOWN = "text/markdown"
         private const val MAX_BYTES = 32 * 1024 * 1024
         private const val STALE_EXPORT_MS = 24L * 60 * 60 * 1000
+        private const val STALE_TMP_MS = 60L * 60 * 1000
+        private const val MAX_SUBJECT_CHARS = 200
+        private const val MAX_TEXT_CHARS = 4096
         private val SAFE_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.(zip|md)$")
+        private val CONTROL_CHARS = Regex("[\\u0000-\\u001F\\u007F]")
+        private val TEXT_CONTROL_CHARS = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]")
+        private val exportLock = Any()
 
         fun authority(context: Context): String = "${context.packageName}.fileprovider"
 
@@ -50,7 +58,18 @@ class PluginPackageExporter(private val context: Context) {
 
         /** Maps a sanitized plugin artifact filename to its exact MIME type. */
         fun mimeTypeFor(fileName: String): String {
-            return if (fileName.endsWith(".md", ignoreCase = true)) MIME_MARKDOWN else MIME_ZIP
+            return if (fileName.trim().endsWith(".md", ignoreCase = true)) MIME_MARKDOWN else MIME_ZIP
+        }
+
+        internal fun sanitizeSubject(raw: String): String {
+            val cleaned = CONTROL_CHARS.replace(raw, " ").trim().take(MAX_SUBJECT_CHARS)
+            return cleaned.ifEmpty { "android-play-forge" }
+        }
+
+        internal fun sanitizeShareText(raw: String?): String? {
+            if (raw == null) return null
+            val cleaned = TEXT_CONTROL_CHARS.replace(raw, "").trim().take(MAX_TEXT_CHARS)
+            return cleaned.ifEmpty { null }
         }
     }
 
@@ -76,9 +95,19 @@ class PluginPackageExporter(private val context: Context) {
             val itemUri = resolver.insert(collection, values)
                 ?: throw IllegalStateException("Download フォルダへの登録に失敗しました。")
             try {
-                resolver.openOutputStream(itemUri)?.use { it.write(bytes) }
-                    ?: throw IllegalStateException("Download フォルダへの書き込みを開始できませんでした。")
-                resolver.update(itemUri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                } ?: throw IllegalStateException("Download フォルダへの書き込みを開始できませんでした。")
+                val updated = resolver.update(
+                    itemUri,
+                    ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                    null,
+                    null,
+                )
+                if (updated <= 0) {
+                    throw IllegalStateException("Download フォルダの公開状態の更新に失敗しました。")
+                }
             } catch (t: Throwable) {
                 runCatching { resolver.delete(itemUri, null, null) }
                 throw t
@@ -102,22 +131,42 @@ class PluginPackageExporter(private val context: Context) {
             )
         }
 
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
+            throw IllegalStateException("外部ストレージがマウントされていないため保存できません。")
+        }
         @Suppress("DEPRECATION")
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val dir = File(downloads, "DAYTOOL").apply { mkdirs() }
-        val dest = File(dir, name)
-        val partial = File(dir, "$name.${System.nanoTime()}.part")
-        try {
-            partial.writeBytes(bytes)
-            if (!partial.renameTo(dest)) {
-                dest.delete()
-                if (!partial.renameTo(dest)) {
-                    throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
+        val dir = File(downloads, "DAYTOOL")
+        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+            throw IllegalStateException("Download/DAYTOOL フォルダを作成できませんでした。")
+        }
+        if (!dir.isDirectory) {
+            throw IllegalStateException("Download/DAYTOOL が有効なフォルダではありません。")
+        }
+        val dest = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
+        val partial = MediaPathPolicy.requireContainedWithin(
+            File(dir, "$name.${System.nanoTime()}.part"),
+            listOf(dir),
+        )
+        synchronized(exportLock) {
+            try {
+                FileOutputStream(partial, false).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {}
                 }
+                if (!partial.renameTo(dest)) {
+                    dest.delete()
+                    if (!partial.renameTo(dest)) {
+                        throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { partial.delete() }
+                throw t
             }
-        } catch (t: Throwable) {
-            runCatching { partial.delete() }
-            throw t
         }
         MediaScannerConnection.scanFile(context, arrayOf(dest.absolutePath), arrayOf(mime), null)
         return mapOf(
@@ -137,34 +186,48 @@ class PluginPackageExporter(private val context: Context) {
     fun prepareShareIntent(bytes: ByteArray, fileName: String, subject: String, text: String?): Intent {
         val name = sanitize(fileName)
         val mime = mimeTypeFor(name)
+        val safeSubject = sanitizeSubject(subject)
+        val safeText = sanitizeShareText(text)
         require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ファイルサイズが不正です (${bytes.size} bytes)" }
+
         val dir = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
-        sweepStaleExports(dir)
-        val file = File(dir, name)
-        val tmp = File(dir, "$name.${System.nanoTime()}.tmp")
-        try {
-            tmp.writeBytes(bytes)
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                if (!tmp.renameTo(file)) {
-                    throw IllegalStateException("共有用一時ファイルの保存に失敗しました。")
+        val file = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
+        synchronized(exportLock) {
+            sweepStaleExports(dir)
+            val tmp = MediaPathPolicy.requireContainedWithin(
+                File(dir, "$name.${System.nanoTime()}.tmp"),
+                listOf(dir),
+            )
+            try {
+                FileOutputStream(tmp, false).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                    try {
+                        fos.fd.sync()
+                    } catch (_: Throwable) {}
                 }
+                if (!tmp.renameTo(file)) {
+                    file.delete()
+                    if (!tmp.renameTo(file)) {
+                        throw IllegalStateException("共有用一時ファイルの保存に失敗しました。")
+                    }
+                }
+            } catch (t: Throwable) {
+                runCatching { tmp.delete() }
+                throw t
             }
-        } catch (t: Throwable) {
-            runCatching { tmp.delete() }
-            throw t
         }
 
         val uri = FileProvider.getUriForFile(context, authority(context), file)
         val send = Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, subject)
-            if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
+            putExtra(Intent.EXTRA_SUBJECT, safeSubject)
+            if (safeText != null) putExtra(Intent.EXTRA_TEXT, safeText)
             clipData = ClipData.newRawUri(name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        return Intent.createChooser(send, subject).apply {
+        return Intent.createChooser(send, safeSubject).apply {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
@@ -175,10 +238,12 @@ class PluginPackageExporter(private val context: Context) {
     private fun deleteOwnPreviousCopy(name: String) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         runCatching {
+            val relNoSlash = "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL"
+            val relWithSlash = "$relNoSlash/"
             context.contentResolver.delete(
                 MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                "${MediaStore.Downloads.DISPLAY_NAME}=? AND ${MediaStore.Downloads.RELATIVE_PATH}=?",
-                arrayOf(name, "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL/"),
+                "${MediaStore.Downloads.DISPLAY_NAME}=? AND (${MediaStore.Downloads.RELATIVE_PATH}=? OR ${MediaStore.Downloads.RELATIVE_PATH}=?)",
+                arrayOf(name, relWithSlash, relNoSlash),
             )
         }
     }
@@ -186,7 +251,13 @@ class PluginPackageExporter(private val context: Context) {
     private fun sweepStaleExports(dir: File) {
         val now = System.currentTimeMillis()
         dir.listFiles()?.forEach { f ->
-            if (now - f.lastModified() > STALE_EXPORT_MS) f.delete()
+            if (!f.isFile) return@forEach
+            val lm = f.lastModified()
+            if (lm <= 0L) return@forEach
+            val threshold = if (f.name.endsWith(".tmp")) STALE_TMP_MS else STALE_EXPORT_MS
+            if (now - lm > threshold) {
+                runCatching { f.delete() }
+            }
         }
     }
 }

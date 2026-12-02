@@ -90,7 +90,7 @@ class SecurityController extends Notifier<SecurityState> {
       unawaited(_progressSub?.cancel());
       _progressSub = null;
     });
-    Future.microtask(runSilentCheck);
+    Future.microtask(() => unawaited(runSilentCheck().catchError((_) => _abortedAuditReport('サイレント監査で予期しないエラーが発生しました'))));
     return const SecurityState();
   }
 
@@ -130,6 +130,9 @@ class SecurityController extends Notifier<SecurityState> {
 
   /// Fast zero-delay silent audit invoked at startup and on foreground resume.
   Future<SecurityAuditReport> runSilentCheck() {
+    if (_disposed) {
+      return Future.value(_abortedAuditReport('セキュリティコントローラが破棄されました'));
+    }
     final forced = _forcedInFlight;
     if (forced != null) return forced;
     final running = _silentInFlight;
@@ -144,6 +147,7 @@ class SecurityController extends Notifier<SecurityState> {
   /// Sign-in state for TEPPEKI L15, read from the stored session. Bounded: a slow
   /// key store must not hold up the audit (the row is informational).
   Future<AuditSessionFacts> _sessionFacts() async {
+    if (_disposed || !ref.mounted) return AuditSessionFacts.none;
     try {
       final session = await ref
           .read(sessionStoreProvider)
@@ -157,7 +161,7 @@ class SecurityController extends Notifier<SecurityState> {
   }
 
   Future<SecurityAuditReport> _runSilentCheck() async {
-    if (_disposed) {
+    if (_disposed || !ref.mounted) {
       return _abortedAuditReport('セキュリティコントローラが破棄されました');
     }
     if (state.auditing) {
@@ -168,7 +172,7 @@ class SecurityController extends Notifier<SecurityState> {
     final epoch = ++_auditEpoch;
     final channel = ref.read(securityChannelProvider);
     final session = await _sessionFacts();
-    if (_disposed || epoch != _auditEpoch || state.auditing) {
+    if (_disposed || !ref.mounted || epoch != _auditEpoch || state.auditing) {
       return state.lastReport ?? _abortedAuditReport('サイレント監査が中断されました');
     }
     SecurityAuditReport report;
@@ -177,7 +181,7 @@ class SecurityController extends Notifier<SecurityState> {
     } catch (e) {
       report = _abortedAuditReport('サイレント監査に失敗しました (${e.runtimeType})');
     }
-    if (_disposed || epoch != _auditEpoch || state.auditing) return report;
+    if (_disposed || !ref.mounted || epoch != _auditEpoch || state.auditing) return report;
     await _applyTieredResponse(report, epoch: epoch);
     return report;
   }
@@ -197,7 +201,7 @@ class SecurityController extends Notifier<SecurityState> {
   }
 
   Future<SecurityAuditReport> _runForcedAudit({int stepDelayMs = 45}) async {
-    if (_disposed) {
+    if (_disposed || !ref.mounted) {
       return _abortedAuditReport('セキュリティコントローラが破棄されました');
     }
 
@@ -214,10 +218,12 @@ class SecurityController extends Notifier<SecurityState> {
       unawaited(_progressSub?.cancel());
       _progressSub = channel.progressEvents.listen(
         (event) {
-          if (_disposed || epoch != _auditEpoch || !state.auditing) return;
+          if (_disposed || !ref.mounted || epoch != _auditEpoch || !state.auditing) return;
+          final resolvedTotal = event.total > 0 ? event.total : SecuaZ1.layerCount;
+          final clampedIndex = event.index.clamp(0, resolvedTotal);
           state = state.copyWith(
-            currentStepIndex: event.index,
-            totalSteps: event.total > 0 ? event.total : SecuaZ1.layerCount,
+            currentStepIndex: clampedIndex,
+            totalSteps: resolvedTotal,
             currentStepLabel: event.labelJa,
           );
         },
@@ -225,7 +231,7 @@ class SecurityController extends Notifier<SecurityState> {
       );
 
       final session = await _sessionFacts();
-      if (_disposed || epoch != _auditEpoch) {
+      if (_disposed || !ref.mounted || epoch != _auditEpoch) {
         return _abortedAuditReport('セキュリティ監査が中断されました');
       }
       SecurityAuditReport report;
@@ -234,13 +240,13 @@ class SecurityController extends Notifier<SecurityState> {
       } catch (e) {
         report = _abortedAuditReport('強制監査の実行に失敗しました (${e.runtimeType})');
       }
-      if (_disposed || epoch != _auditEpoch) return report;
+      if (_disposed || !ref.mounted || epoch != _auditEpoch) return report;
       await _applyTieredResponse(report, epoch: epoch);
       return report;
     } finally {
       unawaited(_progressSub?.cancel());
       _progressSub = null;
-      if (!_disposed && epoch == _auditEpoch && state.auditing) {
+      if (!_disposed && ref.mounted && epoch == _auditEpoch && state.auditing) {
         state = state.copyWith(auditing: false);
       }
     }
@@ -251,21 +257,23 @@ class SecurityController extends Notifier<SecurityState> {
     SecurityAuditReport report, {
     required int epoch,
   }) async {
-    if (_disposed || epoch != _auditEpoch) return;
+    if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
     final channel = ref.read(securityChannelProvider);
     final mitigations = <String>[];
+    final resolvedTotal =
+        report.totalChecks > 0 ? report.totalChecks : SecuaZ1.layerCount;
 
     if (report.isCritical) {
       // Layer 5 Active Intrusion Countermeasures:
       // 1. Quarantine & wipe cached session tokens so attacker cannot harvest JWT/Refresh tokens
-      var quarantined = false;
       try {
         await ref.read(sessionStoreProvider).clearSession();
-        quarantined = true;
         mitigations.add('認証トークン・セッション情報を即時隔離消去しました');
-      } catch (_) {}
+      } catch (_) {
+        mitigations.add('メモリ上の認証セッションを即時隔離しました（端末鍵ストレージ消去は保留）');
+      }
 
-      if (_disposed || epoch != _auditEpoch) return;
+      if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
 
       // 2. Enforce OS FLAG_SECURE screen blackout / screenshot & screen-record block
       var screenProtected = false;
@@ -279,17 +287,18 @@ class SecurityController extends Notifier<SecurityState> {
       mitigations.add('クラウド通信およびトークン送信を完全遮断しました');
       mitigations.add('アプリを安全なロックダウン状態へ移行しました');
 
-      if (_disposed || epoch != _auditEpoch) return;
+      if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
       state = state.copyWith(
         level: SecurityThreatLevel.critical,
         auditing: false,
-        currentStepIndex: report.totalChecks,
-        totalSteps: report.totalChecks,
+        currentStepIndex: resolvedTotal,
+        totalSteps: resolvedTotal,
         lastReport: report,
         lockedDown: true,
         cloudSyncBlocked: true,
         screenProtected: screenProtected,
-        tokensQuarantined: quarantined,
+        // Always signal token quarantine so in-memory auth state is invalidated even if storage wipe threw.
+        tokensQuarantined: true,
         mitigationSummary: mitigations,
       );
       return;
@@ -308,12 +317,12 @@ class SecurityController extends Notifier<SecurityState> {
       mitigations.add('クラウド同期・認証トークン送信を一時遮断しました');
       mitigations.add('端末内完結のオフライン動画編集機能は安全に利用可能です');
 
-      if (_disposed || epoch != _auditEpoch) return;
+      if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
       state = state.copyWith(
         level: SecurityThreatLevel.warning,
         auditing: false,
-        currentStepIndex: report.totalChecks,
-        totalSteps: report.totalChecks,
+        currentStepIndex: resolvedTotal,
+        totalSteps: resolvedTotal,
         lastReport: report,
         lockedDown: false,
         cloudSyncBlocked: true,
@@ -330,12 +339,12 @@ class SecurityController extends Notifier<SecurityState> {
         await channel.setScreenProtection(false);
       } catch (_) {}
     }
-    if (_disposed || epoch != _auditEpoch) return;
+    if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
     state = state.copyWith(
       level: SecurityThreatLevel.safe,
       auditing: false,
-      currentStepIndex: report.totalChecks,
-      totalSteps: report.totalChecks,
+      currentStepIndex: resolvedTotal,
+      totalSteps: resolvedTotal,
       lastReport: report,
       lockedDown: false,
       cloudSyncBlocked: false,

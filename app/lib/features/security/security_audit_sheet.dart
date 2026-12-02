@@ -135,7 +135,9 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
             ),
             const SizedBox(height: 20),
             AnimatedSwitcher(
-              duration: DaytoolMotion.standard,
+              duration: DaytoolMotion.reduceMotion(context)
+                  ? Duration.zero
+                  : DaytoolMotion.standard,
               switchInCurve: DaytoolMotion.snappy,
               child: isScanning
                   ? _buildScanningStatus(sec)
@@ -152,22 +154,30 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
                 width: double.infinity,
                 child: isSafe
                     ? OutlinedButton(
-                        onPressed: () => Navigator.of(context).pop(),
-                        child: const Text('閉じる'),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        child: const Text('閉じる', overflow: TextOverflow.ellipsis),
                       )
                     : Row(
                         children: [
                           Expanded(
                             child: OutlinedButton(
                               onPressed: _runAudit,
-                              child: const Text('再チェック'),
+                              child: const Text(
+                                '再チェック',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
                           const SizedBox(width: 10),
                           Expanded(
                             child: FilledButton(
-                              onPressed: () => Navigator.of(context).pop(),
-                              child: const Text('確認'),
+                              onPressed: () => Navigator.of(context).maybePop(),
+                              child: const Text(
+                                '確認',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ),
                         ],
@@ -181,7 +191,8 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
 
   /// Subtle, inconspicuous small muted text showing current check label & `k / N` fraction.
   Widget _buildScanningStatus(SecurityState sec) {
-    final idx = sec.currentStepIndex.clamp(0, sec.totalSteps);
+    final total = sec.totalSteps > 0 ? sec.totalSteps : SecuaZ1.layerCount;
+    final idx = sec.currentStepIndex.clamp(0, total);
     final label = sec.currentStepLabel.isNotEmpty
         ? sec.currentStepLabel
         : '${SecuaZ1.defenseName} ${SecuaZ1.layerCount}層を検査中...';
@@ -214,7 +225,7 @@ class _SecurityAuditSheetState extends ConsumerState<SecurityAuditSheet> {
         ),
         const SizedBox(height: 5),
         Text(
-          '$idx / ${sec.totalSteps}',
+          '$idx / $total',
           style: DaytoolTheme.monoNumeric.copyWith(
             fontSize: 10.5,
             color: DaytoolColors.inkMuted.withValues(alpha: 0.68),

@@ -153,26 +153,33 @@ class DaytoolPressable extends StatefulWidget {
 class _DaytoolPressableState extends State<DaytoolPressable> {
   bool _pressed = false;
 
+  bool get _isActive =>
+      widget.enabled && (widget.onTap != null || widget.onLongPress != null);
+
   void _setPressed(bool next) {
-    if ((next && !widget.enabled) || _pressed == next) return;
+    if ((next && !_isActive) || _pressed == next) return;
     setState(() => _pressed = next);
   }
 
   @override
   void didUpdateWidget(covariant DaytoolPressable oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!widget.enabled && _pressed) {
+    if (!_isActive && _pressed) {
       _pressed = false;
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final active = widget.enabled && (widget.onTap != null || widget.onLongPress != null);
+    final active = _isActive;
     final reduced = DaytoolMotion.reduceMotion(context);
+    final safeScale =
+        widget.pressedScale.isFinite && widget.pressedScale > 0
+            ? widget.pressedScale
+            : 1.0;
 
     return AnimatedScale(
-      scale: (_pressed && !reduced) ? widget.pressedScale : 1.0,
+      scale: (_pressed && !reduced) ? safeScale : 1.0,
       duration: const Duration(milliseconds: 110),
       curve: DaytoolMotion.snappy,
       child: Material(
@@ -232,6 +239,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
   @override
   void initState() {
     super.initState();
+    final safeOffsetY = widget.offsetY.isFinite ? widget.offsetY : 0.0;
     _ctrl = AnimationController(
       vsync: this,
       duration: DaytoolMotion.emphasized,
@@ -240,7 +248,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
       CurveTween(curve: const Interval(0.0, 0.75, curve: Curves.easeOut)),
     );
     _translateY = _ctrl.drive(
-      Tween<double>(begin: widget.offsetY, end: 0.0)
+      Tween<double>(begin: safeOffsetY, end: 0.0)
           .chain(CurveTween(curve: DaytoolMotion.snappy)),
     );
   }
@@ -253,7 +261,10 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
     if (DaytoolMotion.reduceMotion(context)) {
       _ctrl.value = 1.0;
     } else {
-      final delay = Duration(milliseconds: (widget.index * widget.baseDelayMs).clamp(0, 320));
+      final safeIdx = widget.index < 0 ? 0 : widget.index;
+      final safeBase = widget.baseDelayMs < 0 ? 0 : widget.baseDelayMs;
+      final delayMs = (safeIdx * safeBase).clamp(0, 320);
+      final delay = Duration(milliseconds: delayMs);
       if (delay == Duration.zero) {
         _ctrl.forward();
       } else {
@@ -351,13 +362,14 @@ class AnimatedAccordion extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final reduced = DaytoolMotion.reduceMotion(context);
     return AnimatedSize(
-      duration: DaytoolMotion.standard,
+      duration: reduced ? Duration.zero : DaytoolMotion.standard,
       curve: DaytoolMotion.snappy,
       alignment: Alignment.topCenter,
       child: expanded
           ? AnimatedOpacity(
-              duration: DaytoolMotion.fast,
+              duration: reduced ? Duration.zero : DaytoolMotion.fast,
               opacity: 1.0,
               child: child,
             )
@@ -426,9 +438,10 @@ class _DaytoolBrandMarkState extends State<DaytoolBrandMark>
   @override
   Widget build(BuildContext context) {
     final reduced = DaytoolMotion.reduceMotion(context) || !widget.animate;
+    final safeSize = widget.size.isFinite && widget.size > 0 ? widget.size : 44.0;
     return SizedBox(
-      width: widget.size,
-      height: widget.size,
+      width: safeSize,
+      height: safeSize,
       child: AnimatedBuilder(
         animation: _ctrl,
         builder: (_, _) => CustomPaint(
@@ -446,9 +459,14 @@ class _DaytoolBrandMarkPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final gap = size.width * 0.11;
-    final cell = (size.width - gap * 3) / 2;
-    final radius = Radius.circular(size.width * 0.14);
+    final dim = math.min(size.width, size.height);
+    if (!dim.isFinite || dim <= 2.0) return;
+    final originX = (size.width - dim) / 2;
+    final originY = (size.height - dim) / 2;
+    final gap = dim * 0.11;
+    final cell = (dim - gap * 3) / 2;
+    if (cell <= 0) return;
+    final radius = Radius.circular(dim * 0.14);
 
     final borderPaint = Paint()
       ..color = DaytoolColors.borderStrong
@@ -457,17 +475,17 @@ class _DaytoolBrandMarkPainter extends CustomPainter {
 
     canvas.drawRRect(
       RRect.fromRectAndRadius(
-        Rect.fromLTWH(0.5, 0.5, size.width - 1, size.height - 1),
-        Radius.circular(size.width * 0.24),
+        Rect.fromLTWH(originX + 0.5, originY + 0.5, dim - 1, dim - 1),
+        Radius.circular(dim * 0.24),
       ),
       borderPaint,
     );
 
     final offsets = [
-      Offset(gap, gap),
-      Offset(gap * 2 + cell, gap),
-      Offset(gap, gap * 2 + cell),
-      Offset(gap * 2 + cell, gap * 2 + cell),
+      Offset(originX + gap, originY + gap),
+      Offset(originX + gap * 2 + cell, originY + gap),
+      Offset(originX + gap, originY + gap * 2 + cell),
+      Offset(originX + gap * 2 + cell, originY + gap * 2 + cell),
     ];
 
     for (var i = 0; i < 4; i++) {
@@ -550,9 +568,10 @@ class _SecurityRadarGraphicState extends State<SecurityRadarGraphic>
   @override
   Widget build(BuildContext context) {
     final reduced = DaytoolMotion.reduceMotion(context);
+    final safeSize = widget.size.isFinite && widget.size > 0 ? widget.size : 136.0;
     return SizedBox(
-      width: widget.size,
-      height: widget.size,
+      width: safeSize,
+      height: safeSize,
       child: AnimatedBuilder(
         animation: _ctrl,
         builder: (_, _) => CustomPaint(
@@ -583,8 +602,10 @@ class _SecurityRadarPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final dim = math.min(size.width, size.height);
+    if (!dim.isFinite || dim <= 4.0) return;
     final center = Offset(size.width / 2, size.height / 2);
-    final maxR = size.width * 0.46;
+    final maxR = dim * 0.46;
 
     final primaryColor = switch (status) {
       'critical' => DaytoolColors.danger,
@@ -603,10 +624,11 @@ class _SecurityRadarPainter extends CustomPainter {
     }
 
     // TEPPEKI: one segment per defense layer, lit as each layer is checked
+    final segmentR = math.max(1.0, math.min(maxR + 5, dim / 2 - 2));
     _paintLayerSegments(
       canvas,
       center,
-      math.min(maxR + 5, size.width / 2 - 2),
+      segmentR,
       primaryColor,
     );
 
@@ -787,9 +809,10 @@ class _ExportKineticArtState extends State<ExportKineticArt>
   @override
   Widget build(BuildContext context) {
     final reduced = DaytoolMotion.reduceMotion(context);
+    final safeSize = widget.size.isFinite && widget.size > 0 ? widget.size : 96.0;
     return SizedBox(
-      width: widget.size,
-      height: widget.size,
+      width: safeSize,
+      height: safeSize,
       child: AnimatedBuilder(
         animation: _ctrl,
         builder: (_, _) => CustomPaint(
@@ -814,16 +837,20 @@ class _ExportKineticArtPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final dim = math.min(size.width, size.height);
+    if (!dim.isFinite || dim <= 4.0) return;
     final center = Offset(size.width / 2, size.height / 2);
-    final outerR = size.width * 0.45;
-    final innerR = size.width * 0.30;
+    final outerR = dim * 0.45;
+    final innerR = dim * 0.30;
+    final tickInnerR = math.max(1.0, outerR - 4);
+    final sweepR = math.max(1.0, outerR - 8);
     final theta = phase * 2 * math.pi;
 
     // Fine precision tick dial (24 film-frame ticks)
     for (var i = 0; i < 24; i++) {
       final a = (i / 24.0) * 2 * math.pi - math.pi / 2;
       final active = (i / 24.0) <= progress;
-      final p1 = Offset(center.dx + math.cos(a) * (outerR - 4), center.dy + math.sin(a) * (outerR - 4));
+      final p1 = Offset(center.dx + math.cos(a) * tickInnerR, center.dy + math.sin(a) * tickInnerR);
       final p2 = Offset(center.dx + math.cos(a) * outerR, center.dy + math.sin(a) * outerR);
       canvas.drawLine(
         p1,
@@ -839,7 +866,7 @@ class _ExportKineticArtPainter extends CustomPainter {
 
     // Outer continuous progress sweep
     canvas.drawArc(
-      Rect.fromCircle(center: center, radius: outerR - 8),
+      Rect.fromCircle(center: center, radius: sweepR),
       -math.pi / 2,
       math.max(0.08, progress * 2 * math.pi),
       false,
@@ -876,7 +903,7 @@ class _ExportKineticArtPainter extends CustomPainter {
 
     // Breathing geometric core square (rotated 45deg)
     final breath = 1.0 + 0.14 * math.sin(theta * 2);
-    final coreSize = size.width * 0.095 * breath;
+    final coreSize = dim * 0.095 * breath;
     canvas.save();
     canvas.translate(center.dx, center.dy);
     canvas.rotate(math.pi / 4 + theta * 0.5);
@@ -945,11 +972,13 @@ class _ExportKineticBarState extends State<ExportKineticBar>
   Widget build(BuildContext context) {
     final clamped = _safeUnitProgress(widget.progress);
     final reduced = DaytoolMotion.reduceMotion(context);
+    final safeHeight =
+        widget.height.isFinite && widget.height > 0 ? widget.height : 6.0;
 
     return ClipRRect(
-      borderRadius: BorderRadius.circular(widget.height),
+      borderRadius: BorderRadius.circular(safeHeight),
       child: Container(
-        height: widget.height,
+        height: safeHeight,
         width: double.infinity,
         color: DaytoolColors.surfaceElevated,
         child: LayoutBuilder(
@@ -963,23 +992,33 @@ class _ExportKineticBarState extends State<ExportKineticBar>
               builder: (_, _) {
                 final fillFraction = widget.indeterminate ? 0.35 : clamped;
                 final fillWidth = (width * fillFraction).clamp(0.0, width);
+                final indeterminateLeft = widget.indeterminate && !reduced
+                    ? ((_shimmer.value * (width + fillWidth)) - fillWidth)
+                    : 0.0;
                 final sheenX = (_shimmer.value * (width + 100)) - 100;
 
                 return Stack(
                   children: [
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 220),
-                      curve: DaytoolMotion.smooth,
-                      width: fillWidth,
-                      height: widget.height,
-                      decoration: BoxDecoration(
-                        color: DaytoolColors.ink,
-                        borderRadius: BorderRadius.circular(widget.height),
+                    Positioned(
+                      left: indeterminateLeft,
+                      top: 0,
+                      bottom: 0,
+                      child: AnimatedContainer(
+                        duration: (reduced || widget.indeterminate)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 220),
+                        curve: DaytoolMotion.smooth,
+                        width: fillWidth,
+                        height: safeHeight,
+                        decoration: BoxDecoration(
+                          color: DaytoolColors.ink,
+                          borderRadius: BorderRadius.circular(safeHeight),
+                        ),
                       ),
                     ),
-                    if (!reduced && fillWidth > 8)
+                    if (!reduced && !widget.indeterminate && fillWidth > 8)
                       Positioned(
-                        left: widget.indeterminate ? sheenX : sheenX.clamp(-80.0, fillWidth),
+                        left: sheenX.clamp(-80.0, fillWidth),
                         top: 0,
                         bottom: 0,
                         width: 72,

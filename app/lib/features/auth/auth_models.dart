@@ -14,11 +14,18 @@ class AuthUser {
   final String? avatarUrl;
 
   factory AuthUser.fromJson(Map<String, dynamic> json) {
+    final id = json['id'];
+    final email = json['email'];
+    if (id is! String || id.trim().isEmpty || email is! String || email.trim().isEmpty) {
+      throw const FormatException('AuthUser requires non-empty id and email');
+    }
+    final displayName = json['displayName'];
+    final avatarUrl = json['avatarUrl'];
     return AuthUser(
-      id: json['id'] as String,
-      email: json['email'] as String,
-      displayName: json['displayName'] as String?,
-      avatarUrl: json['avatarUrl'] as String?,
+      id: id,
+      email: email,
+      displayName: displayName is String ? displayName : null,
+      avatarUrl: avatarUrl is String ? avatarUrl : null,
     );
   }
 
@@ -82,16 +89,40 @@ class AuthSession {
     );
   }
 
+  static int _requireFiniteNonNegativeInt(Object? raw, String field) {
+    if (raw is int && raw >= 0) return raw;
+    if (raw is double && raw.isFinite && raw >= 0) return raw.toInt();
+    throw FormatException('AuthSession invalid $field');
+  }
+
   factory AuthSession.fromJson(Map<String, dynamic> json) {
+    final rawUser = json['user'];
+    if (rawUser is! Map) {
+      throw const FormatException('AuthSession missing user map');
+    }
+    final userMap = rawUser.map((k, v) => MapEntry(k.toString(), v));
+    final deviceId = json['deviceId'];
+    final accessToken = json['accessToken'];
+    final refreshToken = json['refreshToken'];
+    if (deviceId is! String ||
+        deviceId.trim().isEmpty ||
+        accessToken is! String ||
+        accessToken.isEmpty ||
+        refreshToken is! String ||
+        refreshToken.isEmpty) {
+      throw const FormatException('AuthSession requires non-empty credentials');
+    }
     return AuthSession(
-      user: AuthUser.fromJson(json['user'] as Map<String, dynamic>),
-      deviceId: json['deviceId'] as String,
-      accessToken: json['accessToken'] as String,
-      accessExpiresAtMs: json['accessExpiresAtMs'] as int,
-      refreshToken: json['refreshToken'] as String,
-      refreshExpiresAtMs: json['refreshExpiresAtMs'] as int,
-      reauthRequired: (json['reauthRequired'] as bool?) ?? false,
-      deviceBound: (json['deviceBound'] as bool?) ?? false,
+      user: AuthUser.fromJson(userMap),
+      deviceId: deviceId,
+      accessToken: accessToken,
+      accessExpiresAtMs:
+          _requireFiniteNonNegativeInt(json['accessExpiresAtMs'], 'accessExpiresAtMs'),
+      refreshToken: refreshToken,
+      refreshExpiresAtMs:
+          _requireFiniteNonNegativeInt(json['refreshExpiresAtMs'], 'refreshExpiresAtMs'),
+      reauthRequired: json['reauthRequired'] == true,
+      deviceBound: json['deviceBound'] == true,
     );
   }
 
@@ -111,7 +142,9 @@ class AuthSession {
   static AuthSession? tryDecode(String? raw) {
     if (raw == null || raw.isEmpty) return null;
     try {
-      return AuthSession.fromJson(jsonDecode(raw) as Map<String, dynamic>);
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      return AuthSession.fromJson(decoded.map((k, v) => MapEntry(k.toString(), v)));
     } catch (_) {
       return null;
     }

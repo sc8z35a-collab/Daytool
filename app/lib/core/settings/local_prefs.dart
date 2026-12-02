@@ -43,16 +43,30 @@ class FileLocalPrefsStore implements LocalPrefsStore {
     return File(p.join(dir.path, 'daytool_local_prefs.json'));
   }
 
+  static Object? _canonicalizeValue(Object? value) {
+    if (value is Map) {
+      final entries = value.entries
+          .map((e) => MapEntry(e.key.toString(), _canonicalizeValue(e.value)))
+          .toList()
+        ..sort((a, b) => a.key.compareTo(b.key));
+      return <String, Object?>{
+        for (final entry in entries) entry.key: entry.value,
+      };
+    }
+    if (value is List) {
+      return value.map(_canonicalizeValue).toList(growable: false);
+    }
+    return value;
+  }
+
   static String _canonicalPayload(Map<String, Object?> values, int seq) {
-    final sortedKeys = values.keys.toList()..sort();
-    final canonical = <String, Object?>{
-      for (final k in sortedKeys) k: values[k],
-    };
+    final canonical = _canonicalizeValue(values);
     return '$_macDomain$seq:${jsonEncode(canonical)}';
   }
 
   static Future<T> _serializePath<T>(String path, Future<T> Function() action) {
-    final previous = _writeQueues[path] ?? Future<void>.value();
+    final key = p.canonicalize(path);
+    final previous = _writeQueues[key] ?? Future<void>.value();
     final completer = Completer<T>();
     final next = previous.catchError((_) {}).then((_) async {
       try {
@@ -61,9 +75,9 @@ class FileLocalPrefsStore implements LocalPrefsStore {
         completer.completeError(e, st);
       }
     });
-    _writeQueues[path] = next.whenComplete(() {
-      if (identical(_writeQueues[path], next)) {
-        _writeQueues.remove(path);
+    _writeQueues[key] = next.whenComplete(() {
+      if (identical(_writeQueues[key], next)) {
+        _writeQueues.remove(key);
       }
     });
     return completer.future;
@@ -136,6 +150,8 @@ class FileLocalPrefsStore implements LocalPrefsStore {
     } catch (_) {}
   }
 
+  static const int _maxSeq = 0x7ffffffffffffffe;
+
   Future<void> _writeUnlocked(File f, Map<String, Object?> values) async {
     File? tmp;
     try {
@@ -147,7 +163,7 @@ class FileLocalPrefsStore implements LocalPrefsStore {
           if (prev is Map<String, Object?> && prev['seq'] is int) {
             final prevSeq = prev['seq'] as int;
             if (prevSeq >= 1) {
-              nextSeq = prevSeq + 1;
+              nextSeq = prevSeq < _maxSeq ? prevSeq + 1 : _maxSeq;
             }
           }
         } catch (_) {}
@@ -221,29 +237,42 @@ class CloudSyncPreference extends Notifier<bool> {
     _hasLocalOverride = false;
     _loadFuture = null;
     _writeChain = Future<void>.value();
-    Future.microtask(ensureLoaded);
+    Future.microtask(() => unawaited(ensureLoaded().catchError((_) => false)));
     return true;
   }
 
   /// Waits for the initial disk/HMAC read to complete and returns the authoritative setting.
-  Future<bool> ensureLoaded() {
+  Future<bool> ensureLoaded() async {
     final existing = _loadFuture;
-    if (existing != null) return existing;
+    if (existing != null) {
+      await existing;
+      return ref.mounted ? state : false;
+    }
     final next = _load();
     _loadFuture = next;
-    return next;
+    await next;
+    return ref.mounted ? state : false;
   }
 
   Future<bool> _load() async {
     if (!ref.mounted) return false;
     final store = ref.read(localPrefsStoreProvider);
-    final values = await store.read();
-    if (!ref.mounted) return false;
-    final v = values[key];
-    if (!_hasLocalOverride && v is bool && v != state) {
-      state = v;
+    try {
+      final values = await store.read();
+      if (!ref.mounted) return false;
+      final v = values[key];
+      if (!_hasLocalOverride && v is bool && v != state) {
+        state = v;
+      }
+      return state;
+    } catch (_) {
+      _loadFuture = null;
+      if (!ref.mounted) return false;
+      if (!_hasLocalOverride && state != false) {
+        state = false;
+      }
+      return state;
     }
-    return state;
   }
 
   Future<void> setEnabled(bool enabled) async {
@@ -252,7 +281,12 @@ class CloudSyncPreference extends Notifier<bool> {
     state = enabled;
     final store = ref.read(localPrefsStoreProvider);
     final nextWrite = _writeChain.catchError((_) {}).then((_) async {
-      final values = Map<String, Object?>.of(await store.read());
+      Map<String, Object?> values;
+      try {
+        values = Map<String, Object?>.of(await store.read());
+      } catch (_) {
+        values = <String, Object?>{};
+      }
       values[key] = enabled;
       await store.write(values);
     });

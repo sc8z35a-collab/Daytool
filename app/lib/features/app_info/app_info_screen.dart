@@ -103,9 +103,11 @@ class AppInfoScreen extends ConsumerWidget {
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                         decoration: BoxDecoration(
-                          color: sec.level == SecurityThreatLevel.safe
-                              ? DaytoolColors.ink
-                              : DaytoolColors.danger,
+                          color: switch (sec.level) {
+                            SecurityThreatLevel.safe => DaytoolColors.ink,
+                            SecurityThreatLevel.warning => DaytoolColors.warning,
+                            SecurityThreatLevel.critical => DaytoolColors.danger,
+                          },
                           borderRadius: BorderRadius.circular(10),
                         ),
                         child: Text(
@@ -294,9 +296,22 @@ class _TeppekiLayerList extends StatelessWidget {
 
   final List<SecurityCheckStep> steps;
 
+  static int _severityRank(SecurityCheckStep step) {
+    if (step.severity == SecurityThreatLevel.critical) return 3;
+    if (step.severity == SecurityThreatLevel.warning) return 2;
+    if (!step.passed) return 1;
+    return 0;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final byIndex = {for (final s in steps) s.index: s};
+    final byIndex = <int, SecurityCheckStep>{};
+    for (final s in steps) {
+      final prev = byIndex[s.index];
+      if (prev == null || _severityRank(s) >= _severityRank(prev)) {
+        byIndex[s.index] = s;
+      }
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -364,13 +379,16 @@ class _TeppekiLayerRow extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            width: 30,
-            child: Text(
-              'L$number',
-              style: DaytoolTheme.monoNumeric.copyWith(
-                fontSize: 11,
-                color: DaytoolColors.inkMuted,
+          ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 30),
+            child: Padding(
+              padding: const EdgeInsets.only(right: 6),
+              child: Text(
+                'L$number',
+                style: DaytoolTheme.monoNumeric.copyWith(
+                  fontSize: 11,
+                  color: DaytoolColors.inkMuted,
+                ),
               ),
             ),
           ),

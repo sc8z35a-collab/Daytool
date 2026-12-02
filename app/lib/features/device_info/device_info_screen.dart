@@ -101,11 +101,30 @@ class DeviceInfoScreen extends ConsumerWidget {
           const SizedBox(height: 18),
           const _SectionTitle('MediaCodec エンコーダ実測上限'),
           const SizedBox(height: 8),
-          for (final key in const ['h264', 'hevc', 'vp9', 'av1', 'mpeg4'])
-            if (spec.codecs.containsKey(key)) ...[
+          if (spec.codecs.isEmpty)
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: DaytoolColors.surface,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: DaytoolColors.border, width: 0.75),
+              ),
+              child: const Text(
+                'MediaCodec エンコーダ情報が取得できませんでした（FFmpeg ソフトウェアエンコードを使用します）',
+                style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+              ),
+            )
+          else ...[
+            for (final key in [
+              for (final preferred in const ['h264', 'hevc', 'vp9', 'av1', 'mpeg4'])
+                if (spec.codecs.containsKey(preferred)) preferred,
+              for (final extra in spec.codecs.keys)
+                if (!const {'h264', 'hevc', 'vp9', 'av1', 'mpeg4'}.contains(extra)) extra,
+            ]) ...[
               _CodecCard(cap: spec.codecs[key]!),
               const SizedBox(height: 8),
             ],
+          ],
           const SizedBox(height: 14),
           _DiagnosticsSection(diagAsync: diagAsync),
         ],
@@ -128,7 +147,7 @@ class DeviceInfoScreen extends ConsumerWidget {
           ),
         ],
       ),
-      body: body,
+      body: SafeArea(child: body),
     );
   }
 }
@@ -145,47 +164,70 @@ class _DiagnosticsSection extends ConsumerWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: WrapAlignment.spaceBetween,
           children: [
-            // Wraps instead of pushing the buttons off screen on small phones / large fonts
-            const Expanded(child: _SectionTitle('診断ログ（クラッシュ・書き出しステージ）')),
-            if (report.hasAnyLog) ...[
-              TextButton.icon(
-                onPressed: () async {
-                  final text = report.buildCopyText();
-                  await ref.read(securityChannelProvider).copyDiagnosticText(text);
-                  if (context.mounted) {
-                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                      const SnackBar(content: Text('診断ログをコピーしました')),
-                    );
-                  }
-                },
-                icon: const Icon(Icons.copy_rounded, size: 14),
-                label: const Text('コピー', style: TextStyle(fontSize: 12)),
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
+            const _SectionTitle('診断ログ（クラッシュ・書き出しステージ）'),
+            if (report.hasAnyLog)
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextButton.icon(
+                    onPressed: () async {
+                      try {
+                        final text = report.buildCopyText();
+                        await ref.read(securityChannelProvider).copyDiagnosticText(text);
+                        if (context.mounted) {
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                            const SnackBar(content: Text('診断ログをコピーしました')),
+                          );
+                        }
+                      } catch (_) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                            const SnackBar(content: Text('診断ログのコピーに失敗しました')),
+                          );
+                        }
+                      }
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 14),
+                    label: const Text('コピー', style: TextStyle(fontSize: 12)),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () async {
+                      try {
+                        await ref.read(diagnosticsChannelProvider).clearDiagnostics();
+                        if (context.mounted) {
+                          ref.invalidate(diagnosticsReportProvider);
+                        }
+                      } catch (_) {
+                        if (context.mounted) {
+                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                            const SnackBar(content: Text('診断ログのクリアに失敗しました')),
+                          );
+                        }
+                      }
+                    },
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text(
+                      'クリア',
+                      style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+                    ),
+                  ),
+                ],
               ),
-              TextButton(
-                onPressed: () async {
-                  await ref.read(diagnosticsChannelProvider).clearDiagnostics();
-                  if (context.mounted) {
-                    ref.invalidate(diagnosticsReportProvider);
-                  }
-                },
-                style: TextButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                  minimumSize: Size.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                child: const Text(
-                  'クリア',
-                  style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
-                ),
-              ),
-            ],
           ],
         ),
         const SizedBox(height: 8),
@@ -204,7 +246,7 @@ class _DiagnosticsSection extends ConsumerWidget {
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (report.exportStageLog.isNotEmpty) ...[
+                    if (report.exportStageLog.trim().isNotEmpty) ...[
                       const Text(
                         '直前の書き出し到達ステージ',
                         style: TextStyle(
@@ -222,8 +264,8 @@ class _DiagnosticsSection extends ConsumerWidget {
                         ),
                       ),
                     ],
-                    if (report.lastCrashText.isNotEmpty) ...[
-                      if (report.exportStageLog.isNotEmpty)
+                    if (report.lastCrashText.trim().isNotEmpty) ...[
+                      if (report.exportStageLog.trim().isNotEmpty)
                         const Padding(
                           padding: EdgeInsets.symmetric(vertical: 10),
                           child: Divider(),
@@ -245,9 +287,9 @@ class _DiagnosticsSection extends ConsumerWidget {
                         ),
                       ),
                     ],
-                    if (report.nonFatalLog.isNotEmpty) ...[
-                      if (report.exportStageLog.isNotEmpty ||
-                          report.lastCrashText.isNotEmpty)
+                    if (report.nonFatalLog.trim().isNotEmpty) ...[
+                      if (report.exportStageLog.trim().isNotEmpty ||
+                          report.lastCrashText.trim().isNotEmpty)
                         const Padding(
                           padding: EdgeInsets.symmetric(vertical: 10),
                           child: Divider(),
@@ -314,23 +356,34 @@ class _SpecRow extends StatelessWidget {
                 bottom: BorderSide(color: DaytoolColors.border, width: 0.6),
               ),
             ),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 84,
-            child: Text(
-              label,
-              style: const TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              value,
-              textAlign: TextAlign.right,
-              style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
-            ),
-          ),
-        ],
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final maxLabelW =
+              constraints.maxWidth.isFinite ? constraints.maxWidth * 0.42 : 120.0;
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: maxLabelW < 72 ? maxLabelW : 72,
+                  maxWidth: maxLabelW,
+                ),
+                child: Text(
+                  label,
+                  style: const TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  value,
+                  textAlign: TextAlign.right,
+                  style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
+                ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -366,13 +419,15 @@ class _CodecCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               Text(
                 cap.codecKey.toUpperCase(),
                 style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
               ),
-              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                 decoration: BoxDecoration(
@@ -393,7 +448,6 @@ class _CodecCard extends StatelessWidget {
                   ),
                 ),
               ),
-              const Spacer(),
               if (cap.supportsCbr)
                 const Text(
                   'CBR',
@@ -405,7 +459,7 @@ class _CodecCard extends StatelessWidget {
                 ),
             ],
           ),
-          if (cap.encoderName != null) ...[
+          if (cap.encoderName != null && cap.encoderName!.isNotEmpty) ...[
             const SizedBox(height: 4),
             Text(
               cap.encoderName!,
@@ -422,11 +476,13 @@ class _CodecCard extends StatelessWidget {
               runSpacing: 4,
               children: [
                 Text(
-                  '最大 ${cap.maxWidth}×${cap.maxHeight}',
+                  cap.maxWidth > 0 && cap.maxHeight > 0
+                      ? '最大 ${cap.maxWidth}×${cap.maxHeight}'
+                      : '最大 —',
                   style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11),
                 ),
                 Text(
-                  '最大 ${cap.maxFrameRate} fps',
+                  cap.maxFrameRate > 0 ? '最大 ${cap.maxFrameRate} fps' : '最大 — fps',
                   style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11),
                 ),
                 Text(
