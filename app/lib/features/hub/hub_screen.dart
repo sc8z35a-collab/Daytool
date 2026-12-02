@@ -115,7 +115,10 @@ class HubScreen extends ConsumerWidget {
         onOpenPass!();
       } else {
         Navigator.of(context).push(
-          DaytoolPageRoute<void>(builder: (_) => const PassShellScreen()),
+          DaytoolPageRoute<void>(
+            settings: const RouteSettings(name: PassShellScreen.routeName),
+            builder: (_) => const PassShellScreen(),
+          ),
         );
       }
     }
@@ -208,6 +211,18 @@ class HubScreen extends ConsumerWidget {
       }
     }
 
+    final reducedMotion = DaytoolMotion.reduceMotion(context);
+    final secColor = switch (sec.level) {
+      SecurityThreatLevel.safe => DaytoolColors.inkMuted,
+      SecurityThreatLevel.warning => DaytoolColors.warning,
+      SecurityThreatLevel.critical => DaytoolColors.danger,
+    };
+    final secBorderColor = switch (sec.level) {
+      SecurityThreatLevel.safe => DaytoolColors.border,
+      SecurityThreatLevel.warning => DaytoolColors.warning,
+      SecurityThreatLevel.critical => DaytoolColors.danger,
+    };
+
     return Scaffold(
       backgroundColor: DaytoolColors.background,
       appBar: AppBar(
@@ -234,6 +249,7 @@ class HubScreen extends ConsumerWidget {
         actions: [
           _SyncStatusPill(
             sync: sync,
+            authBusy: auth.busy,
             onTapSync: () => ref.read(syncServiceProvider).syncIfPossible(force: true),
             onTapReauth: () =>
                 ref.read(authControllerProvider.notifier).signInWithGoogle(),
@@ -258,27 +274,37 @@ class HubScreen extends ConsumerWidget {
                 case 'sync':
                   await ref.read(syncServiceProvider).syncIfPossible(force: true);
                 case 'cloud_sync_toggle':
-                  final prefsNotifier = ref.read(cloudSyncEnabledProvider.notifier);
-                  final syncService = ref.read(syncServiceProvider);
-                  final enabled = await prefsNotifier.ensureLoaded();
-                  await prefsNotifier.setEnabled(!enabled);
-                  if (!enabled) {
-                    await syncService.syncIfPossible(force: true);
-                  } else {
-                    await syncService.syncIfPossible();
-                  }
-                  if (context.mounted) {
-                    final messenger = ScaffoldMessenger.maybeOf(context);
-                    messenger?.hideCurrentSnackBar();
-                    messenger?.showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          enabled
-                              ? 'クラウド同期をオフにしました（データは端末内にだけ保存されます）'
-                              : 'クラウド同期をオンにしました',
+                  try {
+                    final prefsNotifier = ref.read(cloudSyncEnabledProvider.notifier);
+                    final syncService = ref.read(syncServiceProvider);
+                    final enabled = await prefsNotifier.ensureLoaded();
+                    await prefsNotifier.setEnabled(!enabled);
+                    if (!enabled) {
+                      await syncService.syncIfPossible(force: true);
+                    } else {
+                      await syncService.syncIfPossible();
+                    }
+                    if (context.mounted) {
+                      final messenger = ScaffoldMessenger.maybeOf(context);
+                      messenger?.hideCurrentSnackBar();
+                      messenger?.showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            enabled
+                                ? 'クラウド同期をオフにしました（データは端末内にだけ保存されます）'
+                                : 'クラウド同期をオンにしました',
+                          ),
                         ),
-                      ),
-                    );
+                      );
+                    }
+                  } catch (_) {
+                    if (context.mounted) {
+                      final messenger = ScaffoldMessenger.maybeOf(context);
+                      messenger?.hideCurrentSnackBar();
+                      messenger?.showSnackBar(
+                        const SnackBar(content: Text('同期設定の変更に失敗しました。もう一度お試しください')),
+                      );
+                    }
                   }
                 case 'reauth':
                   await ref.read(authControllerProvider.notifier).signInWithGoogle();
@@ -362,6 +388,8 @@ class HubScreen extends ConsumerWidget {
                   enabled: false,
                   child: Text(
                     auth.session!.user.email,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 11.5,
                       color: DaytoolColors.inkMuted,
@@ -408,7 +436,7 @@ class HubScreen extends ConsumerWidget {
 
             // Live background export status strip when exporting in background
             AnimatedSize(
-              duration: DaytoolMotion.standard,
+              duration: reducedMotion ? Duration.zero : DaytoolMotion.standard,
               curve: DaytoolMotion.snappy,
               child: job.running
                   ? InkWell(
@@ -436,11 +464,16 @@ class HubScreen extends ConsumerWidget {
                               ),
                             ),
                             const SizedBox(width: 10),
-                            const Text(
-                              '処理中',
-                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                            const Flexible(
+                              flex: 0,
+                              child: Text(
+                                '処理中',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              ),
                             ),
-                            const SizedBox(width: 12),
+                            const SizedBox(width: 10),
                             Expanded(
                               child: ExportKineticBar(progress: job.progress, height: 4),
                             ),
@@ -461,7 +494,7 @@ class HubScreen extends ConsumerWidget {
 
             // Live background Radio status strip when playing or recording in :radio_engine
             AnimatedSize(
-              duration: DaytoolMotion.standard,
+              duration: reducedMotion ? Duration.zero : DaytoolMotion.standard,
               curve: DaytoolMotion.snappy,
               child: radio.isActiveBackgroundSession
                   ? InkWell(
@@ -525,8 +558,13 @@ class HubScreen extends ConsumerWidget {
                       child: LayoutBuilder(
                         builder: (context, constraints) {
                           final columns = isLandscape ? 2 : 1;
-                          final cardWidth =
-                              (constraints.maxWidth - 12 * (columns - 1)) / columns;
+                          final safeMaxWidth =
+                              constraints.maxWidth.isFinite && constraints.maxWidth > 0
+                                  ? constraints.maxWidth
+                                  : 0.0;
+                          final rawCardWidth =
+                              (safeMaxWidth - 12 * (columns - 1)) / columns;
+                          final cardWidth = rawCardWidth > 0 ? rawCardWidth : 0.0;
                           // Fixed grid cells cut the card text off with large system font
                           // sizes: keep the usual proportions as a minimum and let cards grow.
                           final minCardHeight = cardWidth / (isLandscape ? 2.2 : 3.0);
@@ -657,9 +695,7 @@ class HubScreen extends ConsumerWidget {
                               color: DaytoolColors.surface,
                               borderRadius: BorderRadius.circular(18),
                               border: Border.all(
-                                color: sec.level == SecurityThreatLevel.safe
-                                    ? DaytoolColors.border
-                                    : DaytoolColors.warning,
+                                color: secBorderColor,
                                 width: 0.75,
                               ),
                             ),
@@ -671,20 +707,20 @@ class HubScreen extends ConsumerWidget {
                                   size: 13,
                                   color: sec.level == SecurityThreatLevel.safe
                                       ? DaytoolColors.inkSecondary
-                                      : DaytoolColors.warning,
+                                      : secColor,
                                 ),
                                 const SizedBox(width: 6),
                                 Flexible(
                                   child: Text(
-                                    sec.level == SecurityThreatLevel.safe
-                                        ? '${SecuaZ1.tagline} 稼働中'
-                                        : 'セキュリティ警告あり（タップして検査）',
+                                    switch (sec.level) {
+                                      SecurityThreatLevel.safe => '${SecuaZ1.tagline} 稼働中',
+                                      SecurityThreatLevel.warning => 'セキュリティ警告あり（タップして検査）',
+                                      SecurityThreatLevel.critical => 'セキュリティ異常検知（タップして検査）',
+                                    },
                                     textAlign: TextAlign.center,
                                     style: TextStyle(
                                       fontSize: 10.5,
-                                      color: sec.level == SecurityThreatLevel.safe
-                                          ? DaytoolColors.inkMuted
-                                          : DaytoolColors.warning,
+                                      color: secColor,
                                       fontWeight: FontWeight.w500,
                                     ),
                                   ),
@@ -740,14 +776,22 @@ class _ReauthNoticeBar extends StatelessWidget {
               style: TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
             ),
           ),
-          TextButton(
-            onPressed: busy ? null : onReauth,
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              minimumSize: const Size(0, 30),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          const SizedBox(width: 6),
+          Flexible(
+            flex: 0,
+            child: TextButton(
+              onPressed: busy ? null : onReauth,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                minimumSize: const Size(0, 30),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: Text(
+                busy ? '処理中...' : '再認証',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
-            child: Text(busy ? '処理中...' : '再認証'),
           ),
         ],
       ),
@@ -760,27 +804,29 @@ class _SyncStatusPill extends StatelessWidget {
     required this.sync,
     required this.onTapSync,
     required this.onTapReauth,
+    this.authBusy = false,
   });
 
   final SyncStatusState sync;
   final VoidCallback onTapSync;
   final VoidCallback onTapReauth;
+  final bool authBusy;
 
   @override
   Widget build(BuildContext context) {
-    final (IconData icon, String label, Color color, VoidCallback onTap) =
+    final (IconData icon, String label, Color color, VoidCallback? onTap) =
         switch (sync.phase) {
       SyncPhase.syncing => (
           Icons.sync_rounded,
           '同期中',
           DaytoolColors.inkSecondary,
-          onTapSync,
+          null,
         ),
       SyncPhase.reauthRequired => (
           Icons.lock_clock_outlined,
           '要再認証',
           DaytoolColors.warning,
-          onTapReauth,
+          authBusy ? null : onTapReauth,
         ),
       SyncPhase.offline => (
           Icons.cloud_off_rounded,
@@ -804,7 +850,7 @@ class _SyncStatusPill extends StatelessWidget {
           Icons.cloud_off_outlined,
           '同期オフ',
           DaytoolColors.inkMuted,
-          onTapSync,
+          null,
         ),
       SyncPhase.idle => (
           Icons.cloud_outlined,

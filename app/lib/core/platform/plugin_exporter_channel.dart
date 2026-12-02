@@ -15,11 +15,13 @@ class PluginSaveResult {
   final int sizeBytes;
 
   factory PluginSaveResult.fromMap(Map<Object?, Object?> raw) {
+    final rawSize = raw['sizeBytes'];
+    final parsedSize = rawSize is num && rawSize.isFinite ? rawSize.toInt() : 0;
     return PluginSaveResult(
-      uri: (raw['uri'] as String?) ?? '',
-      displayName: (raw['displayName'] as String?) ?? '',
-      relativePath: (raw['relativePath'] as String?) ?? '',
-      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
+      uri: raw['uri'] is String ? raw['uri'] as String : '',
+      displayName: raw['displayName'] is String ? raw['displayName'] as String : '',
+      relativePath: raw['relativePath'] is String ? raw['relativePath'] as String : '',
+      sizeBytes: parsedSize < 0 ? 0 : parsedSize,
     );
   }
 }
@@ -40,11 +42,29 @@ class PluginExporterChannel {
   const PluginExporterChannel();
 
   static const _channel = MethodChannel('io.github.sc8z35a.daytool/plugin_exporter');
+  static final RegExp _controlChars = RegExp(r'[\u0000-\u001F\u007F]');
+
+  static void _validateExportArgs(Uint8List bytes, String fileName) {
+    if (bytes.isEmpty) {
+      throw const PluginExportException('INVALID_ARGUMENT', '保存・共有するデータが空です');
+    }
+    if (fileName.isEmpty ||
+        fileName.trim() != fileName ||
+        fileName == '.' ||
+        fileName == '..' ||
+        fileName.contains('/') ||
+        fileName.contains('\\') ||
+        fileName.contains('..') ||
+        _controlChars.hasMatch(fileName)) {
+      throw const PluginExportException('INVALID_ARGUMENT', 'ファイル名が不正です');
+    }
+  }
 
   Future<PluginSaveResult> saveToDownloads({
     required Uint8List bytes,
     required String fileName,
   }) async {
+    _validateExportArgs(bytes, fileName);
     try {
       final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
         'savePluginZipToDownloads',
@@ -67,6 +87,7 @@ class PluginExporterChannel {
     required String subject,
     String? text,
   }) async {
+    _validateExportArgs(bytes, fileName);
     try {
       await _channel.invokeMethod<bool>('sharePluginZip', {
         'bytes': bytes,

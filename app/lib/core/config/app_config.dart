@@ -33,6 +33,13 @@ class AppConfig {
 
   static Set<String> get tlsCertPins => parseTlsPins(tlsCertPinsRaw);
 
+  /// True only when at least one syntactically valid TLS pin is configured (excludes the
+  /// fail-closed [invalidTlsPinSentinel]).
+  static bool get hasValidTlsCertPins => hasValidPins(tlsCertPins);
+
+  static bool hasValidPins(Set<String> pins) =>
+      pins.isNotEmpty && !pins.contains(invalidTlsPinSentinel);
+
   /// Set by the release workflow, which builds with `--obfuscate` (TEPPEKI L13).
   static const bool dartObfuscated = bool.fromEnvironment('DAYTOOL_OBFUSCATED');
 
@@ -54,7 +61,8 @@ class AppConfig {
     final valid = <String>{};
     for (final token in tokens) {
       if (token.toLowerCase().startsWith('sha256/')) {
-        final normalized = 'sha256/${token.substring(7)}';
+        final digest = token.substring(7).replaceAll(' ', '');
+        final normalized = 'sha256/$digest';
         if (_spkiPinPattern.hasMatch(normalized)) {
           valid.add(normalized);
         }
@@ -69,10 +77,13 @@ class AppConfig {
     return valid;
   }
 
-  /// Normalized base URL without trailing slash.
-  static String get normalizedApiBaseUrl {
-    return apiBaseUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+  /// Normalizes a raw API base URL by trimming whitespace and trailing slashes.
+  static String normalizeApiBaseUrl(String raw) {
+    return raw.trim().replaceFirst(RegExp(r'/+$'), '');
   }
+
+  /// Normalized base URL without trailing slash.
+  static String get normalizedApiBaseUrl => normalizeApiBaseUrl(apiBaseUrl);
 
   static bool get isBackendConfigured =>
       normalizedApiBaseUrl.isNotEmpty && googleServerClientId.trim().isNotEmpty;
