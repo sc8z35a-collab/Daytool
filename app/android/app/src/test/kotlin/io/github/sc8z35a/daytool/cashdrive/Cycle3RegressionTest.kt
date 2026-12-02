@@ -222,7 +222,7 @@ class Cycle3RegressionTest {
             debugBuild = false,
         )
         assertFalse(blankTier.allowed)
-        assertTrue("SECUA_Z2_TIER_D_LOCKDOWN" in blankTier.reasons)
+        assertTrue("SECUA_Z2_UNKNOWN_TIER" in blankTier.reasons)
 
         // Invalid UTF-8 rejected
         val badUtf8 = byteArrayOf('{'.code.toByte(), 0xFF.toByte(), '}'.code.toByte())
@@ -244,7 +244,7 @@ class Cycle3RegressionTest {
 
         val scriptTag = SimBenchGatePolicy.inspectQuarantineBlueprint("""{"title":"<script>alert(1)</script>"}""".toByteArray())
         assertFalse(scriptTag.valid)
-        assertEquals("CUSTOM_SHADER_FORBIDDEN", scriptTag.errorCode)
+        assertEquals("EMBEDDED_SCRIPT_FORBIDDEN", scriptTag.errorCode)
 
         // Zero capacity diag buffer clamps safely to 1
         val diag = SimBenchGatePolicy.ZeroPiiDiagBuffer(0)

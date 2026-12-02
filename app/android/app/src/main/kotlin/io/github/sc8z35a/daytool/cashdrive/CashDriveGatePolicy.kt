@@ -43,6 +43,8 @@ object CashDriveGatePolicy {
         val reasons: List<String>,
     )
 
+    private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
+
     /**
      * Evaluates Cash Drive runtime access:
      * - Below API 36 (or 32-bit): read-only catalog/archive metadata viewing allowed,
@@ -52,12 +54,15 @@ object CashDriveGatePolicy {
     fun evaluate(input: GateInput): GateOutcome {
         val platformSupported = input.apiLevel >= MIN_REQUIRED_API && input.is64Bit
         val reasons = mutableListOf<String>()
+        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.US)
 
         if (!platformSupported) {
             reasons.add("作品実行には Android 16 (API 36+) かつ 64-bit 端末が必要です（現在: API ${input.apiLevel}／閲覧専用モード）")
         }
-        if (input.trustTier == "tier_d") {
+        if (normalizedTier == "tier_d") {
             reasons.add("Secua Z2 Tier-D（縮退/遮断）のため Cash Drive 実行を停止しています")
+        } else if (normalizedTier !in ALLOWED_TRUST_TIERS) {
+            reasons.add("Secua Z2 信頼ティアが不明なため Cash Drive 実行を停止しています（Fail-Close）")
         }
         if (!input.manifestPinVerified) {
             reasons.add("Cash Drive マニフェストの SHA-256 ルートピン検証に失敗しました（Fail-Close）")
@@ -75,7 +80,7 @@ object CashDriveGatePolicy {
             reasons.add("連続異常終了により自動隔離（QUARANTINED）中です。セーフモード解除後に起動してください")
         }
 
-        val catalogReadable = input.trustTier != "tier_d"
+        val catalogReadable = normalizedTier in ALLOWED_TRUST_TIERS
         return GateOutcome(
             platformSupported = platformSupported,
             catalogReadable = catalogReadable,

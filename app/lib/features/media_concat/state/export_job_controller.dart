@@ -6,9 +6,11 @@ import 'package:uuid/uuid.dart';
 
 import '../../../core/config/app_config.dart';
 import '../../../core/db/app_database.dart';
+import '../../../core/network/sync_service.dart';
 import '../../../core/platform/device_spec_channel.dart';
 import '../../../core/platform/export_service_channel.dart';
 import '../../../core/providers.dart';
+import '../../auth/session_store.dart';
 import '../../device_info/device_info_screen.dart';
 import '../domain/export_preset.dart';
 import '../domain/media_clip.dart';
@@ -49,7 +51,8 @@ class ExportJobState {
   /// Percentage derived directly from `processedBytes / totalEstimatedBytes`.
   int get bytePercent {
     if (totalEstimatedBytes <= 0) {
-      return (progress.clamp(0.0, 1.0) * 100).round();
+      final safeProgress = progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
+      return (safeProgress * 100).round();
     }
     final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
     return (ratio * 100).round().clamp(0, 100);
@@ -130,6 +133,7 @@ class ExportJobController extends Notifier<ExportJobState> {
   }) async {
     if (state.running) return null;
     _cancelRequested = false;
+    _lastNotifUpdate = null;
 
     final timelineCtrl = ref.read(timelineControllerProvider.notifier);
     final initialClips =
@@ -142,6 +146,9 @@ class ExportJobController extends Notifier<ExportJobState> {
     final ffmpeg = ref.read(ffmpegExecutorProvider);
     final diagnostics = ref.read(diagnosticsChannelProvider);
     final calibration = ref.read(sizeCalibrationProfileProvider);
+    final db = ref.read(appDatabaseProvider);
+    final sessionStore = ref.read(sessionStoreProvider);
+    final syncService = ref.read(syncServiceProvider);
 
     final startedAtMs = DateTime.now().millisecondsSinceEpoch;
     final initialDims = settings.resolveDimensionsForClips(initialClips);
@@ -162,6 +169,51 @@ class ExportJobController extends Notifier<ExportJobState> {
       encoderLabel: '',
     );
 
+    Future<ExportExecutionResult> finishPrePipelineCancelled(
+      String stageDetail, {
+      List<MediaClip>? clips,
+      OutputDimensions? dims,
+    }) async {
+      final activeClips = clips ?? initialClips;
+      final activeDims = dims ?? initialDims;
+      final cancelledAtMs = DateTime.now().millisecondsSinceEpoch;
+      final elapsed =
+          cancelledAtMs >= startedAtMs ? cancelledAtMs - startedAtMs : 0;
+      await diagnostics.recordExportStage('cancelled', stageDetail);
+      final cancelled = ExportExecutionResult(
+        status: 'cancelled',
+        encoder: CodecSelector.softwareFallbackFor(settings.format),
+        predictedSizeBytes: initialPredBytes,
+        actualSizeBytes: null,
+        dimensions: activeDims,
+        totalDurationMs: activeClips.fold<int>(
+          0,
+          (acc, c) => acc + c.effectiveDurationMs,
+        ),
+        itemCount: activeClips.length,
+        elapsedMs: elapsed,
+      );
+      await _recordLog(
+        db: db,
+        sessionStore: sessionStore,
+        sync: syncService,
+        result: cancelled,
+        settings: settings,
+        startedAtMs: startedAtMs,
+        finishedAtMs: cancelledAtMs,
+      );
+      if (ref.mounted) {
+        state = state.copyWith(
+          running: false,
+          cancelling: false,
+          minimizedToBackground: false,
+          lastResult: cancelled,
+        );
+        ref.invalidate(diagnosticsReportProvider);
+      }
+      return cancelled;
+    }
+
     await diagnostics.resetExportStageLog(
       'build=${AppConfig.buildCommitSha}, items=${initialClips.length}, '
       'format=${settings.format.id}, dims=${initialDims.width}x${initialDims.height}, '
@@ -171,17 +223,27 @@ class ExportJobController extends Notifier<ExportJobState> {
     var fgsActive = false;
 
     try {
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('before notif_permission');
+      }
+
       await diagnostics.recordExportStage('notif_permission', 'requesting');
       final notifGranted = await exportService.requestNotificationPermission();
       await diagnostics.recordExportStage(
         'notif_permission',
         'granted=$notifGranted',
       );
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('after notif_permission');
+      }
 
       // API 24-28: the public Movies folder needs WRITE_EXTERNAL_STORAGE. Ask now so a
       // denial does not throw away a finished encode at the very last step.
       final canSave = await exportService.ensureLegacyWritePermission();
       await diagnostics.recordExportStage('storage_permission', 'granted=$canSave');
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('after storage_permission');
+      }
       if (!canSave) {
         final deniedAtMs = DateTime.now().millisecondsSinceEpoch;
         final denied = ExportExecutionResult(
@@ -192,25 +254,33 @@ class ExportJobController extends Notifier<ExportJobState> {
           dimensions: initialDims,
           totalDurationMs: initialClips.fold<int>(0, (acc, c) => acc + c.effectiveDurationMs),
           itemCount: initialClips.length,
-          elapsedMs: deniedAtMs - startedAtMs,
+          elapsedMs: deniedAtMs >= startedAtMs ? deniedAtMs - startedAtMs : 0,
           errorMessage: 'ムービーへの保存が許可されていません（設定 → アプリ → DAYTOOL → 権限 → ストレージ）',
         );
         await _recordLog(
+          db: db,
+          sessionStore: sessionStore,
+          sync: syncService,
           result: denied,
           settings: settings,
           startedAtMs: startedAtMs,
           finishedAtMs: deniedAtMs,
         );
-        state = state.copyWith(
-          running: false,
-          cancelling: false,
-          minimizedToBackground: false,
-          lastResult: denied,
-        );
+        if (ref.mounted) {
+          state = state.copyWith(
+            running: false,
+            cancelling: false,
+            minimizedToBackground: false,
+            lastResult: denied,
+          );
+        }
         return denied;
       }
 
       await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('before fgs_start');
+      }
 
       await diagnostics.recordExportStage('fgs_start', 'requesting');
       fgsActive = await exportService.startForegroundExport(
@@ -223,10 +293,13 @@ class ExportJobController extends Notifier<ExportJobState> {
         'fgs_start',
         fgsActive ? 'started' : 'fallback_foreground_only',
       );
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('after fgs_start');
+      }
 
       _elapsedTimer?.cancel();
       _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-        if (!state.running) return;
+        if (!ref.mounted || !state.running) return;
         final nextSec = state.elapsedSeconds + 1;
         state = state.copyWith(elapsedSeconds: nextSec);
         if (fgsActive) {
@@ -249,10 +322,12 @@ class ExportJobController extends Notifier<ExportJobState> {
       _activePipeline = pipeline;
       if (_cancelRequested) {
         await pipeline.cancel();
+        return await finishPrePipelineCancelled('before probe_clips');
       }
 
       await _serviceEventSub?.cancel();
       _serviceEventSub = exportService.events.listen((event) {
+        if (!ref.mounted) return;
         if (event.type == ExportServiceEventType.cancelRequested ||
             event.type == ExportServiceEventType.fgsTimeout) {
           unawaited(cancelExport());
@@ -265,14 +340,23 @@ class ExportJobController extends Notifier<ExportJobState> {
       );
       final clips = await timelineCtrl.probeAllUnprobedBeforeExport(
         targetClips: initialClips,
+        isCancelled: () => _cancelRequested,
       );
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('after probe_clips', clips: clips);
+      }
 
       await diagnostics.recordExportStage('device_spec', 'reading');
       DeviceSpec? spec;
-      try {
-        spec = await ref.read(deviceSpecProvider.future);
-      } catch (_) {
-        spec = null;
+      if (ref.mounted) {
+        try {
+          spec = await ref.read(deviceSpecProvider.future);
+        } catch (_) {
+          spec = null;
+        }
+      }
+      if (_cancelRequested) {
+        return await finishPrePipelineCancelled('after device_spec', clips: clips);
       }
 
       final codecCap = spec?.capabilityFor(settings.format.videoCodec);
@@ -291,6 +375,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         onStage: (stage, detail) =>
             diagnostics.recordExportStage(stage, detail),
         onProgress: (snap) {
+          if (!ref.mounted) return;
           state = state.copyWith(
             progress: snap.progress,
             processedBytes: snap.processedBytes,
@@ -305,9 +390,12 @@ class ExportJobController extends Notifier<ExportJobState> {
 
           if (fgsActive) {
             final now = DateTime.now();
-            if (_lastNotifUpdate == null ||
-                now.difference(_lastNotifUpdate!) >=
-                    const Duration(milliseconds: 500)) {
+            final elapsed = _lastNotifUpdate == null
+                ? null
+                : now.difference(_lastNotifUpdate!);
+            if (elapsed == null ||
+                elapsed.isNegative ||
+                elapsed >= const Duration(milliseconds: 500)) {
               _lastNotifUpdate = now;
               unawaited(
                 exportService.updateForegroundExport(
@@ -324,6 +412,9 @@ class ExportJobController extends Notifier<ExportJobState> {
 
       final finishedAtMs = DateTime.now().millisecondsSinceEpoch;
       await _recordLog(
+        db: db,
+        sessionStore: sessionStore,
+        sync: syncService,
         result: result,
         settings: settings,
         startedAtMs: startedAtMs,
@@ -342,21 +433,23 @@ class ExportJobController extends Notifier<ExportJobState> {
         );
       }
 
-      state = state.copyWith(
-        running: false,
-        cancelling: false,
-        minimizedToBackground: false,
-        progress: result.status == 'success' ? 1.0 : state.progress,
-        processedBytes: result.status == 'success'
-            ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
-            : state.processedBytes,
-        totalEstimatedBytes: result.status == 'success'
-            ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
-            : state.totalEstimatedBytes,
-        estimatedRemainingSec: 0,
-        lastResult: result,
-      );
-      ref.invalidate(diagnosticsReportProvider);
+      if (ref.mounted) {
+        state = state.copyWith(
+          running: false,
+          cancelling: false,
+          minimizedToBackground: false,
+          progress: result.status == 'success' ? 1.0 : state.progress,
+          processedBytes: result.status == 'success'
+              ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
+              : state.processedBytes,
+          totalEstimatedBytes: result.status == 'success'
+              ? (result.actualSizeBytes ?? state.totalEstimatedBytes)
+              : state.totalEstimatedBytes,
+          estimatedRemainingSec: 0,
+          lastResult: result,
+        );
+        ref.invalidate(diagnosticsReportProvider);
+      }
       return result;
     } catch (e, st) {
       await diagnostics.recordExportStage('unexpected_error', e.toString());
@@ -374,28 +467,33 @@ class ExportJobController extends Notifier<ExportJobState> {
       final fallbackResult = ExportExecutionResult(
         status: 'failed',
         encoder: CodecSelector.softwareFallbackFor(settings.format),
-        predictedSizeBytes: ref.read(predictedFileSizeProvider).totalBytes,
+        predictedSizeBytes: initialPredBytes,
         actualSizeBytes: null,
         dimensions: initialDims,
         totalDurationMs: totalMs,
         itemCount: initialClips.length,
-        elapsedMs: finishedAtMs - startedAtMs,
+        elapsedMs: finishedAtMs >= startedAtMs ? finishedAtMs - startedAtMs : 0,
         errorMessage: e.toString(),
       );
       await _recordLog(
+        db: db,
+        sessionStore: sessionStore,
+        sync: syncService,
         result: fallbackResult,
         settings: settings,
         startedAtMs: startedAtMs,
         finishedAtMs: finishedAtMs,
       );
 
-      state = state.copyWith(
-        running: false,
-        cancelling: false,
-        minimizedToBackground: false,
-        lastResult: fallbackResult,
-      );
-      ref.invalidate(diagnosticsReportProvider);
+      if (ref.mounted) {
+        state = state.copyWith(
+          running: false,
+          cancelling: false,
+          minimizedToBackground: false,
+          lastResult: fallbackResult,
+        );
+        ref.invalidate(diagnosticsReportProvider);
+      }
       return fallbackResult;
     } finally {
       _elapsedTimer?.cancel();
@@ -415,27 +513,29 @@ class ExportJobController extends Notifier<ExportJobState> {
   }
 
   Future<void> cancelExport() async {
-    if (!state.running || state.cancelling) return;
+    if (!ref.mounted || !state.running || state.cancelling) return;
     _cancelRequested = true;
     state = state.copyWith(cancelling: true, phaseLabel: '処理中');
     await _activePipeline?.cancel();
   }
 
   void clearLastResult() {
+    if (!ref.mounted) return;
     state = state.copyWith(clearLastResult: true);
   }
 
   /// Records the export using the settings snapshot the job actually ran with
   /// (the user may change the panel while a background export is running).
   Future<void> _recordLog({
+    required AppDatabase db,
+    required SessionStore sessionStore,
+    required SyncService sync,
     required ExportExecutionResult result,
     required ExportSettings settings,
     required int startedAtMs,
     required int finishedAtMs,
   }) async {
     try {
-      final db = ref.read(appDatabaseProvider);
-      final sessionStore = ref.read(sessionStoreProvider);
       final deviceId = await sessionStore.getOrCreateDeviceId();
       final audioCodec = result.audioCodec ?? settings.effectiveAudioCodec;
 
@@ -474,7 +574,6 @@ class ExportJobController extends Notifier<ExportJobState> {
         ),
       );
 
-      final sync = ref.read(syncServiceProvider);
       await sync.refreshPendingCount();
       unawaited(sync.syncIfPossible(force: false));
     } catch (_) {}

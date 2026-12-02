@@ -32,11 +32,18 @@ class MusePluginBundler {
   /// Loads and SHA-256 verifies the bundled `.cdpak` archive (Fail-Close on 1-byte tamper).
   Future<Uint8List> loadVerifiedPackageBytes(CashDriveEntry entry) async {
     final expectedSha = entry.packageInfo.sha256.trim().toLowerCase();
-    if (expectedSha.length != 64) {
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(expectedSha)) {
       throw const MusePluginIntegrityException('マニフェストの SHA-256 ピン形式が不正です');
     }
+    final assetPath = entry.packageInfo.assetPath.trim();
+    if (assetPath.isEmpty ||
+        assetPath.startsWith('/') ||
+        assetPath.contains('\\') ||
+        assetPath.split('/').any((seg) => seg == '..' || seg == '.')) {
+      throw const MusePluginIntegrityException('マニフェストのアセットパスが不正です');
+    }
     final b = _bundle ?? rootBundle;
-    final byteData = await b.load(entry.packageInfo.assetPath);
+    final byteData = await b.load(assetPath);
     final bytes = byteData.buffer.asUint8List(
       byteData.offsetInBytes,
       byteData.lengthInBytes,
@@ -53,9 +60,15 @@ class MusePluginBundler {
       throw const MusePluginIntegrityException('パッケージデータが空です');
     }
     final actual = sha256.convert(bytes).toString().toLowerCase();
-    if (expectedSha256.length != 64 || actual != expectedSha256.toLowerCase()) {
+    final normalizedExpected = expectedSha256.trim().toLowerCase();
+    if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalizedExpected) ||
+        actual != normalizedExpected) {
+      final actualPreview = actual.length >= 12 ? actual.substring(0, 12) : actual;
+      final expectedPreview = normalizedExpected.length >= 12
+          ? normalizedExpected.substring(0, 12)
+          : normalizedExpected;
       throw MusePluginIntegrityException(
-        'SHA-256 不一致を検出したため出力を中止しました (actual=${actual.substring(0, 12)}..., expected=${expectedSha256.substring(0, 12)}...)',
+        'SHA-256 不一致を検出したため出力を中止しました (actual=$actualPreview..., expected=$expectedPreview...)',
       );
     }
     return bytes;
@@ -106,7 +119,7 @@ Muse はこのファイル（またはチャット貼付テキスト）を `/tmp
 
 ```bash
 python3 - /tmp/muse-browser-plugin.md <<'PY'
-import base64, hashlib, json, pathlib, re, subprocess, sys, zipfile
+import base64, hashlib, json, pathlib, re, stat, subprocess, sys, zipfile
 
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 m_b64 = re.search(r"<!--MUSE_CDPAK_B64_BEGIN-->\\s*([A-Za-z0-9+/=\\s]+?)\\s*<!--MUSE_CDPAK_B64_END-->", src)
@@ -119,14 +132,19 @@ actual = hashlib.sha256(raw).hexdigest().lower()
 if actual != expected:
     raise SystemExit(f"[ERROR] SHA-256 mismatch: actual={actual} expected={expected}")
 
-stage = pathlib.Path("/tmp/muse_browser_plugin_stage")
+stage = pathlib.Path("/tmp/muse_browser_plugin_stage").resolve()
 stage.mkdir(parents=True, exist_ok=True)
 zip_path = stage / "muse_browser_plugin.zip"
 zip_path.write_bytes(raw)
 with zipfile.ZipFile(zip_path) as zf:
     for info in zf.infolist():
-        if info.filename.startswith("/") or ".." in pathlib.PurePosixPath(info.filename).parts:
+        if stat.S_ISLNK((info.external_attr >> 16) & 0o170000):
+            raise SystemExit(f"[ERROR] Symlink not allowed in archive: {info.filename}")
+        if info.filename.startswith(("/", "\\\\")) or "\\\\" in info.filename or ".." in pathlib.PurePosixPath(info.filename).parts:
             raise SystemExit(f"[ERROR] Unsafe path in archive: {info.filename}")
+        target = (stage / info.filename).resolve()
+        if target != stage and stage not in target.parents:
+            raise SystemExit(f"[ERROR] Archive path escapes stage: {info.filename}")
     zf.extractall(stage)
 
 if m_cfg:

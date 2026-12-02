@@ -21,7 +21,7 @@ object CrashRedactor {
         """\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b""",
     )
     private val SECRET_KV_REGEX = Regex(
-        """(?i)\b(password|passphrase|secret|access_token|refresh_token|id_token|api_key|private_key|hmac_key|token|client_secret|session_token|recovery_code)((?:\\?["'])?\s*[:=]\s*)(\[REDACTED_SECRET\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\\"(?:\\\\.|[^"\\\r\n])*?\\"|[^\s,;\]}"'&]+)""",
+        """(?i)\b(password|passphrase|secret|access_token|refresh_token|id_token|api_key|brave_api_key|private_key|hmac_key|master_key|recovery_key|dpop_jkt|token|client_secret|session_token|recovery_code)((?:\\?["'])?\s*[:=]\s*)(\[REDACTED_SECRET\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\\"(?:\\\\.|[^"\\\r\n])*?\\"|[^\s,;\]}"'&]+)""",
     )
     private val LONG_HEX_REGEX = Regex(
         """\b[0-9a-fA-F]{48,}\b""",

@@ -130,7 +130,8 @@ object SsManganGatePolicy {
             reasons.add("64-bit ABI（arm64-v8a / x86_64）端末が必要です")
         }
 
-        val tierOk = input.trustTier != "tier_d" && input.trustTier.isNotBlank()
+        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.US)
+        val tierOk = normalizedTier == "tier_a" || normalizedTier == "tier_b" || normalizedTier == "tier_c"
         if (!tierOk) {
             reasons.add("Secua Z2 が異常（Tier-D）のため SS Mangan を遮断しました")
         }
@@ -172,14 +173,14 @@ object SsManganGatePolicy {
     }
 
     internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
-        val h = rawHost.trim().trimStart('[').trimEnd(']').lowercase()
+        val h = rawHost.trim().trimStart('[').trimEnd(']').lowercase(java.util.Locale.US).trimEnd('.')
         if (h.isEmpty()) return true
         if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
             return true
         }
         if (h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" ||
             h.startsWith("fe80:") ||
-            ((h.startsWith("fc") || h.startsWith("fd")) && h.contains(':')) ||
+            ((h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) && h.contains(':')) ||
             h.startsWith("::ffff:")
         ) {
             return true
@@ -190,11 +191,12 @@ object SsManganGatePolicy {
         }
         val ipv4 = h.split('.')
         if (ipv4.size == 4 && ipv4.all { part -> part.isNotEmpty() && part.all { it.isDigit() } }) {
+            if (ipv4.any { it.length > 1 && it.startsWith('0') }) return true
             val octets = ipv4.map { it.toIntOrNull() ?: return true }
             if (octets.any { it !in 0..255 }) return true
             val a = octets[0]
             val b = octets[1]
-            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 0 || a == 10 || a == 127 || a >= 224) return true
             if (a == 169 && b == 254) return true
             if (a == 172 && b in 16..31) return true
             if (a == 192 && b == 168) return true

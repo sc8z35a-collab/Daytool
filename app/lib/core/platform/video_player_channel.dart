@@ -47,8 +47,15 @@ class VideoPlayerChannel {
         message: '動画プレイヤーを初期化できませんでした。',
       );
     }
+    final textureId = (raw['textureId'] as num?)?.toInt() ?? -1;
+    if (textureId < 0) {
+      throw PlatformException(
+        code: 'VIDEO_OPEN_INVALID_TEXTURE',
+        message: '有効な動画テクスチャ ID を取得できませんでした。',
+      );
+    }
     return NativeVideoSession(
-      textureId: (raw['textureId'] as num?)?.toInt() ?? -1,
+      textureId: textureId,
       width: (raw['width'] as num?)?.toInt() ?? 0,
       height: (raw['height'] as num?)?.toInt() ?? 0,
       durationMs: (raw['durationMs'] as num?)?.toInt() ?? 0,
@@ -71,9 +78,10 @@ class VideoPlayerChannel {
   }
 
   Future<void> setVolume(int textureId, double volume) async {
+    final safeVolume = volume.isFinite ? volume.clamp(0.0, 1.0) : 0.0;
     await _channel.invokeMethod<void>('setVolume', {
       'textureId': textureId,
-      'volume': volume.clamp(0.0, 1.0),
+      'volume': safeVolume,
     });
   }
 

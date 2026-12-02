@@ -37,7 +37,9 @@ class ApiException implements Exception {
 
   bool get isAccessTokenExpired =>
       statusCode == 401 &&
-      (code == 'ACCESS_TOKEN_EXPIRED' || code == 'INVALID_ACCESS_TOKEN');
+      (code == 'ACCESS_TOKEN_EXPIRED' ||
+          code == 'INVALID_ACCESS_TOKEN' ||
+          code == 'ACCESS_TOKEN_REVOKED');
 
   @override
   String toString() => 'ApiException($statusCode, $code): $message';
@@ -83,14 +85,46 @@ class SyncResponseData {
   final bool hasMore;
 
   factory SyncResponseData.fromJson(Map<String, dynamic> json) {
+    final rawServerTime = json['serverTimeMs'];
+    if (rawServerTime is! num) {
+      throw const ApiException(
+        statusCode: 200,
+        code: 'INVALID_RESPONSE',
+        message: '同期応答に serverTimeMs が含まれていません。',
+      );
+    }
+    final rawSettings = json['settings'];
+    final rawExportLogs = json['exportLogs'];
+    if ((rawSettings != null && rawSettings is! List) ||
+        (rawExportLogs != null && rawExportLogs is! List)) {
+      throw const ApiException(
+        statusCode: 200,
+        code: 'INVALID_RESPONSE',
+        message: '同期応答の配列形式が不正です。',
+      );
+    }
+    List<Map<String, dynamic>> parseList(List<dynamic>? raw) {
+      if (raw == null) return const [];
+      final out = <Map<String, dynamic>>[];
+      for (final item in raw) {
+        if (item is! Map) {
+          throw const ApiException(
+            statusCode: 200,
+            code: 'INVALID_RESPONSE',
+            message: '同期応答の要素形式が不正です。',
+          );
+        }
+        out.add(item.map((k, v) => MapEntry(k.toString(), v)));
+      }
+      return out;
+    }
+
     return SyncResponseData(
-      serverTimeMs: (json['serverTimeMs'] as num).toInt(),
+      serverTimeMs: rawServerTime.toInt(),
       deviceProfileUpdated: (json['deviceProfileUpdated'] as bool?) ?? false,
       hasMore: (json['hasMore'] as bool?) ?? false,
-      settings: (json['settings'] as List<dynamic>? ?? const [])
-          .cast<Map<String, dynamic>>(),
-      exportLogs: (json['exportLogs'] as List<dynamic>? ?? const [])
-          .cast<Map<String, dynamic>>(),
+      settings: parseList(rawSettings as List<dynamic>?),
+      exportLogs: parseList(rawExportLogs as List<dynamic>?),
     );
   }
 }
@@ -190,13 +224,28 @@ class ApiClient {
   bool get isTlsPinningEnabled => _tlsCertPins.isNotEmpty;
 
   Uri _uri(String path) {
-    final normalized = _baseUrl.endsWith('/')
-        ? _baseUrl.substring(0, _baseUrl.length - 1)
-        : _baseUrl;
-    final parsed = Uri.parse('$normalized$path');
+    final normalized = _baseUrl.replaceFirst(RegExp(r'/+$'), '');
+    final Uri parsed;
+    try {
+      parsed = Uri.parse('$normalized$path');
+    } on FormatException {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_TRANSPORT',
+        message: '接続先 URL の形式が不正です。',
+      );
+    }
+    if (parsed.host.isEmpty || parsed.userInfo.isNotEmpty) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_TRANSPORT',
+        message: '接続先 URL の形式が不正です。',
+      );
+    }
     // Secua Z2 L19: strictly require HTTPS in release builds (cleartext localhost only in debug).
     final isDebugLocalhost =
         _allowInsecureLocalhost &&
+        parsed.scheme == 'http' &&
         (parsed.host == 'localhost' || parsed.host == '127.0.0.1');
     if (parsed.scheme != 'https' && !isDebugLocalhost) {
       throw const ApiException(
@@ -293,16 +342,43 @@ class ApiClient {
   }
 
   AuthSession _sessionFrom(Map<String, dynamic> data, String deviceId) {
-    return AuthSession(
-      user: AuthUser.fromJson(data['user'] as Map<String, dynamic>),
-      deviceId: deviceId,
-      accessToken: data['accessToken'] as String,
-      accessExpiresAtMs: data['accessExpiresAt'] as int,
-      refreshToken: data['refreshToken'] as String,
-      refreshExpiresAtMs: data['refreshExpiresAt'] as int,
-      reauthRequired: false,
-      deviceBound: data['deviceBound'] == true,
-    );
+    final rawUser = data['user'];
+    final accessToken = data['accessToken'];
+    final accessExpiresAt = data['accessExpiresAt'];
+    final refreshToken = data['refreshToken'];
+    final refreshExpiresAt = data['refreshExpiresAt'];
+    if (rawUser is! Map ||
+        accessToken is! String ||
+        accessToken.isEmpty ||
+        accessExpiresAt is! num ||
+        refreshToken is! String ||
+        refreshToken.isEmpty ||
+        refreshExpiresAt is! num) {
+      throw const ApiException(
+        statusCode: 200,
+        code: 'INVALID_RESPONSE',
+        message: '認証応答の形式が不正です。',
+      );
+    }
+    try {
+      final userMap = rawUser.map((k, v) => MapEntry(k.toString(), v));
+      return AuthSession(
+        user: AuthUser.fromJson(userMap),
+        deviceId: deviceId,
+        accessToken: accessToken,
+        accessExpiresAtMs: accessExpiresAt.toInt(),
+        refreshToken: refreshToken,
+        refreshExpiresAtMs: refreshExpiresAt.toInt(),
+        reauthRequired: false,
+        deviceBound: data['deviceBound'] == true,
+      );
+    } catch (_) {
+      throw const ApiException(
+        statusCode: 200,
+        code: 'INVALID_RESPONSE',
+        message: '認証応答のユーザー情報が不正です。',
+      );
+    }
   }
 
   /// `devicePublicKey` + `deviceProof` (a signature over [message]), or null when
@@ -360,7 +436,6 @@ class ApiClient {
 
   static String _canonicalHtu(Uri uri) => Uri(
         scheme: uri.scheme,
-        userInfo: uri.userInfo,
         host: uri.host,
         port: uri.hasPort ? uri.port : null,
         path: uri.path,
@@ -485,12 +560,21 @@ class ApiClient {
     }
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      final err = decoded['error'] as Map<String, dynamic>?;
+      final rawErr = decoded['error'];
+      String code = 'HTTP_${response.statusCode}';
+      String message = 'サーバエラー (${response.statusCode})';
+      if (rawErr is Map) {
+        final rawCode = rawErr['code'];
+        final rawMsg = rawErr['message'];
+        if (rawCode is String && rawCode.isNotEmpty) code = rawCode;
+        if (rawMsg is String && rawMsg.isNotEmpty) message = rawMsg;
+      } else if (rawErr is String && rawErr.isNotEmpty) {
+        message = rawErr;
+      }
       throw ApiException(
         statusCode: response.statusCode,
-        code: (err?['code'] as String?) ?? 'HTTP_${response.statusCode}',
-        message:
-            (err?['message'] as String?) ?? 'サーバエラー (${response.statusCode})',
+        code: code,
+        message: message,
       );
     }
 
@@ -537,19 +621,22 @@ class TlsPinVerifier {
   /// Returns null when the structure cannot be parsed.
   static Uint8List? extractSpki(Uint8List der) {
     try {
-      final cert = _readTlv(der, 0); // Certificate SEQUENCE
-      final tbs = _readTlv(der, cert.valueStart); // TBSCertificate SEQUENCE
+      final cert = _readTlv(der, 0, der.length); // Certificate SEQUENCE
+      if (cert.tag != 0x30) return null;
+      final tbs = _readTlv(der, cert.valueStart, cert.end); // TBSCertificate SEQUENCE
+      if (tbs.tag != 0x30 || tbs.valueStart >= tbs.end) return null;
       var offset = tbs.valueStart;
       var index = 0;
       // Optional [0] EXPLICIT version
-      final first = _readTlv(der, offset);
-      if (der[offset] == 0xA0) {
+      final first = _readTlv(der, offset, tbs.end);
+      if (first.tag == 0xA0) {
         offset = first.end;
       }
       // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo
       while (offset < tbs.end) {
-        final element = _readTlv(der, offset);
+        final element = _readTlv(der, offset, tbs.end);
         if (index == 5) {
+          if (element.tag != 0x30) return null;
           return Uint8List.sublistView(der, offset, element.end);
         }
         offset = element.end;
@@ -561,12 +648,23 @@ class TlsPinVerifier {
     }
   }
 
-  static ({int valueStart, int end}) _readTlv(Uint8List der, int offset) {
-    var pos = offset + 1; // skip tag (single-byte tags only in X.509 headers)
+  static ({int tag, int valueStart, int end}) _readTlv(
+    Uint8List der,
+    int offset,
+    int limit,
+  ) {
+    if (offset < 0 || limit > der.length || offset + 2 > limit) {
+      throw const FormatException('truncated');
+    }
+    final tag = der[offset];
+    if ((tag & 0x1F) == 0x1F) {
+      throw const FormatException('unsupported multi-byte tag');
+    }
+    var pos = offset + 1;
     var length = der[pos++];
     if (length & 0x80 != 0) {
       final numBytes = length & 0x7F;
-      if (numBytes == 0 || numBytes > 4) {
+      if (numBytes == 0 || numBytes > 4 || pos + numBytes > limit) {
         throw const FormatException('bad length');
       }
       length = 0;
@@ -575,7 +673,7 @@ class TlsPinVerifier {
       }
     }
     final end = pos + length;
-    if (end > der.length) throw const FormatException('truncated');
-    return (valueStart: pos, end: end);
+    if (length < 0 || end > limit) throw const FormatException('truncated');
+    return (tag: tag, valueStart: pos, end: end);
   }
 }

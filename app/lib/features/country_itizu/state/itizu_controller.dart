@@ -161,7 +161,7 @@ class ItizuController extends Notifier<ItizuState> {
     ItizuSpotCatalog? overrideCatalog,
     bool allowTestPackBypass = false,
   }) async {
-    if (_initialized) return;
+    if (_initialized || !ref.mounted) return;
     _initialized = true;
     state = state.copyWith(
       loading: true,
@@ -170,20 +170,25 @@ class ItizuController extends Notifier<ItizuState> {
     );
     try {
       final catalog = overrideCatalog ?? await ItizuSpotCatalog.loadVerifiedAsset();
+      if (!ref.mounted) return;
       final envMap = await _channel.checkEnvironment();
+      if (!ref.mounted) return;
       final env = ItizuEnvironment.fromMap(envMap);
 
       final profile = await _db.getItizuPref(_prefProfile) ?? 'paved';
       final gpxOn = (await _db.getItizuPref(_prefGpx)) == 'true';
       final trimOn = (await _db.getItizuPref(_prefPrivacyTrim)) != 'false';
       final secureOn = (await _db.getItizuPref(_prefFlagSecure)) == 'true';
+      if (!ref.mounted) return;
 
       // Dual-anchor reconciliation (Drift encrypted DB <-> hardware StrongBox/TEE `.seal`)
       final dbLock = await _db.getItizuLockState();
+      if (!ref.mounted) return;
       final rec = await _channel.reconcileDualAnchor(
         dbStatus: dbLock == null ? 'MISSING' : 'OK',
         dbSnapshot: dbLock == null ? null : _lockRowToAnchorMap(dbLock),
       );
+      if (!ref.mounted) return;
       final action = rec['action'] as String? ?? 'FRESH_INITIAL';
       final authMap = (rec['snapshot'] as Map<dynamic, dynamic>?)
               ?.map((k, v) => MapEntry(k.toString(), v)) ??
@@ -230,6 +235,7 @@ class ItizuController extends Notifier<ItizuState> {
         );
         await _db.upsertItizuLockState(repaired);
         resolvedLock = await _db.getItizuLockState();
+        if (!ref.mounted) return;
         if (action == 'HEAL_DB_FROM_SEAL') {
           banner = '独立ハードウェアアンカーからロック状態を自動復元しました（Secua Z2 記録済）';
         }
@@ -242,6 +248,7 @@ class ItizuController extends Notifier<ItizuState> {
       final visited = (await _db.getItizuVisitedSpotsForSeason(season))
           .map((e) => e.spotId)
           .toSet();
+      if (!ref.mounted) return;
       final savedPolyline = _decodePolyline(resolvedLock?.plannedRoutePolylineJson);
 
       state = state.copyWith(
@@ -266,10 +273,13 @@ class ItizuController extends Notifier<ItizuState> {
         await _resumeTrackingForLockedState(resolvedLock, savedPolyline);
       }
     } catch (e) {
-      state = state.copyWith(
-        loading: false,
-        errorMessage: 'Country Itizu の初期化に失敗しました: $e',
-      );
+      _initialized = false;
+      if (ref.mounted) {
+        state = state.copyWith(
+          loading: false,
+          errorMessage: 'Country Itizu の初期化に失敗しました: $e',
+        );
+      }
     }
   }
 
@@ -279,13 +289,18 @@ class ItizuController extends Notifier<ItizuState> {
     double? originLatOverride,
     double? originLonOverride,
   }) async {
-    if (!state.canPressGo) return false;
+    if (!ref.mounted || !state.canPressGo) return false;
     final catalog = state.catalog!;
+    if (catalog.spots.isEmpty) {
+      state = state.copyWith(errorMessage: 'スポットカタログが空のため抽選できません');
+      return false;
+    }
     state = state.copyWith(busy: true, clearError: true, clearJustCompleted: true);
 
     try {
       final permOk = state.environment.hasFineLocation ||
           await _channel.requestLocationPermissions();
+      if (!ref.mounted) return false;
       if (!permOk) {
         state = state.copyWith(
           busy: false,
@@ -301,7 +316,7 @@ class ItizuController extends Notifier<ItizuState> {
       var spotIndex = curLock?.spotIndex ?? 0;
 
       // Start Season 1 or auto-rollover to Season N+1 upon completing all spots
-      if (schedule.isEmpty || spotIndex >= schedule.length) {
+      if (schedule.isEmpty || spotIndex < 0 || spotIndex >= schedule.length) {
         if (schedule.isNotEmpty && spotIndex >= schedule.length) {
           season += 1;
         }
@@ -309,6 +324,7 @@ class ItizuController extends Notifier<ItizuState> {
           season: season,
           spotIds: catalog.spots.map((s) => s.id).toList(growable: false),
         );
+        if (!ref.mounted) return false;
         commitRoot = commitRes['merkleRootHex'] as String? ?? '';
         final rawItems = commitRes['items'] as List<dynamic>? ?? const <dynamic>[];
         schedule = rawItems
@@ -318,14 +334,18 @@ class ItizuController extends Notifier<ItizuState> {
         spotIndex = 0;
       }
 
+      if (schedule.isEmpty || spotIndex < 0 || spotIndex >= schedule.length) {
+        throw StateError('シーズンスケジュールが空のため目的地を確定できません');
+      }
       final revealItem = schedule[spotIndex];
-      final revealedSpotId = revealItem['spotId'] as String;
+      final revealedSpotId = revealItem['spotId'] as String? ?? '';
       final spot = catalog.byId(revealedSpotId) ?? catalog.spots.first;
       final merkleProof = await _channel.generateMerkleProof(
         season: season,
         targetIndex: spotIndex,
         items: schedule,
       );
+      if (!ref.mounted) return false;
 
       // Origin defaults to last known GNSS or central Aichi (Nagoya) until live GNSS updates route.
       final startLat = originLatOverride ??
@@ -339,6 +359,7 @@ class ItizuController extends Notifier<ItizuState> {
         lat2: spot.lat,
         lon2: spot.lon,
       );
+      if (!ref.mounted) return false;
       final startGeodesicM = (geoRes['distanceM'] as num?)?.toDouble() ?? 0.0;
 
       final routeRes = await _channel.computeBicycleRoute(
@@ -349,6 +370,7 @@ class ItizuController extends Notifier<ItizuState> {
         targetElevationM: spot.elevationM,
         profile: state.bicycleProfile,
       );
+      if (!ref.mounted) return false;
       final pts = _extractRoutePoints(routeRes['points']);
       final plannedDistM = (routeRes['totalDistanceM'] as num?)?.toDouble() ?? startGeodesicM;
       final plannedGainM = (routeRes['elevationGainM'] as num?)?.toDouble() ?? spot.elevationM;
@@ -384,6 +406,7 @@ class ItizuController extends Notifier<ItizuState> {
         'chainHeadSeq': chainHeadSeq,
         'chainHeadSha512': chainHeadSha,
       });
+      if (!ref.mounted) return false;
 
       final sealMac = anchorRes['sealMacHex'] as String? ?? '';
       final sealSig = anchorRes['sealEcdsaSigBase64'] as String? ?? '';
@@ -429,6 +452,7 @@ class ItizuController extends Notifier<ItizuState> {
       );
 
       final persisted = await _db.getItizuLockState();
+      if (!ref.mounted) return false;
       _trackSeq = 0;
 
       state = state.copyWith(
@@ -447,10 +471,12 @@ class ItizuController extends Notifier<ItizuState> {
       }
       return true;
     } catch (e) {
-      state = state.copyWith(
-        busy: false,
-        errorMessage: '目的地の抽選・ロック確定に失敗しました: $e',
-      );
+      if (ref.mounted) {
+        state = state.copyWith(
+          busy: false,
+          errorMessage: '目的地の抽選・ロック確定に失敗しました: $e',
+        );
+      }
       return false;
     }
   }
@@ -459,6 +485,7 @@ class ItizuController extends Notifier<ItizuState> {
     ItizuLockStateTableData lock,
     List<List<double>> routePts,
   ) async {
+    if (!ref.mounted) return;
     final spot = state.catalog?.byId(lock.spotId ?? '');
     if (lock.targetLat == null || lock.targetLon == null) return;
     await _channel.startTrackingMission(
@@ -474,57 +501,62 @@ class ItizuController extends Notifier<ItizuState> {
 
   void _subscribeGnssEvents() {
     _eventSub?.cancel();
-    _eventSub = _channel.events().listen((event) {
-      final type = event['type'] as String? ?? '';
-      if (type == 'gnss_update') {
-        final snap = ItizuGnssSnapshot.fromEventMap(event);
-        state = state.copyWith(gnss: snap);
-        if (snap.accepted && state.gpxRecordingEnabled && state.isLocked) {
-          final mId = state.lockState?.missionId;
-          if (mId != null) {
-            _trackSeq++;
-            unawaited(
-              _db.insertItizuTrackPoint(
-                ItizuTrackPointsTableCompanion.insert(
-                  missionId: mId,
-                  seq: _trackSeq,
-                  timestampUtcMs: snap.utcTimeMs,
-                  elapsedMs: snap.elapsedMs,
-                  lat: snap.rawLat,
-                  lon: snap.rawLon,
-                  elevationM: snap.elevationM,
-                  speedMps: snap.speedKmh / 3.6,
-                  accuracyM: snap.weightedAccuracyM,
-                  isOfflineGnss: snap.isOfflineGnss,
-                  cumulativeDistanceM: snap.cumulativeDistanceM,
-                ),
-              ),
-            );
+    _eventSub = _channel.events().listen(
+      (event) {
+        if (!ref.mounted) return;
+        final type = event['type'] as String? ?? '';
+        if (type == 'gnss_update') {
+          final snap = ItizuGnssSnapshot.fromEventMap(event);
+          state = state.copyWith(gnss: snap);
+          if (snap.accepted && state.gpxRecordingEnabled && state.isLocked) {
+            final mId = state.lockState?.missionId;
+            if (mId != null) {
+              _trackSeq++;
+              unawaited(
+                _db.insertItizuTrackPoint(
+                  ItizuTrackPointsTableCompanion.insert(
+                    missionId: mId,
+                    seq: _trackSeq,
+                    timestampUtcMs: snap.utcTimeMs,
+                    elapsedMs: snap.elapsedMs,
+                    lat: snap.rawLat,
+                    lon: snap.rawLon,
+                    elevationM: snap.elevationM,
+                    speedMps: snap.speedKmh / 3.6,
+                    accuracyM: snap.weightedAccuracyM,
+                    isOfflineGnss: snap.isOfflineGnss,
+                    cumulativeDistanceM: snap.cumulativeDistanceM,
+                  ),
+                ).catchError((_) {}),
+              );
+            }
           }
+          if (snap.unlocked && state.isLocked && !_unlockInFlight) {
+            unawaited(_finalizeArrivalUnlock(snap));
+          }
+        } else if (type == 'gnss_stall_recovering') {
+          state = state.copyWith(
+            gnss: ItizuGnssSnapshot(
+              geodesicDistanceM: state.gnss.geodesicDistanceM,
+              weightedAccuracyM: state.gnss.weightedAccuracyM,
+              isOfflineGnss: state.gnss.isOfflineGnss,
+              satellitesUsed: state.gnss.satellitesUsed,
+              stallRecoveries: (event['stallRecoveries'] as num?)?.toInt() ?? state.gnss.stallRecoveries,
+              stallRecovering: true,
+            ),
+          );
+        } else if (type == 'security_critical') {
+          state = state.copyWith(
+            errorMessage: 'Secua Z2 クリティカル異常検知のため測位と解除を停止しました (${event['reason']})',
+          );
         }
-        if (snap.unlocked && state.isLocked && !_unlockInFlight) {
-          unawaited(_finalizeArrivalUnlock(snap));
-        }
-      } else if (type == 'gnss_stall_recovering') {
-        state = state.copyWith(
-          gnss: ItizuGnssSnapshot(
-            geodesicDistanceM: state.gnss.geodesicDistanceM,
-            weightedAccuracyM: state.gnss.weightedAccuracyM,
-            isOfflineGnss: state.gnss.isOfflineGnss,
-            satellitesUsed: state.gnss.satellitesUsed,
-            stallRecoveries: (event['stallRecoveries'] as num?)?.toInt() ?? state.gnss.stallRecoveries,
-            stallRecovering: true,
-          ),
-        );
-      } else if (type == 'security_critical') {
-        state = state.copyWith(
-          errorMessage: 'Secua Z2 クリティカル異常検知のため測位と解除を停止しました (${event['reason']})',
-        );
-      }
-    });
+      },
+      onError: (_) {},
+    );
   }
 
   Future<void> _finalizeArrivalUnlock(ItizuGnssSnapshot snap) async {
+    if (!ref.mounted) return;
     final lock = state.lockState;
     if (lock == null || !lock.isLocked || lock.missionId == null) return;
     _unlockInFlight = true;
@@ -532,8 +564,12 @@ class ItizuController extends Notifier<ItizuState> {
       final arrivedMs = snap.utcTimeMs > 0 ? snap.utcTimeMs : DateTime.now().millisecondsSinceEpoch;
       final drawnMs = lock.drawnAtUtcMs ?? arrivedMs;
       final durationMs = (arrivedMs - drawnMs).clamp(1000, 1000 * 60 * 60 * 24 * 365);
-      final avgSpeedKmh = snap.cumulativeDistanceM > 0
-          ? (snap.cumulativeDistanceM / (durationMs / 1000.0)) * 3.6
+      final safeCumulativeM = snap.cumulativeDistanceM.isFinite && snap.cumulativeDistanceM > 0
+          ? snap.cumulativeDistanceM
+          : 0.0;
+      final safeDistM = snap.geodesicDistanceM.isFinite ? snap.geodesicDistanceM : 0.0;
+      final avgSpeedKmh = safeCumulativeM > 0
+          ? (safeCumulativeM / (durationMs / 1000.0)) * 3.6
           : 0.0;
       final completionNum = state.arrivals.length + 1;
       final skyJson = jsonEncode(snap.skyplot.map((s) => s.toJson()).toList());
@@ -547,7 +583,7 @@ class ItizuController extends Notifier<ItizuState> {
         'completionNumber': completionNum,
         'spotId': lock.spotId,
         'arrivedAtUtcMs': arrivedMs,
-        'finalGeodesicDistanceM': double.parse(snap.geodesicDistanceM.toStringAsFixed(2)),
+        'finalGeodesicDistanceM': double.parse(safeDistM.toStringAsFixed(2)),
         'arrivalNetworkMode': snap.isOfflineGnss ? 'OFFLINE_GNSS' : 'ONLINE_GNSS',
         'satellitesUsed': snap.satellitesUsed,
         'l5LockCount': snap.l5LockCount,
@@ -559,6 +595,7 @@ class ItizuController extends Notifier<ItizuState> {
         prevEntrySha512: prevSha,
         canonicalPayloadJson: canonicalPayload,
       );
+      if (!ref.mounted) return;
       final entrySha = sigRes['entrySha512'] as String? ?? '';
       final ecdsaSig = sigRes['signatureBase64'] as String? ?? '';
 
@@ -587,6 +624,7 @@ class ItizuController extends Notifier<ItizuState> {
         'chainHeadSeq': nextChainSeq,
         'chainHeadSha512': entrySha,
       });
+      if (!ref.mounted) return;
 
       final arrivalCompanion = ItizuArrivalRecordsTableCompanion.insert(
         missionId: lock.missionId!,
@@ -606,19 +644,19 @@ class ItizuController extends Notifier<ItizuState> {
         startGeodesicDistanceM: lock.startGeodesicDistanceM ?? 0.0,
         plannedRouteDistanceM: lock.plannedRouteDistanceM ?? 0.0,
         plannedElevationGainM: lock.plannedElevationGainM ?? 0.0,
-        actualEkfDistanceM: snap.cumulativeDistanceM,
-        actualElevationGainM: snap.elevationGainM,
+        actualEkfDistanceM: safeCumulativeM,
+        actualElevationGainM: snap.elevationGainM.isFinite ? snap.elevationGainM : 0.0,
         avgSpeedKmh: avgSpeedKmh,
-        maxSpeedKmh: snap.maxSpeedKmh,
+        maxSpeedKmh: snap.maxSpeedKmh.isFinite ? snap.maxSpeedKmh : 0.0,
         bicycleProfile: lock.bicycleProfile,
         arrivalNetworkMode: snap.isOfflineGnss ? 'OFFLINE_GNSS' : 'ONLINE_GNSS',
-        finalGeodesicDistanceM: snap.geodesicDistanceM,
-        finalWeightedAccuracyM: snap.weightedAccuracyM,
+        finalGeodesicDistanceM: safeDistM,
+        finalWeightedAccuracyM: snap.weightedAccuracyM.isFinite ? snap.weightedAccuracyM : 999.0,
         satellitesUsed: snap.satellitesUsed,
         l5LockCount: snap.l5LockCount,
         qzssLockCount: snap.qzssLockCount,
-        meanBasebandCn0DbHz: snap.meanBasebandCn0DbHz,
-        spoofCheckScore: snap.spoofCheckScore,
+        meanBasebandCn0DbHz: snap.meanBasebandCn0DbHz.isFinite ? snap.meanBasebandCn0DbHz : 0.0,
+        spoofCheckScore: snap.spoofCheckScore.isFinite ? snap.spoofCheckScore : 1.0,
         gnssStallRecoveries: snap.stallRecoveries,
         hasGpxTrack: Value(state.gpxRecordingEnabled && _trackSeq > 0),
         skyplotJson: Value(skyJson),
@@ -673,11 +711,13 @@ class ItizuController extends Notifier<ItizuState> {
       );
 
       await _channel.stopTrackingMission();
+      if (!ref.mounted) return;
       final updatedLock = await _db.getItizuLockState();
       final updatedArrivals = await _db.getItizuArrivalRecords();
       final visited = (await _db.getItizuVisitedSpotsForSeason(lock.season))
           .map((e) => e.spotId)
           .toSet();
+      if (!ref.mounted) return;
       final completed = updatedArrivals.isNotEmpty ? updatedArrivals.first : null;
 
       state = state.copyWith(
@@ -688,14 +728,22 @@ class ItizuController extends Notifier<ItizuState> {
         justCompletedArrival: completed,
         statusBanner: '到達記録 #$completionNum を刻印しました（次の GO が解放されました）',
       );
+    } catch (e) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          errorMessage: '到達記録の刻印に失敗しました: $e',
+        );
+      }
     } finally {
       _unlockInFlight = false;
     }
   }
 
   Future<void> setBicycleProfile(String profile) async {
+    if (!ref.mounted) return;
     final normalized = profile == 'gravel' ? 'gravel' : 'paved';
     await _db.setItizuPref(_prefProfile, normalized);
+    if (!ref.mounted) return;
     state = state.copyWith(bicycleProfile: normalized);
     final lock = state.lockState;
     if (lock != null && lock.isLocked && lock.targetLat != null && lock.targetLon != null) {
@@ -710,6 +758,7 @@ class ItizuController extends Notifier<ItizuState> {
         targetElevationM: spot?.elevationM ?? 100.0,
         profile: normalized,
       );
+      if (!ref.mounted) return;
       state = state.copyWith(
         routePoints: _extractRoutePoints(res['points']),
         routeEngineMode: res['engineMode'] as String? ?? state.routeEngineMode,
@@ -718,32 +767,39 @@ class ItizuController extends Notifier<ItizuState> {
   }
 
   Future<void> setGpxRecordingEnabled(bool enabled) async {
+    if (!ref.mounted) return;
     await _db.setItizuPref(_prefGpx, enabled ? 'true' : 'false');
-    state = state.copyWith(gpxRecordingEnabled: enabled);
+    if (ref.mounted) state = state.copyWith(gpxRecordingEnabled: enabled);
   }
 
   Future<void> setExportPrivacyTrimEnabled(bool enabled) async {
+    if (!ref.mounted) return;
     await _db.setItizuPref(_prefPrivacyTrim, enabled ? 'true' : 'false');
-    state = state.copyWith(exportPrivacyTrimEnabled: enabled);
+    if (ref.mounted) state = state.copyWith(exportPrivacyTrimEnabled: enabled);
   }
 
   Future<void> setFlagSecureEnabled(bool enabled) async {
+    if (!ref.mounted) return;
     await _db.setItizuPref(_prefFlagSecure, enabled ? 'true' : 'false');
+    if (!ref.mounted) return;
     await ref.read(securityChannelProvider).setScreenProtection(enabled);
-    state = state.copyWith(flagSecureEnabled: enabled);
+    if (ref.mounted) state = state.copyWith(flagSecureEnabled: enabled);
   }
 
   Future<bool> importOfflinePack({String? overridePubKeyHex}) async {
+    if (!ref.mounted || state.busy) return false;
     state = state.copyWith(busy: true, clearError: true);
     try {
       final res = await _channel.importOfflinePackFromSaf(
         pinnedPubKeyHex: overridePubKeyHex ?? kItizuPackEd25519PubKeyHex,
       );
+      if (!ref.mounted) return false;
       if (res == null) {
         state = state.copyWith(busy: false);
         return false;
       }
       final env = ItizuEnvironment.fromMap(await _channel.checkEnvironment());
+      if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
         environment: env,
@@ -751,16 +807,20 @@ class ItizuController extends Notifier<ItizuState> {
       );
       return true;
     } catch (e) {
-      state = state.copyWith(
-        busy: false,
-        errorMessage: 'オフラインパック検証失敗（Fail-Close拒否）: $e',
-      );
+      if (ref.mounted) {
+        state = state.copyWith(
+          busy: false,
+          errorMessage: 'オフラインパック検証失敗（Fail-Close拒否）: $e',
+        );
+      }
       return false;
     }
   }
 
   Future<void> triggerAgnssPrewarm() async {
+    if (!ref.mounted) return;
     final res = await _channel.triggerAgnssPrewarm();
+    if (!ref.mounted) return;
     state = state.copyWith(
       statusBanner: 'A-GNSS 衛星軌道更新要求を送信しました (XTRA=${res['xtraRequested']})',
     );
@@ -773,8 +833,22 @@ class ItizuController extends Notifier<ItizuState> {
   }
 
   Future<void> refreshEnvironment() async {
+    if (!ref.mounted) return;
     final env = ItizuEnvironment.fromMap(await _channel.checkEnvironment());
-    state = state.copyWith(environment: env);
+    if (ref.mounted) state = state.copyWith(environment: env);
+  }
+
+  static String escapeCsvCell(String raw) {
+    final cleaned = raw.replaceAll('\r', ' ').replaceAll('\n', ' ');
+    final neutralized = cleaned.isNotEmpty &&
+            (cleaned.startsWith('=') ||
+                cleaned.startsWith('+') ||
+                cleaned.startsWith('-') ||
+                cleaned.startsWith('@') ||
+                cleaned.startsWith('\t'))
+        ? "'$cleaned"
+        : cleaned;
+    return '"${neutralized.replaceAll('"', '""')}"';
   }
 
   Future<bool> exportArrival({
@@ -782,6 +856,7 @@ class ItizuController extends Notifier<ItizuState> {
     required String format, // 'json' | 'csv' | 'gpx' | 'zero_proof'
     required bool shareInsteadOfSave,
   }) async {
+    if (!ref.mounted) return false;
     late final String content;
     late final String ext;
     late final String mime;
@@ -810,6 +885,7 @@ class ItizuController extends Notifier<ItizuState> {
         mime = 'application/json';
       case 'gpx':
         final trackRows = await _db.getItizuTrackPoints(record.missionId);
+        if (!ref.mounted) return false;
         content = ItizuExportFormatter.buildGpx11(
           trackName: 'Country Itizu #${record.completionNumber} ${record.spotName}',
           points: trackRows
@@ -836,8 +912,9 @@ class ItizuController extends Notifier<ItizuState> {
             'weightedAccM,satellitesUsed,l5LockCount,qzssLockCount,entrySha512',
           )
           ..writeln(
-            '${record.completionNumber},${record.season},${record.spotId},'
-            '"${record.spotName}","${record.municipality}",${record.areaGroup},'
+            '${record.completionNumber},${record.season},${escapeCsvCell(record.spotId)},'
+            '${escapeCsvCell(record.spotName)},${escapeCsvCell(record.municipality)},'
+            '${escapeCsvCell(record.areaGroup)},'
             '${record.drawnAtUtcMs},${record.arrivedAtUtcMs},'
             '${(record.monotonicDurationMs / 1000).round()},'
             '${record.plannedRouteDistanceM.toStringAsFixed(1)},'
@@ -845,11 +922,11 @@ class ItizuController extends Notifier<ItizuState> {
             '${record.actualElevationGainM.toStringAsFixed(1)},'
             '${record.avgSpeedKmh.toStringAsFixed(2)},'
             '${record.maxSpeedKmh.toStringAsFixed(2)},'
-            '${record.arrivalNetworkMode},'
+            '${escapeCsvCell(record.arrivalNetworkMode)},'
             '${record.finalGeodesicDistanceM.toStringAsFixed(1)},'
             '${record.finalWeightedAccuracyM.toStringAsFixed(1)},'
             '${record.satellitesUsed},${record.l5LockCount},${record.qzssLockCount},'
-            '${record.entrySha512}',
+            '${escapeCsvCell(record.entrySha512)}',
           );
         content = buf.toString();
         ext = 'csv';
@@ -901,7 +978,8 @@ class ItizuController extends Notifier<ItizuState> {
         mime = 'application/json';
     }
 
-    final fileName = 'country_itizu_${record.completionNumber}_${record.spotId}.$ext';
+    final safeSpotId = record.spotId.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+    final fileName = 'country_itizu_${record.completionNumber}_$safeSpotId.$ext';
     return shareInsteadOfSave
         ? _channel.shareTemporaryExport(fileName: fileName, mimeType: mime, content: content)
         : _channel.exportTextToSaf(fileName: fileName, mimeType: mime, content: content);
@@ -962,8 +1040,12 @@ class ItizuController extends Notifier<ItizuState> {
     if (raw is! List) return const <List<double>>[];
     final out = <List<double>>[];
     for (final item in raw) {
-      if (item is List && item.length >= 2) {
-        out.add([(item[0] as num).toDouble(), (item[1] as num).toDouble()]);
+      if (item is List && item.length >= 2 && item[0] is num && item[1] is num) {
+        final lat = (item[0] as num).toDouble();
+        final lon = (item[1] as num).toDouble();
+        if (lat.isFinite && lon.isFinite) {
+          out.add([lat, lon]);
+        }
       }
     }
     return out;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -25,6 +26,9 @@ class DaytoolMotion {
   }
 }
 
+double _safeUnitProgress(double value) =>
+    value.isFinite ? value.clamp(0.0, 1.0) : 0.0;
+
 /// Refined shared-axis monochrome page route (subtle slide + fade + micro scale).
 class DaytoolPageRoute<T> extends PageRouteBuilder<T> {
   DaytoolPageRoute({
@@ -38,32 +42,87 @@ class DaytoolPageRoute<T> extends PageRouteBuilder<T> {
             if (DaytoolMotion.reduceMotion(context)) {
               return child;
             }
-            final curved = CurvedAnimation(
-              parent: animation,
-              curve: DaytoolMotion.snappy,
-              reverseCurve: Curves.easeInCubic,
-            );
-            final fade = Tween<double>(begin: 0.0, end: 1.0).animate(
-              CurvedAnimation(
-                parent: animation,
-                curve: const Interval(0.0, 0.72, curve: Curves.easeOut),
-              ),
-            );
-            final slide = Tween<Offset>(
-              begin: const Offset(0.05, 0.0),
-              end: Offset.zero,
-            ).animate(curved);
-            final scale = Tween<double>(begin: 0.985, end: 1.0).animate(curved);
-
-            return FadeTransition(
-              opacity: fade,
-              child: SlideTransition(
-                position: slide,
-                child: ScaleTransition(scale: scale, child: child),
-              ),
+            return _DaytoolPageTransition(
+              animation: animation,
+              child: child,
             );
           },
         );
+}
+
+class _DaytoolPageTransition extends StatefulWidget {
+  const _DaytoolPageTransition({
+    required this.animation,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_DaytoolPageTransition> createState() => _DaytoolPageTransitionState();
+}
+
+class _DaytoolPageTransitionState extends State<_DaytoolPageTransition> {
+  late CurvedAnimation _curved;
+  late Animation<double> _fade;
+  late Animation<Offset> _slide;
+  late Animation<double> _scale;
+
+  static final Animatable<double> _fadeTween = CurveTween(
+    curve: const Interval(0.0, 0.72, curve: Curves.easeOut),
+  );
+  static final Animatable<Offset> _slideTween = Tween<Offset>(
+    begin: const Offset(0.05, 0.0),
+    end: Offset.zero,
+  );
+  static final Animatable<double> _scaleTween = Tween<double>(
+    begin: 0.985,
+    end: 1.0,
+  );
+
+  void _initAnimations() {
+    _curved = CurvedAnimation(
+      parent: widget.animation,
+      curve: DaytoolMotion.snappy,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _fade = widget.animation.drive(_fadeTween);
+    _slide = _curved.drive(_slideTween);
+    _scale = _curved.drive(_scaleTween);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initAnimations();
+  }
+
+  @override
+  void didUpdateWidget(covariant _DaytoolPageTransition oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      _curved.dispose();
+      _initAnimations();
+    }
+  }
+
+  @override
+  void dispose() {
+    _curved.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _fade,
+      child: SlideTransition(
+        position: _slide,
+        child: ScaleTransition(scale: _scale, child: widget.child),
+      ),
+    );
+  }
 }
 
 /// Spring-like micro press feedback wrapper with optional haptic tap.
@@ -95,8 +154,16 @@ class _DaytoolPressableState extends State<DaytoolPressable> {
   bool _pressed = false;
 
   void _setPressed(bool next) {
-    if (!widget.enabled || _pressed == next) return;
+    if ((next && !widget.enabled) || _pressed == next) return;
     setState(() => _pressed = next);
+  }
+
+  @override
+  void didUpdateWidget(covariant DaytoolPressable oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.enabled && _pressed) {
+      _pressed = false;
+    }
   }
 
   @override
@@ -159,6 +226,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
   late final AnimationController _ctrl;
   late final Animation<double> _opacity;
   late final Animation<double> _translateY;
+  Timer? _delayTimer;
   bool _started = false;
 
   @override
@@ -168,12 +236,12 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
       vsync: this,
       duration: DaytoolMotion.emphasized,
     );
-    _opacity = CurvedAnimation(
-      parent: _ctrl,
-      curve: const Interval(0.0, 0.75, curve: Curves.easeOut),
+    _opacity = _ctrl.drive(
+      CurveTween(curve: const Interval(0.0, 0.75, curve: Curves.easeOut)),
     );
-    _translateY = Tween<double>(begin: widget.offsetY, end: 0.0).animate(
-      CurvedAnimation(parent: _ctrl, curve: DaytoolMotion.snappy),
+    _translateY = _ctrl.drive(
+      Tween<double>(begin: widget.offsetY, end: 0.0)
+          .chain(CurveTween(curve: DaytoolMotion.snappy)),
     );
   }
 
@@ -189,7 +257,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
       if (delay == Duration.zero) {
         _ctrl.forward();
       } else {
-        Future<void>.delayed(delay, () {
+        _delayTimer = Timer(delay, () {
           if (mounted) _ctrl.forward();
         });
       }
@@ -198,6 +266,7 @@ class _StaggeredEntranceState extends State<StaggeredEntrance>
 
   @override
   void dispose() {
+    _delayTimer?.cancel();
     _ctrl.dispose();
     super.dispose();
   }
@@ -490,7 +559,7 @@ class _SecurityRadarGraphicState extends State<SecurityRadarGraphic>
           painter: _SecurityRadarPainter(
             phase: reduced || !widget.scanning ? 0.25 : _ctrl.value,
             scanning: widget.scanning,
-            progress: widget.progress.clamp(0.0, 1.0),
+            progress: _safeUnitProgress(widget.progress),
             status: widget.status,
           ),
         ),
@@ -726,7 +795,7 @@ class _ExportKineticArtState extends State<ExportKineticArt>
         builder: (_, _) => CustomPaint(
           painter: _ExportKineticArtPainter(
             phase: reduced ? 0.0 : _ctrl.value,
-            progress: widget.progress.clamp(0.0, 1.0),
+            progress: _safeUnitProgress(widget.progress),
           ),
         ),
       ),
@@ -874,7 +943,7 @@ class _ExportKineticBarState extends State<ExportKineticBar>
 
   @override
   Widget build(BuildContext context) {
-    final clamped = widget.progress.clamp(0.0, 1.0);
+    final clamped = _safeUnitProgress(widget.progress);
     final reduced = DaytoolMotion.reduceMotion(context);
 
     return ClipRRect(
@@ -885,7 +954,10 @@ class _ExportKineticBarState extends State<ExportKineticBar>
         color: DaytoolColors.surfaceElevated,
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final width = constraints.maxWidth;
+            final width =
+                constraints.maxWidth.isFinite && constraints.maxWidth > 0
+                    ? constraints.maxWidth
+                    : 0.0;
             return AnimatedBuilder(
               animation: _shimmer,
               builder: (_, _) {

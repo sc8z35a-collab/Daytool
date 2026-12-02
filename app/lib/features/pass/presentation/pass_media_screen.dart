@@ -148,25 +148,20 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   }
 
   Future<void> _newNote() async {
-    final name = TextEditingController(text: 'メモ.md');
-    final ok = await showDialog<bool>(
+    final n = await showDialog<String>(
       context: context,
-      builder: (dlg) => AlertDialog(
-        title: const Text('新しいメモ', style: TextStyle(fontSize: 15)),
-        content: PassSecureTextField(controller: name, label: 'ファイル名（.txt / .md）'),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(dlg).pop(false), child: const Text('キャンセル')),
-          FilledButton(onPressed: () => Navigator.of(dlg).pop(true), child: const Text('作成')),
-        ],
+      builder: (_) => const _PassNameInputDialog(
+        title: '新しいメモ',
+        label: 'ファイル名（.txt / .md）',
+        initialText: 'メモ.md',
+        confirmLabel: '作成',
       ),
     );
-    final n = name.text.trim();
-    name.dispose();
-    if (ok != true || n.isEmpty) return;
+    if (n == null || n.isEmpty || !mounted) return;
     final fileName = n.endsWith('.txt') || n.endsWith('.md') ? n : '$n.md';
     try {
       await ref.read(passChannelProvider).mediaAddText(fileName, Uint8List.fromList(utf8.encode('')));
-      await _reload();
+      if (mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     }
@@ -202,34 +197,31 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
           );
           if (!ok || !mounted) return;
           final dir = await Navigator.of(context).push<String>(DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFolder)));
-          if (dir == null) return;
+          if (dir == null || !mounted) return;
           final path = await ch.mediaExport(item.id, dir);
           if (mounted) showPassSnack(context, '書き出しました: $path');
         case 'share':
           if (!mounted) return;
           await sharePassCapsule(context, ref, [item.id]);
         case 'rename':
-          final c = TextEditingController(text: item.name);
-          final ok = await showDialog<bool>(
+          final name = await showDialog<String>(
             context: context,
-            builder: (dlg) => AlertDialog(
-              title: const Text('名前を変更', style: TextStyle(fontSize: 15)),
-              content: PassSecureTextField(controller: c, label: '名前'),
-              actions: [
-                TextButton(onPressed: () => Navigator.of(dlg).pop(false), child: const Text('キャンセル')),
-                FilledButton(onPressed: () => Navigator.of(dlg).pop(true), child: const Text('変更')),
-              ],
+            builder: (_) => _PassNameInputDialog(
+              title: '名前を変更',
+              label: '名前',
+              initialText: item.name,
+              confirmLabel: '変更',
             ),
           );
-          final name = c.text.trim();
-          c.dispose();
-          if (ok == true && name.isNotEmpty) await ch.mediaRename(item.id, name);
+          if (name != null && name.isNotEmpty && mounted) {
+            await ch.mediaRename(item.id, name);
+          }
         case 'delete':
           if (!mounted) return;
           final ok = await showPassConfirm(context, title: '「${item.name}」を削除しますか？', body: '金庫から削除すると元に戻せません。', confirm: '削除', danger: true);
-          if (ok) await ch.mediaDelete(item.id);
+          if (ok && mounted) await ch.mediaDelete(item.id);
       }
-      await _reload();
+      if (mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     }
@@ -277,7 +269,7 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
                                 key: ValueKey('pass_media_${item.id}'),
                                 onTap: () async {
                                   await Navigator.of(context).push(DaytoolPageRoute<void>(builder: (_) => PassMediaViewerScreen(item: item, siblings: _items)));
-                                  await _reload();
+                                  if (mounted) await _reload();
                                 },
                                 onLongPress: () => _itemMenu(item),
                                 child: Column(
@@ -288,6 +280,7 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
                                         borderRadius: BorderRadius.circular(8),
                                         child: item.hasThumb
                                             ? PassSecureImage(
+                                                key: ValueKey('pass_thumb_${item.id}'),
                                                 load: () => ref.read(passChannelProvider).mediaThumb(item.id),
                                                 targetWidth: (cell * dpr).round(),
                                               )
@@ -320,6 +313,49 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
   }
 }
 
+class _PassNameInputDialog extends StatefulWidget {
+  const _PassNameInputDialog({
+    required this.title,
+    required this.label,
+    required this.initialText,
+    required this.confirmLabel,
+  });
+
+  final String title;
+  final String label;
+  final String initialText;
+  final String confirmLabel;
+
+  @override
+  State<_PassNameInputDialog> createState() => _PassNameInputDialogState();
+}
+
+class _PassNameInputDialogState extends State<_PassNameInputDialog> {
+  late final TextEditingController _ctrl = TextEditingController(text: widget.initialText);
+
+  @override
+  void dispose() {
+    _ctrl.clear();
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title, style: const TextStyle(fontSize: 15)),
+      content: PassSecureTextField(controller: _ctrl, label: widget.label),
+      actions: [
+        TextButton(onPressed: () => Navigator.of(context).pop(), child: const Text('キャンセル')),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
 class _ImportConfirmDialog extends StatefulWidget {
   const _ImportConfirmDialog({required this.estimate, required this.count, required this.settings});
 
@@ -332,7 +368,7 @@ class _ImportConfirmDialog extends StatefulWidget {
 }
 
 class _ImportConfirmDialogState extends State<_ImportConfirmDialog> {
-  bool _strip = true;
+  late bool _strip = widget.settings.stripJpeg || widget.settings.stripPng || widget.settings.stripVideo;
 
   @override
   Widget build(BuildContext context) {

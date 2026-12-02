@@ -480,8 +480,9 @@ object ItizuPrivacyExporter {
         points: List<TrackSample>,
         trimMeters: Double = DEFAULT_START_PRIVACY_TRIM_M,
     ): List<TrackSample> {
-        if (!trimMeters.isFinite() || trimMeters <= 0.0 || points.isEmpty()) return points
-        return points.filter { it.cumulativeDistanceM.isFinite() && it.cumulativeDistanceM >= trimMeters }
+        val safeTrim = if (trimMeters.isFinite()) trimMeters else DEFAULT_START_PRIVACY_TRIM_M
+        if (safeTrim <= 0.0 || points.isEmpty()) return points
+        return points.filter { it.cumulativeDistanceM.isFinite() && it.cumulativeDistanceM >= safeTrim }
     }
 
     private fun escapeXml(raw: String): String {
@@ -505,9 +506,10 @@ object ItizuPrivacyExporter {
         applyPrivacyTrim: Boolean = true,
         trimMeters: Double = DEFAULT_START_PRIVACY_TRIM_M,
     ): String {
-        val kept = if (applyPrivacyTrim) trimStartZone(points, trimMeters) else points
+        val safeTrim = if (trimMeters.isFinite() && trimMeters >= 0.0) trimMeters else DEFAULT_START_PRIVACY_TRIM_M
+        val kept = if (applyPrivacyTrim) trimStartZone(points, safeTrim) else points
         val escaped = escapeXml(trackName)
-        val safeTrimInt = if (trimMeters.isFinite() && trimMeters >= 0.0) trimMeters.toInt() else 0
+        val safeTrimInt = safeTrim.toInt()
         val sb = StringBuilder()
         sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
         sb.appendLine("""<gpx version="1.1" creator="DAYTOOL Country Itizu" xmlns="http://www.topografix.com/GPX/1/1">""")
@@ -524,7 +526,7 @@ object ItizuPrivacyExporter {
             timeZone = java.util.TimeZone.getTimeZone("UTC")
         }
         for (p in kept) {
-            if (!p.lat.isFinite() || !p.lon.isFinite()) continue
+            if (!p.lat.isFinite() || !p.lon.isFinite() || p.lat !in -90.0..90.0 || p.lon !in -180.0..180.0) continue
             val ele = if (p.elevationM.isFinite()) p.elevationM else 0.0
             val iso = isoFmt.format(java.util.Date(p.timestampUtcMs))
             val latStr = java.lang.String.format(java.util.Locale.US, "%.6f", p.lat)

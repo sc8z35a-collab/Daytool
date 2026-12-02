@@ -176,8 +176,11 @@ object SimBenchGatePolicy {
         if (!is64Bit) {
             reasons += "REQUIRES_64BIT_ABI"
         }
-        if (trustTier.isBlank() || trustTier.equals("tier_d", ignoreCase = true)) {
+        val normalizedTier = trustTier.trim().lowercase(java.util.Locale.US)
+        if (normalizedTier == "tier_d") {
             reasons += "SECUA_Z2_TIER_D_LOCKDOWN"
+        } else if (normalizedTier != "tier_a" && normalizedTier != "tier_b" && normalizedTier != "tier_c") {
+            reasons += "SECUA_Z2_UNKNOWN_TIER"
         }
         if (!debugBuild && !deviceSecure) {
             reasons += "DEVICE_CREDENTIAL_REQUIRED"
@@ -241,6 +244,12 @@ object SimBenchGatePolicy {
         var inString = false
         var escaped = false
         val bareToken = StringBuilder()
+        fun isForbiddenBareToken(): Boolean {
+            if (bareToken.isEmpty()) return false
+            val tok = bareToken.toString()
+            bareToken.setLength(0)
+            return tok.equals("NaN", ignoreCase = true) || tok.equals("Infinity", ignoreCase = true)
+        }
         for (ch in trimmed) {
             if (inString) {
                 if (escaped) {
@@ -254,12 +263,8 @@ object SimBenchGatePolicy {
             }
             if (ch.isLetter()) {
                 bareToken.append(ch)
-            } else if (bareToken.isNotEmpty()) {
-                val tok = bareToken.toString()
-                if (tok.equals("NaN", ignoreCase = true) || tok.equals("Infinity", ignoreCase = true)) {
-                    return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
-                }
-                bareToken.setLength(0)
+            } else if (isForbiddenBareToken()) {
+                return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
             }
             when (ch) {
                 '"' -> inString = true
@@ -277,13 +282,16 @@ object SimBenchGatePolicy {
                 }
             }
         }
+        if (isForbiddenBareToken()) {
+            return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
+        }
         if (depth != 0 || inString) {
             return QuarantineInspection(false, sha, rawBytes.size, "TRUNCATED_JSON")
         }
-        if (trimmed.contains("glsl", ignoreCase = true) ||
-            trimmed.contains("spirv", ignoreCase = true) ||
-            trimmed.contains("<script", ignoreCase = true)
-        ) {
+        if (trimmed.contains("<script", ignoreCase = true)) {
+            return QuarantineInspection(false, sha, rawBytes.size, "EMBEDDED_SCRIPT_FORBIDDEN")
+        }
+        if (trimmed.contains("glsl", ignoreCase = true) || trimmed.contains("spirv", ignoreCase = true)) {
             return QuarantineInspection(false, sha, rawBytes.size, "CUSTOM_SHADER_FORBIDDEN")
         }
         return QuarantineInspection(true, sha, rawBytes.size, "")

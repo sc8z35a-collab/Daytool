@@ -405,6 +405,7 @@ object TeppekiCrypto {
     fun parseAttestation(extensionValue: ByteArray): AttestationRecord? = try {
         val wrapper = readTlv(extensionValue, 0)
         require(wrapper.tagClass == CLASS_UNIVERSAL && wrapper.tagNumber == TAG_OCTET_STRING)
+        require(wrapper.next == extensionValue.size)
         val description = readTlv(extensionValue, wrapper.valueStart, wrapper.valueEnd)
         require(description.tagClass == CLASS_UNIVERSAL && description.constructed && description.tagNumber == TAG_SEQUENCE)
         val fields = children(extensionValue, description)
@@ -563,11 +564,14 @@ object TeppekiCrypto {
     ): Boolean {
         val method = htm.trim().uppercase()
         if (method != "GET" && method != "POST") return false
+        if (htu.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmedUrl = htu.trim()
         if (trimmedUrl.isEmpty() || trimmedUrl.length > 512) return false
         if (trimmedUrl.contains('?') ||
             trimmedUrl.contains('#') ||
-            trimmedUrl.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7F }
+            trimmedUrl.contains('\\') ||
+            trimmedUrl.contains('@') ||
+            trimmedUrl.any { it.isWhitespace() }
         ) {
             return false
         }
@@ -581,6 +585,7 @@ object TeppekiCrypto {
         if (host.isEmpty() || parsed.rawUserInfo != null || parsed.rawQuery != null || parsed.rawFragment != null) {
             return false
         }
+        if (parsed.port != -1 && parsed.port !in 1..65535) return false
         val schemeOk = scheme == "https" ||
             (allowInsecureLocalhost && scheme == "http" && (host == "localhost" || host == "127.0.0.1"))
         if (!schemeOk) return false

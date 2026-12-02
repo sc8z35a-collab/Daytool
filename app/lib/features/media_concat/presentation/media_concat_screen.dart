@@ -78,7 +78,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
       isScrollControlled: true,
       builder: (_) => const MediaStorePickerSheet(),
     );
-    if (picked != null && picked.isNotEmpty) {
+    if (picked != null && picked.isNotEmpty && mounted) {
       ref.read(timelineControllerProvider.notifier).appendNativeItems(picked);
     }
   }
@@ -298,6 +298,8 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
       return;
     }
 
+    final timelineCtrl = ref.read(timelineControllerProvider.notifier);
+    var sheetClosing = false;
     showModalBottomSheet<void>(
       context: context,
       builder: (sheetCtx) => SafeArea(
@@ -357,14 +359,22 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                           color: DaytoolColors.inkMuted,
                         ),
                         onPressed: () async {
-                          await ref
-                              .read(timelineControllerProvider.notifier)
-                              .deleteAutoSave(s.draftId);
-                          if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                          if (sheetClosing) return;
+                          sheetClosing = true;
+                          await timelineCtrl.deleteAutoSave(s.draftId);
+                          if (sheetCtx.mounted &&
+                              (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
+                            Navigator.of(sheetCtx).pop();
+                          }
                         },
                       ),
                       onTap: () async {
-                        Navigator.of(sheetCtx).pop();
+                        if (sheetClosing) return;
+                        sheetClosing = true;
+                        if (sheetCtx.mounted &&
+                            (ModalRoute.of(sheetCtx)?.isCurrent ?? false)) {
+                          Navigator.of(sheetCtx).pop();
+                        }
                         await _restoreAutoSave(s.draftId);
                       },
                     );
@@ -385,7 +395,7 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
     if (!mounted) return;
     if (ok) {
       HapticFeedback.lightImpact();
-      ScaffoldMessenger.of(context).showSnackBar(
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         const SnackBar(content: Text('自動保存から作業を復元しました')),
       );
     }
@@ -395,8 +405,8 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => SizedBox(
-        height: MediaQuery.of(context).size.height * 0.84,
+      builder: (sheetCtx) => SizedBox(
+        height: MediaQuery.of(sheetCtx).size.height * 0.84,
         child: Column(
           children: [
             Padding(
@@ -410,7 +420,11 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
                   const Spacer(),
                   IconButton(
                     icon: const Icon(Icons.close_rounded, size: 20),
-                    onPressed: () => Navigator.of(context).pop(),
+                    onPressed: () {
+                      if (ModalRoute.of(sheetCtx)?.isCurrent ?? false) {
+                        Navigator.of(sheetCtx).pop();
+                      }
+                    },
                   ),
                 ],
               ),
@@ -425,8 +439,10 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
 
   Future<void> _openBatchDurationDialog() async {
     final timeline = ref.read(timelineControllerProvider);
+    final timelineCtrl = ref.read(timelineControllerProvider.notifier);
     final hasSelection = timeline.selectedIds.isNotEmpty;
     var ticks = timeline.defaultImageTicks;
+    var applying = false;
 
     await showDialog<void>(
       context: context,
@@ -485,18 +501,26 @@ class _MediaConcatScreenState extends ConsumerState<MediaConcatScreen>
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(dlgCtx).pop(),
+              onPressed: () {
+                if (ModalRoute.of(dlgCtx)?.isCurrent ?? false) {
+                  Navigator.of(dlgCtx).pop();
+                }
+              },
               child: const Text('キャンセル'),
             ),
             FilledButton(
               onPressed: () async {
-                final ctrl = ref.read(timelineControllerProvider.notifier);
+                if (applying) return;
+                applying = true;
                 if (hasSelection) {
-                  ctrl.applyDurationTicksToSelected(ticks);
+                  timelineCtrl.applyDurationTicksToSelected(ticks);
                 } else {
-                  await ctrl.applyDurationTicksToAllImages(ticks);
+                  await timelineCtrl.applyDurationTicksToAllImages(ticks);
                 }
-                if (dlgCtx.mounted) Navigator.of(dlgCtx).pop();
+                if (dlgCtx.mounted &&
+                    (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
+                  Navigator.of(dlgCtx).pop();
+                }
               },
               child: const Text('適用'),
             ),

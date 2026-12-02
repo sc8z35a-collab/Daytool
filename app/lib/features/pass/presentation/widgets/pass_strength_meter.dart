@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../../../core/theme/daytool_theme.dart';
+import '../../data/pass_channel.dart';
 import '../../data/pass_models.dart';
 import '../../state/pass_controller.dart';
 import '../../state/pass_secure_buffer.dart';
@@ -18,32 +19,43 @@ Color passLevelColor(PassJudgeLevel level) => switch (level) {
 /// Re-evaluates [buffer] with the Rust judge on every keystroke and reports the result.
 /// Out-of-order answers are ignored (only the latest keystroke counts).
 class PassJudgeWatcher {
-  PassJudgeWatcher({required this.ref, required this.buffer, required this.onResult}) {
+  PassJudgeWatcher({required this.ref, required this.buffer, required this.onResult})
+      : _channel = ref.read(passChannelProvider) {
     buffer.addListener(_changed);
   }
 
   final WidgetRef ref;
   final PassSecureBuffer buffer;
   final void Function(PassJudgeResult? result) onResult;
+  final PassChannel _channel;
   int _seq = 0;
+  bool _disposed = false;
 
   void _changed() => unawaited(evaluate());
 
   Future<void> evaluate() async {
+    if (_disposed) return;
     final seq = ++_seq;
     if (buffer.isEmpty) {
       onResult(null);
       return;
     }
+    final copy = buffer.takeCopy();
     try {
-      final r = await ref.read(passChannelProvider).evaluatePassword(buffer.takeCopy());
-      if (seq == _seq) onResult(r);
+      final r = await _channel.evaluatePassword(copy);
+      if (!_disposed && seq == _seq) onResult(r);
     } catch (_) {
-      if (seq == _seq) onResult(null);
+      if (!_disposed && seq == _seq) onResult(null);
+    } finally {
+      copy.fillRange(0, copy.length, 0);
     }
   }
 
-  void dispose() => buffer.removeListener(_changed);
+  void dispose() {
+    _disposed = true;
+    _seq++;
+    buffer.removeListener(_changed);
+  }
 }
 
 /// Real-time 4-level gauge: red「危険」 / orange「ブロック対象」 / blue「OK」 / green「完全OK」,

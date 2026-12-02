@@ -7,14 +7,15 @@ class ItizuChannel {
   static const MethodChannel _methods = MethodChannel('io.github.sc8z35a.daytool/itizu');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/itizu_events');
 
-  Stream<Map<String, dynamic>> events() {
-    return _events.receiveBroadcastStream().map((dynamic raw) {
-      if (raw is Map) {
-        return raw.map((k, v) => MapEntry(k.toString(), v));
-      }
-      return <String, dynamic>{};
-    });
-  }
+  static final Stream<Map<String, dynamic>> _eventsStream =
+      _events.receiveBroadcastStream().map((dynamic raw) {
+        if (raw is Map) {
+          return raw.map((k, v) => MapEntry(k.toString(), v));
+        }
+        return <String, dynamic>{};
+      });
+
+  Stream<Map<String, dynamic>> events() => _eventsStream;
 
   Future<Map<String, dynamic>> checkEnvironment() async {
     final res = await _methods.invokeMapMethod<String, dynamic>('checkEnvironment');

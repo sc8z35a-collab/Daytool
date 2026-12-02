@@ -22,14 +22,20 @@ object PathPolicy {
     fun isWithin(root: String, candidate: String): Boolean {
         val r = root.trimEnd('/')
         if (r.isEmpty()) return false
-        return candidate == r || candidate.startsWith("$r/")
+        val c = candidate.trimEnd('/')
+        if (c.isEmpty()) return false
+        return c == r || c.startsWith("$r/")
     }
 
-    fun depth(root: String, candidate: String): Int =
-        candidate.removePrefix(root.trimEnd('/')).split('/').count { it.isNotEmpty() }
+    fun depth(root: String, candidate: String): Int {
+        if (!isWithin(root, candidate)) return Int.MAX_VALUE
+        return candidate.trimEnd('/').removePrefix(root.trimEnd('/')).split('/').count { it.isNotEmpty() }
+    }
 
     fun isForbidden(root: String, candidate: String): Boolean {
-        val rel = candidate.removePrefix(root.trimEnd('/')).trimStart('/').lowercase()
+        val r = root.trimEnd('/')
+        if (r.isEmpty()) return true
+        val rel = candidate.trimEnd('/').removePrefix(r).trimStart('/').lowercase()
         return rel == "android/data" || rel.startsWith("android/data/") ||
             rel == "android/obb" || rel.startsWith("android/obb/")
     }

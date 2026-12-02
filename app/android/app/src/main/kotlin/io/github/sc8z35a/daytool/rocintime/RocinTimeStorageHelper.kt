@@ -94,7 +94,14 @@ class RocinTimeStorageHelper(private val context: Context) {
         checkFreeSpace(availableSpaceBytes(), estimatedCapsuleBytes)
     }
 
+    private fun requireContentUri(uri: Uri) {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            throw SecurityException("許可されていない URI スキームです（content:// のみ許可）")
+        }
+    }
+
     fun queryUriMetadata(uri: Uri): StagedFileInfo {
+        requireContentUri(uri)
         var name = "item"
         var size = 0L
         val cr = context.contentResolver
@@ -129,6 +136,7 @@ class RocinTimeStorageHelper(private val context: Context) {
     }
 
     fun copyUriToFile(uri: Uri, dest: File, maxBytes: Long = Long.MAX_VALUE): Long {
+        requireContentUri(uri)
         require(maxBytes >= 0L) { "maxBytes must be non-negative" }
         val cr = context.contentResolver
         val input = cr.openInputStream(uri)

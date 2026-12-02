@@ -33,15 +33,24 @@ class ExportServiceChannel {
   static const _eventChannel =
       EventChannel('io.github.sc8z35a.daytool/export_events');
 
-  Stream<ExportServiceEvent> get events =>
-      _eventChannel.receiveBroadcastStream().map((dynamic raw) {
-        final map = raw is Map<Object?, Object?> ? raw : const <Object?, Object?>{};
-        final type = map['type']?.toString();
-        if (type == 'fgs_timeout') {
-          return const ExportServiceEvent(type: ExportServiceEventType.fgsTimeout);
-        }
-        return const ExportServiceEvent(type: ExportServiceEventType.cancelRequested);
-      });
+  static final Stream<ExportServiceEvent> _eventsStream =
+      _eventChannel.receiveBroadcastStream().asyncExpand<ExportServiceEvent>(
+        (dynamic raw) async* {
+          if (raw is! Map<Object?, Object?>) return;
+          final type = raw['type']?.toString();
+          if (type == 'fgs_timeout') {
+            yield const ExportServiceEvent(
+              type: ExportServiceEventType.fgsTimeout,
+            );
+          } else if (type == 'cancel_requested') {
+            yield const ExportServiceEvent(
+              type: ExportServiceEventType.cancelRequested,
+            );
+          }
+        },
+      );
+
+  Stream<ExportServiceEvent> get events => _eventsStream;
 
   Future<bool> requestNotificationPermission() async {
     try {
