@@ -22,18 +22,41 @@ OUT="${ROOT}/app/android/app/src/main/jniLibs"
 ABIS="${ROCINTIME_ABIS:-arm64-v8a x86_64}"
 # NDK platform level 35/36 for 16 KB ELF page alignment & modern bionic.
 MIN_API="${ROCINTIME_MIN_API:-35}"
+if [[ ! "${MIN_API}" =~ ^[0-9]+$ ]]; then
+  echo "::error::ROCINTIME_MIN_API must be numeric (got '${MIN_API}')" >&2
+  exit 2
+fi
+if [[ $# -gt 1 ]]; then
+  echo "Usage: $0 [--verify-only | --wasm]" >&2
+  exit 2
+fi
 MODE="${1:-build}"
+case "${MODE}" in
+  build|--verify-only|--wasm) ;;
+  *)
+    echo "Usage: $0 [--verify-only | --wasm]" >&2
+    exit 2
+    ;;
+esac
+
+sha512_file() {
+  if command -v sha512sum >/dev/null 2>&1; then
+    sha512sum "$1" | awk '{print $1}'
+  else
+    shasum -a 512 "$1" | awk '{print $1}'
+  fi
+}
 
 if [[ "${MODE}" == "--wasm" ]]; then
   echo "Building 2036 standalone WASI decryptor (wasm32-wasip2, release)..."
-  (cd "${CRATE}" && cargo build --target wasm32-wasip2 --no-default-features --bin rocintime_wasm --release)
+  (cd "${CRATE}" && cargo build --locked --target wasm32-wasip2 --no-default-features --bin rocintime_wasm --release)
   WASM="${CRATE}/target/wasm32-wasip2/release/rocintime_wasm.wasm"
   if [[ ! -f "${WASM}" ]]; then
     echo "::error::missing ${WASM}" >&2
     exit 1
   fi
   SIZE="$(stat -c %s "${WASM}" 2>/dev/null || stat -f %z "${WASM}")"
-  SHA512="$(sha512sum "${WASM}" | awk '{print $1}')"
+  SHA512="$(sha512_file "${WASM}")"
   echo "ok wasm32-wasip2: ${SIZE} bytes, sha512=${SHA512}"
   exit 0
 fi
@@ -43,9 +66,32 @@ find_ndk() {
   if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then echo "${ANDROID_NDK_LATEST_HOME}"; return; fi
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" && -d "${sdk}/ndk" ]]; then
-    ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -1
-    return
+    local -a dirs=()
+    local d
+    shopt -s nullglob
+    for d in "${sdk}"/ndk/*; do
+      [[ -d "${d}" ]] && dirs+=("${d}")
+    done
+    shopt -u nullglob
+    if (( ${#dirs[@]} > 0 )); then
+      printf '%s\n' "${dirs[@]}" | sort -V | tail -n 1
+      return
+    fi
   fi
+  echo ""
+}
+
+find_objdump() {
+  local p
+  shopt -s nullglob
+  for p in "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump; do
+    if [[ -x "${p}" ]]; then
+      shopt -u nullglob
+      echo "${p}"
+      return
+    fi
+  done
+  shopt -u nullglob
   echo ""
 }
 
@@ -55,7 +101,7 @@ if [[ -z "${NDK}" ]]; then
   exit 1
 fi
 export ANDROID_NDK_HOME="${NDK}"
-OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump 2>/dev/null | head -1)"
+OBJDUMP="$(find_objdump)"
 if [[ -z "${OBJDUMP}" ]]; then
   echo "::error::llvm-objdump not found in ${NDK}" >&2
   exit 1
@@ -65,7 +111,7 @@ if [[ "${MODE}" != "--verify-only" ]]; then
   # Guard: release Android .so MUST NEVER enable `test-short-lock`.
   targets=()
   for abi in ${ABIS}; do targets+=(-t "${abi}"); done
-  (cd "${CRATE}" && cargo ndk "${targets[@]}" --platform "${MIN_API}" -o "${OUT}" build --release --features android-jni)
+  (cd "${CRATE}" && cargo ndk "${targets[@]}" --platform "${MIN_API}" -o "${OUT}" build --release --locked --features android-jni)
 fi
 
 status=0

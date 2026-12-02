@@ -52,6 +52,17 @@ const BLOCKED_ACCESS_RISK_SIGNALS = new Set([
   'KNOWN_INSTALLED_CONTROLLING',
 ]);
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export async function verifyPlayIntegrityToken(options: {
   integrityToken: string;
   expectedPackageName: string;
@@ -61,6 +72,18 @@ export async function verifyPlayIntegrityToken(options: {
   fetcher?: typeof fetch;
   nowMs?: number;
 }): Promise<PlayIntegrityVerdict> {
+  if (
+    !options.expectedPackageName.trim() ||
+    /[\s\x00-\x1f\x7f]/.test(options.expectedPackageName) ||
+    !options.accessToken.trim() ||
+    /[\r\n\x00]/.test(options.accessToken)
+  ) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid Play Integrity verifier configuration.');
+  }
+  if (!options.integrityToken.trim() || !options.expectedRequestHash.trim()) {
+    throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing Play Integrity token or request hash.');
+  }
+
   const fetcher = options.fetcher ?? fetch;
   const endpoint = `https://playintegrity.googleapis.com/v1/${encodeURIComponent(
     options.expectedPackageName,
@@ -104,15 +127,18 @@ export async function verifyPlayIntegrityToken(options: {
   }
 
   const payload = parsed.tokenPayloadExternal;
-  if (!payload || typeof payload !== 'object') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing tokenPayloadExternal.');
   }
 
   const req = payload.requestDetails;
   if (
     !req ||
+    typeof req !== 'object' ||
+    typeof req.requestPackageName !== 'string' ||
+    typeof req.requestHash !== 'string' ||
     req.requestPackageName !== options.expectedPackageName ||
-    req.requestHash !== options.expectedRequestHash
+    !constantTimeEqual(req.requestHash, options.expectedRequestHash)
   ) {
     throw new HttpError(401, 'PLAY_INTEGRITY_BINDING_MISMATCH', 'Play Integrity request binding mismatch.');
   }
@@ -126,7 +152,8 @@ export async function verifyPlayIntegrityToken(options: {
 
   if (
     payload.appIntegrity?.packageName !== undefined &&
-    payload.appIntegrity.packageName !== options.expectedPackageName
+    (typeof payload.appIntegrity.packageName !== 'string' ||
+      payload.appIntegrity.packageName !== options.expectedPackageName)
   ) {
     throw new HttpError(401, 'PLAY_INTEGRITY_BINDING_MISMATCH', 'Play Integrity app package mismatch.');
   }

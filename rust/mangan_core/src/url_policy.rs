@@ -89,6 +89,9 @@ pub fn normalize_and_validate_url(
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(ManganError::InvalidInput("url_contains_control_chars"));
     }
+    if trimmed.contains('\\') {
+        return Err(ManganError::InvalidInput("url_contains_backslash"));
+    }
 
     let mut parsed =
         Url::parse(trimmed).map_err(|_| ManganError::InvalidInput("url_parse_failed"))?;
@@ -153,7 +156,7 @@ pub fn normalize_and_validate_url(
         }
     };
 
-    // Strip tracking query parameters while preserving functional parameters.
+    // Strip tracking query parameters while preserving original encoding when none are removed.
     let mut stripped_count = 0usize;
     if parsed.query().is_some() {
         let kept: Vec<(String, String)> = parsed
@@ -168,13 +171,15 @@ pub fn normalize_and_validate_url(
                 }
             })
             .collect();
-        if kept.is_empty() {
-            parsed.set_query(None);
-        } else {
-            let mut pairs = parsed.query_pairs_mut();
-            pairs.clear();
-            for (k, v) in kept {
-                pairs.append_pair(&k, &v);
+        if stripped_count > 0 {
+            if kept.is_empty() {
+                parsed.set_query(None);
+            } else {
+                let mut pairs = parsed.query_pairs_mut();
+                pairs.clear();
+                for (k, v) in kept {
+                    pairs.append_pair(&k, &v);
+                }
             }
         }
     }
@@ -207,22 +212,28 @@ pub fn validate_public_hostname(host: &str) -> Result<()> {
         return Err(ManganError::InvalidInput("hostname_contains_invalid_chars"));
     }
 
-    // Handle bracketed or bare IP literals first so `[::ffff:127.0.0.1]` cannot slip past.
-    let unbracketed = if trimmed.starts_with('[') || trimmed.ends_with(']') {
+    // Handle bracketed IPv6 and bare IP literals first so `[::ffff:127.0.0.1]` cannot slip past
+    // and malformed bracketed IPv4 literals like `[1.1.1.1]` are rejected.
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
         if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
             return Err(ManganError::InvalidInput("mismatched_ipv6_brackets"));
         }
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let v6 = inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| ManganError::InvalidInput("invalid_ipv6_literal"))?;
+        if is_forbidden_ip(IpAddr::V6(v6)) {
+            return Err(ManganError::SsrfBlocked("forbidden_ip_address"));
+        }
+        return Ok(());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
         if is_forbidden_ip(ip) {
             return Err(ManganError::SsrfBlocked("forbidden_ip_address"));
         }
         return Ok(());
     }
-    if trimmed.starts_with('[') || trimmed.contains(':') {
+    if trimmed.contains(':') {
         return Err(ManganError::InvalidInput("invalid_ipv6_literal"));
     }
 
@@ -241,11 +252,15 @@ pub fn validate_public_hostname(host: &str) -> Result<()> {
         || lower == "ip6-localhost"
         || lower == "ip6-loopback"
         || lower == "home.arpa"
+        || lower == "arpa"
         || lower.ends_with(".local")
         || lower.ends_with(".internal")
+        || lower.ends_with(".intranet")
+        || lower.ends_with(".corp")
+        || lower.ends_with(".home")
         || lower.ends_with(".localdomain")
         || lower.ends_with(".lan")
-        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".arpa")
         || lower.ends_with(".onion")
     {
         return Err(ManganError::SsrfBlocked("local_or_special_hostname"));
@@ -323,6 +338,7 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
         || o[0] == 0 // 0.0.0.0/8 "this host"
         || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT (RFC 6598)
         || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 192.88.99.0/24 deprecated 6to4 relay (RFC 7526)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 benchmarking
         || o[0] >= 240 // 240.0.0.0/4 reserved
 }
@@ -355,7 +371,8 @@ fn is_tracking_param(lower_key: &str) -> bool {
 }
 
 fn has_punycode_label(host: &str) -> bool {
-    host.split('.').any(|label| label.starts_with("xn--"))
+    host.split('.')
+        .any(|label| label.len() >= 4 && label[..4].eq_ignore_ascii_case("xn--"))
 }
 
 /// Computes a conservative root/registrable domain key for cross-domain profile rotation (Idea #2).

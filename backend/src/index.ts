@@ -27,21 +27,34 @@ const SECURITY_HEADERS: Record<string, string> = {
 
 function parseAllowedOrigins(raw: string | undefined): Set<string> {
   if (!raw) return new Set();
-  return new Set(
-    raw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0 && s !== '*'),
-  );
+  const allowed = new Set<string>();
+  for (const entry of raw.split(',')) {
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        parsed.origin === trimmed
+      ) {
+        allowed.add(parsed.origin);
+      }
+    } catch {
+      // Ignore malformed origin entries.
+    }
+  }
+  return allowed;
 }
 
 function withSecurityAndCors(response: Response, request: Request, env: Env): Response {
   const headers = new Headers(response.headers);
   const origin = request.headers.get('origin');
   const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+  if (allowedOrigins.size > 0) {
+    headers.set('vary', 'Origin');
+  }
   if (origin && allowedOrigins.has(origin)) {
     headers.set('access-control-allow-origin', origin);
-    headers.set('vary', 'Origin');
     for (const [k, v] of Object.entries(CORS_BASE_HEADERS)) {
       headers.set(k, v);
     }
@@ -67,8 +80,12 @@ async function enforceRateLimit(
   route: string,
   errorMessage: string,
 ): Promise<void> {
-  const ip = request.headers.get('cf-connecting-ip');
+  const rawIp = request.headers.get('cf-connecting-ip');
+  const ip = rawIp?.trim();
   if (!ip || !limiter) return;
+  if (ip.length > 128 || /[\x00-\x1f\x7f]/.test(ip)) {
+    throw new HttpError(400, 'INVALID_CLIENT_IP', 'Malformed client IP header.');
+  }
   let allowed: boolean;
   try {
     allowed = (await limiter.limit({ key: `${route}:${ip}` })).success;
@@ -95,10 +112,15 @@ export async function routeRequest(
     return withSecurityAndCors(new Response(null, { status: 204 }), request, env);
   }
 
-  const url = new URL(request.url);
-  const path = url.pathname;
-
   try {
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      throw new HttpError(400, 'INVALID_URL', 'Malformed request URL.');
+    }
+    const path = url.pathname;
+
     if (request.method === 'GET' && path === '/v1/health') {
       return withSecurityAndCors(handleHealth(), request, env);
     }
@@ -148,7 +170,8 @@ export async function routeRequest(
       return withSecurityAndCors(await handleSync(request, env), request, env);
     }
 
-    throw new HttpError(404, 'NOT_FOUND', `Route ${request.method} ${path} not found.`);
+    const safePath = path.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 128);
+    throw new HttpError(404, 'NOT_FOUND', `Route ${request.method} ${safePath} not found.`);
   } catch (err) {
     if (err instanceof HttpError) {
       return withSecurityAndCors(

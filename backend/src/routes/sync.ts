@@ -41,6 +41,7 @@ interface ExportLogRow {
 
 /** Maximum rows returned per table in one delta page. */
 export const DELTA_PAGE_LIMIT = 500;
+const SAME_TS_DRAIN_LIMIT = 2000;
 
 /** Bound client clock skew ahead of server time to prevent cursor/LWW poisoning. */
 export const MAX_CLIENT_FUTURE_SKEW_MS = 60_000;
@@ -48,6 +49,11 @@ export const MAX_CLIENT_FUTURE_SKEW_MS = 60_000;
 function clampSyncTimestamp(clientUpdatedAt: number, serverTimeMs: number): number {
   const upperBound = serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS;
   return Math.min(Math.max(clientUpdatedAt, serverTimeMs), upperBound);
+}
+
+function clampDeletedAt(clientDeletedAt: number | null, serverTimeMs: number): number | null {
+  if (clientDeletedAt === null) return null;
+  return Math.min(clientDeletedAt, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS);
 }
 
 export async function handleSync(request: Request, env: Env): Promise<Response> {
@@ -114,6 +120,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
   // 2. LWW upsert for user settings (only overwrites when incoming updated_at >= stored updated_at)
   for (const s of body.settings) {
     const effectiveUpdatedAt = clampSyncTimestamp(s.updatedAt, serverTimeMs);
+    const effectiveDeletedAt = clampDeletedAt(s.deletedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
@@ -123,13 +130,14 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at
          WHERE excluded.updated_at >= user_settings.updated_at`,
-      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, s.deletedAt),
+      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, effectiveDeletedAt),
     );
   }
 
   // 3. Idempotent upsert for export logs (owned strictly by authenticated user)
   for (const log of body.exportLogs) {
     const effectiveUpdatedAt = clampSyncTimestamp(log.updatedAt, serverTimeMs);
+    const effectiveDeletedAt = clampDeletedAt(log.deletedAt, serverTimeMs);
     statements.push(
       env.DB.prepare(
         `INSERT INTO export_logs (
@@ -185,7 +193,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         log.outputDisplayName,
         log.createdAt,
         effectiveUpdatedAt,
-        log.deletedAt,
+        effectiveDeletedAt,
       ),
     );
   }
@@ -280,17 +288,19 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
   if (hasMoreLogs && remoteLogs.length > 0) {
     cutPoints.push(remoteLogs[remoteLogs.length - 1]!.updatedAt);
   }
-  const hasMore = cutPoints.length > 0;
+  let hasMore = cutPoints.length > 0;
   if (hasMore) {
     const minCut = Math.min(...cutPoints);
     if (minCut - 1 <= body.lastSyncedAt) {
       // Entire page shares timestamp `minCut`: drain remaining rows at `minCut` and advance cursor to `minCut`.
-      const [extraSettingsRes, extraLogsRes] = await env.DB.batch([
+      const [extraSettingsRes, extraLogsRes, moreSettingsRes, moreLogsRes] = await env.DB.batch([
         env.DB.prepare(
           `SELECT setting_key, setting_value, updated_at, deleted_at
            FROM user_settings
-           WHERE user_id = ?1 AND updated_at = ?2`,
-        ).bind(auth.userId, minCut),
+           WHERE user_id = ?1 AND updated_at = ?2
+           ORDER BY setting_key ASC
+           LIMIT ?3`,
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
         env.DB.prepare(
           `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
                   item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
@@ -298,7 +308,15 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
                   video_bitrate_bps, audio_bitrate_bps, predicted_size_bytes, actual_size_bytes,
                   status, error_message, output_display_name, created_at, updated_at, deleted_at
            FROM export_logs
-           WHERE user_id = ?1 AND updated_at = ?2`,
+           WHERE user_id = ?1 AND updated_at = ?2
+           ORDER BY id ASC
+           LIMIT ?3`,
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
+        env.DB.prepare(
+          `SELECT 1 AS has_row FROM user_settings WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
+        ).bind(auth.userId, minCut),
+        env.DB.prepare(
+          `SELECT 1 AS has_row FROM export_logs WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
         ).bind(auth.userId, minCut),
       ]);
       const seenKeys = new Set(remoteSettings.map((s) => s.settingKey));
@@ -347,6 +365,8 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         }
       }
       nextSyncedAt = minCut;
+      hasMore =
+        (moreSettingsRes?.results?.length ?? 0) > 0 || (moreLogsRes?.results?.length ?? 0) > 0;
     } else {
       nextSyncedAt = minCut - 1;
     }

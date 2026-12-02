@@ -10,15 +10,16 @@ import { sha256Hex } from './jwt.js';
 
 const DPOP_MAX_SKEW_SECONDS = 60;
 const DPOP_REPLAY_TTL_MS = 5 * 60 * 1000;
+const MAX_DPOP_HEADER_LENGTH = 8192;
 
-let tablesEnsured = false;
+let ensuredDbs = new WeakSet<D1Database>();
 
 export function resetSecuaZ2TablesCacheForTesting(): void {
-  tablesEnsured = false;
+  ensuredDbs = new WeakSet<D1Database>();
 }
 
 export async function ensureSecuaZ2Tables(env: Env): Promise<void> {
-  if (tablesEnsured) return;
+  if (ensuredDbs.has(env.DB)) return;
   await env.DB.batch([
     env.DB.prepare(
       `CREATE TABLE IF NOT EXISTS device_sessions (
@@ -44,7 +45,7 @@ export async function ensureSecuaZ2Tables(env: Env): Promise<void> {
        ON dpop_jti_replay (expires_at)`,
     ),
   ]);
-  tablesEnsured = true;
+  ensuredDbs.add(env.DB);
 }
 
 function uint8ArrayToBase64Url(bytes: Uint8Array): string {
@@ -70,7 +71,21 @@ function base64UrlToUint8Array(input: string): Uint8Array {
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
+  if (uint8ArrayToBase64Url(bytes) !== input) {
+    throw new Error('Non-canonical base64url encoding');
+  }
   return bytes;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 export async function sha256Base64Url(input: string): Promise<string> {
@@ -98,15 +113,21 @@ function validateEcP256PublicJwk(raw: unknown): EcP256PublicJwk {
     jwk.kty !== 'EC' ||
     jwk.crv !== 'P-256' ||
     typeof jwk.x !== 'string' ||
-    typeof jwk.y !== 'string' ||
-    jwk.x.length < 40 ||
-    jwk.x.length > 64 ||
-    jwk.y.length < 40 ||
-    jwk.y.length > 64 ||
-    !/^[A-Za-z0-9_-]+$/.test(jwk.x) ||
-    !/^[A-Za-z0-9_-]+$/.test(jwk.y)
+    typeof jwk.y !== 'string'
   ) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK must be an EC P-256 public key.');
+  }
+  let xBytes: Uint8Array;
+  let yBytes: Uint8Array;
+  try {
+    xBytes = base64UrlToUint8Array(jwk.x);
+    yBytes = base64UrlToUint8Array(jwk.y);
+  } catch {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK coordinates must be canonical base64url.');
+  }
+  // RFC 7518 §6.2.1.2/3: P-256 coordinates MUST be exactly 32 octets (256 bits).
+  if (xBytes.byteLength !== 32 || yBytes.byteLength !== 32) {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK coordinates must be 32-byte P-256 values.');
   }
   return { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y };
 }
@@ -126,7 +147,19 @@ export async function computeEcJwkThumbprint(jwk: EcP256PublicJwk): Promise<stri
 /** Computes the RFC 7638 `jkt` directly from a base64-encoded X.509 SPKI EC P-256 key. */
 export async function spkiBase64ToJkt(spkiBase64: string): Promise<string | null> {
   try {
-    const binary = atob(spkiBase64);
+    const trimmed = spkiBase64.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 512 ||
+      trimmed.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
+    ) {
+      return null;
+    }
+    const binary = atob(trimmed);
+    if (binary.length < 59 || binary.length > 128) {
+      return null;
+    }
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     const key = await crypto.subtle.importKey(
@@ -170,6 +203,9 @@ export async function consumeSingleUseToken(
   ttlMs: number = DPOP_REPLAY_TTL_MS,
   nowMs: number = Date.now(),
 ): Promise<boolean> {
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Single-use token TTL must be positive.');
+  }
   await ensureSecuaZ2Tables(env);
   const hash = await sha256Hex(`${namespace}:${rawToken}`);
   const expiresAt = nowMs + ttlMs;
@@ -207,7 +243,11 @@ export async function verifyDpopProof(
     nowSeconds?: number;
   },
 ): Promise<VerifiedDpopProof> {
-  const parts = dpopHeader.trim().split('.');
+  const trimmed = dpopHeader.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_DPOP_HEADER_LENGTH) {
+    throw new HttpError(401, 'DPOP_INVALID', 'Malformed DPoP proof JWT.');
+  }
+  const parts = trimmed.split('.');
   if (parts.length !== 3) {
     throw new HttpError(401, 'DPOP_INVALID', 'Malformed DPoP proof JWT.');
   }
@@ -218,10 +258,10 @@ export async function verifyDpopProof(
   let signature: Uint8Array;
   try {
     const parsedHeader: unknown = JSON.parse(
-      new TextDecoder().decode(base64UrlToUint8Array(headerB64)),
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(base64UrlToUint8Array(headerB64)),
     );
     const parsedPayload: unknown = JSON.parse(
-      new TextDecoder().decode(base64UrlToUint8Array(payloadB64)),
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(base64UrlToUint8Array(payloadB64)),
     );
     if (
       typeof parsedHeader !== 'object' ||
@@ -246,7 +286,7 @@ export async function verifyDpopProof(
 
   const jwk = validateEcP256PublicJwk(header.jwk);
   const jkt = await computeEcJwkThumbprint(jwk);
-  if (options.expectedJkt && jkt !== options.expectedJkt) {
+  if (options.expectedJkt && !constantTimeStringEqual(jkt, options.expectedJkt)) {
     throw new HttpError(401, 'DPOP_KEY_MISMATCH', 'DPoP proof key does not match bound token key.');
   }
 
@@ -287,7 +327,13 @@ export async function verifyDpopProof(
   if (htm !== options.method.toUpperCase()) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP htm does not match HTTP method.');
   }
-  if (htu !== normalizeHtu(options.url)) {
+  let expectedHtu: string;
+  try {
+    expectedHtu = normalizeHtu(options.url);
+  } catch {
+    throw new HttpError(401, 'DPOP_INVALID', 'Invalid request URL for DPoP verification.');
+  }
+  if (htu !== expectedHtu) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP htu does not match request URL.');
   }
   if (!jti.trim() || jti.length > 128 || /[\x00-\x1f\x7f]/.test(jti)) {
@@ -301,7 +347,7 @@ export async function verifyDpopProof(
 
   if (options.expectedAccessToken !== undefined) {
     const expectedAth = await sha256Base64Url(options.expectedAccessToken);
-    if (!ath || ath !== expectedAth) {
+    if (!ath || !constantTimeStringEqual(ath, expectedAth)) {
       throw new HttpError(401, 'DPOP_ATH_MISMATCH', 'DPoP ath does not match access token hash.');
     }
   }

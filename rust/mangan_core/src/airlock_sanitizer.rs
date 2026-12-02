@@ -41,6 +41,9 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     if raw_html.len() > MAX_AIRLOCK_HTML_BYTES {
         return Err(ManganError::PayloadTooLarge("airlock_html_exceeds_4mib"));
     }
+    if raw_html.as_bytes().contains(&0) {
+        return Err(ManganError::InvalidInput("airlock_html_contains_nul"));
+    }
     let validated_base = normalize_and_validate_url(source_url, true)?;
     let base_url = Url::parse(&validated_base.normalized_url)
         .map_err(|_| ManganError::InvalidInput("airlock_invalid_base_url"))?;
@@ -112,7 +115,7 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
         .url_relative(ammonia::UrlRelative::PassThrough)
         .attribute_filter(move |element, attribute, value| {
             if element == "a" && attribute == "href" {
-                let resolved = base_for_filter.join(value).ok()?;
+                let resolved = base_for_filter.join(value.trim()).ok()?;
                 let verdict = normalize_and_validate_url(resolved.as_str(), true).ok()?;
                 return Some(std::borrow::Cow::Owned(verdict.normalized_url));
             }
@@ -148,6 +151,59 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     })
 }
 
+fn strip_non_title_containers(html: &str) -> String {
+    let mut out = String::with_capacity(html.len().min(65_536));
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < html.len() {
+        let rest_lower = &lower[pos..];
+        let Some(lt) = rest_lower.find('<') else {
+            out.push_str(&html[pos..]);
+            break;
+        };
+        out.push_str(&html[pos..pos + lt]);
+        let tag_start = pos + lt;
+        let after_lt = &lower[tag_start..];
+        if let Some(after_comment) = after_lt.strip_prefix("<!--") {
+            if let Some(end) = after_comment.find("-->") {
+                pos = tag_start + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let mut skipped = false;
+        for block in ["script", "style", "svg", "template", "noscript"] {
+            let open_pat = format!("<{block}");
+            if let Some(rest_after_open) = after_lt.strip_prefix(&open_pat) {
+                let next = rest_after_open.as_bytes().first().copied();
+                if matches!(
+                    next,
+                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+                ) {
+                    let close_pat = format!("</{block}");
+                    if let Some(rel_close) = rest_after_open.find(&close_pat) {
+                        let close_start = tag_start + open_pat.len() + rel_close + close_pat.len();
+                        if let Some(gt) = lower[close_start..].find('>') {
+                            pos = close_start + gt + 1;
+                            skipped = true;
+                            break;
+                        }
+                    }
+                    pos = html.len();
+                    skipped = true;
+                    break;
+                }
+            }
+        }
+        if skipped {
+            continue;
+        }
+        out.push('<');
+        pos = tag_start + 1;
+    }
+    out
+}
+
 fn find_html_tag_open(lower: &str, tag: &str) -> Option<usize> {
     let needle = format!("<{tag}");
     let mut search_from = 0usize;
@@ -166,19 +222,49 @@ fn find_html_tag_open(lower: &str, tag: &str) -> Option<usize> {
     None
 }
 
-fn extract_html_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start_tag = find_html_tag_open(&lower, "title")?;
-    let after_open = html[start_tag..].find('>')? + start_tag + 1;
-    let end_rel = lower[after_open..].find("</title>")?;
-    let raw_title = &html[after_open..after_open + end_rel];
-    let decoded = decode_basic_entities(raw_title);
-    let collapsed: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        None
-    } else {
-        Some(collapsed.chars().take(180).collect())
+fn find_html_tag_close(lower: &str, tag: &str) -> Option<usize> {
+    let needle = format!("</{tag}");
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after = start + needle.len();
+        let tail = lower[after..].trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+        if tail.starts_with('>') {
+            return Some(start);
+        }
+        search_from = after;
     }
+    None
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let cleaned = strip_non_title_containers(html);
+    let lower = cleaned.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = find_html_tag_open(&lower[search_from..], "title") {
+        let start_tag = search_from + rel;
+        let gt_rel = cleaned[start_tag..].find('>')?;
+        let open_tag = &cleaned[start_tag..start_tag + gt_rel + 1];
+        let after_open = start_tag + gt_rel + 1;
+        // Skip self-closing `<title/>` tags instead of consuming the rest of the document.
+        if open_tag.trim_end_matches('>').trim_end().ends_with('/') {
+            search_from = after_open;
+            continue;
+        }
+        let end_rel = find_html_tag_close(&lower[after_open..], "title")?;
+        let raw_title = &cleaned[after_open..after_open + end_rel];
+        let decoded = decode_basic_entities(raw_title);
+        let filtered: String = decoded
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let collapsed: String = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        return Some(collapsed.chars().take(180).collect());
+    }
+    None
 }
 
 fn html_to_readable_text(sanitized_html: &str) -> String {
@@ -250,14 +336,16 @@ fn extract_validated_links(sanitized_html: &str, base_url: &Url) -> Vec<AirlockL
         };
         let attrs = &cursor[..tag_end];
         cursor = &cursor[tag_end + 1..];
-        let close = cursor.find("</a>").unwrap_or(0);
-        let label_raw = &cursor[..close];
-        if close > 0 {
+        let label_raw = if let Some(close) = cursor.find("</a>") {
+            let s = &cursor[..close];
             cursor = &cursor[close + 4..];
-        }
+            s
+        } else {
+            ""
+        };
 
         if let Some(href) = extract_href_attr(attrs) {
-            let resolved = match base_url.join(&decode_basic_entities(href)) {
+            let resolved = match base_url.join(decode_basic_entities(href).trim()) {
                 Ok(u) => u.to_string(),
                 Err(_) => continue,
             };
@@ -286,19 +374,38 @@ fn extract_validated_links(sanitized_html: &str, base_url: &Url) -> Vec<AirlockL
 }
 
 fn extract_href_attr(attrs: &str) -> Option<&str> {
-    let idx = attrs.find("href=\"")?;
-    let rest = &attrs[idx + 6..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let mut search_from = 0usize;
+    while let Some(rel) = attrs[search_from..].find("href=\"") {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0 || attrs.as_bytes()[idx - 1].is_ascii_whitespace();
+        if boundary_ok {
+            let rest = &attrs[idx + 6..];
+            let end = rest.find('"')?;
+            return Some(&rest[..end]);
+        }
+        search_from = idx + 6;
+    }
+    None
 }
 
 fn decode_basic_entities(input: &str) -> String {
     input
         .replace("&lt;", "<")
+        .replace("&#60;", "<")
         .replace("&gt;", ">")
+        .replace("&#62;", ">")
         .replace("&quot;", "\"")
+        .replace("&#34;", "\"")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#X27;", "'")
         .replace("&apos;", "'")
+        .replace("&#x2f;", "/")
+        .replace("&#x2F;", "/")
+        .replace("&#x3d;", "=")
+        .replace("&#x3D;", "=")
         .replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .replace("&#38;", "&")
         .replace("&amp;", "&")
 }
