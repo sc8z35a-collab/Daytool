@@ -282,7 +282,10 @@ impl CapsuleGeometry {
                         768 * KIB,
                         1024 * KIB,
                     ];
-                    let min_req = archive_raw_len.div_ceil(4 * KIB) * (4 * KIB);
+                    let min_req = archive_raw_len
+                        .div_ceil(4 * KIB)
+                        .checked_mul(4 * KIB)
+                        .ok_or_else(|| RocinError::Format("padded_plain_len overflow".into()))?;
                     let target_floor = if orig_content_bytes >= 10 * KIB {
                         16 * KIB
                     } else {
@@ -294,8 +297,8 @@ impl CapsuleGeometry {
                         .find(|&b| b >= archive_raw_len.max(target_floor))
                         .unwrap_or(1024 * KIB);
                     // Clamp so text stays well within 30x.
-                    let budget_cap_plain =
-                        ((orig_content_bytes.saturating_mul(12)) / (4 * KIB)) * (4 * KIB);
+                    let budget_cap_plain = ((orig_content_bytes.saturating_mul(12)) / (4 * KIB))
+                        .saturating_mul(4 * KIB);
                     if orig_content_bytes >= 2 * KIB && chosen > budget_cap_plain {
                         min_req.max(4 * KIB)
                     } else {
@@ -415,7 +418,9 @@ impl CapsuleGeometry {
         if super_stripe_idx >= self.super_stripe_count {
             return Err(RocinError::Format("super-stripe index out of range".into()));
         }
-        let max_chunks_per_super = (self.interleave_stripes * self.max_k_per_stripe) as u64;
+        let max_chunks_per_super = (self.interleave_stripes as u64)
+            .checked_mul(self.max_k_per_stripe as u64)
+            .ok_or_else(|| RocinError::Format("max_chunks_per_super overflow".into()))?;
         let start_chunk = super_stripe_idx
             .checked_mul(max_chunks_per_super)
             .ok_or_else(|| RocinError::Format("start_chunk overflow".into()))?;
@@ -423,7 +428,8 @@ impl CapsuleGeometry {
             .total_data_chunks
             .checked_sub(start_chunk)
             .ok_or_else(|| RocinError::Format("remaining chunks underflow".into()))?;
-        let super_chunks = remaining.min(max_chunks_per_super) as usize;
+        let super_chunks = usize::try_from(remaining.min(max_chunks_per_super))
+            .map_err(|_| RocinError::Format("super-stripe chunk count exceeds usize".into()))?;
         if super_chunks == 0 || super_chunks % self.interleave_stripes != 0 {
             return Err(RocinError::Format(
                 "super-stripe chunk count not divisible by interleave_stripes".into(),
@@ -497,7 +503,9 @@ impl CapsuleGeometry {
 
     /// Maximum continuous burst corruption (in bytes) tolerated inside a single full Super-Stripe.
     pub const fn max_continuous_burst_bytes(&self) -> u64 {
-        (self.interleave_stripes as u64) * (self.max_k_per_stripe as u64) * (self.shard_len as u64)
+        (self.interleave_stripes as u64)
+            .saturating_mul(self.max_k_per_stripe as u64)
+            .saturating_mul(self.shard_len as u64)
     }
 }
 

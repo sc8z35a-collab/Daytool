@@ -10,7 +10,7 @@ use ml_dsa::{KeyExport as _, Keypair as _, MlDsa65, Signature, SigningKey, Verif
 use ml_kem::{Decapsulate, Encapsulate, FromSeed, Kem, MlKem1024};
 use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{PassError, Result};
 use crate::secure::{random_array, SecureBuf};
@@ -21,6 +21,7 @@ pub const MLKEM_SEED_LEN: usize = 64;
 pub const X25519_LEN: usize = 32;
 pub const MLDSA65_PK_LEN: usize = 1952;
 pub const MLDSA65_SIG_LEN: usize = 3309;
+pub const MLDSA_MAX_CONTEXT_LEN: usize = 255;
 
 const HYBRID_LABEL: &[u8] = b"BPASS26/hybrid-kem/ML-KEM-1024+X25519/v1";
 
@@ -29,6 +30,15 @@ const HYBRID_LABEL: &[u8] = b"BPASS26/hybrid-kem/ML-KEM-1024+X25519/v1";
 pub struct HybridSecret {
     pub mlkem_seed: [u8; MLKEM_SEED_LEN],
     pub x25519_sk: [u8; X25519_LEN],
+}
+
+impl std::fmt::Debug for HybridSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridSecret")
+            .field("mlkem_seed", &"<redacted>")
+            .field("x25519_sk", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,8 +82,9 @@ impl HybridSecret {
     }
 
     pub fn public(&self) -> HybridPublic {
-        let seed = ml_kem::Seed::from(self.mlkem_seed);
+        let mut seed = ml_kem::Seed::from(self.mlkem_seed);
         let (_dk, ek) = MlKem1024::from_seed(&seed);
+        seed.as_mut_slice().zeroize();
         let x = StaticSecret::from(self.x25519_sk);
         HybridPublic {
             mlkem_ek: ek_bytes(&ek),
@@ -152,8 +163,9 @@ pub fn decapsulate(sk: &HybridSecret, ct: &HybridCiphertext, context: &[u8]) -> 
     if ct.mlkem_ct.len() != MLKEM1024_CT_LEN {
         return Err(PassError::Format("ml-kem ciphertext length".into()));
     }
-    let seed = ml_kem::Seed::from(sk.mlkem_seed);
+    let mut seed = ml_kem::Seed::from(sk.mlkem_seed);
     let (dk, ek) = MlKem1024::from_seed(&seed);
+    seed.as_mut_slice().zeroize();
     let mut ss_mlkem = dk
         .decapsulate_slice(&ct.mlkem_ct)
         .map_err(|_| PassError::Format("ml-kem ciphertext".into()))?;
@@ -179,6 +191,14 @@ pub struct MlDsaKeypair {
     sk: SigningKey<MlDsa65>,
 }
 
+impl std::fmt::Debug for MlDsaKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsaKeypair")
+            .field("sk", &"<redacted>")
+            .finish()
+    }
+}
+
 impl MlDsaKeypair {
     pub fn from_seed(seed: &[u8]) -> Result<Self> {
         if seed.len() != 32 {
@@ -186,10 +206,9 @@ impl MlDsaKeypair {
                 "ml-dsa seed must be 32 bytes".into(),
             ));
         }
-        let mut xi = [0u8; 32];
+        let mut xi = Zeroizing::new([0u8; 32]);
         xi.copy_from_slice(seed);
-        let sk = SigningKey::<MlDsa65>::from_seed(&xi.into());
-        xi.zeroize();
+        let sk = SigningKey::<MlDsa65>::from_seed(&(*xi).into());
         Ok(MlDsaKeypair { sk })
     }
 
@@ -199,6 +218,11 @@ impl MlDsaKeypair {
 
     /// Hedged (randomized) ML-DSA signature with a context string (≤ 255 bytes).
     pub fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<Vec<u8>> {
+        if ctx.len() > MLDSA_MAX_CONTEXT_LEN {
+            return Err(PassError::InvalidInput(
+                "ml-dsa context exceeds 255 bytes".into(),
+            ));
+        }
         let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
         let sig = self
             .sk
@@ -211,7 +235,10 @@ impl MlDsaKeypair {
 
 pub fn mldsa_verify(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
     use ml_dsa::KeyInit;
-    if pk.len() != MLDSA65_PK_LEN || sig.len() != MLDSA65_SIG_LEN {
+    if ctx.len() > MLDSA_MAX_CONTEXT_LEN
+        || pk.len() != MLDSA65_PK_LEN
+        || sig.len() != MLDSA65_SIG_LEN
+    {
         return false;
     }
     let vk = match VerifyingKey::<MlDsa65>::new_from_slice(pk) {

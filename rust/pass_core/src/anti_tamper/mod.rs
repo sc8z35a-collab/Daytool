@@ -269,6 +269,14 @@ pub fn scan_maps() -> (Vec<String>, Vec<String>) {
     }
 }
 
+fn unescape_mountinfo(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
 /// Pure parser for `/proc/self/mountinfo` detecting overlayfs / root-module bind mounts.
 pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
     const SYSTEM_TARGETS: &[&str] = &["/system", "/vendor", "/product", "/apex", "/odm"];
@@ -293,10 +301,10 @@ pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
         if left_fields.len() < 5 || right_fields.len() < 2 {
             continue;
         }
-        let mount_point = left_fields[4];
+        let mount_point = unescape_mountinfo(left_fields[4]);
         let fs_type = right_fields[0];
-        let mount_source = right_fields[1];
-        let super_opts = right_fields.get(2).copied().unwrap_or("");
+        let mount_source = unescape_mountinfo(right_fields[1]);
+        let super_opts = unescape_mountinfo(right_fields.get(2).copied().unwrap_or(""));
 
         let mut marker: Option<String> = None;
         if let Some(tok) = SUSPICIOUS_TOKENS.iter().find(|t| {
@@ -436,6 +444,7 @@ const MAX_SIGNING_BLOCK_BYTES: u64 = 32 * 1024 * 1024;
 /// SHA-256 over every `classes*.dex`, `lib/*/lib*.so`, optional plugin `manifest.json`,
 /// and the APK Signing Block of `base.apk`.
 pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
+    const MAX_CD_ENTRIES: usize = 65_535;
     let mut f = File::open(apk)?;
     let len = f.seek(SeekFrom::End(0))?;
     let tail_len = len.min(65_557);
@@ -455,8 +464,24 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     let eocd = eocd_opt
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no valid EOCD"))?;
     let e = &tail[eocd..];
-    let cd_size = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
-    let cd_off = u32::from_le_bytes([e[16], e[17], e[18], e[19]]) as u64;
+    let disk = u16::from_le_bytes([e[4], e[5]]);
+    let cd_disk = u16::from_le_bytes([e[6], e[7]]);
+    if disk != 0 || cd_disk != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "multi-disk APK unsupported",
+        ));
+    }
+    let cd_size_raw = u32::from_le_bytes([e[12], e[13], e[14], e[15]]);
+    let cd_off_raw = u32::from_le_bytes([e[16], e[17], e[18], e[19]]);
+    if cd_size_raw == u32::MAX || cd_off_raw == u32::MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "zip64 APK unsupported",
+        ));
+    }
+    let cd_size = cd_size_raw as u64;
+    let cd_off = cd_off_raw as u64;
     if cd_size > MAX_CENTRAL_DIR_BYTES || cd_off.checked_add(cd_size).is_none_or(|end| end > len) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -470,19 +495,35 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     let mut seen_names = std::collections::HashSet::<String>::new();
     let mut dex_files = 0usize;
     let mut native_libs = 0usize;
+    let mut cd_entry_count = 0usize;
     let mut p = 0usize;
     while p < cd.len() {
+        cd_entry_count += 1;
+        if cd_entry_count > MAX_CD_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many central directory entries",
+            ));
+        }
         if p + 46 > cd.len() || cd[p..p + 4] != [0x50, 0x4b, 0x01, 0x02] {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "malformed central directory entry",
             ));
         }
-        let csize = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]) as u64;
+        let csize_raw = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]);
         let nlen = u16::from_le_bytes([cd[p + 28], cd[p + 29]]) as usize;
         let xlen = u16::from_le_bytes([cd[p + 30], cd[p + 31]]) as usize;
         let clen = u16::from_le_bytes([cd[p + 32], cd[p + 33]]) as usize;
-        let loff = u32::from_le_bytes([cd[p + 42], cd[p + 43], cd[p + 44], cd[p + 45]]) as u64;
+        let loff_raw = u32::from_le_bytes([cd[p + 42], cd[p + 43], cd[p + 44], cd[p + 45]]);
+        if csize_raw == u32::MAX || loff_raw == u32::MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "zip64 APK entry unsupported",
+            ));
+        }
+        let csize = csize_raw as u64;
+        let loff = loff_raw as u64;
         let entry_end = p
             .checked_add(46)
             .and_then(|v| v.checked_add(nlen))
@@ -532,11 +573,25 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
                 "bad local header",
             ));
         }
-        let nlen = u16::from_le_bytes([lh[26], lh[27]]) as u64;
+        let nlen = u16::from_le_bytes([lh[26], lh[27]]) as usize;
         let xlen = u16::from_le_bytes([lh[28], lh[29]]) as u64;
+        if nlen != name.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local header filename length mismatch",
+            ));
+        }
+        let mut lh_name = vec![0u8; nlen];
+        f.read_exact(&mut lh_name)?;
+        if lh_name.as_slice() != name.as_bytes() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local header filename mismatch",
+            ));
+        }
         let data_off = loff
             .checked_add(30)
-            .and_then(|v| v.checked_add(nlen))
+            .and_then(|v| v.checked_add(nlen as u64))
             .and_then(|v| v.checked_add(xlen))
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "local header overflow")

@@ -5,6 +5,8 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import io.flutter.view.TextureRegistry
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +21,14 @@ class NativeVideoPlayerManager(
     private val context: Context,
     private val textureRegistry: TextureRegistry,
 ) {
+    companion object {
+        private const val MAX_CONCURRENT_PLAYERS = 16
+
+        internal fun normalizeRotation(raw: Int): Int = ((raw % 360) + 360) % 360
+        internal fun sanitizeVolume(volume: Float): Float =
+            if (!volume.isFinite()) 1f else volume.coerceIn(0f, 1f)
+    }
+
     private data class PlayerEntry(
         val textureEntry: TextureRegistry.SurfaceTextureEntry,
         val surface: Surface,
@@ -26,10 +36,15 @@ class NativeVideoPlayerManager(
         var width: Int,
         var height: Int,
         var durationMs: Int,
-    )
+    ) {
+        val lock = Any()
+        @Volatile
+        var released = false
+    }
 
     private val players = ConcurrentHashMap<Long, PlayerEntry>()
     private val lifecycleLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     /** A decoder that is ready to play but not yet attached to a Flutter texture. */
     private class Prepared(
@@ -71,6 +86,8 @@ class NativeVideoPlayerManager(
      */
     suspend fun open(uriString: String): Map<String, Any> {
         check(!closed) { "video player closed" }
+        require(uriString.isNotBlank()) { "video uri is blank" }
+        check(players.size < MAX_CONCURRENT_PLAYERS) { "too many active video players" }
         val preparedRef = java.util.concurrent.atomic.AtomicReference<Prepared?>(null)
         try {
             val prepared = withContext(Dispatchers.IO) {
@@ -99,14 +116,14 @@ class NativeVideoPlayerManager(
             }
             player.prepare()
 
-            var width = player.videoWidth
-            var height = player.videoHeight
+            var width = player.videoWidth.coerceAtLeast(0)
+            var height = player.videoHeight.coerceAtLeast(0)
             val durationMs = player.duration.coerceAtLeast(0)
 
             // MediaPlayer reports the coded size; a portrait clip stored rotated needs
             // its display size swapped for Flutter's AspectRatio (the SurfaceTexture
             // transform rotates the picture itself).
-            val rotation = probeVideoRotation(uriString)
+            val rotation = normalizeRotation(probeVideoRotation(uriString))
             if ((rotation == 90 || rotation == 270) && width > 0 && height > 0) {
                 val tmp = width
                 width = height
@@ -123,6 +140,7 @@ class NativeVideoPlayerManager(
     private fun attach(prepared: Prepared): Map<String, Any> {
         synchronized(lifecycleLock) {
             check(!closed) { "video player closed" }
+            check(players.size < MAX_CONCURRENT_PLAYERS) { "too many active video players" }
             val textureEntry = textureRegistry.createSurfaceTexture()
             var surface: Surface? = null
             try {
@@ -152,6 +170,9 @@ class NativeVideoPlayerManager(
                 )
             } catch (t: Throwable) {
                 try {
+                    prepared.player.setSurface(null)
+                } catch (_: Throwable) {}
+                try {
                     surface?.release()
                 } catch (_: Throwable) {}
                 try {
@@ -164,78 +185,104 @@ class NativeVideoPlayerManager(
 
     private fun releaseQuietly(player: MediaPlayer) {
         try {
+            player.setSurface(null)
+        } catch (_: Throwable) {}
+        try {
             player.release()
         } catch (_: Throwable) {}
     }
 
     fun play(textureId: Long) {
         val entry = players[textureId] ?: return
-        try {
-            if (!entry.player.isPlaying) {
-                entry.player.start()
-            }
-        } catch (_: IllegalStateException) {}
+        synchronized(entry.lock) {
+            if (entry.released) return
+            try {
+                if (!entry.player.isPlaying) {
+                    entry.player.start()
+                }
+            } catch (_: IllegalStateException) {}
+        }
     }
 
     fun pause(textureId: Long) {
         val entry = players[textureId] ?: return
-        try {
-            if (entry.player.isPlaying) {
-                entry.player.pause()
-            }
-        } catch (_: IllegalStateException) {}
+        synchronized(entry.lock) {
+            if (entry.released) return
+            try {
+                if (entry.player.isPlaying) {
+                    entry.player.pause()
+                }
+            } catch (_: IllegalStateException) {}
+        }
     }
 
     fun seekTo(textureId: Long, positionMs: Int) {
         val entry = players[textureId] ?: return
-        val clamped = if (entry.durationMs > 0) {
-            positionMs.coerceIn(0, entry.durationMs)
-        } else {
-            positionMs.coerceAtLeast(0)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+        synchronized(entry.lock) {
+            if (entry.released) return
+            val clamped = if (entry.durationMs > 0) {
+                positionMs.coerceIn(0, entry.durationMs)
             } else {
-                entry.player.seekTo(clamped)
+                positionMs.coerceAtLeast(0)
             }
-        } catch (_: IllegalStateException) {}
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    entry.player.seekTo(clamped.toLong(), MediaPlayer.SEEK_CLOSEST)
+                } else {
+                    entry.player.seekTo(clamped)
+                }
+            } catch (_: IllegalStateException) {}
+        }
     }
 
     fun setVolume(textureId: Long, volume: Float) {
         val entry = players[textureId] ?: return
-        val v = if (volume.isNaN()) 1f else volume.coerceIn(0f, 1f)
-        try {
-            entry.player.setVolume(v, v)
-        } catch (_: IllegalStateException) {}
+        val v = sanitizeVolume(volume)
+        synchronized(entry.lock) {
+            if (entry.released) return
+            try {
+                entry.player.setVolume(v, v)
+            } catch (_: IllegalStateException) {}
+        }
     }
 
     fun setLooping(textureId: Long, looping: Boolean) {
         val entry = players[textureId] ?: return
-        try {
-            entry.player.isLooping = looping
-        } catch (_: IllegalStateException) {}
+        synchronized(entry.lock) {
+            if (entry.released) return
+            try {
+                entry.player.isLooping = looping
+            } catch (_: IllegalStateException) {}
+        }
     }
 
     fun getStatus(textureId: Long): Map<String, Any> {
         val entry = players[textureId]
             ?: return mapOf("positionMs" to 0, "durationMs" to 0, "isPlaying" to false)
-        return try {
-            mapOf(
-                "positionMs" to entry.player.currentPosition.coerceAtLeast(0),
-                "durationMs" to entry.durationMs,
-                "isPlaying" to entry.player.isPlaying,
-            )
-        } catch (_: Throwable) {
-            mapOf("positionMs" to 0, "durationMs" to entry.durationMs, "isPlaying" to false)
+        synchronized(entry.lock) {
+            if (entry.released) {
+                return mapOf("positionMs" to 0, "durationMs" to entry.durationMs, "isPlaying" to false)
+            }
+            return try {
+                mapOf(
+                    "positionMs" to entry.player.currentPosition.coerceAtLeast(0),
+                    "durationMs" to entry.durationMs,
+                    "isPlaying" to entry.player.isPlaying,
+                )
+            } catch (_: Throwable) {
+                mapOf("positionMs" to 0, "durationMs" to entry.durationMs, "isPlaying" to false)
+            }
         }
     }
 
     fun pauseAll() {
         for (entry in players.values) {
-            try {
-                if (entry.player.isPlaying) entry.player.pause()
-            } catch (_: Throwable) {}
+            synchronized(entry.lock) {
+                if (entry.released) continue
+                try {
+                    if (entry.player.isPlaying) entry.player.pause()
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -259,18 +306,32 @@ class NativeVideoPlayerManager(
     }
 
     private fun releaseEntry(entry: PlayerEntry) {
-        try {
-            if (entry.player.isPlaying) entry.player.stop()
-        } catch (_: Throwable) {}
-        try {
-            entry.player.release()
-        } catch (_: Throwable) {}
-        try {
-            entry.surface.release()
-        } catch (_: Throwable) {}
-        try {
-            entry.textureEntry.release()
-        } catch (_: Throwable) {}
+        synchronized(entry.lock) {
+            if (entry.released) return
+            entry.released = true
+            try {
+                entry.player.setSurface(null)
+            } catch (_: Throwable) {}
+            try {
+                if (entry.player.isPlaying) entry.player.stop()
+            } catch (_: Throwable) {}
+            try {
+                entry.player.release()
+            } catch (_: Throwable) {}
+            try {
+                entry.surface.release()
+            } catch (_: Throwable) {}
+            val releaseTexture = Runnable {
+                try {
+                    entry.textureEntry.release()
+                } catch (_: Throwable) {}
+            }
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                releaseTexture.run()
+            } else {
+                mainHandler.post(releaseTexture)
+            }
+        }
     }
 
     private fun probeVideoRotation(uriString: String): Int {

@@ -27,8 +27,17 @@ const CHAIN_CTX: &[u8] = b"SECUA-Z2-AUDIT-v1";
 const ZERO_HASH_HEX: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 const MAX_DETAIL_CHARS: usize = 256;
 const MAX_AUDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AUDIT_ENTRIES: usize = 200_000;
 const MAX_META_FIELD_LEN: usize = 64;
 const MAX_ANCHOR_LEN: usize = 256;
+
+fn is_valid_hmac_key(hmac_key: &[u8]) -> bool {
+    hmac_key.len() >= 16 && !hmac_key.iter().all(|&b| b == 0)
+}
+
+fn has_control_or_newline(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
 
 fn append_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -105,6 +114,9 @@ pub fn redact_audit_detail(raw: &str) -> String {
             cleaned.push(ch);
         }
     }
+    if cleaned.contains("-----BEGIN") {
+        return "[REDACTED_PEM]".to_string();
+    }
     // Strip JWT-like 3-part tokens, emails, bearer/auth secrets, and long hex secrets.
     let mut redacted_tokens: Vec<String> = Vec::new();
     let mut redact_next_as_secret = false;
@@ -125,22 +137,41 @@ pub fn redact_audit_detail(raw: &str) -> String {
             redacted_tokens.push("[REDACTED_EMAIL]".to_string());
         } else if trimmed.len() >= 48 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
             redacted_tokens.push("[REDACTED_HEX]".to_string());
-        } else if lower == "bearer"
-            || lower == "authorization:"
-            || lower == "x-api-key:"
-            || lower == "cookie:"
-        {
+        } else if matches!(
+            lower.as_str(),
+            "bearer"
+                | "basic"
+                | "authorization:"
+                | "x-api-key:"
+                | "cookie:"
+                | "apikey:"
+                | "api_key:"
+                | "secret:"
+                | "token:"
+                | "password:"
+                | "passwd:"
+                | "passphrase:"
+        ) {
             redact_next_as_secret = true;
             redacted_tokens.push("[REDACTED_SECRET]".to_string());
         } else if lower.starts_with("bearer")
+            || lower.starts_with("basic:")
             || lower.contains("password=")
             || lower.contains("passwd=")
+            || lower.contains("passphrase=")
             || lower.contains("token=")
             || lower.contains("secret=")
             || lower.contains("api_key=")
             || lower.contains("apikey=")
             || lower.contains("cookie=")
             || lower.contains("authorization=")
+            || lower.contains("password:")
+            || lower.contains("passwd:")
+            || lower.contains("passphrase:")
+            || lower.contains("token:")
+            || lower.contains("secret:")
+            || lower.contains("api_key:")
+            || lower.contains("apikey:")
         {
             redacted_tokens.push("[REDACTED_SECRET]".to_string());
         } else {
@@ -183,8 +214,8 @@ fn compute_entry_hash(
 }
 
 fn compute_mac(hmac_key: &[u8], entry_hash: &[u8; 64]) -> Result<[u8; 32]> {
-    if hmac_key.len() < 16 {
-        return Err(PassError::InvalidInput("audit hmac key too short".into()));
+    if !is_valid_hmac_key(hmac_key) {
+        return Err(PassError::InvalidInput("invalid audit hmac key".into()));
     }
     let mut mac =
         HmacSha256::new_from_slice(hmac_key).map_err(|_| PassError::Crypto("audit hmac init"))?;
@@ -198,15 +229,30 @@ fn load_entries_from_file(f: &File) -> Result<Vec<SecuaAuditEntry>> {
     if len > MAX_AUDIT_FILE_BYTES {
         return Err(PassError::Format("audit log exceeds size limit".into()));
     }
-    let reader = BufReader::new(f.take(MAX_AUDIT_FILE_BYTES));
+    let mut reader = BufReader::new(f.take(MAX_AUDIT_FILE_BYTES + 1));
     let mut entries = Vec::new();
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+    let mut total_bytes: u64 = 0;
+    let mut line = String::new();
+    let mut line_no = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > MAX_AUDIT_FILE_BYTES {
+            return Err(PassError::Format("audit log exceeds size limit".into()));
+        }
         if line.trim().is_empty() {
             continue;
         }
+        if entries.len() >= MAX_AUDIT_ENTRIES {
+            return Err(PassError::Format("audit log exceeds entry limit".into()));
+        }
         let entry: SecuaAuditEntry = serde_json::from_str(&line)
-            .map_err(|e| PassError::Format(format!("audit line {}: {e}", idx + 1)))?;
+            .map_err(|e| PassError::Format(format!("audit line {line_no}: {e}")))?;
         entries.push(entry);
     }
     Ok(entries)
@@ -216,7 +262,14 @@ pub fn load_entries(path: &Path) -> Result<Vec<SecuaAuditEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let f = File::open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path)?;
     load_entries_from_file(&f)
 }
 
@@ -233,42 +286,87 @@ pub fn append_entry(
     raw_detail: &str,
     pass_anchor_hex: &str,
 ) -> Result<SecuaAuditEntry> {
-    if event_code.is_empty() || event_code.len() > MAX_META_FIELD_LEN {
+    if event_code.is_empty()
+        || event_code.len() > MAX_META_FIELD_LEN
+        || has_control_or_newline(event_code)
+    {
         return Err(PassError::InvalidInput("invalid event_code".into()));
     }
-    if severity.len() > MAX_META_FIELD_LEN || layer.len() > MAX_META_FIELD_LEN {
+    if severity.len() > MAX_META_FIELD_LEN
+        || layer.len() > MAX_META_FIELD_LEN
+        || has_control_or_newline(severity)
+        || has_control_or_newline(layer)
+    {
         return Err(PassError::InvalidInput(
-            "invalid audit metadata length".into(),
+            "invalid audit metadata length or chars".into(),
         ));
     }
     let anchor = pass_anchor_hex.trim().to_ascii_lowercase();
     if anchor.len() > MAX_ANCHOR_LEN || !anchor.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(PassError::InvalidInput("invalid pass_anchor_hex".into()));
     }
-    if hmac_key.len() < 16 {
-        return Err(PassError::InvalidInput("audit hmac key too short".into()));
+    if !is_valid_hmac_key(hmac_key) {
+        return Err(PassError::InvalidInput("invalid audit hmac key".into()));
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
     }
 
     let _proc_guard = append_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let mut f = OpenOptions::new()
-        .read(true)
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
     #[cfg(unix)]
     let _file_lock = FlockGuard::lock(&f)?;
 
     let existing = load_entries_from_file(&f)?;
     let (seq_no, prev_hash_hex) = match existing.last() {
-        Some(last) => (
-            last.seq_no
-                .checked_add(1)
-                .ok_or_else(|| PassError::Format("audit sequence overflow".into()))?,
-            last.entry_hash_hex.clone(),
-        ),
+        Some(last) => {
+            // Verify tail entry hash and MAC before chaining onto it so a corrupted tail
+            // or wrong-key append fails closed instead of extending an invalid chain.
+            if last.entry_hash_hex.len() != 128
+                || last.mac_hex.len() != 64
+                || last.prev_hash_hex.len() != 128
+            {
+                return Err(PassError::Tampered("corrupted audit tail format".into()));
+            }
+            let recomputed = compute_entry_hash(
+                last.seq_no,
+                last.wall_time_ms,
+                last.monotonic_ms,
+                &last.event_code,
+                &last.severity,
+                &last.layer,
+                &last.detail,
+                &last.pass_anchor_hex,
+                &last.prev_hash_hex,
+            );
+            let recomputed_hex = hex(&recomputed);
+            if !bool::from(
+                recomputed_hex
+                    .as_bytes()
+                    .ct_eq(last.entry_hash_hex.as_bytes()),
+            ) {
+                return Err(PassError::Tampered("corrupted audit tail hash".into()));
+            }
+            let tail_mac = compute_mac(hmac_key, &recomputed)?;
+            if !bool::from(hex(&tail_mac).as_bytes().ct_eq(last.mac_hex.as_bytes())) {
+                return Err(PassError::Tampered("corrupted audit tail mac".into()));
+            }
+            (
+                last.seq_no
+                    .checked_add(1)
+                    .ok_or_else(|| PassError::Format("audit sequence overflow".into()))?,
+                last.entry_hash_hex.clone(),
+            )
+        }
         None => (1, ZERO_HASH_HEX.to_string()),
     };
     let detail = redact_audit_detail(raw_detail);
@@ -312,7 +410,7 @@ pub fn verify_chain(
     expected_min_seq: Option<u64>,
     expected_pass_anchor_hex: Option<&str>,
 ) -> SecuaAuditVerifyReport {
-    if hmac_key.len() < 16 {
+    if !is_valid_hmac_key(hmac_key) {
         return SecuaAuditVerifyReport {
             ok: false,
             count: 0,
@@ -351,6 +449,23 @@ pub fn verify_chain(
                     "seq_mismatch: expected {expected_seq}, got {}",
                     e.seq_no
                 )),
+            };
+        }
+        if e.event_code.is_empty()
+            || has_control_or_newline(&e.event_code)
+            || has_control_or_newline(&e.severity)
+            || has_control_or_newline(&e.layer)
+            || e.prev_hash_hex.len() != 128
+            || e.entry_hash_hex.len() != 128
+            || e.mac_hex.len() != 64
+        {
+            return SecuaAuditVerifyReport {
+                ok: false,
+                count: entries.len() as u64,
+                last_hash_hex: expected_prev,
+                last_pass_anchor_hex: last_pass_anchor,
+                break_seq_no: Some(e.seq_no),
+                break_reason: Some("malformed_entry_fields".into()),
             };
         }
         if !bool::from(e.prev_hash_hex.as_bytes().ct_eq(expected_prev.as_bytes())) {

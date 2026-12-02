@@ -239,7 +239,7 @@ impl ContentHasher {
             let take = (CHUNK - self.cur_len).min(data.len());
             self.cur.update(&data[..take]);
             self.cur_len += take;
-            self.total += take as u64;
+            self.total = self.total.saturating_add(take as u64);
             data = &data[take..];
             if self.cur_len == CHUNK {
                 self.fold();
@@ -317,6 +317,41 @@ pub fn validate_secret_value(value: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_INDEX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_THUMB_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SECRETS: usize = 50_000;
+
+fn validate_secret_input(input: &SecretInput) -> Result<()> {
+    validate_secret_value(&input.value)?;
+    if input.title.len() > 512
+        || input.username.len() > 512
+        || input.url.len() > 2048
+        || input.notes.len() > 65_536
+        || input.tags.len() > 64
+        || input.tags.iter().any(|t| t.len() > 128)
+    {
+        return Err(PassError::InvalidInput(
+            "シークレット項目が上限サイズを超えています".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded_file(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+    let mut f = fs::File::open(path)?;
+    let meta_len = f.metadata()?.len();
+    if meta_len > limit {
+        return Err(PassError::Format(format!("{what} exceeds size limit")));
+    }
+    let mut out = Vec::new();
+    let mut limited = f.by_ref().take(limit.saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
+        return Err(PassError::Format(format!("{what} exceeds size limit")));
+    }
+    Ok(out)
+}
+
 pub struct Session {
     pub dir: PathBuf,
     pub header: VaultHeader,
@@ -344,8 +379,8 @@ impl Session {
         via_recovery: bool,
     ) -> Result<Session> {
         let path = dir.join(INDEX_FILE);
-        let bytes =
-            fs::read(&path).map_err(|_| PassError::Tampered("secrets.vdb is missing".into()))?;
+        let bytes = read_bounded_file(&path, MAX_INDEX_FILE_BYTES, "secrets.vdb")
+            .map_err(|_| PassError::Tampered("secrets.vdb is missing or oversized".into()))?;
         let plain = container::open_bytes(root_dek.as_slice(), &bytes, Some(header.vault_id))?;
         let index: VaultIndex = serde_json::from_slice(&plain)
             .map_err(|_| PassError::Tampered("secrets.vdb content".into()))?;
@@ -468,7 +503,7 @@ impl Session {
     }
 
     pub fn upsert_secret(&mut self, input: &SecretInput) -> Result<String> {
-        validate_secret_value(&input.value)?;
+        validate_secret_input(input)?;
         let now = now_ms();
         let title = if input.title.trim().is_empty() {
             "無題".to_string()
@@ -495,6 +530,11 @@ impl Session {
                 id.clone()
             }
             _ => {
+                if self.index.secrets.len() >= MAX_SECRETS {
+                    return Err(PassError::InvalidInput(
+                        "シークレットの登録件数上限に達しています".into(),
+                    ));
+                }
                 let id = new_id()?;
                 self.index.secrets.push(SecretRecord {
                     id: id.clone(),
@@ -534,7 +574,7 @@ impl Session {
         let mut ok = 0;
         let mut skipped = 0;
         for input in inputs {
-            if validate_secret_value(&input.value).is_err() {
+            if validate_secret_input(input).is_err() || self.index.secrets.len() >= MAX_SECRETS {
                 skipped += 1;
                 continue;
             }
@@ -604,12 +644,17 @@ impl Session {
         if !rec.has_thumb {
             return Err(PassError::NotFound("thumbnail".into()));
         }
-        let bytes = fs::read(self.thumb_path(id)?)?;
+        let bytes = read_bounded_file(&self.thumb_path(id)?, MAX_THUMB_BYTES, "thumbnail")?;
         let thumb_uuid = thumb_uuid(&check_id(id)?);
         container::open_bytes(self.root_dek.as_slice(), &bytes, Some(thumb_uuid))
     }
 
     pub fn write_thumb(&self, id: &str, jpeg: &[u8]) -> Result<()> {
+        if jpeg.len() as u64 > MAX_THUMB_BYTES {
+            return Err(PassError::InvalidInput(
+                "thumbnail exceeds size limit".into(),
+            ));
+        }
         let sealed =
             container::seal_bytes(self.root_dek.as_slice(), thumb_uuid(&check_id(id)?), jpeg)?;
         atomic_write(&self.thumb_path(id)?, &sealed)
@@ -730,7 +775,8 @@ impl Session {
     pub fn export_media(&self, id: &str, dest_dir: &Path) -> Result<PathBuf> {
         let rec = self.media(id)?;
         let mut reader = self.open_blob(id)?;
-        let (stem, ext) = split_name(&rec.name);
+        let safe_name = sanitize_name(&rec.name);
+        let (stem, ext) = split_name(&safe_name);
         fs::create_dir_all(dest_dir)?;
         let mut n = 0u32;
         let (mut file, path) = loop {
@@ -739,12 +785,27 @@ impl Session {
             } else {
                 format!("{stem} ({n}){ext}")
             };
-            let path = dest_dir.join(&candidate);
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            if candidate.contains('/')
+                || candidate.contains('\\')
+                || candidate == ".."
+                || candidate == "."
             {
+                return Err(PassError::InvalidInput("unsafe export filename".into()));
+            }
+            let path = dest_dir.join(&candidate);
+            if path.parent() != Some(dest_dir) {
+                return Err(PassError::InvalidInput(
+                    "export path escaped directory".into(),
+                ));
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
                 Ok(f) => break (f, path),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => n += 1,
                 Err(e) => return Err(e.into()),
@@ -820,7 +881,11 @@ pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
     let mut buf = Zeroizing::new(vec![0u8; 64 * 1024]);
     while left > 0 {
         let want = left.min(buf.len() as u64) as usize;
-        let n = f.read(&mut buf[..want])?;
+        let n = match f.read(&mut buf[..want]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
         if n == 0 {
             break;
         }
@@ -832,11 +897,14 @@ pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
 
 /// Convenience for tests and inline items: seals `data` as a blob for `id`.
 pub fn write_blob(root_dek: &[u8], path: &Path, id: [u8; 16], data: &[u8]) -> Result<()> {
-    let f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let f = opts.open(path)?;
     let mut w = ContainerWriter::create(f, root_dek, id)?;
     w.write(data)?;
     let (f, _) = w.finish()?;

@@ -309,9 +309,11 @@ fn write_record<W: Write>(
     meta: &[u8],
     data: &[u8],
 ) -> Result<()> {
+    let meta_len = u32::try_from(meta.len())
+        .map_err(|_| PassError::InvalidInput("capsule record meta overflow".into()))?;
     let mut hdr = Vec::with_capacity(5);
     hdr.push(kind);
-    hdr.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+    hdr.extend_from_slice(&meta_len.to_be_bytes());
     w.write(&hdr)?;
     w.write(meta)?;
     w.write(&(data.len() as u64).to_be_bytes())?;
@@ -401,15 +403,21 @@ fn create_inner(
     let dk = data_key(&bk, &ss, &h);
     h.verify_tag = seal_small(&verify_key(&dk, &h), &h.aad(b"verify"), VERIFY_TEXT)?;
 
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(req.dest)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(req.dest)?;
     *created_file = true;
     let hb = h.to_bytes();
+    let hb_len = u32::try_from(hb.len())
+        .map_err(|_| PassError::InvalidInput("capsule header overflow".into()))?;
     f.write_all(CAPSULE_MAGIC)?;
     f.write_all(&CAPSULE_VERSION.to_be_bytes())?;
-    f.write_all(&(hb.len() as u32).to_be_bytes())?;
+    f.write_all(&hb_len.to_be_bytes())?;
     f.write_all(&hb)?;
     let mut w = ContainerWriter::create(f, dk.as_slice(), capsule_id)?;
 
@@ -454,10 +462,12 @@ fn create_inner(
     }
     for m in &media {
         let meta = serde_json::to_vec(m).map_err(|_| PassError::Crypto("media json"))?;
+        let meta_len = u32::try_from(meta.len())
+            .map_err(|_| PassError::InvalidInput("media metadata overflow".into()))?;
         let mut reader = session.open_blob(&m.id)?;
         let len = reader.plaintext_len();
         let mut hdr = vec![REC_MEDIA];
-        hdr.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        hdr.extend_from_slice(&meta_len.to_be_bytes());
         w.write(&hdr)?;
         w.write(&meta)?;
         w.write(&len.to_be_bytes())?;
@@ -590,6 +600,7 @@ pub fn restore(
 
 const MAX_SECRETS_RECORD_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_LOG_RECORD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_RESTORE_RECORDS: usize = 100_000;
 
 fn restore_staged(
     session: &mut Session,
@@ -624,8 +635,15 @@ fn restore_staged(
     let blobs = session.blobs_dir();
     fs::create_dir_all(&blobs)?;
     let saw_end;
+    let mut record_count = 0usize;
 
     loop {
+        record_count += 1;
+        if record_count > MAX_RESTORE_RECORDS {
+            return Err(PassError::Tampered(
+                "capsule record count exceeds cap".into(),
+            ));
+        }
         let (kind, meta, len) = read_record_header(&mut r)?;
         match kind {
             REC_MANIFEST => {
@@ -670,12 +688,17 @@ fn restore_staged(
             REC_MEDIA => {
                 let mut rec: MediaRecord = serde_json::from_slice(&meta)
                     .map_err(|_| PassError::Tampered("media json".into()))?;
+                rec.name = crate::vault::session::sanitize_name(&rec.name);
                 let new_item = new_id()?;
                 let blob_path = blobs.join(format!("{new_item}.vp26"));
-                let file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&blob_path)?;
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let file = opts.open(&blob_path)?;
                 created_files.push(blob_path.clone());
                 let mut w = ContainerWriter::create(
                     file,

@@ -88,15 +88,27 @@ impl BlockList {
 
     /// Normalizes (lowercase + l33t decode) and stores only the salted hash of `word`.
     pub fn add_word(&mut self, word: &str) -> Result<()> {
+        const MAX_WORD_CHARS: usize = 128;
+        const MAX_BLOCK_HASHES: usize = 4096;
         let mut norm = Zeroizing::new(word.trim().to_lowercase());
-        if norm.chars().count() < 3 {
+        let char_len = norm.chars().count();
+        if char_len < 3 {
             return Err(PassError::InvalidInput(
                 "禁止語は3文字以上にしてください".into(),
             ));
         }
-        for mut variant in leet_variants(&norm) {
+        if char_len > MAX_WORD_CHARS {
+            return Err(PassError::InvalidInput(
+                "禁止語は128文字以内にしてください".into(),
+            ));
+        }
+        if self.hashes.len() >= MAX_BLOCK_HASHES {
+            return Err(PassError::InvalidInput(
+                "禁止語の登録上限に達しています".into(),
+            ));
+        }
+        for variant in leet_variants(&norm) {
             self.hashes.insert(salted_hash(&self.salt, &variant));
-            variant.zeroize();
         }
         self.hashes.insert(salted_hash(&self.salt, &norm));
         norm.zeroize();
@@ -110,6 +122,10 @@ impl BlockList {
     }
 
     pub fn from_hex(salt_hex: &str, hashes: &[String]) -> Result<Self> {
+        const MAX_BLOCK_HASHES: usize = 4096;
+        if hashes.len() > MAX_BLOCK_HASHES {
+            return Err(PassError::Format("too many block hashes".into()));
+        }
         let salt_raw = crate::util::unhex(salt_hex)?;
         if salt_raw.len() != 32 {
             return Err(PassError::Format("block salt".into()));
@@ -119,27 +135,26 @@ impl BlockList {
         let mut list = BlockList::new(salt);
         for h in hashes {
             let raw = crate::util::unhex(h)?;
-            if raw.len() == 32 {
-                let mut a = [0u8; 32];
-                a.copy_from_slice(&raw);
-                list.hashes.insert(a);
+            if raw.len() != 32 {
+                return Err(PassError::Format("invalid block hash length".into()));
             }
+            let mut a = [0u8; 32];
+            a.copy_from_slice(&raw);
+            list.hashes.insert(a);
         }
         Ok(list)
     }
 
-    fn matches_any_substring(&self, normalized_variants: &[String]) -> bool {
+    fn matches_any_substring(&self, normalized_variants: &[Zeroizing<String>]) -> bool {
         if self.hashes.is_empty() {
             return false;
         }
         for v in normalized_variants {
-            let chars: Vec<char> = v.chars().collect();
+            let chars: Zeroizing<Vec<char>> = Zeroizing::new(v.chars().collect());
             for start in 0..chars.len() {
                 for end in (start + 3)..=chars.len() {
-                    let mut sub: String = chars[start..end].iter().collect();
-                    let hit = self.hashes.contains(&salted_hash(&self.salt, &sub));
-                    sub.zeroize();
-                    if hit {
+                    let sub: Zeroizing<String> = Zeroizing::new(chars[start..end].iter().collect());
+                    if self.hashes.contains(&salted_hash(&self.salt, &sub)) {
                         return true;
                     }
                 }
@@ -181,18 +196,18 @@ fn leet_char(c: char, one_as: char) -> char {
 }
 
 /// Lowercased l33t-decoded variants ('1' read as 'i' and as 'l').
-fn leet_variants(lower: &str) -> Vec<String> {
-    let a: String = lower.chars().map(|c| leet_char(c, 'i')).collect();
-    let b: String = lower.chars().map(|c| leet_char(c, 'l')).collect();
-    if a == b {
+fn leet_variants(lower: &str) -> Vec<Zeroizing<String>> {
+    let a = Zeroizing::new(lower.chars().map(|c| leet_char(c, 'i')).collect::<String>());
+    let b = Zeroizing::new(lower.chars().map(|c| leet_char(c, 'l')).collect::<String>());
+    if *a == *b {
         vec![a]
     } else {
         vec![a, b]
     }
 }
 
-fn letters_only(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphabetic()).collect()
+fn letters_only(s: &str) -> Zeroizing<String> {
+    Zeroizing::new(s.chars().filter(|c| c.is_ascii_alphabetic()).collect())
 }
 
 fn max_run(chars: &[char]) -> usize {
@@ -394,6 +409,26 @@ fn dictionaries() -> &'static Dictionaries {
 /// caller; every copy made here is wiped before returning.
 pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
     const MAX_ANALYZE_CHARS: usize = 128;
+    const MAX_ANALYZE_BYTES: usize = MAX_ANALYZE_CHARS * 4;
+    if password.len() > MAX_ANALYZE_BYTES {
+        return JudgeResult {
+            level: Level::DangerRed,
+            can_register: false,
+            log10_guesses: 0.0,
+            length: password.len(),
+            has_upper: false,
+            has_lower: false,
+            has_digit: false,
+            has_symbol: false,
+            unique_ratio: 0.0,
+            max_char_ratio: 0.0,
+            reasons_ja: vec![format!(
+                "{MIN_LEN}〜{MAX_LEN}文字にしてください（入力が長すぎます）"
+            )],
+            hints_ja: Vec::new(),
+        };
+    }
+
     let mut red: Vec<String> = Vec::new();
     let mut orange: Vec<String> = Vec::new();
 
@@ -457,34 +492,6 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         ));
     }
 
-    let lower = Zeroizing::new(text.to_lowercase());
-    let mut variants: Vec<String> = leet_variants(&lower);
-    variants.push(lower.to_string());
-    let dicts = dictionaries();
-
-    if let Some(w) = BANNED_WORDS
-        .iter()
-        .find(|w| variants.iter().any(|v| v.contains(**w)))
-    {
-        red.push(format!("推測されやすい語（{w} など）が含まれています"));
-    }
-    let mut letter_variants: Vec<String> = variants.iter().map(|v| letters_only(v)).collect();
-    if let Some(w) = dicts
-        .weak
-        .iter()
-        .find(|w| w.len() >= 5 && letter_variants.iter().any(|v| v.contains(**w)))
-    {
-        red.push(format!(
-            "よく使われる弱いパスワードの語（{w} など）が含まれています"
-        ));
-    }
-    if length <= MAX_ANALYZE_CHARS {
-        if let Some(list) = block {
-            if list.matches_any_substring(&variants) {
-                red.push("登録した個人禁止語が含まれています".into());
-            }
-        }
-    }
     let run = max_run(&chars);
     if run >= 4 {
         red.push(format!("同じ文字が{run}回連続しています"));
@@ -497,24 +504,50 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         orange.push("1つの文字が全体の25%を超えています".into());
     }
 
-    // zxcvbn with the extra dictionaries as "user inputs". Skip quadratic/cubic checks on
-    // vastly overlong (>128 char) inputs that are already rejected as DangerRed above.
-    let (log10_guesses, l33t_hit) = if length == 0 || length > MAX_ANALYZE_CHARS {
-        (0.0, false)
-    } else {
+    let mut log10_guesses = 0.0;
+    // Skip expensive dictionary / zxcvbn / quadratic scans on vastly overlong (>128 char) inputs
+    // that are already rejected as DangerRed above.
+    if length > 0 && length <= MAX_ANALYZE_CHARS {
+        let lower = Zeroizing::new(text.to_lowercase());
+        let mut variants: Vec<Zeroizing<String>> = leet_variants(&lower);
+        variants.push(Zeroizing::new(lower.to_string()));
+        let dicts = dictionaries();
+
+        if let Some(w) = BANNED_WORDS
+            .iter()
+            .find(|w| variants.iter().any(|v| v.contains(**w)))
+        {
+            red.push(format!("推測されやすい語（{w} など）が含まれています"));
+        }
+        let letter_variants: Vec<Zeroizing<String>> =
+            variants.iter().map(|v| letters_only(v)).collect();
+        if let Some(w) = dicts
+            .weak
+            .iter()
+            .find(|w| w.len() >= 5 && letter_variants.iter().any(|v| v.contains(**w)))
+        {
+            red.push(format!(
+                "よく使われる弱いパスワードの語（{w} など）が含まれています"
+            ));
+        }
+        if let Some(list) = block {
+            if list.matches_any_substring(&variants) {
+                red.push("登録した個人禁止語が含まれています".into());
+            }
+        }
+
         let mut user_inputs: Vec<&str> = BANNED_WORDS.to_vec();
         user_inputs.extend(dicts.romaji.iter().copied());
         user_inputs.extend(dicts.weak.iter().copied());
         let entropy = zxcvbn::zxcvbn(&text, &user_inputs);
-        let l33t = entropy.sequence().iter().any(|m| match &m.pattern {
+        let l33t_hit = entropy.sequence().iter().any(|m| match &m.pattern {
             zxcvbn::matching::patterns::MatchPattern::Dictionary(d) => {
                 d.l33t && m.token.chars().count() >= 4
             }
             _ => false,
         });
-        (entropy.guesses_log10(), l33t)
-    };
-    if length <= MAX_ANALYZE_CHARS {
+        log10_guesses = entropy.guesses_log10();
+
         if log10_guesses < 8.0 {
             red.push(format!(
                 "推測に必要な回数が少なすぎます（約10^{log10_guesses:.1}回）"
@@ -540,16 +573,17 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         if l33t_hit {
             orange.push("記号・数字に置き換えた単語（p@ss など）が含まれています".into());
         }
+        if let Some(w) = dicts
+            .romaji
+            .iter()
+            .find(|w| w.len() >= 5 && letter_variants.iter().any(|v| v.contains(**w)))
+        {
+            orange.push(format!(
+                "よく使われるローマ字の語（{w} など）が含まれています"
+            ));
+        }
     }
-    if let Some(w) = dicts
-        .romaji
-        .iter()
-        .find(|w| w.len() >= 5 && letter_variants.iter().any(|v| v.contains(**w)))
-    {
-        orange.push(format!(
-            "よく使われるローマ字の語（{w} など）が含まれています"
-        ));
-    }
+
     if unique_ratio < 0.60 {
         orange.push(format!(
             "使っている文字の種類が少なすぎます（ユニーク率 {:.0}%）",
@@ -560,13 +594,6 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
             "ユニーク率を65%以上にしてください（現在 {:.0}%）",
             unique_ratio * 100.0
         ));
-    }
-
-    for v in variants.iter_mut() {
-        v.zeroize();
-    }
-    for v in letter_variants.iter_mut() {
-        v.zeroize();
     }
 
     let mut hints = Vec::new();
@@ -633,6 +660,9 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
 }
 
 fn uniform(n: u32) -> Result<u32> {
+    if n == 0 {
+        return Err(PassError::Crypto("uniform zero"));
+    }
     // Rejection sampling: no modulo bias.
     let zone = u32::MAX - (u32::MAX % n);
     loop {
@@ -654,7 +684,7 @@ pub fn generate_green(len: usize, block: Option<&BlockList>) -> Result<Zeroizing
     ];
     for _ in 0..500 {
         let per_class = len / 5; // 20 chars: 4 of each class guaranteed, the rest random
-        let mut picks: Vec<usize> = Vec::with_capacity(len);
+        let mut picks: Zeroizing<Vec<usize>> = Zeroizing::new(Vec::with_capacity(len));
         for (ci, _) in classes.iter().enumerate() {
             for _ in 0..per_class.max(2) {
                 picks.push(ci);
@@ -669,8 +699,8 @@ pub fn generate_green(len: usize, block: Option<&BlockList>) -> Result<Zeroizing
             picks.swap(i, j);
         }
         let mut out = Zeroizing::new(String::with_capacity(len));
-        let mut counts = [0u8; 128];
-        for &ci in &picks {
+        let mut counts = Zeroizing::new([0u8; 128]);
+        for &ci in picks.iter() {
             let set = classes[ci];
             loop {
                 let c = set[uniform(set.len() as u32)? as usize];

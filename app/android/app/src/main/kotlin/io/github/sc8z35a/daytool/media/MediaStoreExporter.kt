@@ -9,6 +9,7 @@ import android.provider.MediaStore
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 
 /**
  * Exports finalized video files into Android's public Movies/DAYTOOL/ directory
@@ -17,22 +18,40 @@ import java.io.FileOutputStream
 class MediaStoreExporter(private val context: Context) {
 
     companion object {
+        private val legacyExportLock = Any()
+        private val CONTROL_AND_BIDI = Regex("[\\u0000-\\u001F\\u007F\\p{Cf}]")
+        private val ILLEGAL_FS_CHARS = Regex("[<>:\"|?*]")
+
         internal fun sanitizeDisplayName(rawName: String): String {
             val leaf = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
             if (leaf.isEmpty() || leaf == "." || leaf == "..") {
                 return "DAYTOOL_export.mp4"
             }
             val cleaned = leaf
-                .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+                .replace(CONTROL_AND_BIDI, "")
                 .replace("..", "_")
-                .replace(Regex("[<>:\"|?*]"), "_")
+                .replace(ILLEGAL_FS_CHARS, "_")
                 .trimStart('.')
+                .trimEnd('.')
                 .trim()
                 .take(180)
+                .trimEnd('.')
+                .trim()
             return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
                 "DAYTOOL_export.mp4"
             } else {
                 cleaned
+            }
+        }
+
+        internal fun sanitizeVideoMimeType(rawMime: String): String {
+            val normalized = rawMime.trim().substringBefore(';').trim().lowercase(Locale.ROOT)
+            return if (normalized.startsWith("video/") && normalized.length in 7..64 &&
+                normalized.all { it in 'a'..'z' || it in '0'..'9' || it in "/.+-" }
+            ) {
+                normalized
+            } else {
+                "video/mp4"
             }
         }
     }
@@ -46,6 +65,7 @@ class MediaStoreExporter(private val context: Context) {
         mimeType: String,
     ): Map<String, Any> {
         val safeName = sanitizeDisplayName(displayName)
+        val safeMime = sanitizeVideoMimeType(mimeType)
         val sourceFile = MediaPathPolicy.requireSafeLocalInput(
             candidate = File(sourceFilePath),
             appPrivateDataRoot = File(context.applicationInfo.dataDir),
@@ -56,12 +76,15 @@ class MediaStoreExporter(private val context: Context) {
         }
 
         val sizeBytes = sourceFile.length()
+        require(sizeBytes > 0L) {
+            "出力ファイルが空のため保存できません"
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
                 put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
-                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Video.Media.MIME_TYPE, safeMime)
                 put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/DAYTOOL")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
@@ -75,12 +98,16 @@ class MediaStoreExporter(private val context: Context) {
                     FileInputStream(sourceFile).use { input ->
                         input.copyTo(out, bufferSize = 256 * 1024)
                     }
+                    out.flush()
                 } ?: throw IllegalStateException("MediaStore 出力ストリームを開けませんでした。")
 
                 val publish = ContentValues().apply {
                     put(MediaStore.Video.Media.IS_PENDING, 0)
                 }
-                resolver.update(itemUri, publish, null, null)
+                val updated = resolver.update(itemUri, publish, null, null)
+                if (updated <= 0) {
+                    throw IllegalStateException("MediaStore 動画の公開状態更新に失敗しました。")
+                }
 
                 // MediaStore renames duplicates ("name (1).mp4"): report the real name.
                 val finalName = try {
@@ -108,36 +135,61 @@ class MediaStoreExporter(private val context: Context) {
                 throw t
             }
         } else {
+            if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
+                throw IllegalStateException("外部ストレージがマウントされていないため保存できません。")
+            }
             @Suppress("DEPRECATION")
             val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-            val targetDir = File(moviesDir, "DAYTOOL").apply { mkdirs() }
-            // Never overwrite an earlier export that has the same name (custom patterns
-            // without {time} repeat): add " (n)" like MediaStore does on API 29+.
-            val destFile = MediaPathPolicy.requireContainedWithin(
-                target = uniqueFile(targetDir, safeName),
-                allowedRoots = listOf(targetDir),
-            )
-            val tmpFile = File(targetDir, "${destFile.name}.${System.nanoTime()}.part")
+            val targetDir = File(moviesDir, "DAYTOOL")
+            if (!targetDir.exists() && !targetDir.mkdirs() && !targetDir.isDirectory) {
+                throw IllegalStateException("Movies/DAYTOOL フォルダを作成できませんでした。")
+            }
+            if (!targetDir.isDirectory) {
+                throw IllegalStateException("Movies/DAYTOOL が有効なフォルダではありません。")
+            }
 
-            try {
-                FileInputStream(sourceFile).use { input ->
-                    FileOutputStream(tmpFile).use { out ->
-                        input.copyTo(out, bufferSize = 256 * 1024)
-                        out.flush()
+            val destFile = synchronized(legacyExportLock) {
+                // Never overwrite an earlier export that has the same name (custom patterns
+                // without {time} repeat): add " (n)" like MediaStore does on API 29+.
+                var resolvedDest = MediaPathPolicy.requireContainedWithin(
+                    target = uniqueFile(targetDir, safeName),
+                    allowedRoots = listOf(targetDir),
+                )
+                val tmpFile = MediaPathPolicy.requireContainedWithin(
+                    target = File(targetDir, "${resolvedDest.name}.${System.nanoTime()}.part"),
+                    allowedRoots = listOf(targetDir),
+                )
+
+                try {
+                    FileInputStream(sourceFile).use { input ->
+                        FileOutputStream(tmpFile, false).use { out ->
+                            input.copyTo(out, bufferSize = 256 * 1024)
+                            out.flush()
+                            try {
+                                out.fd.sync()
+                            } catch (_: Throwable) {}
+                        }
                     }
+                    if (resolvedDest.exists()) {
+                        resolvedDest = MediaPathPolicy.requireContainedWithin(
+                            target = uniqueFile(targetDir, safeName),
+                            allowedRoots = listOf(targetDir),
+                        )
+                    }
+                    if (!tmpFile.renameTo(resolvedDest)) {
+                        throw IllegalStateException("Movies/DAYTOOL への動画保存に失敗しました。")
+                    }
+                } catch (t: Throwable) {
+                    runCatching { tmpFile.delete() }
+                    throw t
                 }
-                if (!tmpFile.renameTo(destFile)) {
-                    throw IllegalStateException("Movies/DAYTOOL への動画保存に失敗しました。")
-                }
-            } catch (t: Throwable) {
-                runCatching { tmpFile.delete() }
-                throw t
+                resolvedDest
             }
 
             MediaScannerConnection.scanFile(
                 context,
                 arrayOf(destFile.absolutePath),
-                arrayOf(mimeType),
+                arrayOf(safeMime),
                 null,
             )
 

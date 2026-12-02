@@ -13,7 +13,6 @@ use slh_dsa::{
     Sha2_128s, Signature as SlhSignature, SigningKey as SlhSigningKey,
     VerifyingKey as SlhVerifyingKey,
 };
-use zeroize::Zeroize;
 
 use crate::error::{Result, RocinError};
 
@@ -107,38 +106,42 @@ pub struct DualPqKeypair {
     slh: SlhSigningKey<Sha2_128s>,
 }
 
+impl std::fmt::Debug for DualPqKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DualPqKeypair([REDACTED])")
+    }
+}
+
+const MAX_EMBED_WASM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WASM_SIG_JSON_BYTES: usize = 1024 * 1024;
+
 impl DualPqKeypair {
     /// Generates a fresh random dual PQC keypair from OS CSPRNG.
     pub fn generate() -> Result<Self> {
-        let (kp, mut seed) = Self::generate_with_packed_seed()?;
-        seed.zeroize();
+        let (kp, seed) = Self::generate_with_packed_seed()?;
+        let _seed_guard = zeroize::Zeroizing::new(seed);
         Ok(kp)
     }
 
     /// Generates a fresh random dual PQC keypair and returns its 80-byte packed offline seed
     /// (for air-gapped release key ceremony storage; caller must zeroize after writing `0600`).
     pub fn generate_with_packed_seed() -> Result<(Self, [u8; DUAL_PQ_PACKED_SEED_LEN])> {
-        let seed: [u8; DUAL_PQ_PACKED_SEED_LEN] = random_array()?;
+        let seed = zeroize::Zeroizing::new(random_array::<DUAL_PQ_PACKED_SEED_LEN>()?);
         let kp = Self::from_packed_seed(&seed);
-        Ok((kp, seed))
+        Ok((kp, *seed))
     }
 
     /// Reconstructs a dual PQC keypair from an 80-byte packed offline seed.
     pub fn from_packed_seed(seed80: &[u8; DUAL_PQ_PACKED_SEED_LEN]) -> Self {
-        let mut mldsa_seed = [0u8; 32];
-        let mut slh_sk_seed = [0u8; 16];
-        let mut slh_sk_prf = [0u8; 16];
-        let mut slh_pk_seed = [0u8; 16];
+        let mut mldsa_seed = zeroize::Zeroizing::new([0u8; 32]);
+        let mut slh_sk_seed = zeroize::Zeroizing::new([0u8; 16]);
+        let mut slh_sk_prf = zeroize::Zeroizing::new([0u8; 16]);
+        let mut slh_pk_seed = zeroize::Zeroizing::new([0u8; 16]);
         mldsa_seed.copy_from_slice(&seed80[0..32]);
         slh_sk_seed.copy_from_slice(&seed80[32..48]);
         slh_sk_prf.copy_from_slice(&seed80[48..64]);
         slh_pk_seed.copy_from_slice(&seed80[64..80]);
-        let kp = Self::from_seeds(&mldsa_seed, &slh_sk_seed, &slh_sk_prf, &slh_pk_seed);
-        mldsa_seed.zeroize();
-        slh_sk_seed.zeroize();
-        slh_sk_prf.zeroize();
-        slh_pk_seed.zeroize();
-        kp
+        Self::from_seeds(&mldsa_seed, &slh_sk_seed, &slh_sk_prf, &slh_pk_seed)
     }
 
     /// Deterministically derives a dual PQC keypair from explicit seeds (for reproducible KATs).
@@ -263,6 +266,11 @@ pub fn verify_wasm_for_embed(
 ) -> Result<Option<crate::capsule::DualPqSigHex>> {
     use sha2::{Digest, Sha512};
 
+    if wasm_bytes.len() > MAX_EMBED_WASM_BYTES {
+        return Err(RocinError::Format(
+            "bundled decryptor.wasm exceeds maximum allowed size".into(),
+        ));
+    }
     if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\x00asm" {
         return Err(RocinError::Format(
             "bundled decryptor.wasm missing WebAssembly magic header".into(),
@@ -275,6 +283,11 @@ pub fn verify_wasm_for_embed(
         DualPqSignature,
     )> = match sig_json {
         Some(raw) if !raw.trim().is_empty() => {
+            if raw.len() > MAX_WASM_SIG_JSON_BYTES {
+                return Err(RocinError::Format(
+                    "wasm sig json exceeds maximum allowed size".into(),
+                ));
+            }
             let v: serde_json::Value = serde_json::from_str(raw)
                 .map_err(|e| RocinError::Format(format!("invalid wasm sig json: {e}")))?;
             let obj = v
@@ -304,12 +317,12 @@ pub fn verify_wasm_for_embed(
                     let s = val.as_str().ok_or_else(|| {
                         RocinError::Format("wasm_sha512_hex must be a string".into())
                     })?;
-                    if s.len() != 128 {
+                    if s.len() != 128 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(RocinError::SignatureInvalid(
-                            "bundled decryptor.wasm SHA-512 hex length invalid",
+                            "bundled decryptor.wasm SHA-512 hex invalid",
                         ));
                     }
-                    Some(s.to_string())
+                    Some(s.to_ascii_lowercase())
                 }
                 None => None,
             };

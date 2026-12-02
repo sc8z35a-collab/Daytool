@@ -21,6 +21,17 @@ use rocintime_core::streaming::{inspect_file_summary_streaming, unlock_files_str
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_RECOVERY_FILE_BYTES: u64 = 64 * 1024;
+const MAX_WASM_COPY_INPUTS: usize = 32;
+
+struct ZeroizingSheet([String; 4]);
+
+impl Drop for ZeroizingSheet {
+    fn drop(&mut self) {
+        for s in &mut self.0 {
+            s.zeroize();
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -33,12 +44,27 @@ fn main() -> ExitCode {
     }
 }
 
-fn read_recovery_file(path: &Path) -> Result<[String; 4], String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+fn read_recovery_file(path: &Path) -> Result<ZeroizingSheet, String> {
+    use std::io::Read as _;
+
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("recovery file must be a regular file".into());
+    }
     if meta.len() > MAX_RECOVERY_FILE_BYTES {
         return Err("recovery file exceeds 64 KiB safety limit".into());
     }
-    let text = Zeroizing::new(fs::read_to_string(path).map_err(|e| e.to_string())?);
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = Zeroizing::new(Vec::new());
+    let mut limited = file.take(MAX_RECOVERY_FILE_BYTES.saturating_add(1));
+    limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    if (raw.len() as u64) > MAX_RECOVERY_FILE_BYTES {
+        return Err("recovery file exceeds 64 KiB safety limit".into());
+    }
+    let text = Zeroizing::new(
+        String::from_utf8(std::mem::take(&mut *raw))
+            .map_err(|e| format!("recovery file invalid UTF-8: {e}"))?,
+    );
     let mut lines: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -51,12 +77,12 @@ fn read_recovery_file(path: &Path) -> Result<[String; 4], String> {
         }
         return Err("recovery file must contain exactly 4 lines".into());
     }
-    let arr = [
+    let arr = ZeroizingSheet([
         lines[0].clone(),
         lines[1].clone(),
         lines[2].clone(),
         lines[3].clone(),
-    ];
+    ]);
     for l in &mut lines {
         l.zeroize();
     }
@@ -111,14 +137,21 @@ fn run(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if inputs.is_empty() {
-        return Err("missing --in".into());
+    if inputs.is_empty() || inputs.len() > MAX_WASM_COPY_INPUTS {
+        return Err("number of --in paths out of bounds (1..=32)".into());
     }
 
     if health_only {
-        if sig_hex.is_some() || out_dir.is_some() || passphrase.is_some() || recovery_file.is_some()
+        if inputs.len() != 1
+            || sig_hex.is_some()
+            || out_dir.is_some()
+            || passphrase.is_some()
+            || recovery_file.is_some()
+            || pk_override.is_some()
         {
-            return Err("--health cannot be combined with unlock flags".into());
+            return Err(
+                "--health requires a single --in and cannot be combined with unlock flags".into(),
+            );
         }
         let h = inspect_file_summary_streaming(&inputs[0]).map_err(|e| e.to_string())?;
         println!("{}", serde_json::to_string(&h).map_err(|e| e.to_string())?);
@@ -135,12 +168,12 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|_| "sig must be 48 bytes")?;
     let out_d = out_dir.ok_or("missing --out-dir")?;
 
-    let mut sheet_lines = match recovery_file {
+    let sheet_lines = match recovery_file {
         Some(ref p) => Some(read_recovery_file(p)?),
         None => None,
     };
     let secret = if let Some(ref lines) = sheet_lines {
-        UnlockSecret::RecoverySheet(lines)
+        UnlockSecret::RecoverySheet(&lines.0)
     } else if let Some(ref pw) = passphrase {
         UnlockSecret::Passphrase(pw.as_bytes())
     } else {
@@ -148,7 +181,7 @@ fn run(args: &[String]) -> Result<(), String> {
     };
 
     let path_refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    let unlock_res = unlock_files_streaming(
+    let unlocked = unlock_files_streaming(
         &path_refs,
         &sig,
         secret,
@@ -156,13 +189,8 @@ fn run(args: &[String]) -> Result<(), String> {
         pk_override,
         &out_d,
         None,
-    );
-    if let Some(ref mut arr) = sheet_lines {
-        for s in arr.iter_mut() {
-            s.zeroize();
-        }
-    }
-    let unlocked = unlock_res.map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
         "{}",
