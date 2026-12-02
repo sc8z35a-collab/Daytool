@@ -42,6 +42,22 @@ pub struct Argon2Config {
     pub p_lanes: u32,
 }
 
+/// Maximum accepted passphrase length to prevent Argon2id/memory DoS.
+pub const MAX_PASSPHRASE_BYTES: usize = 1024 * 1024;
+
+/// Maximum accepted raw length of a single recovery sheet line before whitespace/dash stripping.
+const MAX_RECOVERY_LINE_BYTES: usize = 256;
+
+struct ZeroizeBlocksGuard(Vec<argon2::Block>);
+
+impl Drop for ZeroizeBlocksGuard {
+    fn drop(&mut self) {
+        for blk in &mut self.0 {
+            blk.zeroize();
+        }
+    }
+}
+
 impl Argon2Config {
     /// POCO F7+ production default (`m = 512 MiB, p = 8, t = 4`).
     pub const fn production_default() -> Self {
@@ -62,7 +78,9 @@ impl Argon2Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let min_m_for_lanes = self.p_lanes.saturating_mul(8);
         if self.m_kib < 64
+            || self.m_kib < min_m_for_lanes
             || self.m_kib > MAX_ARGON2_M_KIB
             || self.t_cost == 0
             || self.t_cost > MAX_ARGON2_T_COST
@@ -80,12 +98,24 @@ impl Argon2Config {
 
 /// Evaluates RFC 9106 Argon2id (v0x13) to produce a 32-byte secret.
 pub fn derive_argon2id(secret: &[u8], salt: &[u8; 32], cfg: Argon2Config) -> Result<SecureBuf> {
+    if secret.len() > MAX_PASSPHRASE_BYTES {
+        return Err(RocinError::InvalidInput(
+            "secret exceeds maximum Argon2id input length".into(),
+        ));
+    }
     cfg.validate()?;
     let params = Params::new(cfg.m_kib, cfg.t_cost, cfg.p_lanes, Some(32))
         .map_err(|_| RocinError::Crypto("invalid Argon2id params"))?;
+    let block_count = params.block_count();
+    let mut mem = Vec::<argon2::Block>::new();
+    mem.try_reserve_exact(block_count)
+        .map_err(|_| RocinError::Crypto("Argon2id memory allocation failed"))?;
+    mem.resize(block_count, argon2::Block::new());
+    let mut mem_guard = ZeroizeBlocksGuard(mem);
+
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut out = SecureBuf::zeroed(32);
-    a2.hash_password_into(secret, salt, out.as_mut_slice())
+    a2.hash_password_into_with_memory(secret, salt, out.as_mut_slice(), &mut mem_guard.0)
         .map_err(|_| RocinError::Crypto("Argon2id execution failed"))?;
     Ok(out)
 }
@@ -126,23 +156,23 @@ pub fn create_zero_oracle_slots(
     capsule_salt: &[u8; 32],
     cfg: Argon2Config,
 ) -> Result<(SecureBuf, SecureBuf, ZeroOracleUserSlots)> {
-    if passphrase.is_empty() {
+    if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
         return Err(RocinError::InvalidInput(
-            "passphrase must not be empty in TwoFactorAnd mode".into(),
+            "passphrase must be 1..=1048576 bytes in TwoFactorAnd mode".into(),
         ));
     }
     if k_time.len() != 32 {
         return Err(RocinError::InvalidInput("k_time must be 32 bytes".into()));
     }
 
-    let mut k_user_arr: [u8; 32] = random_array()?;
+    let mut k_user_arr = zeroize::Zeroizing::new(random_array::<32>()?);
     let mut k_user = SecureBuf::zeroed(32);
-    k_user.as_mut_slice().copy_from_slice(&k_user_arr);
+    k_user.as_mut_slice().copy_from_slice(&*k_user_arr);
     k_user_arr.zeroize();
 
-    let mut rc_arr: [u8; 32] = random_array()?;
+    let mut rc_arr = zeroize::Zeroizing::new(random_array::<32>()?);
     let mut recovery_secret = SecureBuf::zeroed(32);
-    recovery_secret.as_mut_slice().copy_from_slice(&rc_arr);
+    recovery_secret.as_mut_slice().copy_from_slice(&*rc_arr);
     rc_arr.zeroize();
 
     let pw_salt: [u8; 32] = random_array()?;
@@ -182,9 +212,9 @@ pub fn unwrap_k_user_with_passphrase(
     k_time: &[u8],
     capsule_salt: &[u8; 32],
 ) -> Result<SecureBuf> {
-    if passphrase.is_empty() {
+    if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
         return Err(RocinError::InvalidInput(
-            "passphrase must not be empty".into(),
+            "passphrase must be 1..=1048576 bytes".into(),
         ));
     }
     if k_time.len() != 32 {
@@ -346,6 +376,11 @@ fn decode_crockford_char(c: u8) -> Option<u8> {
 }
 
 fn decode_crockford_line(line: &str) -> Result<[u8; 10]> {
+    if line.len() > MAX_RECOVERY_LINE_BYTES {
+        return Err(RocinError::InvalidInput(
+            "recovery line exceeds maximum length".into(),
+        ));
+    }
     let cleaned = zeroize::Zeroizing::new(
         line.bytes()
             .filter(|&b| b != b'-' && b != b' ' && b != b'\r' && b != b'\n' && b != b'\t')
@@ -426,13 +461,19 @@ pub fn verify_recovery_quiz(
     {
         return false;
     }
+    if sheet
+        .iter()
+        .any(|line| line.len() > MAX_RECOVERY_LINE_BYTES)
+    {
+        return false;
+    }
     let all_blocks: Vec<&str> = sheet.iter().flat_map(|line| line.split('-')).collect();
-    if all_blocks.len() != 16 {
+    if all_blocks.len() != 16 || !all_blocks.iter().all(|b| b.len() == 4) {
         return false;
     }
     let mut all_ok = true;
     for (&idx, &ans) in block_indices.iter().zip(answers.iter()) {
-        if idx >= 16 {
+        if idx >= 16 || ans.len() > 32 {
             return false;
         }
         let norm_ans = zeroize::Zeroizing::new(
@@ -445,7 +486,12 @@ pub fn verify_recovery_quiz(
                 })
                 .collect::<String>(),
         );
-        if !daytool_crypto_common::secure::ct_eq(norm_ans.as_bytes(), all_blocks[idx].as_bytes()) {
+        if norm_ans.len() != 4
+            || !daytool_crypto_common::secure::ct_eq(
+                norm_ans.as_bytes(),
+                all_blocks[idx].as_bytes(),
+            )
+        {
             all_ok = false;
         }
     }

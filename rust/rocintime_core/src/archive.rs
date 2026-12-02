@@ -159,9 +159,9 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
         || name.contains('/')
         || name.contains('\\')
         || name.contains(':')
-        || name
-            .chars()
-            .any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || is_bidi_control(c))
+        || name.chars().any(|c| {
+            matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() || is_bidi_control(c)
+        })
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(RocinError::InvalidInput(format!(
@@ -209,8 +209,11 @@ fn is_bidi_control(c: char) -> bool {
     )
 }
 
-fn validate_mime(mime: &str) -> Result<()> {
-    if mime.len() > MAX_NAME_LEN || mime.bytes().any(|b| b < 0x20 || b == 0x7f) {
+pub(crate) fn validate_mime(mime: &str) -> Result<()> {
+    if mime.len() > MAX_NAME_LEN
+        || mime.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || mime.chars().any(|c| c.is_control() || is_bidi_control(c))
+    {
         return Err(RocinError::InvalidInput("item mime invalid".into()));
     }
     Ok(())
@@ -309,7 +312,9 @@ pub fn encode_archive_unpadded(items: &[ArchiveInputItem]) -> Result<Vec<u8>> {
             .ok_or_else(|| RocinError::Format("archive size overflow".into()))?;
     }
 
-    let mut out = Vec::with_capacity(total_est);
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_est)
+        .map_err(|_| RocinError::Format("archive buffer allocation failed".into()))?;
     out.extend_from_slice(&ARCHIVE_MAGIC);
     out.extend_from_slice(&(items.len() as u32).to_be_bytes());
     out.extend_from_slice(&(total_est as u64).to_be_bytes());
@@ -340,6 +345,8 @@ pub fn pad_archive_csprng(raw: &mut Vec<u8>, target_padded_len: usize) -> Result
     let pad_len = target_padded_len - raw.len();
     if pad_len > 0 {
         let old_len = raw.len();
+        raw.try_reserve_exact(pad_len)
+            .map_err(|_| RocinError::Format("archive padding allocation failed".into()))?;
         raw.resize(target_padded_len, 0u8);
         fill_random(&mut raw[old_len..])?;
     }
@@ -424,7 +431,10 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             .checked_add(32)
             .filter(|&e| e <= raw_end)
             .ok_or_else(|| RocinError::Tampered("truncated archive entry data".into()))?;
-        let data = padded[pos..data_end].to_vec();
+        let mut data = Vec::new();
+        data.try_reserve_exact(data_len)
+            .map_err(|_| RocinError::Format("archive item allocation failed".into()))?;
+        data.extend_from_slice(&padded[pos..data_end]);
         pos = data_end;
 
         let mut expected_sha = [0u8; 32];

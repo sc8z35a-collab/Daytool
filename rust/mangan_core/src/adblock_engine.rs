@@ -123,13 +123,24 @@ impl ManganAdblockEngine {
             if extra.as_bytes().contains(&0) {
                 return Err(ManganError::InvalidInput("filter_list_contains_nul"));
             }
-            let extra_count = extra
-                .lines()
-                .map(str::trim)
-                .filter(|l| !is_comment_line(l))
-                .count();
-            if extra_count > MAX_FILTER_RULE_LINES {
-                return Err(ManganError::PayloadTooLarge("filter_list_too_many_rules"));
+            const MAX_FILTER_LINE_LEN: usize = 16_384;
+            let mut extra_count = 0usize;
+            for line in extra.lines() {
+                if line.len() > MAX_FILTER_LINE_LEN {
+                    return Err(ManganError::PayloadTooLarge("filter_line_too_long"));
+                }
+                if line
+                    .bytes()
+                    .any(|b| (b < 0x20 && b != b'\t' && b != b'\r') || b == 0x7f)
+                {
+                    return Err(ManganError::InvalidInput("filter_list_control_chars"));
+                }
+                if !is_comment_line(line.trim()) {
+                    extra_count += 1;
+                    if extra_count > MAX_FILTER_RULE_LINES {
+                        return Err(ManganError::PayloadTooLarge("filter_list_too_many_rules"));
+                    }
+                }
             }
             count = count.saturating_add(extra_count);
             filter_set.add_filter_list(extra.to_string(), ParseOptions::default());
@@ -159,6 +170,12 @@ impl ManganAdblockEngine {
             || request_type.len() > MAX_REQUEST_TYPE_LEN
         {
             return Err(ManganError::InvalidInput("adblock_request_too_long"));
+        }
+        if url.chars().any(|c| c.is_control())
+            || source_url.chars().any(|c| c.is_control())
+            || request_type.chars().any(|c| c.is_control())
+        {
+            return Err(ManganError::InvalidInput("adblock_request_control_chars"));
         }
         let norm_type = request_type.trim().to_ascii_lowercase();
         let req = Request::new(url, source_url, &norm_type, "GET")

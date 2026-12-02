@@ -54,7 +54,7 @@ enum RuleKind {
 struct ParsedRule {
     kind: RuleKind,
     host_suffix: String,
-    path_prefix: Option<String>,
+    path_prefix: Option<(String, bool)>, // (prefix, wildcard_suffix)
 }
 
 const PRIMARY_DOC_SUFFIXES: &[&str] = &[
@@ -75,6 +75,17 @@ const PRIMARY_DOC_SUFFIXES: &[&str] = &[
 
 pub const MAX_RERANK_RESULTS: usize = 2000;
 pub const MAX_UBLACKLIST_RULES: usize = 4096;
+const MAX_SOURCES_PER_RESULT: usize = 16;
+
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 
 /// Reranks raw multi-engine search results on-device using uBlacklist-compatible rules.
 pub fn rerank_results(
@@ -138,39 +149,43 @@ pub fn rerank_results(
             demoted = true;
         }
 
-        let engine_label = if item.engine.trim().is_empty() {
+        let clean_engine = sanitize_display_text(&item.engine, 48);
+        let engine_label = if clean_engine.is_empty() {
             "search".to_string()
         } else {
-            item.engine.trim().to_string()
+            clean_engine
         };
+        let clean_title = sanitize_display_text(&item.title, 200);
+        let clean_snippet = sanitize_display_text(&item.snippet, 360);
 
         if let Some(existing) = merged.get_mut(&verdict.normalized_url) {
             deduplicated_count += 1;
             if base_score > existing.score {
                 existing.score = base_score;
             }
-            if !existing.sources.contains(&engine_label) {
+            if existing.sources.len() < MAX_SOURCES_PER_RESULT
+                && !existing.sources.contains(&engine_label)
+            {
                 existing.sources.push(engine_label);
                 // Multi-engine consensus bonus (independent indices agreeing).
                 existing.score = existing.score.saturating_add(75);
             }
             existing.boosted |= boosted;
             existing.demoted = (existing.demoted || demoted) && !existing.boosted;
-            if existing.title.is_empty() && !item.title.trim().is_empty() {
-                existing.title = item.title.trim().chars().take(200).collect();
+            if existing.title.is_empty() && !clean_title.is_empty() {
+                existing.title = clean_title;
             }
-            let candidate_snippet: String = item.snippet.trim().chars().take(360).collect();
-            if existing.snippet.chars().count() < candidate_snippet.chars().count() {
-                existing.snippet = candidate_snippet;
+            if existing.snippet.chars().count() < clean_snippet.chars().count() {
+                existing.snippet = clean_snippet;
             }
         } else {
             merged.insert(
                 verdict.normalized_url.clone(),
                 RankedSearchResult {
-                    title: item.title.trim().chars().take(200).collect(),
+                    title: clean_title,
                     url: verdict.normalized_url,
                     host: verdict.host,
-                    snippet: item.snippet.trim().chars().take(360).collect(),
+                    snippet: clean_snippet,
                     sources: vec![engine_label],
                     score: base_score,
                     boosted,
@@ -192,6 +207,18 @@ pub fn rerank_results(
     }
 }
 
+fn strip_scheme_ci(body: &str) -> &str {
+    for prefix in ["*://", "https://", "http://"] {
+        if body.len() >= prefix.len()
+            && body.is_char_boundary(prefix.len())
+            && body[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return &body[prefix.len()..];
+        }
+    }
+    body
+}
+
 fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
     let mut rules = Vec::new();
     for line in raw.lines() {
@@ -199,7 +226,11 @@ fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
             break;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('!')
+            || trimmed.chars().any(|c| c.is_control())
+        {
             continue;
         }
         let (kind, body) = if let Some(rest) = trimmed.strip_prefix('@') {
@@ -209,27 +240,27 @@ fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
         };
 
         // Supports uBlacklist match patterns (`*://*.example.com/*`, `https://foo.jp/blog/*`)
-        // as well as bare domain lines (`spam.example.jp`).
-        let without_scheme = body
-            .strip_prefix("*://")
-            .or_else(|| body.strip_prefix("https://"))
-            .or_else(|| body.strip_prefix("http://"))
-            .unwrap_or(body);
+        // as well as bare domain lines (`spam.example.jp`), case-insensitively on scheme.
+        let without_scheme = strip_scheme_ci(body);
 
         let (host_raw, path_part) = match without_scheme.find('/') {
             Some(i) => (&without_scheme[..i], Some(&without_scheme[i..])),
             None => (without_scheme, None),
         };
 
-        // Strip optional `:port`, `?query`, or `#fragment` attached to the host segment.
+        // Strip optional userinfo, `:port`, `?query`, or `#fragment` attached to the host segment.
         let host_no_qf = host_raw.split(['?', '#']).next().unwrap_or(host_raw).trim();
-        let host_no_port = if host_no_qf.starts_with('[') {
-            host_no_qf
+        let host_no_user = host_no_qf
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(host_no_qf);
+        let host_no_port = if host_no_user.starts_with('[') {
+            host_no_user
                 .find(']')
-                .map(|i| &host_no_qf[..=i])
-                .unwrap_or(host_no_qf)
+                .map(|i| &host_no_user[..=i])
+                .unwrap_or(host_no_user)
         } else {
-            host_no_qf.split(':').next().unwrap_or(host_no_qf)
+            host_no_user.split(':').next().unwrap_or(host_no_user)
         };
 
         let mut stripped_host = host_no_port;
@@ -243,11 +274,12 @@ fn parse_ublacklist_rules(raw: &str) -> Vec<ParsedRule> {
 
         let path_prefix = path_part.and_then(|p| {
             let path_only = p.split(['?', '#']).next().unwrap_or(p);
+            let had_wildcard = path_only.ends_with('*');
             let stripped = path_only.trim_end_matches('*');
             if stripped.is_empty() || stripped == "/" {
                 None
             } else {
-                Some(stripped.to_string())
+                Some((stripped.to_string(), had_wildcard))
             }
         });
 
@@ -269,7 +301,16 @@ fn rule_matches(rule: &ParsedRule, host: &str, path: &str) -> bool {
         return false;
     }
     match &rule.path_prefix {
-        Some(prefix) => path.starts_with(prefix),
+        Some((prefix, had_wildcard)) => {
+            if !path.starts_with(prefix) {
+                return false;
+            }
+            if *had_wildcard || prefix.ends_with('/') || path.len() == prefix.len() {
+                true
+            } else {
+                path.as_bytes().get(prefix.len()) == Some(&b'/')
+            }
+        }
         None => true,
     }
 }
