@@ -60,6 +60,7 @@ class SsManganActivity : Activity() {
 
     companion object {
         const val EXTRA_SESSION_NONCE = "mangan_session_nonce"
+        private const val MAX_EPHEMERAL_TABS = 16
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -68,8 +69,9 @@ class SsManganActivity : Activity() {
 
     private var sessionNonce: String = ""
     private var config = SsManganConfigStore.Config()
+    @Volatile
     private var brokerMessenger: Messenger? = null
-    private var brokerBound = false
+    private var brokerBindAttempted = false
     private var localProxyPort: Int = 0
 
     private var transport: SsManganTransportClient? = null
@@ -104,27 +106,48 @@ class SsManganActivity : Activity() {
     private var nextTabId = 1
     private var activeTabId = 0
 
+    private fun runWorker(block: () -> Unit) {
+        if (terminated.get()) return
+        try {
+            worker.execute {
+                if (terminated.get()) return@execute
+                runCatching(block)
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            // Worker already shut down during panicWipeAndKill / onDestroy.
+        }
+    }
+
+    private fun postUi(block: () -> Unit) {
+        if (terminated.get()) return
+        mainHandler.post {
+            if (terminated.get() || isFinishing || isDestroyed) return@post
+            block()
+        }
+    }
+
     private val clientMessenger = Messenger(
         object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
+                val payload = msg.peekData() ?: Bundle()
                 when (msg.what) {
                     SsManganBrokerService.MSG_HANDSHAKE -> {
-                        val ok = msg.data.getBoolean(SsManganBrokerService.KEY_OK, false)
+                        val ok = payload.getBoolean(SsManganBrokerService.KEY_OK, false)
                         if (!ok) {
                             panicWipeAndKill("HANDSHAKE_REJECTED")
                             return
                         }
                         config = SsManganConfigStore.Config(
-                            webSearchPresetId = msg.data.getString(SsManganBrokerService.KEY_CFG_WEB_PRESET, "startpage"),
-                            dohResolverId = msg.data.getString(SsManganBrokerService.KEY_CFG_DOH_PRESET, "cloudflare_odoh"),
-                            braveApiKey = msg.data.getString(SsManganBrokerService.KEY_CFG_BRAVE_KEY, ""),
-                            customSearxngUrl = msg.data.getString(SsManganBrokerService.KEY_CFG_SEARXNG_URL, ""),
-                            externalProxyType = msg.data.getString(SsManganBrokerService.KEY_CFG_PROXY_TYPE, "none"),
-                            externalProxyHost = msg.data.getString(SsManganBrokerService.KEY_CFG_PROXY_HOST, ""),
-                            externalProxyPort = msg.data.getInt(SsManganBrokerService.KEY_CFG_PROXY_PORT, 0),
-                            airlockDefaultEnabled = msg.data.getBoolean(SsManganBrokerService.KEY_CFG_AIRLOCK, true),
-                            fingerprintObserverEnabled = msg.data.getBoolean(SsManganBrokerService.KEY_CFG_FP_OBSERVER, true),
-                            uBlacklistRules = msg.data.getString(
+                            webSearchPresetId = payload.getString(SsManganBrokerService.KEY_CFG_WEB_PRESET, "startpage"),
+                            dohResolverId = payload.getString(SsManganBrokerService.KEY_CFG_DOH_PRESET, "cloudflare_odoh"),
+                            braveApiKey = payload.getString(SsManganBrokerService.KEY_CFG_BRAVE_KEY, ""),
+                            customSearxngUrl = payload.getString(SsManganBrokerService.KEY_CFG_SEARXNG_URL, ""),
+                            externalProxyType = payload.getString(SsManganBrokerService.KEY_CFG_PROXY_TYPE, "none"),
+                            externalProxyHost = payload.getString(SsManganBrokerService.KEY_CFG_PROXY_HOST, ""),
+                            externalProxyPort = payload.getInt(SsManganBrokerService.KEY_CFG_PROXY_PORT, 0),
+                            airlockDefaultEnabled = payload.getBoolean(SsManganBrokerService.KEY_CFG_AIRLOCK, true),
+                            fingerprintObserverEnabled = payload.getBoolean(SsManganBrokerService.KEY_CFG_FP_OBSERVER, true),
+                            uBlacklistRules = payload.getString(
                                 SsManganBrokerService.KEY_CFG_UBLACKLIST,
                                 SsManganConfigStore.DEFAULT_UBLACKLIST_RULES,
                             ),
@@ -136,7 +159,7 @@ class SsManganActivity : Activity() {
                     }
 
                     SsManganBrokerService.MSG_FORCE_TERMINATE -> {
-                        val reason = msg.data.getString(SsManganBrokerService.KEY_REASON, "security_lockdown")
+                        val reason = payload.getString(SsManganBrokerService.KEY_REASON, "security_lockdown")
                         panicWipeAndKill("L21_KILL:$reason")
                     }
                 }
@@ -146,18 +169,35 @@ class SsManganActivity : Activity() {
 
     private val brokerConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            brokerMessenger = service?.let { Messenger(it) }
+            val messenger = service?.let { Messenger(it) }
+            brokerMessenger = messenger
+            if (messenger == null) {
+                panicWipeAndKill("BROKER_NULL_BINDER")
+                return
+            }
             val handshake = Message.obtain(null, SsManganBrokerService.MSG_HANDSHAKE).apply {
                 data = Bundle().apply {
                     putString(SsManganBrokerService.KEY_NONCE, sessionNonce)
                 }
                 replyTo = clientMessenger
             }
-            runCatching { brokerMessenger?.send(handshake) }
+            runCatching { messenger.send(handshake) }.onFailure {
+                panicWipeAndKill("HANDSHAKE_SEND_FAILED")
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             brokerMessenger = null
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            brokerMessenger = null
+            panicWipeAndKill("BROKER_BINDING_DIED")
+        }
+
+        override fun onNullBinding(name: ComponentName?) {
+            brokerMessenger = null
+            panicWipeAndKill("BROKER_NULL_BINDING")
         }
     }
 
@@ -191,8 +231,11 @@ class SsManganActivity : Activity() {
         registerBackGuard()
 
         val brokerIntent = Intent(this, SsManganBrokerService::class.java)
-        brokerBound = bindService(brokerIntent, brokerConn, Context.BIND_AUTO_CREATE)
-        if (!brokerBound) {
+        brokerBindAttempted = true
+        val bound = runCatching {
+            bindService(brokerIntent, brokerConn, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
+        if (!bound) {
             panicWipeAndKill("BROKER_BIND_FAILED")
         }
     }
@@ -411,18 +454,18 @@ class SsManganActivity : Activity() {
     }
 
     private fun bootstrapSecureRuntime() {
-        worker.execute {
+        runWorker {
             val client = SsManganTransportClient(applicationContext, config, ::reportDiag)
             transport = client
             val egress = client.probeEgress()
             if (!egress.allowed) {
                 reportDiag(SsManganGatePolicy.DiagEventCode.EGRESS_BLOCKED_FAIL_CLOSED, 0, 1)
-                mainHandler.post {
+                postUi {
                     statusStrip.text = "純フェイルクローズ遮断：VPN または外部プロキシを接続してください"
                     statusStrip.setTextColor(Color.parseColor("#B91C1C"))
                     showFailClosedPlaceholder()
                 }
-                return@execute
+                return@runWorker
             }
 
             val proxyMode = when {
@@ -437,7 +480,7 @@ class SsManganActivity : Activity() {
             ) ?: 0
 
             val imeStatus = imeGuard?.current()
-            mainHandler.post {
+            postUi {
                 localProxyPort = startedPort
                 val egressLabel = if (config.hasExternalProxy) {
                     "外部プロキシ(${config.externalProxyType})"
@@ -452,7 +495,7 @@ class SsManganActivity : Activity() {
                         enableFingerprintObserver = config.fingerprintObserverEnabled,
                         initialJavaScriptEnabled = true,
                         onLeakageBudgetChanged = { state, reason, nextUrl ->
-                            mainHandler.post {
+                            postUi {
                                 budgetBadge.text = "劣化 ${state.score}/100"
                                 if (state.score >= 70) {
                                     budgetBadge.setTextColor(Color.parseColor("#B91C1C"))
@@ -463,7 +506,7 @@ class SsManganActivity : Activity() {
                                 }
                                 if (reason.endsWith("_auto_burn")) {
                                     statusStrip.text = "匿名性自動焼却を実行しました（ローテーション ${state.rotationsPerformed}回）"
-                                    if (!nextUrl.isNullOrBlank() && nextUrl.startsWith("https://")) {
+                                    if (!nextUrl.isNullOrBlank() && SsManganGatePolicy.isAllowedWebViewNavigationUrl(nextUrl)) {
                                         elevateUrlToWebView(nextUrl)
                                     }
                                 }
@@ -471,12 +514,12 @@ class SsManganActivity : Activity() {
                         },
                         onDiag = ::reportDiag,
                         onNavigationChanged = { url, title ->
-                            mainHandler.post {
+                            postUi {
                                 updateActiveTab(title.ifBlank { url }, url, elevated = true)
                             }
                         },
                         onRendererGone = { didCrash ->
-                            mainHandler.post {
+                            postUi {
                                 statusStrip.text = if (didCrash) {
                                     "WebView レンダラが異常終了したため安全破棄しました"
                                 } else {
@@ -491,9 +534,11 @@ class SsManganActivity : Activity() {
                     host.applyStrictProxyOverride(
                         mainExecutor = mainExecutor,
                         onApplied = {
+                            if (terminated.get() || isFinishing || isDestroyed) return@applyStrictProxyOverride
                             statusStrip.text = "$egressLabel · ループバック保護稼働 · Airlock優先$imeWarn"
                         },
                         onUnsupported = {
+                            if (terminated.get() || isFinishing || isDestroyed) return@applyStrictProxyOverride
                             statusStrip.text = "ProxyOverride 非対応 WebView のため Airlock のみ稼働（フェイルクローズ）"
                             webViewHost?.destroyAll()
                             webViewHost = null
@@ -518,21 +563,26 @@ class SsManganActivity : Activity() {
             return
         }
 
-        if (raw.startsWith("https://") || raw.startsWith("http://")) {
+        if (raw.startsWith("https://", ignoreCase = true) ||
+            raw.startsWith("http://", ignoreCase = true) ||
+            raw.startsWith("file:", ignoreCase = true) ||
+            raw.startsWith("javascript:", ignoreCase = true) ||
+            raw.startsWith("intent:", ignoreCase = true)
+        ) {
             openTargetUrl(raw)
             return
         }
 
         if (searchModeJson && (config.hasBraveByok || config.hasCustomSearxng)) {
             statusStrip.text = "隔離メタ検索を実行中（isolatedProcess検疫 + uBlacklist再ランク）..."
-            worker.execute {
+            runWorker {
                 try {
                     val out = client.executeJsonMetaSearch(raw, currentCategory)
-                    mainHandler.post {
+                    postUi {
                         renderJsonSearchResults(out.resultsJson, out.activeEngines, out.latencyMs)
                     }
                 } catch (t: Throwable) {
-                    mainHandler.post {
+                    postUi {
                         statusStrip.text = "JSON検索失敗（フェイルクローズ）：${t.message ?: "unknown"}"
                     }
                 }
@@ -557,16 +607,21 @@ class SsManganActivity : Activity() {
     }
 
     private fun openTargetUrl(rawUrl: String) {
+        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(rawUrl)) {
+            statusStrip.text = "非HTTPS・ローカルIP・危険スキームのため通信を遮断しました（フェイルクローズ）"
+            return
+        }
         if (!config.airlockDefaultEnabled) {
             elevateUrlToWebView(rawUrl)
             return
         }
         val client = transport ?: return
         statusStrip.text = "Airlock ゼロJS検疫取得中（スクリプト・画像・X-Requested-With ゼロ）..."
-        worker.execute {
+        runWorker {
             try {
                 val doc = client.fetchAndSanitizeAirlock(rawUrl)
-                mainHandler.post {
+                postUi {
+                    webViewHost?.destroyViewOnly()
                     val av = airlockView ?: SsManganAirlockView(
                         context = this,
                         onLinkClicked = { nextUrl -> openTargetUrl(nextUrl) },
@@ -591,7 +646,7 @@ class SsManganActivity : Activity() {
                     statusStrip.text = "Airlock ゼロJS表示中 · 外部通信停止済"
                 }
             } catch (t: Throwable) {
-                mainHandler.post {
+                postUi {
                     statusStrip.text = "Airlock 取得失敗（遮断）：${t.message ?: "error"}"
                 }
             }
@@ -599,6 +654,11 @@ class SsManganActivity : Activity() {
     }
 
     private fun confirmAndElevateToWebView(url: String) {
+        if (terminated.get() || isFinishing || isDestroyed) return
+        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) {
+            statusStrip.text = "許可されない URL のため WebView 昇格を拒否しました"
+            return
+        }
         AlertDialog.Builder(this)
             .setTitle("隔離 WebView へ昇格しますか？")
             .setMessage(
@@ -612,6 +672,11 @@ class SsManganActivity : Activity() {
     }
 
     private fun elevateUrlToWebView(url: String) {
+        if (terminated.get() || isFinishing || isDestroyed) return
+        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) {
+            statusStrip.text = "非HTTPS・ローカルIP・危険スキームのため WebView 昇格を拒否しました（フェイルクローズ）"
+            return
+        }
         val host = webViewHost
         if (host == null || localProxyPort <= 0) {
             statusStrip.text = "隔離プロキシ未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
@@ -624,9 +689,9 @@ class SsManganActivity : Activity() {
         }
         reportDiag(SsManganGatePolicy.DiagEventCode.WEBVIEW_ELEVATED, 0, 1)
         // Resolve host via DoH in background to populate Rust loopback proxy cache
-        val hostName = runCatching { java.net.URL(url).host }.getOrDefault("")
-        if (hostName.isNotEmpty()) {
-            worker.execute { runCatching { client.resolveHostViaDoh(hostName) } }
+        val hostName = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
+        if (hostName.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(hostName)) {
+            runWorker { runCatching { client.resolveHostViaDoh(hostName) } }
         }
         val wv = host.createOrRotateView(url)
         contentHost.removeAllViews()
@@ -642,6 +707,7 @@ class SsManganActivity : Activity() {
     }
 
     private fun renderJsonSearchResults(summary: org.json.JSONObject, engines: List<String>, latencyMs: Int) {
+        webViewHost?.destroyViewOnly()
         val results: JSONArray = summary.optJSONArray("results") ?: JSONArray()
         val hidden = summary.optInt("hidden_count", 0)
         val dedup = summary.optInt("deduplicated_count", 0)
@@ -665,6 +731,7 @@ class SsManganActivity : Activity() {
             val item = results.optJSONObject(i) ?: continue
             val title = item.optString("title", "")
             val url = item.optString("url", "")
+            if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) continue
             val host = item.optString("host", "")
             val snippet = item.optString("snippet", "")
             val boosted = item.optBoolean("boosted", false)
@@ -718,6 +785,7 @@ class SsManganActivity : Activity() {
     }
 
     private fun showFailClosedPlaceholder() {
+        webViewHost?.destroyViewOnly()
         val tv = TextView(this).apply {
             text = "SS Mangan 純フェイルクローズ待機中（Q21:A）\n\n" +
                 "システム VPN または設定済み外部プロキシが確認できないため、\n" +
@@ -732,9 +800,14 @@ class SsManganActivity : Activity() {
     }
 
     private fun promptFindInPage() {
+        if (terminated.get() || isFinishing || isDestroyed) return
         val input = EditText(this).apply {
             hint = "ページ内検索語句"
-            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
         AlertDialog.Builder(this)
             .setTitle("ページ内検索")
@@ -745,6 +818,9 @@ class SsManganActivity : Activity() {
     }
 
     private fun createNewEphemeralTab() {
+        if (tabs.size >= MAX_EPHEMERAL_TABS) {
+            tabs.removeAt(0)
+        }
         val tab = EphemeralTab(id = nextTabId++, title = "新規揮発", url = "")
         tabs.add(tab)
         activeTabId = tab.id
@@ -778,7 +854,9 @@ class SsManganActivity : Activity() {
                     } else {
                         activeTabId = tab.id
                         rebuildTabStrip()
-                        if (tab.url.startsWith("https://")) openTargetUrl(tab.url)
+                        if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(tab.url)) {
+                            openTargetUrl(tab.url)
+                        }
                     }
                 }
             }
@@ -819,31 +897,50 @@ class SsManganActivity : Activity() {
         }
     }
 
-    private fun panicWipeAndKill(reason: String) {
-        if (!terminated.compareAndSet(false, true)) return
-        runCatching { queryInput.text?.clear() }
+    override fun onDestroy() {
+        if (!terminated.get()) {
+            releaseResourcesOnly()
+        }
+        super.onDestroy()
+    }
+
+    private fun releaseResourcesOnly() {
+        runCatching { if (::queryInput.isInitialized) queryInput.text?.clear() }
         runCatching { secureClipboard?.clearIfOurs() }
         runCatching { secureClipboard?.release() }
+        secureClipboard = null
         runCatching { webViewHost?.destroyAll() }
         webViewHost = null
+        if (brokerBindAttempted) {
+            runCatching { unbindService(brokerConn) }
+            brokerBindAttempted = false
+        }
+        brokerMessenger = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backCallback?.let { runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) } }
+            backCallback = null
+        }
+        worker.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    private fun panicWipeAndKill(reason: String) {
+        if (!terminated.compareAndSet(false, true)) return
+        val nonceToClose = sessionNonce
+        sessionNonce = ""
+        config = SsManganConfigStore.Config()
+        tabs.clear()
         runCatching { SsManganNativeBridge.stopProxyAndWipe() }
         runCatching {
             val closeMsg = Message.obtain(null, SsManganBrokerService.MSG_SESSION_CLOSED).apply {
                 data = Bundle().apply {
-                    putString(SsManganBrokerService.KEY_NONCE, sessionNonce)
+                    putString(SsManganBrokerService.KEY_NONCE, nonceToClose)
                     putString(SsManganBrokerService.KEY_REASON, reason)
                 }
             }
             brokerMessenger?.send(closeMsg)
         }
-        if (brokerBound) {
-            runCatching { unbindService(brokerConn) }
-            brokerBound = false
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            backCallback?.let { runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) } }
-        }
-        worker.shutdownNow()
+        releaseResourcesOnly()
         finishAndRemoveTask()
         // Kill isolated `:ss_mangan` process immediately so all RAM / Chromium pages vanish.
         mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)

@@ -50,6 +50,8 @@ class SsManganChannelHandler(
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "ss-mangan-main-worker") }
     private val configStore = SsManganConfigStore(context, securityEngine)
     private var eventSink: EventChannel.EventSink? = null
+    @Volatile
+    private var activeAuthCancel: CancellationSignal? = null
 
     private val stateListener: () -> Unit = {
         emit(mapOf("type" to "mangan_state_changed"))
@@ -67,13 +69,29 @@ class SsManganChannelHandler(
             }
         })
         SsManganBrokerService.registerStateChangeListener(stateListener)
-        worker.execute {
-            runCatching { SsManganBrokerService.sweepResidualWebViewDataDir(context) }
+        runCatching {
+            worker.execute {
+                runCatching { SsManganBrokerService.sweepResidualWebViewDataDir(context) }
+            }
         }
     }
 
     private fun emit(payload: Map<String, Any?>) {
         main.post { runCatching { eventSink?.success(payload) } }
+    }
+
+    private fun runWorker(result: MethodChannel.Result, errorCode: String, block: () -> Unit) {
+        try {
+            worker.execute {
+                try {
+                    block()
+                } catch (t: Throwable) {
+                    main.post { result.error(errorCode, t.message, null) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { result.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null) }
+        }
     }
 
     fun forceTerminateForSecurityLockdown(reason: String) {
@@ -82,6 +100,9 @@ class SsManganChannelHandler(
 
     fun dispose() {
         SsManganBrokerService.unregisterStateChangeListener(stateListener)
+        eventSink = null
+        activeAuthCancel?.let { runCatching { it.cancel() } }
+        activeAuthCancel = null
         worker.shutdownNow()
     }
 
@@ -98,64 +119,55 @@ class SsManganChannelHandler(
             }
             "probeEnvironment" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
-                worker.execute {
-                    try {
-                        val env = buildEnvironmentMap(trustTier)
-                        main.post { result.success(env) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("PROBE_FAILED", t.message, null) }
-                    }
+                runWorker(result, "PROBE_FAILED") {
+                    val env = buildEnvironmentMap(trustTier)
+                    main.post { result.success(env) }
                 }
             }
             "saveConfig" -> {
-                worker.execute {
-                    try {
-                        val existing = configStore.readConfig()
-                        val braveRaw = call.argument<String>("braveApiKey")
-                        val clearBrave = call.argument<Boolean>("clearBraveApiKey") ?: false
-                        val nextBrave = when {
-                            clearBrave -> ""
-                            !braveRaw.isNullOrBlank() -> braveRaw.trim()
-                            else -> existing.braveApiKey
-                        }
-                        val next = SsManganConfigStore.Config(
-                            webSearchPresetId = call.argument<String>("webSearchPresetId") ?: existing.webSearchPresetId,
-                            dohResolverId = call.argument<String>("dohResolverId") ?: existing.dohResolverId,
-                            braveApiKey = nextBrave,
-                            customSearxngUrl = call.argument<String>("customSearxngUrl") ?: existing.customSearxngUrl,
-                            externalProxyType = call.argument<String>("externalProxyType") ?: existing.externalProxyType,
-                            externalProxyHost = call.argument<String>("externalProxyHost") ?: existing.externalProxyHost,
-                            externalProxyPort = call.argument<Int>("externalProxyPort") ?: existing.externalProxyPort,
-                            airlockDefaultEnabled = call.argument<Boolean>("airlockDefaultEnabled")
-                                ?: existing.airlockDefaultEnabled,
-                            fingerprintObserverEnabled = call.argument<Boolean>("fingerprintObserverEnabled")
-                                ?: existing.fingerprintObserverEnabled,
-                            uBlacklistRules = call.argument<String>("uBlacklistRules") ?: existing.uBlacklistRules,
-                        )
-                        configStore.saveConfig(next)
-                        main.post { result.success(next.toPublicMap()) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("SAVE_CONFIG_FAILED", t.message, null) }
+                runWorker(result, "SAVE_CONFIG_FAILED") {
+                    val existing = configStore.readConfig()
+                    val braveRaw = call.argument<String>("braveApiKey")
+                    val clearBrave = call.argument<Boolean>("clearBraveApiKey") ?: false
+                    val nextBrave = when {
+                        clearBrave -> ""
+                        !braveRaw.isNullOrBlank() -> braveRaw.trim()
+                        else -> existing.braveApiKey
                     }
+                    if (nextBrave.length > 512 || nextBrave.any { it.code < 0x20 || it.code == 0x7F }) {
+                        throw IllegalArgumentException("Brave API キーに不正な文字または長すぎる値が含まれています")
+                    }
+                    val next = SsManganConfigStore.Config(
+                        webSearchPresetId = call.argument<String>("webSearchPresetId") ?: existing.webSearchPresetId,
+                        dohResolverId = call.argument<String>("dohResolverId") ?: existing.dohResolverId,
+                        braveApiKey = nextBrave,
+                        customSearxngUrl = call.argument<String>("customSearxngUrl") ?: existing.customSearxngUrl,
+                        externalProxyType = call.argument<String>("externalProxyType") ?: existing.externalProxyType,
+                        externalProxyHost = call.argument<String>("externalProxyHost") ?: existing.externalProxyHost,
+                        externalProxyPort = call.argument<Int>("externalProxyPort") ?: existing.externalProxyPort,
+                        airlockDefaultEnabled = call.argument<Boolean>("airlockDefaultEnabled")
+                            ?: existing.airlockDefaultEnabled,
+                        fingerprintObserverEnabled = call.argument<Boolean>("fingerprintObserverEnabled")
+                            ?: existing.fingerprintObserverEnabled,
+                        uBlacklistRules = call.argument<String>("uBlacklistRules") ?: existing.uBlacklistRules,
+                    )
+                    configStore.saveConfig(next)
+                    main.post { result.success(next.toPublicMap()) }
                 }
             }
             "wipeAllData" -> {
-                worker.execute {
-                    try {
-                        SsManganBrokerService.terminateAllActiveSessions("user_wipe_all")
-                        configStore.wipeAllStoredConfig()
-                        SsManganBrokerService.sweepResidualWebViewDataDir(context)
-                        SsManganBrokerService.diagBuffer.clear()
-                        securityEngine.appendSecuaAuditEvent(
-                            eventCode = "SS_MANGAN_FULL_WIPE",
-                            severity = "safe",
-                            layer = "L22",
-                            detail = "config_and_webview_dir_wiped",
-                        )
-                        main.post { result.success(true) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("WIPE_FAILED", t.message, null) }
-                    }
+                runWorker(result, "WIPE_FAILED") {
+                    SsManganBrokerService.terminateAllActiveSessions("user_wipe_all")
+                    configStore.wipeAllStoredConfig()
+                    SsManganBrokerService.sweepResidualWebViewDataDir(context)
+                    SsManganBrokerService.diagBuffer.clear()
+                    securityEngine.appendSecuaAuditEvent(
+                        eventCode = "SS_MANGAN_FULL_WIPE",
+                        severity = "safe",
+                        layer = "L22",
+                        detail = "config_and_webview_dir_wiped",
+                    )
+                    main.post { result.success(true) }
                 }
             }
             "getZeroPiiDiagnostics" -> {
@@ -212,7 +224,7 @@ class SsManganChannelHandler(
 
     private fun handleLaunchSession(trustTier: String, result: MethodChannel.Result) {
         lockPassVaultNow("launch_ss_mangan")
-        worker.execute {
+        runWorker(result, "LAUNCH_FAILED") {
             val posture = SsManganIsolationVerifier.verify(context)
             val cfg = configStore.readConfig()
             val vpnActive = SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
@@ -242,7 +254,7 @@ class SsManganChannelHandler(
                         null,
                     )
                 }
-                return@execute
+                return@runWorker
             }
 
             // Fail-safe sweep of any residual `:ss_mangan` WebView data before launch
@@ -259,8 +271,23 @@ class SsManganChannelHandler(
         cfg: SsManganConfigStore.Config,
         result: MethodChannel.Result,
     ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.error("LAUNCH_FAILED", "Activity is no longer active", null)
+            return
+        }
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun replySuccess() {
+            if (replied.compareAndSet(false, true)) result.success(true)
+        }
+        fun replyError(code: String, msg: String?) {
+            if (replied.compareAndSet(false, true)) result.error(code, msg, null)
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
+                activeAuthCancel?.let { runCatching { it.cancel() } }
+                val cancelSignal = CancellationSignal()
+                activeAuthCancel = cancelSignal
                 val prompt = BiometricPrompt.Builder(activity)
                     .setTitle("SS Mangan を起動")
                     .setSubtitle("セキュリティー・シークレット・マンガン（全揮発セッション）")
@@ -270,30 +297,44 @@ class SsManganChannelHandler(
                     )
                     .build()
                 prompt.authenticate(
-                    CancellationSignal(),
+                    cancelSignal,
                     activity.mainExecutor,
                     object : BiometricPrompt.AuthenticationCallback() {
                         override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
-                            startIsolatedActivity(cfg, result)
+                            if (activeAuthCancel === cancelSignal) activeAuthCancel = null
+                            startIsolatedActivity(cfg, ::replySuccess, ::replyError)
                         }
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                            result.error("AUTH_CANCELLED", errString?.toString() ?: "認証がキャンセルされました", null)
+                            if (activeAuthCancel === cancelSignal) activeAuthCancel = null
+                            replyError("AUTH_CANCELLED", errString?.toString() ?: "認証がキャンセルされました")
                         }
                     },
                 )
                 return
             } catch (_: Throwable) {
+                activeAuthCancel = null
                 if (!BuildConfig.DEBUG) {
-                    result.error("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした", null)
+                    replyError("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした")
                     return
                 }
             }
+        } else if (!BuildConfig.DEBUG) {
+            replyError("BIOMETRIC_UNAVAILABLE", "Android 11+ の生体認証/端末ロック認証が必要です")
+            return
         }
-        startIsolatedActivity(cfg, result)
+        startIsolatedActivity(cfg, ::replySuccess, ::replyError)
     }
 
-    private fun startIsolatedActivity(cfg: SsManganConfigStore.Config, result: MethodChannel.Result) {
+    private fun startIsolatedActivity(
+        cfg: SsManganConfigStore.Config,
+        onSuccess: () -> Unit,
+        onError: (String, String?) -> Unit,
+    ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onError("LAUNCH_FAILED", "Activity is no longer active")
+            return
+        }
         try {
             val nonce = SsManganBrokerService.issueLaunchNonce(cfg)
             val intent = Intent(activity, SsManganActivity::class.java).apply {
@@ -301,9 +342,9 @@ class SsManganChannelHandler(
                 addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             }
             activity.startActivity(intent)
-            result.success(true)
+            onSuccess()
         } catch (t: Throwable) {
-            result.error("LAUNCH_FAILED", t.message, null)
+            onError("LAUNCH_FAILED", t.message)
         }
     }
 }

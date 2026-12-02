@@ -49,6 +49,8 @@ class SimBenchChannelHandler(
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "simbench-main-worker") }
     private val vaultStore = SimBenchVaultStore(context)
     private var eventSink: EventChannel.EventSink? = null
+    @Volatile
+    private var activeAuthCancel: CancellationSignal? = null
 
     private val stateListener: () -> Unit = {
         emit(mapOf("type" to "simbench_state_changed"))
@@ -67,11 +69,13 @@ class SimBenchChannelHandler(
         })
         SimBenchBrokerService.registerStateChangeListener(stateListener)
         SimExportForegroundService.onExportEvent = { payload -> emit(payload) }
-        worker.execute {
-            runCatching {
-                val swept = vaultStore.sweepOrphanTempFiles()
-                if (swept > 0) {
-                    SimBenchBrokerService.diagBuffer.record("ORPHAN_SWEEP", "removed=$swept")
+        runCatching {
+            worker.execute {
+                runCatching {
+                    val swept = vaultStore.sweepOrphanTempFiles()
+                    if (swept > 0) {
+                        SimBenchBrokerService.diagBuffer.record("ORPHAN_SWEEP", "removed=$swept")
+                    }
                 }
             }
         }
@@ -81,6 +85,20 @@ class SimBenchChannelHandler(
         main.post { runCatching { eventSink?.success(payload) } }
     }
 
+    private fun runWorker(result: MethodChannel.Result, errorCode: String, block: () -> Unit) {
+        try {
+            worker.execute {
+                try {
+                    block()
+                } catch (t: Throwable) {
+                    main.post { result.error(errorCode, t.message, null) }
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            main.post { result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null) }
+        }
+    }
+
     fun forceTerminateForSecurityLockdown(reason: String) {
         SimBenchBrokerService.terminateAllActiveSessions(reason)
     }
@@ -88,6 +106,9 @@ class SimBenchChannelHandler(
     fun dispose() {
         SimBenchBrokerService.unregisterStateChangeListener(stateListener)
         SimExportForegroundService.onExportEvent = null
+        eventSink = null
+        activeAuthCancel?.let { runCatching { it.cancel() } }
+        activeAuthCancel = null
         worker.shutdownNow()
     }
 
@@ -104,13 +125,9 @@ class SimBenchChannelHandler(
             }
             "probeEnvironment" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
-                worker.execute {
-                    try {
-                        val env = buildEnvironmentMap(trustTier)
-                        main.post { result.success(env) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("PROBE_FAILED", t.message, null) }
-                    }
+                runWorker(result, "PROBE_FAILED") {
+                    val env = buildEnvironmentMap(trustTier)
+                    main.post { result.success(env) }
                 }
             }
             "listPresets" -> {
@@ -118,63 +135,92 @@ class SimBenchChannelHandler(
                 result.success(list)
             }
             "saveConfig" -> {
-                worker.execute {
-                    try {
-                        val cur = vaultStore.readConfig()
-                        val next = SimBenchVaultStore.Config(
-                            qualityTierId = call.argument<String>("qualityTierId") ?: cur.qualityTierId,
-                            optoThermalEnabled = call.argument<Boolean>("optoThermalEnabled") ?: cur.optoThermalEnabled,
-                            modalAudioEnabled = call.argument<Boolean>("modalAudioEnabled") ?: cur.modalAudioEnabled,
-                            lockAuthoredPhysics = call.argument<Boolean>("lockAuthoredPhysics") ?: cur.lockAuthoredPhysics,
-                            slowMotionScale = call.argument<Double>("slowMotionScale") ?: cur.slowMotionScale,
-                            lastPresetId = call.argument<String>("lastPresetId") ?: cur.lastPresetId,
-                            exportFormat = call.argument<String>("exportFormat") ?: cur.exportFormat,
-                            exportFps = call.argument<Int>("exportFps") ?: cur.exportFps,
-                        )
-                        vaultStore.saveConfig(next)
-                        SimBenchBrokerService.diagBuffer.record("CONFIG_SAVED", next.qualityTierId)
-                        main.post { result.success(next.toPublicMap()) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("SAVE_CONFIG_FAILED", t.message, null) }
-                    }
+                val qualityTierArg = call.argument<String>("qualityTierId")
+                val optoThermalArg = call.argument<Boolean>("optoThermalEnabled")
+                val modalAudioArg = call.argument<Boolean>("modalAudioEnabled")
+                val lockPhysicsArg = call.argument<Boolean>("lockAuthoredPhysics")
+                val slowMotionArg = call.argument<Double>("slowMotionScale")
+                val lastPresetArg = call.argument<String>("lastPresetId")
+                val exportFormatArg = call.argument<String>("exportFormat")
+                val exportFpsArg = call.argument<Int>("exportFps")
+                runWorker(result, "SAVE_CONFIG_FAILED") {
+                    val cur = vaultStore.readConfig()
+                    val safeSlowMotion = slowMotionArg
+                        ?.takeIf { it.isFinite() }
+                        ?.coerceIn(0.1, 2.0)
+                        ?: cur.slowMotionScale
+                    val safeFormat = exportFormatArg?.let {
+                        if (it in setOf("mp4", "webm", "apng", "png", "csv")) it else cur.exportFormat
+                    } ?: cur.exportFormat
+                    val safeFps = exportFpsArg?.let {
+                        if (it in setOf(24, 30, 60, 120)) it else cur.exportFps
+                    } ?: cur.exportFps
+                    val next = SimBenchVaultStore.Config(
+                        qualityTierId = qualityTierArg?.let { SimBenchGatePolicy.QualityTier.fromId(it).id }
+                            ?: cur.qualityTierId,
+                        optoThermalEnabled = optoThermalArg ?: cur.optoThermalEnabled,
+                        modalAudioEnabled = modalAudioArg ?: cur.modalAudioEnabled,
+                        lockAuthoredPhysics = lockPhysicsArg ?: cur.lockAuthoredPhysics,
+                        slowMotionScale = safeSlowMotion,
+                        lastPresetId = lastPresetArg?.let {
+                            if (SimBenchGatePolicy.isKnownPresetId(it)) it else cur.lastPresetId
+                        } ?: cur.lastPresetId,
+                        exportFormat = safeFormat,
+                        exportFps = safeFps,
+                    )
+                    vaultStore.saveConfig(next)
+                    SimBenchBrokerService.diagBuffer.record("CONFIG_SAVED", next.qualityTierId)
+                    main.post { result.success(next.toPublicMap()) }
                 }
             }
             "launchSandbox" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
-                val presetId = call.argument<String>("presetId") ?: vaultStore.readConfig().lastPresetId
-                val tierId = call.argument<String>("qualityTierId") ?: vaultStore.readConfig().qualityTierId
-                handleLaunchSandbox(trustTier, presetId, tierId, sbirBytes = null, result = result)
+                val presetArg = call.argument<String>("presetId")
+                val tierArg = call.argument<String>("qualityTierId")
+                handleLaunchSandbox(trustTier, presetArg, tierArg, sbirBytes = null, result = result)
             }
             "quarantineAndLaunchJson" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
                 val rawJson = call.argument<String>("rawJson") ?: ""
-                val tierId = call.argument<String>("qualityTierId") ?: vaultStore.readConfig().qualityTierId
-                worker.execute {
+                val tierArg = call.argument<String>("qualityTierId")
+                if (rawJson.length > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
+                    result.error("QUARANTINE_REJECTED", "BLUEPRINT_EXCEEDS_2MIB", null)
+                    return
+                }
+                runWorker(result, "QUARANTINE_FAILED") {
+                    val rawBytes = rawJson.toByteArray(Charsets.UTF_8)
+                    if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
+                        main.post { result.error("QUARANTINE_REJECTED", "BLUEPRINT_EXCEEDS_2MIB", null) }
+                        return@runWorker
+                    }
                     val verdict = SimQuarantineCoordinator.inspectBlueprintFailClosed(
                         context = context,
-                        rawBytes = rawJson.toByteArray(Charsets.UTF_8),
+                        rawBytes = rawBytes,
                     )
                     if (!verdict.allowed) {
                         SimBenchBrokerService.diagBuffer.record("QUARANTINE_DENY", verdict.error)
                         main.post { result.error("QUARANTINE_REJECTED", verdict.error, null) }
-                        return@execute
+                        return@runWorker
                     }
-                    vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), verdict.sbirBytes ?: rawJson.toByteArray())
+                    vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), verdict.sbirBytes ?: rawBytes)
                     SimBenchBrokerService.diagBuffer.record(
                         "QUARANTINE_OK",
                         "signed=${verdict.signedVerified},bytes=${verdict.sizeBytes}",
                     )
                     main.post {
-                        handleLaunchSandbox(trustTier, "cpl_solar_steam_turbine", tierId, verdict.sbirBytes, result)
+                        handleLaunchSandbox(trustTier, "cpl_solar_steam_turbine", tierArg, verdict.sbirBytes, result)
                     }
                 }
             }
             "startDualGearExport" -> {
-                val presetId = call.argument<String>("presetId") ?: vaultStore.readConfig().lastPresetId
-                val format = call.argument<String>("format") ?: "png"
-                val fps = call.argument<Int>("fps") ?: 24
+                val presetArg = call.argument<String>("presetId")
+                val rawFormat = call.argument<String>("format") ?: "png"
+                val format = if (rawFormat in setOf("mp4", "webm", "apng", "png", "csv")) rawFormat else "png"
+                val fps = (call.argument<Int>("fps") ?: 24).coerceIn(24, 120)
                 val lockPhysics = call.argument<Boolean>("lockAuthoredPhysics") ?: false
-                try {
+                runWorker(result, "EXPORT_START_FAILED") {
+                    val presetId = presetArg?.takeIf { SimBenchGatePolicy.isKnownPresetId(it) }
+                        ?: vaultStore.readConfig().lastPresetId
                     val svcIntent = SimExportForegroundService.buildStartIntent(
                         context = context,
                         presetId = presetId,
@@ -182,35 +228,33 @@ class SimBenchChannelHandler(
                         fps = fps,
                         lockAuthoredPhysics = lockPhysics,
                     )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         context.startForegroundService(svcIntent)
                     } else {
                         context.startService(svcIntent)
                     }
-                    result.success(true)
-                } catch (t: Throwable) {
-                    result.error("EXPORT_START_FAILED", t.message, null)
+                    if (started == null) {
+                        main.post { result.error("EXPORT_START_FAILED", "Export service could not be started", null) }
+                    } else {
+                        main.post { result.success(true) }
+                    }
                 }
             }
             "getZeroPiiDiagnostics" -> {
                 result.success(SimBenchBrokerService.diagBuffer.snapshot().map { it.toMap() })
             }
             "wipeAllData" -> {
-                worker.execute {
-                    try {
-                        SimBenchBrokerService.terminateAllActiveSessions("user_wipe_all")
-                        vaultStore.wipeAllData()
-                        SimBenchBrokerService.diagBuffer.clear()
-                        securityEngine.appendSecuaAuditEvent(
-                            eventCode = "SIMBENCH_FULL_WIPE",
-                            severity = "safe",
-                            layer = "L22",
-                            detail = "vault_pcache_keystore_shredded",
-                        )
-                        main.post { result.success(true) }
-                    } catch (t: Throwable) {
-                        main.post { result.error("WIPE_FAILED", t.message, null) }
-                    }
+                runWorker(result, "WIPE_FAILED") {
+                    SimBenchBrokerService.terminateAllActiveSessions("user_wipe_all")
+                    vaultStore.wipeAllData()
+                    SimBenchBrokerService.diagBuffer.clear()
+                    securityEngine.appendSecuaAuditEvent(
+                        eventCode = "SIMBENCH_FULL_WIPE",
+                        severity = "safe",
+                        layer = "L22",
+                        detail = "vault_pcache_keystore_shredded",
+                    )
+                    main.post { result.success(true) }
                 }
             }
             else -> result.notImplemented()
@@ -246,13 +290,13 @@ class SimBenchChannelHandler(
 
     private fun handleLaunchSandbox(
         trustTier: String,
-        presetId: String,
-        tierId: String,
+        presetIdArg: String?,
+        tierIdArg: String?,
         sbirBytes: ByteArray?,
         result: MethodChannel.Result,
     ) {
         lockPassVaultNow("launch_simbench_worker")
-        worker.execute {
+        runWorker(result, "LAUNCH_FAILED") {
             val posture = SimBenchIsolationVerifier.verify(context)
             val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
             val gate = SimBenchGatePolicy.evaluateEnvironmentGate(
@@ -270,12 +314,15 @@ class SimBenchChannelHandler(
                         null,
                     )
                 }
-                return@execute
+                return@runWorker
             }
 
-            val cfg = vaultStore.readConfig().copy(
-                qualityTierId = SimBenchGatePolicy.QualityTier.fromId(tierId).id,
-                lastPresetId = if (SimBenchGatePolicy.isKnownPresetId(presetId)) presetId else "cpl_solar_steam_turbine",
+            val existing = vaultStore.readConfig()
+            val resolvedTierId = tierIdArg ?: existing.qualityTierId
+            val resolvedPresetId = presetIdArg ?: existing.lastPresetId
+            val cfg = existing.copy(
+                qualityTierId = SimBenchGatePolicy.QualityTier.fromId(resolvedTierId).id,
+                lastPresetId = if (SimBenchGatePolicy.isKnownPresetId(resolvedPresetId)) resolvedPresetId else "cpl_solar_steam_turbine",
             )
             vaultStore.saveConfig(cfg)
 
@@ -290,38 +337,67 @@ class SimBenchChannelHandler(
         sbirBytes: ByteArray?,
         result: MethodChannel.Result,
     ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !BuildConfig.DEBUG) {
-            val prompt = BiometricPrompt.Builder(activity)
-                .setTitle("SimBench v1.0 セッション認証")
-                .setSubtitle("隔離プロセス (:sim_worker) を起動します")
-                .setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG or
-                        BiometricManager.Authenticators.DEVICE_CREDENTIAL,
-                )
-                .build()
-            prompt.authenticate(
-                CancellationSignal(),
-                activity.mainExecutor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
-                        startWorkerActivity(cfg, sbirBytes, result)
-                    }
+        if (activity.isFinishing || activity.isDestroyed) {
+            result.error("LAUNCH_FAILED", "Activity is no longer active", null)
+            return
+        }
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun replySuccess() {
+            if (replied.compareAndSet(false, true)) result.success(true)
+        }
+        fun replyError(code: String, msg: String?) {
+            if (replied.compareAndSet(false, true)) result.error(code, msg, null)
+        }
 
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
-                        result.error("AUTH_CANCELLED", errString?.toString() ?: "AUTH_ERROR", null)
-                    }
-                },
-            )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !BuildConfig.DEBUG) {
+            try {
+                activeAuthCancel?.let { runCatching { it.cancel() } }
+                val cancelSignal = CancellationSignal()
+                activeAuthCancel = cancelSignal
+                val prompt = BiometricPrompt.Builder(activity)
+                    .setTitle("SimBench v1.0 セッション認証")
+                    .setSubtitle("隔離プロセス (:sim_worker) を起動します")
+                    .setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL,
+                    )
+                    .build()
+                prompt.authenticate(
+                    cancelSignal,
+                    activity.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
+                            if (activeAuthCancel === cancelSignal) activeAuthCancel = null
+                            startWorkerActivity(cfg, sbirBytes, ::replySuccess, ::replyError)
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            if (activeAuthCancel === cancelSignal) activeAuthCancel = null
+                            replyError("AUTH_CANCELLED", errString?.toString() ?: "AUTH_ERROR")
+                        }
+                    },
+                )
+            } catch (_: Throwable) {
+                activeAuthCancel = null
+                replyError("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした")
+            }
+        } else if (!BuildConfig.DEBUG) {
+            replyError("BIOMETRIC_UNAVAILABLE", "Android 11+ の生体認証/端末ロック認証が必要です")
         } else {
-            startWorkerActivity(cfg, sbirBytes, result)
+            startWorkerActivity(cfg, sbirBytes, ::replySuccess, ::replyError)
         }
     }
 
     private fun startWorkerActivity(
         cfg: SimBenchVaultStore.Config,
         sbirBytes: ByteArray?,
-        result: MethodChannel.Result,
+        onSuccess: () -> Unit,
+        onError: (String, String?) -> Unit,
     ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onError("LAUNCH_FAILED", "Activity is no longer active")
+            return
+        }
         try {
             val nonce = SimBenchBrokerService.issueSessionNonce()
             val launch = Intent(activity, SimBenchActivity::class.java).apply {
@@ -336,15 +412,17 @@ class SimBenchChannelHandler(
                 }
             }
             activity.startActivity(launch)
-            securityEngine.appendSecuaAuditEvent(
-                eventCode = "SIMBENCH_LAUNCHED",
-                severity = "safe",
-                layer = "L22",
-                detail = "tier=${cfg.qualityTierId},preset=${cfg.lastPresetId}",
-            )
-            result.success(true)
+            runCatching {
+                securityEngine.appendSecuaAuditEvent(
+                    eventCode = "SIMBENCH_LAUNCHED",
+                    severity = "safe",
+                    layer = "L22",
+                    detail = "tier=${cfg.qualityTierId},preset=${cfg.lastPresetId}",
+                )
+            }
+            onSuccess()
         } catch (t: Throwable) {
-            result.error("LAUNCH_FAILED", t.message, null)
+            onError("LAUNCH_FAILED", t.message)
         }
     }
 }

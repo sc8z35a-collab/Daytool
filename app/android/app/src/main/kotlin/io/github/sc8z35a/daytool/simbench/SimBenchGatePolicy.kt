@@ -176,7 +176,7 @@ object SimBenchGatePolicy {
         if (!is64Bit) {
             reasons += "REQUIRES_64BIT_ABI"
         }
-        if (trustTier.equals("tier_d", ignoreCase = true)) {
+        if (trustTier.isBlank() || trustTier.equals("tier_d", ignoreCase = true)) {
             reasons += "SECUA_Z2_TIER_D_LOCKDOWN"
         }
         if (!debugBuild && !deviceSecure) {
@@ -224,7 +224,11 @@ object SimBenchGatePolicy {
             }
         }
         val text = try {
-            String(rawBytes, Charsets.UTF_8)
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(rawBytes))
+                .toString()
         } catch (_: Throwable) {
             return QuarantineInspection(false, sha, rawBytes.size, "INVALID_UTF8")
         }
@@ -236,6 +240,7 @@ object SimBenchGatePolicy {
         var depth = 0
         var inString = false
         var escaped = false
+        val bareToken = StringBuilder()
         for (ch in trimmed) {
             if (inString) {
                 if (escaped) {
@@ -246,6 +251,15 @@ object SimBenchGatePolicy {
                     inString = false
                 }
                 continue
+            }
+            if (ch.isLetter()) {
+                bareToken.append(ch)
+            } else if (bareToken.isNotEmpty()) {
+                val tok = bareToken.toString()
+                if (tok.equals("NaN", ignoreCase = true) || tok.equals("Infinity", ignoreCase = true)) {
+                    return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
+                }
+                bareToken.setLength(0)
             }
             when (ch) {
                 '"' -> inString = true
@@ -266,7 +280,10 @@ object SimBenchGatePolicy {
         if (depth != 0 || inString) {
             return QuarantineInspection(false, sha, rawBytes.size, "TRUNCATED_JSON")
         }
-        if (trimmed.contains("glsl", ignoreCase = true) || trimmed.contains("spirv", ignoreCase = true)) {
+        if (trimmed.contains("glsl", ignoreCase = true) ||
+            trimmed.contains("spirv", ignoreCase = true) ||
+            trimmed.contains("<script", ignoreCase = true)
+        ) {
             return QuarantineInspection(false, sha, rawBytes.size, "CUSTOM_SHADER_FORBIDDEN")
         }
         return QuarantineInspection(true, sha, rawBytes.size, "")
@@ -276,7 +293,7 @@ object SimBenchGatePolicy {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
-            sb.append(String.format("%02x", b.toInt() and 0xFF))
+            sb.append(String.format(java.util.Locale.US, "%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
     }
@@ -305,14 +322,15 @@ object SimBenchGatePolicy {
     }
 
     /** Zero-PII 256-entry ring buffer for SimBench operational diagnostics. */
-    class ZeroPiiDiagBuffer(private val maxEntries: Int = 256) {
-        private val deque = ArrayDeque<DiagEntry>(maxEntries)
+    class ZeroPiiDiagBuffer(maxEntries: Int = 256) {
+        private val safeMaxEntries = maxEntries.coerceAtLeast(1)
+        private val deque = ArrayDeque<DiagEntry>(safeMaxEntries)
 
         @Synchronized
         fun record(code: String, detail: String = "") {
             val safeCode = code.replace(Regex("[^A-Za-z0-9_:-]"), "_").take(48)
             val safeDetail = detail.replace(Regex("[^A-Za-z0-9_.:,=/-]"), "_").take(96)
-            if (deque.size >= maxEntries) {
+            while (deque.size >= safeMaxEntries) {
                 deque.removeFirst()
             }
             deque.addLast(DiagEntry(System.currentTimeMillis(), safeCode, safeDetail))

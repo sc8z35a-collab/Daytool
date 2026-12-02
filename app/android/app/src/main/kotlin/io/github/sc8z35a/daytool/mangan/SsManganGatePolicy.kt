@@ -171,21 +171,56 @@ object SsManganGatePolicy {
         )
     }
 
+    internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
+        val h = rawHost.trim().trimStart('[').trimEnd(']').lowercase()
+        if (h.isEmpty()) return true
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+            return true
+        }
+        if (h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" ||
+            h.startsWith("fe80:") ||
+            ((h.startsWith("fc") || h.startsWith("fd")) && h.contains(':')) ||
+            h.startsWith("::ffff:")
+        ) {
+            return true
+        }
+        // Reject integer-only IPv4 encodings (e.g. 2130706433 or 0x7f000001)
+        if (h.all { it.isDigit() } || (h.startsWith("0x") && h.length > 2 && h.substring(2).all { it in '0'..'9' || it in 'a'..'f' })) {
+            return true
+        }
+        val ipv4 = h.split('.')
+        if (ipv4.size == 4 && ipv4.all { part -> part.isNotEmpty() && part.all { it.isDigit() } }) {
+            val octets = ipv4.map { it.toIntOrNull() ?: return true }
+            if (octets.any { it !in 0..255 }) return true
+            val a = octets[0]
+            val b = octets[1]
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+            if (a == 100 && b in 64..127) return true
+        }
+        return false
+    }
+
     /** Validates an optional user-configured SearXNG HTTPS endpoint (strict HTTPS, public host). */
     fun isValidCustomSearxngUrl(raw: String): Boolean {
+        if (raw.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return true // empty means disabled
-        if (!trimmed.startsWith("https://") || trimmed.length > 512) return false
-        if (trimmed.contains('@') || trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
-        val afterScheme = trimmed.removePrefix("https://")
-        val hostPort = afterScheme.substringBefore('/')
-        val host = hostPort.substringBefore(':').lowercase()
-        if (host.isEmpty() || !host.contains('.')) return false
-        if (host == "localhost" || host.endsWith(".local") || host.startsWith("127.") ||
-            host.startsWith("10.") || host.startsWith("192.168.") || host.startsWith("169.254.")
-        ) {
+        if (trimmed.length > 512 || trimmed.any { it.isWhitespace() || it == '\\' }) return false
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
             return false
         }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.rawUserInfo.isNullOrEmpty() || (uri.rawAuthority?.contains('@') == true)) return false
+        if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return false
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isEmpty() || !host.contains('.') || isPrivateOrLoopbackHost(host)) return false
         return true
     }
 
@@ -193,8 +228,9 @@ object SsManganGatePolicy {
     fun isValidExternalProxy(type: String, host: String, port: Int): Boolean {
         if (type == "none") return true
         if (type != "http_proxy" && type != "socks5_proxy") return false
+        if (host.any { it.code < 0x20 || it.code == 0x7F }) return false
         val cleanHost = host.trim()
-        if (cleanHost.isEmpty() || cleanHost.length > 253 || cleanHost.any { it.isWhitespace() || it.isISOControl() }) {
+        if (cleanHost.isEmpty() || cleanHost.length > 253 || cleanHost.any { it.isWhitespace() || it == '\\' || it == '/' }) {
             return false
         }
         return port in 1..65535
@@ -202,19 +238,20 @@ object SsManganGatePolicy {
 
     /** Validates main-frame navigation URL inside WebView (strict HTTPS-Only, blocks intents/file/js). */
     fun isAllowedWebViewNavigationUrl(rawUrl: String): Boolean {
+        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = rawUrl.trim()
-        if (!trimmed.startsWith("https://") || trimmed.length > 4096) return false
-        if (trimmed.any { it.isISOControl() }) return false
-        val hostPort = trimmed.removePrefix("https://").substringBefore('/').substringBefore('?').substringBefore('#')
-        if (hostPort.contains('@')) return false
-        val host = hostPort.substringBefore(':').lowercase()
-        if (host.isEmpty() || !host.contains('.')) return false
-        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local") ||
-            host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.") ||
-            host.startsWith("169.254.") || host.startsWith("[::1]")
-        ) {
+        if (trimmed.isEmpty() || trimmed.length > 4096 || trimmed.any { it.isWhitespace() || it == '\\' }) return false
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
             return false
         }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.rawUserInfo.isNullOrEmpty() || (uri.rawAuthority?.contains('@') == true)) return false
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isEmpty() || !host.contains('.') || isPrivateOrLoopbackHost(host)) return false
         return true
     }
 
@@ -232,10 +269,13 @@ object SsManganGatePolicy {
         val rotationsPerformed: Int = 0,
     ) {
         val score: Int
-            get() = (fingerprintApiHits * 25 +
-                blockedTrackerHits * 5 +
-                thirdPartyHostCount * 4 +
-                jsMinutesElapsed * 6).coerceAtMost(MAX_LEAKAGE_BUDGET)
+            get() {
+                val total = fingerprintApiHits.coerceAtLeast(0).toLong() * 25L +
+                    blockedTrackerHits.coerceAtLeast(0).toLong() * 5L +
+                    thirdPartyHostCount.coerceAtLeast(0).toLong() * 4L +
+                    jsMinutesElapsed.coerceAtLeast(0).toLong() * 6L
+                return total.coerceIn(0L, MAX_LEAKAGE_BUDGET.toLong()).toInt()
+            }
 
         val shouldAutoRotate: Boolean
             get() = score >= MAX_LEAKAGE_BUDGET
@@ -274,11 +314,15 @@ object SsManganGatePolicy {
         thirdPartyHostDelta: Int = 0,
         jsMinutesDelta: Int = 0,
     ): LeakageTransition {
+        fun addClamped(base: Int, delta: Int): Int {
+            val sum = base.coerceAtLeast(0).toLong() + delta.coerceAtLeast(0).toLong()
+            return sum.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        }
         val updated = state.copy(
-            fingerprintApiHits = state.fingerprintApiHits + fingerprintDelta.coerceAtLeast(0),
-            blockedTrackerHits = state.blockedTrackerHits + blockedTrackerDelta.coerceAtLeast(0),
-            thirdPartyHostCount = state.thirdPartyHostCount + thirdPartyHostDelta.coerceAtLeast(0),
-            jsMinutesElapsed = state.jsMinutesElapsed + jsMinutesDelta.coerceAtLeast(0),
+            fingerprintApiHits = addClamped(state.fingerprintApiHits, fingerprintDelta),
+            blockedTrackerHits = addClamped(state.blockedTrackerHits, blockedTrackerDelta),
+            thirdPartyHostCount = addClamped(state.thirdPartyHostCount, thirdPartyHostDelta),
+            jsMinutesElapsed = addClamped(state.jsMinutesElapsed, jsMinutesDelta),
         )
         return if (updated.shouldAutoRotate) {
             LeakageTransition(
@@ -326,8 +370,16 @@ object SsManganGatePolicy {
         if (bytes.any { it == 0.toByte() }) {
             return QuarantineInspection(false, bytes.size, "", "NUL_BYTE_REJECTED")
         }
+        val decoded = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes))
+        } catch (_: Throwable) {
+            return QuarantineInspection(false, bytes.size, "", "INVALID_UTF8")
+        }
         if (kind == "json") {
-            val depthOk = checkJsonDepthBounded(bytes, MAX_JSON_DEPTH)
+            val depthOk = checkJsonDepthBounded(decoded, MAX_JSON_DEPTH)
             if (!depthOk) {
                 return QuarantineInspection(false, bytes.size, "", "JSON_DEPTH_OR_SYNTAX_INVALID")
             }
@@ -336,13 +388,13 @@ object SsManganGatePolicy {
         return QuarantineInspection(true, bytes.size, sha, "")
     }
 
-    private fun checkJsonDepthBounded(bytes: ByteArray, maxDepth: Int): Boolean {
+    private fun checkJsonDepthBounded(chars: CharSequence, maxDepth: Int): Boolean {
         var depth = 0
         var inString = false
         var escape = false
         var sawRoot = false
-        for (b in bytes) {
-            val c = b.toInt().toChar()
+        for (i in 0 until chars.length) {
+            val c = chars[i]
             if (inString) {
                 if (escape) {
                     escape = false
@@ -372,7 +424,7 @@ object SsManganGatePolicy {
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256")
             .digest(bytes)
-            .joinToString("") { "%02x".format(it) }
+            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
 
     fun constantTimeSha256Equals(a: String, b: String): Boolean {
         if (a.length != 64 || b.length != 64) return false
@@ -440,13 +492,14 @@ object SsManganGatePolicy {
         )
     }
 
-    class ZeroPiiDiagRingBuffer(private val capacity: Int = MAX_DIAG_EVENTS) {
+    class ZeroPiiDiagRingBuffer(capacity: Int = MAX_DIAG_EVENTS) {
+        private val safeCapacity = capacity.coerceAtLeast(1)
         private val lock = Any()
-        private val ring = ArrayDeque<ZeroPiiDiagEntry>(capacity)
+        private val ring = ArrayDeque<ZeroPiiDiagEntry>(safeCapacity)
 
         fun record(code: DiagEventCode, latencyMs: Int = 0, metricValue: Int = 1, nowMs: Long = System.currentTimeMillis()) {
             synchronized(lock) {
-                while (ring.size >= capacity) {
+                while (ring.size >= safeCapacity) {
                     ring.removeFirst()
                 }
                 ring.addLast(

@@ -95,10 +95,15 @@ object CashDriveSnapshotCodec {
         )
     }
 
+    private val KV_KEY_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
+
     /** Packs a snapshot KV map into GZIP-compressed canonical JSON with embedded SHA-256 digest. */
     fun packPayload(entryId: String, kv: Map<String, String>): ByteArray {
         require(CashDriveGatePolicy.isValidEntryId(entryId)) { "Invalid entryId" }
         require(kv.size <= MAX_SNAPSHOT_KEYS) { "Too many KV entries" }
+        for (k in kv.keys) {
+            require(KV_KEY_REGEX.matches(k)) { "Invalid KV key" }
+        }
         val sorted = kv.toSortedMap()
         val sha = computeCanonicalKvSha256(sorted)
         val sb = StringBuilder(128 + sorted.size * 32)
@@ -116,9 +121,16 @@ object CashDriveSnapshotCodec {
         }
         sb.append("}}")
         val envelope = sb.toString().toByteArray(Charsets.UTF_8)
-        val bos = ByteArrayOutputStream()
-        GZIPOutputStream(bos).use { it.write(envelope) }
-        return bos.toByteArray()
+        return try {
+            if (envelope.size.toLong() > MAX_DECOMPRESSED_BYTES.toLong()) {
+                throw SecurityException("SNAPSHOT_PAYLOAD_TOO_LARGE")
+            }
+            val bos = ByteArrayOutputStream()
+            GZIPOutputStream(bos).use { it.write(envelope) }
+            bos.toByteArray()
+        } finally {
+            envelope.fill(0)
+        }
     }
 
     /**
@@ -140,16 +152,24 @@ object CashDriveSnapshotCodec {
         val out = ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var total = 0L
-        GZIPInputStream(ByteArrayInputStream(compressed)).use { gis ->
-            while (true) {
-                val n = gis.read(buf)
-                if (n <= 0) break
-                total += n
-                if (total > maxAllowedOut) {
-                    throw SecurityException("SNAPSHOT_COMPRESSION_RATIO_EXCEEDED")
+        try {
+            GZIPInputStream(ByteArrayInputStream(compressed)).use { gis ->
+                while (true) {
+                    val n = gis.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxAllowedOut) {
+                        throw SecurityException("SNAPSHOT_COMPRESSION_RATIO_EXCEEDED")
+                    }
+                    out.write(buf, 0, n)
                 }
-                out.write(buf, 0, n)
             }
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Throwable) {
+            throw SecurityException("SNAPSHOT_DECOMPRESS_FAILED")
+        } finally {
+            buf.fill(0)
         }
         val root = try {
             CashDriveJson.parseObject(out.toString(Charsets.UTF_8.name()))
@@ -171,15 +191,15 @@ object CashDriveSnapshotCodec {
         }
         val result = linkedMapOf<String, String>()
         for ((k, rawVal) in kvObj) {
-            if (k.length > 64 || !Regex("^[A-Za-z0-9_.:-]{1,64}$").matches(k)) {
+            if (k.length > 64 || !KV_KEY_REGEX.matches(k)) {
                 throw SecurityException("SNAPSHOT_KEY_INVALID")
             }
             val strVal = rawVal as? String ?: throw SecurityException("SNAPSHOT_VALUE_NOT_STRING")
             result[k] = strVal
         }
-        val expectedSha = (root["kvSha256"] as? String).orEmpty()
+        val expectedSha = (root["kvSha256"] as? String).orEmpty().lowercase()
         val actualSha = computeCanonicalKvSha256(result.toSortedMap())
-        if (expectedSha.isEmpty() || !MessageDigest.isEqual(
+        if (expectedSha.length != 64 || !MessageDigest.isEqual(
                 expectedSha.toByteArray(Charsets.US_ASCII),
                 actualSha.toByteArray(Charsets.US_ASCII),
             )
@@ -209,21 +229,35 @@ object CashDriveSnapshotCodec {
             "ネイティブ暗号コア (libpass_core.so) が利用できないため .cdsave 封印を中止しました (Fail-Close)"
         }
         val payload = packPayload(entryId, kv)
-        val framed = PassNativeBridge.nativeCashDriveSealSnapshot(entryId, passphrase, payload)
-        return PassNative.unwrap(framed)
+        return try {
+            val framed = PassNativeBridge.nativeCashDriveSealSnapshot(entryId, passphrase, payload)
+            PassNative.unwrap(framed)
+        } finally {
+            payload.fill(0)
+        }
     }
 
     /** Opens `.cdsave` via Rust Argon2id + Dual-AEAD after header quarantine has passed. */
     fun openWithNativeCore(expectedEntryId: String, passphrase: ByteArray, container: ByteArray): Map<String, String> {
+        if (!CashDriveGatePolicy.isValidEntryId(expectedEntryId)) {
+            throw SecurityException("SNAPSHOT_EXPECTED_ENTRY_ID_INVALID")
+        }
         val inspect = inspectContainerHeader(container)
         if (!inspect.valid) {
             throw SecurityException("SNAPSHOT_HEADER_REJECTED:${inspect.error}")
+        }
+        if (inspect.entryId != expectedEntryId) {
+            throw SecurityException("SNAPSHOT_ENTRY_ID_MISMATCH")
         }
         check(PassNativeBridge.isAvailable) {
             "ネイティブ暗号コア (libpass_core.so) が利用できないため .cdsave 復号を中止しました (Fail-Close)"
         }
         val framed = PassNativeBridge.nativeCashDriveOpenSnapshot(expectedEntryId, passphrase, container)
         val compressed = PassNative.unwrap(framed)
-        return unpackPayloadBounded(compressed, inspect.entryId)
+        return try {
+            unpackPayloadBounded(compressed, inspect.entryId)
+        } finally {
+            compressed.fill(0)
+        }
     }
 }

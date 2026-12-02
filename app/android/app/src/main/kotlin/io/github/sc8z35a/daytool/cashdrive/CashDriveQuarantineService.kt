@@ -50,12 +50,17 @@ class CashDriveQuarantineService : Service() {
                     if (msg.what != MSG_INSPECT_CDSAVE) return
                     val reply = msg.replyTo ?: return
                     val out = Bundle()
-                    msg.data.classLoader = ParcelFileDescriptor::class.java.classLoader
-                    val pfd = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                        msg.data.getParcelable(EXTRA_INPUT_FD, ParcelFileDescriptor::class.java)
+                    val reqData = msg.peekData()
+                    val pfd = if (reqData != null) {
+                        reqData.classLoader = ParcelFileDescriptor::class.java.classLoader
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            reqData.getParcelable(EXTRA_INPUT_FD, ParcelFileDescriptor::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            reqData.getParcelable(EXTRA_INPUT_FD)
+                        }
                     } else {
-                        @Suppress("DEPRECATION")
-                        msg.data.getParcelable(EXTRA_INPUT_FD)
+                        null
                     }
                     if (pfd == null) {
                         out.putBoolean(RESULT_VALID, false)
@@ -137,6 +142,7 @@ object CashDriveQuarantineCoordinator {
         readOnlyFd: ParcelFileDescriptor,
         timeoutMs: Long = 8_000L,
     ): QuarantineVerdict {
+        val safeTimeout = timeoutMs.coerceIn(1_000L, 60_000L)
         val appContext = context.applicationContext
         val replyThread = HandlerThread("cashdrive-quarantine-reply").apply { start() }
         val connectedLatch = CountDownLatch(1)
@@ -147,7 +153,8 @@ object CashDriveQuarantineCoordinator {
         val replyMessenger = Messenger(
             object : Handler(replyThread.looper) {
                 override fun handleMessage(msg: Message) {
-                    resultRef.set(Bundle(msg.data))
+                    val payload = msg.peekData()
+                    resultRef.set(if (payload != null) Bundle(payload) else Bundle())
                     replyLatch.countDown()
                 }
             },
@@ -160,15 +167,27 @@ object CashDriveQuarantineCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                connectedLatch.countDown()
+                replyLatch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                connectedLatch.countDown()
                 replyLatch.countDown()
             }
         }
 
         val intent = Intent(appContext, CashDriveQuarantineService::class.java)
-        var bound = false
+        var bindAttempted = false
         return try {
-            bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
-            if (!bound || !connectedLatch.await(timeoutMs / 2, TimeUnit.MILLISECONDS)) {
+            bindAttempted = true
+            val bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            if (!bound || !connectedLatch.await(safeTimeout / 2, TimeUnit.MILLISECONDS)) {
                 return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_BIND_FAILED")
             }
             val remote = serviceRef.get()
@@ -180,22 +199,36 @@ object CashDriveQuarantineCoordinator {
                 replyTo = replyMessenger
             }
             remote.send(msg)
-            if (!replyLatch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            if (!replyLatch.await(safeTimeout, TimeUnit.MILLISECONDS)) {
                 return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_TIMEOUT")
             }
             val res = resultRef.get()
                 ?: return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_EMPTY_REPLY")
+            val allowed = res.getBoolean(CashDriveQuarantineService.RESULT_VALID, false)
+            val entryId = res.getString(CashDriveQuarantineService.RESULT_ENTRY_ID, "").orEmpty()
+            val sizeBytes = res.getInt(CashDriveQuarantineService.RESULT_SIZE_BYTES, 0)
+            val sha256 = res.getString(CashDriveQuarantineService.RESULT_SHA256, "").orEmpty().lowercase()
+            val error = res.getString(CashDriveQuarantineService.RESULT_ERROR, "").orEmpty()
+            if (allowed && (!CashDriveGatePolicy.isValidEntryId(entryId) ||
+                    sha256.length != 64 || !sha256.all { it in '0'..'9' || it in 'a'..'f' } ||
+                    sizeBytes <= 0 || sizeBytes > CashDriveSnapshotCodec.MAX_CONTAINER_BYTES)
+            ) {
+                return QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_INVALID_VERDICT")
+            }
             QuarantineVerdict(
-                allowed = res.getBoolean(CashDriveQuarantineService.RESULT_VALID, false),
-                entryId = res.getString(CashDriveQuarantineService.RESULT_ENTRY_ID, ""),
-                sizeBytes = res.getInt(CashDriveQuarantineService.RESULT_SIZE_BYTES, 0),
-                sha256 = res.getString(CashDriveQuarantineService.RESULT_SHA256, ""),
-                error = res.getString(CashDriveQuarantineService.RESULT_ERROR, ""),
+                allowed = allowed,
+                entryId = entryId,
+                sizeBytes = sizeBytes,
+                sha256 = sha256,
+                error = error,
             )
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_INTERRUPTED")
         } catch (_: Throwable) {
             QuarantineVerdict(false, error = "ISOLATED_QUARANTINE_EXCEPTION")
         } finally {
-            if (bound) {
+            if (bindAttempted) {
                 runCatching { appContext.unbindService(conn) }
             }
             replyThread.quitSafely()

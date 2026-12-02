@@ -44,10 +44,34 @@ class CashDriveVaultStore(
         private const val REGISTRY_STATE_FILE = "registry_state.enc"
         private const val GCM_IV_LEN = 12
         private const val GCM_TAG_BITS = 128
+        private const val GCM_MIN_LEN = GCM_IV_LEN + 16 + 1
+        private const val MAX_SEED_FILE_BYTES = 4096
+        private const val MAX_REGISTRY_FILE_BYTES = 2 * 1024 * 1024
+        private const val MAX_CAPSULE_ENC_BYTES = 128 * 1024
+        private const val MAX_KV_ENC_BYTES = (17 * 1024 * 1024)
+        private val storeLock = Any()
     }
 
-    private val lock = Any()
     private val rng = SecureRandom()
+
+    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
+        val len = file.length()
+        if (len <= 0L || len > maxBytes.toLong()) {
+            throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+        }
+        return file.readBytes()
+    }
+
+    private fun safeAddInt(a: Int, b: Int): Int {
+        val sum = a.toLong() + b.toLong()
+        return sum.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    private fun safeAddLong(a: Long, b: Long): Long {
+        val safeA = a.coerceAtLeast(0L)
+        val safeB = b.coerceAtLeast(0L)
+        return if (Long.MAX_VALUE - safeA < safeB) Long.MAX_VALUE else safeA + safeB
+    }
 
     val rootDir: File
         get() = File(context.applicationContext.filesDir, "cash_drive").apply { mkdirs() }
@@ -66,7 +90,7 @@ class CashDriveVaultStore(
 
     /** Sweeps stale staging files and enforces the 256 MiB LRU staging budget (Q10:A). */
     fun sweepStagingCache(maxBytes: Long = CashDriveGatePolicy.MAX_STAGE_CACHE_BYTES) {
-        synchronized(lock) {
+        synchronized(storeLock) {
             val dir = stagingCacheDir
             val files = dir.walkTopDown().filter { it.isFile }.toList()
             var total = files.sumOf { it.length() }
@@ -115,30 +139,34 @@ class CashDriveVaultStore(
             listOf(rootDir),
         )
         val wrapKey = getOrCreateWrapKey()
-        if (seedFile.isFile && seedFile.length() > GCM_IV_LEN) {
-            val raw = seedFile.readBytes()
+        if (seedFile.isFile && seedFile.length() >= GCM_MIN_LEN) {
+            val raw = readBoundedFile(seedFile, MAX_SEED_FILE_BYTES)
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
             val plain = cipher.doFinal(ct)
-            val hex = PassNative.bytesToHex(plain)
-            plain.fill(0)
-            return hex
+            return try {
+                PassNative.bytesToHex(plain)
+            } finally {
+                plain.fill(0)
+            }
         }
         val seed = ByteArray(32)
         rng.nextBytes(seed)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
-        val iv = cipher.iv
-        val ct = cipher.doFinal(seed)
-        val packed = ByteArray(iv.size + ct.size)
-        System.arraycopy(iv, 0, packed, 0, iv.size)
-        System.arraycopy(ct, 0, packed, iv.size, ct.size)
-        writeAtomic(seedFile, packed)
-        val hex = PassNative.bytesToHex(seed)
-        seed.fill(0)
-        return hex
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(seed)
+            val packed = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, packed, 0, iv.size)
+            System.arraycopy(ct, 0, packed, iv.size, ct.size)
+            writeAtomic(seedFile, packed)
+            PassNative.bytesToHex(seed)
+        } finally {
+            seed.fill(0)
+        }
     }
 
     private fun deriveScopedAesKey(domain: String): SecretKey {
@@ -179,15 +207,26 @@ class CashDriveVaultStore(
     private fun writeAtomic(target: File, data: ByteArray) {
         val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
         parent.mkdirs()
-        val tmp = File(parent, "${target.name}.tmp")
-        FileOutputStream(tmp, false).use { fos ->
-            fos.write(data)
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(data)
-            tmp.delete()
+        val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp, false).use { fos ->
+                fos.write(data)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (tmp.renameTo(target)) return
+            val backup = File(parent, "${target.name}.${System.nanoTime()}.bak")
+            val hadTarget = target.exists()
+            if (hadTarget && !target.renameTo(backup)) {
+                throw IllegalStateException("atomic backup failed for ${target.name}")
+            }
+            if (!tmp.renameTo(target)) {
+                if (hadTarget) runCatching { backup.renameTo(target) }
+                throw IllegalStateException("atomic replace failed for ${target.name}")
+            }
+            if (hadTarget) runCatching { backup.delete() }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 
@@ -201,8 +240,12 @@ class CashDriveVaultStore(
         if (!file.isFile) return JSONObject().put("schema", 1).put("entries", JSONObject())
         return try {
             val key = deriveScopedAesKey("cash_drive:v1:registry_state")
-            val plain = decryptBytes(key, "cash_drive:registry_state:v1", file.readBytes())
-            JSONObject(String(plain, Charsets.UTF_8))
+            val plain = decryptBytes(key, "cash_drive:registry_state:v1", readBoundedFile(file, MAX_REGISTRY_FILE_BYTES))
+            try {
+                JSONObject(String(plain, Charsets.UTF_8))
+            } finally {
+                plain.fill(0)
+            }
         } catch (_: Throwable) {
             // Fail-safe reset of corrupted metadata without touching entry KV stores
             JSONObject().put("schema", 1).put("entries", JSONObject())
@@ -215,12 +258,13 @@ class CashDriveVaultStore(
             listOf(rootDir),
         )
         val key = deriveScopedAesKey("cash_drive:v1:registry_state")
-        val enc = encryptBytes(
-            key,
-            "cash_drive:registry_state:v1",
-            state.toString().toByteArray(Charsets.UTF_8),
-        )
-        writeAtomic(file, enc)
+        val plain = state.toString().toByteArray(Charsets.UTF_8)
+        try {
+            val enc = encryptBytes(key, "cash_drive:registry_state:v1", plain)
+            writeAtomic(file, enc)
+        } finally {
+            plain.fill(0)
+        }
     }
 
     private fun ensureEntryStateLocked(root: JSONObject, entryId: String): JSONObject {
@@ -228,8 +272,13 @@ class CashDriveVaultStore(
         val existing = entries.optJSONObject(entryId)
         if (existing != null) return existing
         val saltBytes = ByteArray(16).also(rng::nextBytes)
+        val saltHex = try {
+            PassNative.bytesToHex(saltBytes)
+        } finally {
+            saltBytes.fill(0)
+        }
         return JSONObject()
-            .put("salt", PassNative.bytesToHex(saltBytes))
+            .put("salt", saltHex)
             .put("launchCount", 0)
             .put("totalSurvivalMs", 0L)
             .put("abnormalExitCount", 0)
@@ -245,7 +294,7 @@ class CashDriveVaultStore(
             .also { entries.put(entryId, it) }
     }
 
-    fun getAllEntryRuntimeStates(): Map<String, Map<String, Any>> = synchronized(lock) {
+    fun getAllEntryRuntimeStates(): Map<String, Map<String, Any>> = synchronized(storeLock) {
         val root = loadRegistryStateLocked()
         val entries = root.optJSONObject("entries") ?: return emptyMap()
         val out = linkedMapOf<String, Map<String, Any>>()
@@ -285,13 +334,13 @@ class CashDriveVaultStore(
         out
     }
 
-    fun isEntryQuarantined(entryId: String): Boolean = synchronized(lock) {
+    fun isEntryQuarantined(entryId: String): Boolean = synchronized(storeLock) {
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) return false
         val root = loadRegistryStateLocked()
         root.optJSONObject("entries")?.optJSONObject(entryId)?.optBoolean("quarantined", false) ?: false
     }
 
-    fun setPacingMode(entryId: String, modeId: String) = synchronized(lock) {
+    fun setPacingMode(entryId: String, modeId: String) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val mode = CashDriveFrameGovernor.PacingMode.fromId(modeId)
         val root = loadRegistryStateLocked()
@@ -300,14 +349,14 @@ class CashDriveVaultStore(
         saveRegistryStateLocked(root)
     }
 
-    fun getPacingMode(entryId: String): CashDriveFrameGovernor.PacingMode = synchronized(lock) {
+    fun getPacingMode(entryId: String): CashDriveFrameGovernor.PacingMode = synchronized(storeLock) {
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) return CashDriveFrameGovernor.PacingMode.AUTO
         val root = loadRegistryStateLocked()
         val id = root.optJSONObject("entries")?.optJSONObject(entryId)?.optString("pacingMode", "auto")
         CashDriveFrameGovernor.PacingMode.fromId(id)
     }
 
-    fun clearQuarantineSafeMode(entryId: String) = synchronized(lock) {
+    fun clearQuarantineSafeMode(entryId: String) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val root = loadRegistryStateLocked()
         val entry = ensureEntryStateLocked(root, entryId)
@@ -316,11 +365,11 @@ class CashDriveVaultStore(
         saveRegistryStateLocked(root)
     }
 
-    fun recordLaunchStart(entryId: String, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+    fun recordLaunchStart(entryId: String, nowMs: Long = System.currentTimeMillis()) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val root = loadRegistryStateLocked()
         val entry = ensureEntryStateLocked(root, entryId)
-        entry.put("launchCount", entry.optInt("launchCount", 0) + 1)
+        entry.put("launchCount", safeAddInt(entry.optInt("launchCount", 0), 1))
         entry.put("lastLaunchedAtMs", nowMs)
         saveRegistryStateLocked(root)
     }
@@ -335,24 +384,28 @@ class CashDriveVaultStore(
         peakRssKb: Long,
         thermalHitsDelta: Int,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean = synchronized(lock) {
+    ): Boolean = synchronized(storeLock) {
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) return false
         val root = loadRegistryStateLocked()
         val entry = ensureEntryStateLocked(root, entryId)
-        entry.put("totalSurvivalMs", entry.optLong("totalSurvivalMs", 0L) + survivalMs.coerceAtLeast(0L))
+        entry.put("totalSurvivalMs", safeAddLong(entry.optLong("totalSurvivalMs", 0L), survivalMs.coerceAtLeast(0L)))
         entry.put("peakRssKb", maxOf(entry.optLong("peakRssKb", 0L), peakRssKb.coerceAtLeast(0L)))
-        entry.put("thermalThrottleHits", entry.optInt("thermalThrottleHits", 0) + thermalHitsDelta.coerceAtLeast(0))
+        entry.put("thermalThrottleHits", safeAddInt(entry.optInt("thermalThrottleHits", 0), thermalHitsDelta.coerceAtLeast(0)))
         entry.put("lastExitReason", reason.take(64))
 
         var newlyQuarantined = false
         if (abnormal) {
-            entry.put("abnormalExitCount", entry.optInt("abnormalExitCount", 0) + 1)
+            entry.put("abnormalExitCount", safeAddInt(entry.optInt("abnormalExitCount", 0), 1))
             if (isMemoryLimiter) {
-                entry.put("memoryLimiterKills", entry.optInt("memoryLimiterKills", 0) + 1)
+                entry.put("memoryLimiterKills", safeAddInt(entry.optInt("memoryLimiterKills", 0), 1))
             }
             val arr = entry.optJSONArray("recentAbnormalTs") ?: JSONArray()
             val list = mutableListOf<Long>()
-            val cutoff = nowMs - CashDriveGatePolicy.QUARANTINE_WINDOW_MS
+            val cutoff = if (nowMs > Long.MIN_VALUE + CashDriveGatePolicy.QUARANTINE_WINDOW_MS) {
+                nowMs - CashDriveGatePolicy.QUARANTINE_WINDOW_MS
+            } else {
+                Long.MIN_VALUE
+            }
             for (i in 0 until arr.length()) {
                 val ts = arr.optLong(i, 0L)
                 if (ts in cutoff..nowMs) list.add(ts)
@@ -364,7 +417,7 @@ class CashDriveVaultStore(
 
             if (CashDriveGatePolicy.shouldQuarantine(list, nowMs) && !entry.optBoolean("quarantined", false)) {
                 entry.put("quarantined", true)
-                entry.put("quarantineCount", entry.optInt("quarantineCount", 0) + 1)
+                entry.put("quarantineCount", safeAddInt(entry.optInt("quarantineCount", 0), 1))
                 newlyQuarantined = true
             }
         }
@@ -379,25 +432,29 @@ class CashDriveVaultStore(
         return deriveScopedAesKey("cash_drive:v1:entry:$entryId:$salt")
     }
 
-    fun readEntryKv(entryId: String): MutableMap<String, String> = synchronized(lock) {
+    fun readEntryKv(entryId: String): MutableMap<String, String> = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val dir = entryDir(entryId)
         val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
         if (!file.isFile) return linkedMapOf()
         val root = loadRegistryStateLocked()
         val key = entryKeyLocked(root, entryId)
-        val plain = decryptBytes(key, "cash_drive:kv:$entryId:v1", file.readBytes())
-        val obj = JSONObject(String(plain, Charsets.UTF_8))
-        val out = linkedMapOf<String, String>()
-        val keys = obj.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            out[k] = obj.getString(k)
+        val plain = decryptBytes(key, "cash_drive:kv:$entryId:v1", readBoundedFile(file, MAX_KV_ENC_BYTES))
+        try {
+            val obj = JSONObject(String(plain, Charsets.UTF_8))
+            val out = linkedMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                out[k] = obj.getString(k)
+            }
+            out
+        } finally {
+            plain.fill(0)
         }
-        out
     }
 
-    fun writeEntryKv(entryId: String, kv: Map<String, String>) = synchronized(lock) {
+    fun writeEntryKv(entryId: String, kv: Map<String, String>) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         require(kv.size <= CashDriveSnapshotCodec.MAX_SNAPSHOT_KEYS) { "KV key limit exceeded" }
         val obj = JSONObject()
@@ -405,27 +462,36 @@ class CashDriveVaultStore(
             obj.put(k, v)
         }
         val bytes = obj.toString().toByteArray(Charsets.UTF_8)
-        if (bytes.size.toLong() > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
-            throw SecurityException("Entry KV quota (16 MiB) exceeded")
+        try {
+            if (bytes.size.toLong() > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
+                throw SecurityException("Entry KV quota (16 MiB) exceeded")
+            }
+            val dir = entryDir(entryId)
+            val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
+            val root = loadRegistryStateLocked()
+            val key = entryKeyLocked(root, entryId)
+            saveRegistryStateLocked(root)
+            val enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
+            writeAtomic(file, enc)
+        } finally {
+            bytes.fill(0)
         }
-        val dir = entryDir(entryId)
-        val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
-        val root = loadRegistryStateLocked()
-        val key = entryKeyLocked(root, entryId)
-        saveRegistryStateLocked(root)
-        val enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
-        writeAtomic(file, enc)
     }
 
     /** Crypto-shreds an entry's save data + capsules by deleting files AND rotating its HKDF salt. */
-    fun wipeEntryData(entryId: String) = synchronized(lock) {
+    fun wipeEntryData(entryId: String) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val dir = entryDir(entryId)
         dir.deleteRecursively()
         val root = loadRegistryStateLocked()
         val entry = ensureEntryStateLocked(root, entryId)
         val freshSalt = ByteArray(16).also(rng::nextBytes)
-        entry.put("salt", PassNative.bytesToHex(freshSalt))
+        val saltHex = try {
+            PassNative.bytesToHex(freshSalt)
+        } finally {
+            freshSalt.fill(0)
+        }
+        entry.put("salt", saltHex)
         saveRegistryStateLocked(root)
     }
 
@@ -434,7 +500,7 @@ class CashDriveVaultStore(
     fun saveFailureCapsule(
         record: CashDriveFailureCapsulePolicy.CapsuleRecord,
         failureCapsuleEnabled: Boolean,
-    ): Boolean = synchronized(lock) {
+    ): Boolean = synchronized(storeLock) {
         val bytes = CashDriveFailureCapsulePolicy.serializeCappedJson(record, failureCapsuleEnabled)
             ?: return false
         val dir = entryDir(record.entryId)
@@ -459,14 +525,20 @@ class CashDriveVaultStore(
         true
     }
 
-    fun listFailureCapsules(entryId: String): List<Map<String, Any>> = synchronized(lock) {
+    fun listFailureCapsules(entryId: String): List<Map<String, Any>> = synchronized(storeLock) {
         listFailureCapsulesLocked(entryId)
     }
 
     private fun listFailureCapsulesLocked(entryId: String): List<Map<String, Any>> {
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) return emptyList()
-        val dir = File(File(rootDir, "entries"), entryId)
-        val capDir = File(dir, "capsules")
+        val entriesRoot = File(rootDir, "entries")
+        if (!entriesRoot.isDirectory) return emptyList()
+        val dir = runCatching {
+            MediaPathPolicy.requireContainedWithin(File(entriesRoot, entryId), listOf(entriesRoot))
+        }.getOrNull() ?: return emptyList()
+        val capDir = runCatching {
+            MediaPathPolicy.requireContainedWithin(File(dir, "capsules"), listOf(dir))
+        }.getOrNull() ?: return emptyList()
         if (!capDir.isDirectory) return emptyList()
         val root = loadRegistryStateLocked()
         val key = entryKeyLocked(root, entryId)
@@ -475,24 +547,37 @@ class CashDriveVaultStore(
             ?.mapNotNull { file ->
                 val id = file.name.removeSuffix(".enc")
                 runCatching {
-                    val plain = decryptBytes(key, "cash_drive:capsule:$entryId:$id", file.readBytes())
-                    val obj = JSONObject(String(plain, Charsets.UTF_8))
-                    mapOf(
-                        "capsuleId" to obj.optString("capsuleId", id),
-                        "entryId" to entryId,
-                        "createdAtMs" to obj.optLong("createdAtMs", file.lastModified()),
-                        "seedHex" to obj.optString("seedHex", ""),
-                        "exitReason" to obj.optString("exitReason", ""),
-                        "effectiveFps" to obj.optInt("effectiveFps", 60),
-                        "eventCount" to obj.optInt("eventCount", 0),
-                        "sizeBytes" to plain.size,
+                    val plain = decryptBytes(
+                        key,
+                        "cash_drive:capsule:$entryId:$id",
+                        readBoundedFile(file, MAX_CAPSULE_ENC_BYTES),
                     )
+                    try {
+                        val obj = JSONObject(String(plain, Charsets.UTF_8))
+                        mapOf(
+                            "capsuleId" to obj.optString("capsuleId", id),
+                            "entryId" to entryId,
+                            "createdAtMs" to obj.optLong("createdAtMs", file.lastModified()),
+                            "seedHex" to obj.optString("seedHex", ""),
+                            "exitReason" to obj.optString("exitReason", ""),
+                            "effectiveFps" to obj.optInt("effectiveFps", 60),
+                            "eventCount" to obj.optInt("eventCount", 0),
+                            "sizeBytes" to plain.size,
+                        )
+                    } finally {
+                        plain.fill(0)
+                    }
                 }.getOrNull()
             } ?: emptyList()
     }
 
     private fun computeEntryStorageBytesLocked(entryId: String): Long {
-        val dir = File(File(rootDir, "entries"), entryId)
+        if (!CashDriveGatePolicy.isValidEntryId(entryId)) return 0L
+        val entriesRoot = File(rootDir, "entries")
+        if (!entriesRoot.isDirectory) return 0L
+        val dir = runCatching {
+            MediaPathPolicy.requireContainedWithin(File(entriesRoot, entryId), listOf(entriesRoot))
+        }.getOrNull() ?: return 0L
         if (!dir.exists()) return 0L
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }

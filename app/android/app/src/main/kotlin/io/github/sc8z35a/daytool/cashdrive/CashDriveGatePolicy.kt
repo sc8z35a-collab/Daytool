@@ -120,11 +120,21 @@ object CashDriveGatePolicy {
     /** Fail-closed URL check for `shouldInterceptRequest` / `shouldOverrideUrlLoading`. */
     fun isAllowedVirtualRequest(entryId: String, rawUrl: String): Boolean {
         if (!isValidEntryId(entryId)) return false
+        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = rawUrl.trim()
+        if (trimmed.length > 4096 || trimmed.any { it.isWhitespace() }) return false
         val expectedPrefix = "${virtualOriginFor(entryId)}/"
         if (!trimmed.startsWith(expectedPrefix)) return false
         val pathPart = trimmed.substring(expectedPrefix.length).substringBefore('?').substringBefore('#')
-        if (pathPart.contains("..") || pathPart.contains("\\") || pathPart.contains('\u0000')) {
+        val lowerPath = pathPart.lowercase()
+        if (pathPart.contains("..") ||
+            pathPart.contains("\\") ||
+            pathPart.contains('\u0000') ||
+            lowerPath.contains("%2e") ||
+            lowerPath.contains("%2f") ||
+            lowerPath.contains("%5c") ||
+            lowerPath.contains("%00")
+        ) {
             return false
         }
         return true
@@ -178,7 +188,11 @@ object CashDriveGatePolicy {
      * given recent abnormal exit timestamps (3+ abnormal exits within 10 minutes).
      */
     fun shouldQuarantine(abnormalExitTimestampsMs: List<Long>, nowMs: Long): Boolean {
-        val cutoff = nowMs - QUARANTINE_WINDOW_MS
+        val cutoff = if (nowMs > Long.MIN_VALUE + QUARANTINE_WINDOW_MS) {
+            nowMs - QUARANTINE_WINDOW_MS
+        } else {
+            Long.MIN_VALUE
+        }
         val recentCount = abnormalExitTimestampsMs.count { it in cutoff..nowMs }
         return recentCount >= QUARANTINE_CRASH_THRESHOLD
     }
@@ -199,10 +213,11 @@ object CashDriveGatePolicy {
         if (m.launchCount <= 0) {
             return "未起動（生存記録なし）"
         }
-        val avgSec = (m.totalSurvivalMs / m.launchCount) / 1000L
+        val safeSurvivalMs = m.totalSurvivalMs.coerceAtLeast(0L)
+        val avgSec = (safeSurvivalMs / m.launchCount) / 1000L
         val avgLabel = if (avgSec >= 60) "${avgSec / 60}分${avgSec % 60}秒" else "${avgSec}秒"
-        val peakMb = m.peakRssKb / 1024L
+        val peakMb = m.peakRssKb.coerceAtLeast(0L) / 1024L
         val cause = m.lastExitReason.ifBlank { "正常終了" }
-        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${m.quarantineCount}回"
+        return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${m.quarantineCount.coerceAtLeast(0)}回"
     }
 }
