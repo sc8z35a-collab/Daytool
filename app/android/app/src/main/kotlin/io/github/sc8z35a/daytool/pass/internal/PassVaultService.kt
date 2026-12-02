@@ -142,8 +142,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
     }
 
     fun runGate(): Map<String, Any> {
-        val snap = securityEngine.inspectDetailedSnapshot()
         val nativeErrors = mutableListOf<String>()
+        val snap = try {
+            securityEngine.inspectDetailedSnapshot()
+        } catch (t: Throwable) {
+            nativeErrors += "security_snapshot_failed:${t.javaClass.simpleName}"
+            null
+        }
         val native = if (nativeAvailable()) {
             try {
                 val raw = PassNativeBridge.nativeRunAntiTamper(context.applicationInfo.sourceDir ?: "", !BuildConfig.DEBUG)
@@ -165,45 +170,45 @@ class PassVaultService(private val context: Context, private val securityEngine:
 
         var fingerprintChanged = false
         val fp = native.optString("apkFingerprint", "")
-        if (fp.isNotEmpty() && vaultExists() && stateStore.exists()) {
+        if (snap != null && fp.isNotEmpty() && vaultExists() && stateStore.exists()) {
             val st = loadState()
             val vc = versionCode()
             when {
                 st.apkFingerprint.isEmpty() ->
-                    saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc))
+                    runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
                 // Only accept a new APK fingerprint on a strictly monotonic version upgrade
                 // that also passed L2/L3 signing-pin & APK integrity checks (prevents TOFU bypass).
                 vc > st.apkVersionCode && !snap.apkTampered ->
-                    saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc))
+                    runCatching { saveState(st.copy(apkFingerprint = fp, apkVersionCode = vc)) }
                 st.apkFingerprint != fp || vc < st.apkVersionCode ->
                     fingerprintChanged = true
             }
         }
         val facts = GateFacts(
             isDebugBuild = BuildConfig.DEBUG,
-            apkTampered = snap.apkTampered,
-            apkTamperDetail = snap.apkTamperDetail,
+            apkTampered = snap?.apkTampered ?: true,
+            apkTamperDetail = snap?.apkTamperDetail ?: "security_snapshot_unavailable",
             apkFingerprintChanged = fingerprintChanged,
-            debuggerAttached = snap.debuggerAttached,
-            tracerPid = maxOf(snap.tracerPid.toLong(), native.optLong("tracerPid", 0)),
-            usbDebugging = snap.usbDebugging,
-            wirelessDebugging = snap.wirelessDebugging,
-            hookDetected = snap.hookDetected,
-            hookDetail = snap.hookDetail,
+            debuggerAttached = snap?.debuggerAttached ?: false,
+            tracerPid = maxOf((snap?.tracerPid ?: 0).toLong(), native.optLong("tracerPid", 0)),
+            usbDebugging = snap?.usbDebugging ?: false,
+            wirelessDebugging = snap?.wirelessDebugging ?: false,
+            hookDetected = snap?.hookDetected ?: false,
+            hookDetail = snap?.hookDetail ?: "",
             nativeHookHits = list("hookHits"),
             nativeSuspiciousThreads = list("suspiciousThreads"),
-            rootDetected = snap.rootDetected,
-            rootDetail = snap.rootDetail,
+            rootDetected = snap?.rootDetected ?: false,
+            rootDetail = snap?.rootDetail ?: "",
             nativeRootHits = list("rootHits"),
-            selinuxPermissive = snap.selinuxPermissive,
-            emulator = snap.emulator,
-            bootloaderUnlocked = snap.bootloaderUnlocked,
-            attestationAvailable = snap.attestationAvailable,
-            attestedBootState = snap.attestedBootState,
-            attestationRevoked = snap.attestationRevoked || PassStrictGate.isRevoked(snap.attestationSerials, revocations),
-            attestationTrustFailed = snap.attestationTrustFailed,
-            attestationTrustDetail = snap.attestationTrustDetail,
-            deviceSecure = snap.deviceSecure,
+            selinuxPermissive = snap?.selinuxPermissive ?: false,
+            emulator = snap?.emulator ?: false,
+            bootloaderUnlocked = snap?.bootloaderUnlocked ?: false,
+            attestationAvailable = snap?.attestationAvailable ?: false,
+            attestedBootState = snap?.attestedBootState ?: "UNKNOWN",
+            attestationRevoked = (snap?.attestationRevoked ?: false) || PassStrictGate.isRevoked(snap?.attestationSerials ?: emptyList(), revocations),
+            attestationTrustFailed = snap?.attestationTrustFailed ?: true,
+            attestationTrustDetail = snap?.attestationTrustDetail ?: "security_snapshot_unavailable",
+            deviceSecure = snap?.deviceSecure ?: false,
             nativeAvailable = nativeAvailable(),
             nativeAntiTamperErrors = nativeErrors,
         )
@@ -284,6 +289,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
     fun engrave(eventType: String, vaultName: String, result: String): Boolean {
         if (!nativeAvailable()) return false
         var seed: ByteArray? = null
+        var seedCopy1: ByteArray? = null
+        var seedCopy2: ByteArray? = null
         return try {
             ensureInit()
             keys.ensureKeys()
@@ -296,11 +303,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 .put("wallTimeMs", now.wallMs)
                 .put("monotonicMs", now.elapsedMs)
                 .put("bootCount", (now.bootCount ?: -1).toLong())
-            val prep = PassNative.json("logPrepare", args, seed.copyOf(), keys.logPublicKeySpki())
+            seedCopy1 = seed.copyOf()
+            val prep = PassNative.json("logPrepare", args, seedCopy1, keys.logPublicKeySpki())
             val sigEntry = keys.signLog(PassNative.hexToBytes(prep.getString("entryHashHex")))
             val ckp = prep.optString("checkpointHashHex", "").takeIf { it.isNotEmpty() && it != "null" }
             val sigCkp = ckp?.let { keys.signLog(PassNative.hexToBytes(it)) }
-            val head = PassNative.json("logCommit", JSONObject().put("pendingId", prep.getLong("pendingId")), seed.copyOf(), sigEntry, sigCkp)
+            seedCopy2 = seed.copyOf()
+            val head = PassNative.json("logCommit", JSONObject().put("pendingId", prep.getLong("pendingId")), seedCopy2, sigEntry, sigCkp)
             if (stateStore.exists()) {
                 val (status, st) = stateStore.read()
                 if (status == PassStateStore.ReadStatus.OK) {
@@ -311,7 +320,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
         } catch (_: Throwable) {
             false
         } finally {
-            wipe(seed)
+            wipe(seed, seedCopy1, seedCopy2)
         }
     }
 
@@ -369,45 +378,53 @@ class PassVaultService(private val context: Context, private val securityEngine:
     }
 
     fun createVault(password: ByteArray, kdf: Map<*, *>?): Map<String, Any> {
-        ensureInit()
-        if (vaultExists()) {
-            wipe(password)
-            throw IllegalStateException("vault already exists")
-        }
-        try {
-            requireGatePassed()
-        } catch (t: Throwable) {
-            wipe(password)
-            throw t
-        }
-        val level = keys.ensureKeys()
-        val hwSalt = randomBytes(32)
         var pepper: ByteArray? = null
+        var pepperCopy: ByteArray? = null
         var seed: ByteArray? = null
+        var seedCopy: ByteArray? = null
+        var hwSalt: ByteArray? = null
+        var genesis: ByteArray? = null
+        var signed: ByteArray? = null
         try {
+            ensureInit()
+            if (vaultExists()) {
+                throw IllegalStateException("vault already exists")
+            }
+            requireGatePassed()
+            val level = keys.ensureKeys()
+            hwSalt = randomBytes(32)
             pepper = keys.pepper(hwSalt)
             seed = keys.mldsaSeed()
-            val genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
+            genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
             val args = JSONObject().put("strongBox", level.strongBox)
             if (kdf != null) {
+                val mKib = (kdf["mKib"] as? Number)?.toInt()
+                    ?: throw PassNativeException("invalid_input", "kdf.mKib missing")
+                val tCost = (kdf["tCost"] as? Number)?.toInt()
+                    ?: throw PassNativeException("invalid_input", "kdf.tCost missing")
+                val pLanes = (kdf["pLanes"] as? Number)?.toInt()
+                    ?: throw PassNativeException("invalid_input", "kdf.pLanes missing")
                 args.put(
                     "kdf",
                     JSONObject()
-                        .put("m_kib", (kdf["mKib"] as Number).toInt())
-                        .put("t_cost", (kdf["tCost"] as Number).toInt())
-                        .put("p_lanes", (kdf["pLanes"] as Number).toInt()),
+                        .put("m_kib", mKib)
+                        .put("t_cost", tCost)
+                        .put("p_lanes", pLanes),
                 )
             }
             args.put("recoveryKdf", JSONObject().put("m_kib", RECOVERY_KDF_MIB * 1024).put("t_cost", 3).put("p_lanes", 4))
-            val out = PassNative.json("vaultCreate", args, password, pepper.copyOf(), hwSalt, seed.copyOf(), genesis)
-            val signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
+            pepperCopy = pepper.copyOf()
+            seedCopy = seed.copyOf()
+            val out = PassNative.json("vaultCreate", args, password, pepperCopy, hwSalt, seedCopy, genesis)
+            signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
             PassSealedFile.write(headerFile, signed, keys)
             stateStore.write(PassState(apkVersionCode = versionCode()))
             unlocked = true
             viaRecovery = false
+            reauthFailures = 0
             return mapOf("recoveryCode" to out.getString("recoveryCode"), "protectionLevel" to level.label, "strongBox" to level.strongBox)
         } finally {
-            wipe(password, pepper, seed)
+            wipe(password, pepper, pepperCopy, seed, seedCopy, hwSalt, genesis, signed)
         }
     }
 
@@ -418,71 +435,83 @@ class PassVaultService(private val context: Context, private val securityEngine:
         }
     }
 
-    private fun hwSalt(header: ByteArray): ByteArray =
-        PassNative.hexToBytes(PassNative.json("headerInfo", JSONObject(), header.copyOf()).getString("hwSaltHex"))
+    private fun hwSalt(header: ByteArray): ByteArray {
+        val headerCopy = header.copyOf()
+        return try {
+            PassNative.hexToBytes(PassNative.json("headerInfo", JSONObject(), headerCopy).getString("hwSaltHex"))
+        } finally {
+            wipe(headerCopy)
+        }
+    }
 
     /** Password (or recovery code) sign-in with native gate enforcement and monotonic lockout. */
     fun unlock(secret: ByteArray, recovery: Boolean): Map<String, Any?> {
-        ensureInit()
-        try {
-            requireGatePassed()
-        } catch (e: PassNativeException) {
-            wipe(secret)
-            return mapOf("ok" to false, "error" to e.code, "message" to e.message)
-        }
-        var st = loadState()
-        val now = clock.now()
-        val (remaining, anchored) = LockoutPolicy.remaining(st.lockout, now)
-        if (remaining > 0) {
-            wipe(secret)
-            saveState(st.copy(lockout = anchored))
-            return mapOf("ok" to false, "error" to "lockout", "remainingMs" to remaining)
-        }
-        if (st.tamperHalted && !recovery) {
-            wipe(secret)
-            return mapOf("ok" to false, "error" to "tamper_halted", "reason" to st.tamperReason)
-        }
-        val header = try {
-            header()
-        } catch (e: PassNativeException) {
-            wipe(secret)
-            return mapOf("ok" to false, "error" to "tampered")
-        }
-        // Count the attempt before the slow derivation: killing the app mid-attempt
-        // cannot be used to get free guesses.
-        st = st.copy(lockout = LockoutPolicy.beginAttempt(anchored, now))
-        saveState(st)
+        var header: ByteArray? = null
+        var salt: ByteArray? = null
         var pepper: ByteArray? = null
+        var pepperCopy: ByteArray? = null
         var seed: ByteArray? = null
+        var seedCopy: ByteArray? = null
+        var genesis: ByteArray? = null
         try {
-            pepper = keys.pepper(hwSalt(header))
+            ensureInit()
+            try {
+                requireGatePassed()
+            } catch (e: PassNativeException) {
+                return mapOf("ok" to false, "error" to e.code, "message" to e.message)
+            }
+            var st = loadState()
+            val now = clock.now()
+            val (remaining, anchored) = LockoutPolicy.remaining(st.lockout, now)
+            if (remaining > 0) {
+                saveState(st.copy(lockout = anchored))
+                return mapOf("ok" to false, "error" to "lockout", "remainingMs" to remaining)
+            }
+            if (st.tamperHalted && !recovery) {
+                return mapOf("ok" to false, "error" to "tamper_halted", "reason" to st.tamperReason)
+            }
+            header = try {
+                header()
+            } catch (e: PassNativeException) {
+                return mapOf("ok" to false, "error" to "tampered")
+            }
+            // Count the attempt before the slow derivation: killing the app mid-attempt
+            // cannot be used to get free guesses.
+            st = st.copy(lockout = LockoutPolicy.beginAttempt(anchored, now))
+            saveState(st)
+            salt = hwSalt(header)
+            pepper = keys.pepper(salt)
             seed = keys.mldsaSeed()
-            val genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
+            genesis = securityEngine.inspectDetailedSnapshot().rootOfTrustHash
+            pepperCopy = pepper.copyOf()
+            seedCopy = seed.copyOf()
             val bins: Array<ByteArray?> = if (recovery) {
-                arrayOf(header, secret, pepper.copyOf(), seed.copyOf())
+                arrayOf(header, secret, pepperCopy, seedCopy)
             } else {
-                arrayOf(header, secret, pepper.copyOf(), seed.copyOf(), genesis)
+                arrayOf(header, secret, pepperCopy, seedCopy, genesis)
             }
             val framed = PassNativeBridge.nativeUnlockVault(bins, recovery)
             try {
-                PassNative.unwrap(framed)
+                PassNative.unwrap(framed).fill(0)
             } catch (e: PassNativeException) {
+                val cur = loadState()
                 return when (e.code) {
                     "wrong_password", "wrong_recovery_code" -> {
-                        val (next, lockMs) = LockoutPolicy.registerFailure(loadState().lockout, clock.now())
-                        saveState(loadState().copy(lockout = next))
+                        val (next, lockMs) = LockoutPolicy.registerFailure(cur.lockout, clock.now())
+                        saveState(cur.copy(lockout = next))
                         if (lockMs > 0) {
                             engrave("AUTH_DENIED_3X", "PASS", "DENIED: ${if (recovery) "リカバリーコード" else "マスターパスワード"} 3回誤り → ${lockMs / 60000}分ロックアウト")
                         }
                         mapOf("ok" to false, "error" to e.code, "failCount" to next.failCount, "lockoutMs" to lockMs)
                     }
                     "attestation_mismatch", "attestation_unavailable", "cancelled" -> {
-                        saveState(loadState().let { it.copy(lockout = it.lockout.copy(attemptInFlight = false)) })
+                        saveState(cur.copy(lockout = cur.lockout.copy(attemptInFlight = false)))
                         mapOf("ok" to false, "error" to e.code)
                     }
                     else -> {
-                        saveState(loadState().let { it.copy(lockout = it.lockout.copy(attemptInFlight = false)) })
-                        if (e.code == "tampered") haltState(loadState(), "金庫ヘッダ・鍵スロットの改ざん（${e.message}）")
+                        val cleared = cur.copy(lockout = cur.lockout.copy(attemptInFlight = false))
+                        saveState(cleared)
+                        if (e.code == "tampered") haltState(cleared, "金庫ヘッダ・鍵スロットの改ざん（${e.message}）")
                         mapOf("ok" to false, "error" to e.code, "message" to e.message)
                     }
                 }
@@ -493,6 +522,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
             saveState(st)
             unlocked = true
             viaRecovery = recovery
+            reauthFailures = 0
             var newCode: String? = null
             if (recovery) {
                 if (st.tamperHalted) clearTamperAfterRecovery(st)
@@ -500,7 +530,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
             }
             return mapOf("ok" to true, "viaRecovery" to recovery, "newRecoveryCode" to newCode)
         } finally {
-            wipe(secret, pepper, seed)
+            wipe(secret, header, salt, pepper, pepperCopy, seed, seedCopy, genesis)
         }
     }
 
@@ -528,49 +558,71 @@ class PassVaultService(private val context: Context, private val securityEngine:
      * password: the core requires it unless the session came from a recovery sign-in.
      */
     private fun rotateRecovery(pepper: ByteArray, seed: ByteArray, genesis: ByteArray, current: ByteArray? = null): String {
-        val bins = mutableListOf(pepper.copyOf(), seed.copyOf(), genesis)
+        val bins = mutableListOf(pepper.copyOf(), seed.copyOf(), genesis.copyOf())
         if (current != null) bins += current.copyOf()
-        val out = PassNative.json(
-            "vaultRotateRecovery",
-            JSONObject().put("recoveryKdf", JSONObject().put("m_kib", RECOVERY_KDF_MIB * 1024).put("t_cost", 3).put("p_lanes", 4)),
-            *bins.toTypedArray(),
-        )
-        PassSealedFile.write(headerFile, PassNative.hexToBytes(out.getString("signedHeaderHex")), keys)
-        return out.getString("recoveryCode")
+        var signed: ByteArray? = null
+        return try {
+            val out = PassNative.json(
+                "vaultRotateRecovery",
+                JSONObject().put("recoveryKdf", JSONObject().put("m_kib", RECOVERY_KDF_MIB * 1024).put("t_cost", 3).put("p_lanes", 4)),
+                *bins.toTypedArray(),
+            )
+            signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
+            PassSealedFile.write(headerFile, signed, keys)
+            out.getString("recoveryCode")
+        } finally {
+            bins.forEach { it.fill(0) }
+            wipe(signed)
+        }
     }
 
     /** Settings: issue a new single-use recovery code (the old one stops working). */
     fun rotateRecoveryCode(current: ByteArray?): Map<String, Any> {
+        var hdr: ByteArray? = null
+        var salt: ByteArray? = null
         var pepper: ByteArray? = null
         var seed: ByteArray? = null
         try {
-            pepper = keys.pepper(hwSalt(header()))
+            hdr = header()
+            salt = hwSalt(hdr)
+            pepper = keys.pepper(salt)
             seed = keys.mldsaSeed()
             val code = reauthenticated { rotateRecovery(pepper, seed, ByteArray(0), current) }
             return mapOf("recoveryCode" to code)
         } finally {
-            wipe(current, pepper, seed)
+            wipe(current, hdr, salt, pepper, seed)
         }
     }
 
     fun changePassword(newPassword: ByteArray, current: ByteArray?): Map<String, Any> {
+        var hdr: ByteArray? = null
+        var salt: ByteArray? = null
         var pepper: ByteArray? = null
         var seed: ByteArray? = null
+        var signed: ByteArray? = null
+        val bins = mutableListOf<ByteArray>()
         try {
-            pepper = keys.pepper(hwSalt(header()))
+            hdr = header()
+            salt = hwSalt(hdr)
+            pepper = keys.pepper(salt)
             seed = keys.mldsaSeed()
-            val bins = mutableListOf(newPassword.copyOf(), pepper.copyOf(), seed.copyOf())
+            bins += newPassword.copyOf()
+            bins += pepper.copyOf()
+            bins += seed.copyOf()
             if (current != null) bins += current.copyOf()
             val out = reauthenticated { PassNative.json("vaultChangePassword", JSONObject(), *bins.toTypedArray()) }
-            PassSealedFile.write(headerFile, PassNative.hexToBytes(out.getString("signedHeaderHex")), keys)
+            signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
+            PassSealedFile.write(headerFile, signed, keys)
             viaRecovery = false
             return mapOf("ok" to true)
         } finally {
-            wipe(newPassword, current, pepper, seed)
+            bins.forEach { it.fill(0) }
+            wipe(newPassword, current, hdr, salt, pepper, seed, signed)
         }
     }
 
     /** Three wrong current passwords in settings lock the vault (no free guessing while unlocked). */
+    @Volatile
     private var reauthFailures = 0
 
     private inline fun <T> reauthenticated(block: () -> T): T {
@@ -589,12 +641,26 @@ class PassVaultService(private val context: Context, private val securityEngine:
     /** Header + pepper for the backup master-password check (wiped by the caller). */
     fun headerAndPepper(): Pair<ByteArray, ByteArray> {
         val h = header()
-        return h to keys.pepper(hwSalt(h))
+        val salt = try {
+            hwSalt(h)
+        } catch (t: Throwable) {
+            wipe(h)
+            throw t
+        }
+        return try {
+            h to keys.pepper(salt)
+        } catch (t: Throwable) {
+            wipe(h)
+            throw t
+        } finally {
+            wipe(salt)
+        }
     }
 
     fun lock(): String {
         unlocked = false
         viaRecovery = false
+        reauthFailures = 0
         lastGateAllowed = false
         lastGateElapsedMs = 0L
         return if (nativeAvailable()) PassNativeBridge.nativeLockAndZeroize() else "{}"

@@ -52,7 +52,26 @@ object RocinTimeGatePolicy {
     }
 
     fun isAllowedRelayUrl(raw: String): Boolean {
+        if (raw.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = raw.trim()
-        return trimmed.startsWith("https://") && trimmed.length > 10 && !trimmed.contains(' ')
+        if (trimmed.length <= 10 || trimmed.length > 1024) return false
+        if (trimmed.any { it.isWhitespace() || it == '\\' }) {
+            return false
+        }
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.rawUserInfo.isNullOrEmpty() || (uri.rawAuthority?.contains('@') == true)) return false
+        if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isEmpty() || !host.contains('.') || io.github.sc8z35a.daytool.radio.RadioGatePolicy.isPrivateOrLoopbackHost(host)) {
+            return false
+        }
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return false
+        return true
     }
 }

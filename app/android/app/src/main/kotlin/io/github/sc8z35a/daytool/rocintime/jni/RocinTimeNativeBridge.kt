@@ -73,11 +73,17 @@ object RocinTimeNative {
         if (framed == null || framed.isEmpty()) {
             throw RocinTimeNativeException("native_empty", "empty native response")
         }
-        val payload = framed.copyOfRange(1, framed.size)
         val status = framed[0].toInt()
-        framed.fill(0)
-        val text = String(payload, Charsets.UTF_8)
-        payload.fill(0)
+        val payload = try {
+            framed.copyOfRange(1, framed.size)
+        } finally {
+            framed.fill(0)
+        }
+        val text = try {
+            String(payload, Charsets.UTF_8)
+        } finally {
+            payload.fill(0)
+        }
         if (status == 0) {
             return JSONObject(text)
         }
@@ -121,8 +127,8 @@ object RocinTimeNative {
     }
 
     fun sealStreaming(request: JSONObject, passphrase: ByteArray?): JSONObject {
-        requireAvailable()
         return try {
+            requireAvailable()
             unwrapJson(RocinTimeNativeBridge.nativeSealStreaming(request.toString(), passphrase))
         } finally {
             passphrase?.fill(0)
@@ -142,8 +148,8 @@ object RocinTimeNative {
     }
 
     fun unlockStreaming(request: JSONObject, passphrase: ByteArray?): JSONObject {
-        requireAvailable()
         return try {
+            requireAvailable()
             unwrapJson(RocinTimeNativeBridge.nativeUnlockStreaming(request.toString(), passphrase))
         } finally {
             passphrase?.fill(0)

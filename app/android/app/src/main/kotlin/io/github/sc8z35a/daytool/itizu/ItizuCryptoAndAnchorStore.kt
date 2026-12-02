@@ -279,8 +279,19 @@ object ItizuDualAnchorPolicy {
         sealState: ItizuAnchorSnapshot?,
         now: ClockReading,
     ): ItizuReconcileResult {
+        val effectiveDbStatus = if (dbStatus == ItizuAnchorReadStatus.OK && dbState == null) {
+            ItizuAnchorReadStatus.INVALID
+        } else {
+            dbStatus
+        }
+        val effectiveSealStatus = if (sealStatus == ItizuAnchorReadStatus.OK && sealState == null) {
+            ItizuAnchorReadStatus.INVALID
+        } else {
+            sealStatus
+        }
+
         // Both missing -> clean first-time launch before any mission has ever been committed.
-        if (dbStatus == ItizuAnchorReadStatus.MISSING && sealStatus == ItizuAnchorReadStatus.MISSING) {
+        if (effectiveDbStatus == ItizuAnchorReadStatus.MISSING && effectiveSealStatus == ItizuAnchorReadStatus.MISSING) {
             return ItizuReconcileResult(
                 action = ItizuReconcileAction.FRESH_INITIAL,
                 authoritative = ItizuAnchorSnapshot(
@@ -293,7 +304,7 @@ object ItizuDualAnchorPolicy {
         }
 
         // Both invalid -> strict Fail-Close halt.
-        if (dbStatus != ItizuAnchorReadStatus.OK && sealStatus != ItizuAnchorReadStatus.OK) {
+        if (effectiveDbStatus != ItizuAnchorReadStatus.OK && effectiveSealStatus != ItizuAnchorReadStatus.OK) {
             return ItizuReconcileResult(
                 action = ItizuReconcileAction.TAMPER_HALT,
                 authoritative = ItizuAnchorSnapshot(
@@ -308,7 +319,7 @@ object ItizuDualAnchorPolicy {
         }
 
         // Single-side survival: recover from the verified intact anchor (never reset an active lock!)
-        if (sealStatus == ItizuAnchorReadStatus.OK && sealState != null && dbStatus != ItizuAnchorReadStatus.OK) {
+        if (effectiveSealStatus == ItizuAnchorReadStatus.OK && sealState != null && effectiveDbStatus != ItizuAnchorReadStatus.OK) {
             if (sealState.tamperHalted || clockRolledBack(sealState, now)) {
                 return halt(sealState, now, "seal_clock_rollback_or_halted")
             }
@@ -320,7 +331,7 @@ object ItizuDualAnchorPolicy {
             )
         }
 
-        if (dbStatus == ItizuAnchorReadStatus.OK && dbState != null && sealStatus != ItizuAnchorReadStatus.OK) {
+        if (effectiveDbStatus == ItizuAnchorReadStatus.OK && dbState != null && effectiveSealStatus != ItizuAnchorReadStatus.OK) {
             if (dbState.tamperHalted || clockRolledBack(dbState, now)) {
                 return halt(dbState, now, "db_clock_rollback_or_halted")
             }
@@ -395,17 +406,17 @@ class ItizuKeystoreManager {
         const val STATE_SEAL_ALIAS = "itizu_state_seal_v1"
         const val LOG_SIGN_ALIAS = "itizu_log_sign_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private val keystoreLock = Any()
         private val SEAL_DOMAIN = "ITIZU-STATE-SEAL-V1".toByteArray(Charsets.UTF_8)
     }
 
     private fun ks(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-    @Synchronized
-    fun ensureKeys(): String {
+    fun ensureKeys(): String = synchronized(keystoreLock) {
         val store = ks()
         if (!store.containsAlias(STATE_SEAL_ALIAS)) generateHmac(STATE_SEAL_ALIAS)
         if (!store.containsAlias(LOG_SIGN_ALIAS)) generateEc(LOG_SIGN_ALIAS)
-        return protectionLabel()
+        protectionLabel()
     }
 
     private fun <T> withStrongBoxFallback(build: (Boolean) -> T): T {
@@ -443,22 +454,28 @@ class ItizuKeystoreManager {
         }
     }
 
-    fun seal(data: ByteArray): ByteArray {
+    fun seal(data: ByteArray): ByteArray = synchronized(keystoreLock) {
         val key = ks().getKey(STATE_SEAL_ALIAS, null) as? SecretKey ?: error("missing $STATE_SEAL_ALIAS")
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(key)
         mac.update(SEAL_DOMAIN)
         mac.update(data)
-        return mac.doFinal()
+        mac.doFinal()
     }
 
-    fun verifySeal(data: ByteArray, expectedMac: ByteArray): Boolean = try {
-        MessageDigest.isEqual(seal(data), expectedMac)
-    } catch (_: Throwable) {
-        false
+    fun verifySeal(data: ByteArray, expectedMac: ByteArray): Boolean {
+        var computed: ByteArray? = null
+        return try {
+            computed = seal(data)
+            MessageDigest.isEqual(computed, expectedMac)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            computed?.fill(0)
+        }
     }
 
-    fun signEcdsaP256Base64(message: ByteArray): String {
+    fun signEcdsaP256Base64(message: ByteArray): String = synchronized(keystoreLock) {
         val key = ks().getKey(LOG_SIGN_ALIAS, null) as? PrivateKey ?: error("missing $LOG_SIGN_ALIAS")
         val der = Signature.getInstance("SHA256withECDSA").run {
             initSign(key)
@@ -466,30 +483,32 @@ class ItizuKeystoreManager {
             sign()
         }
         val raw64 = TeppekiCrypto.derSignatureToP1363(der)
-        return Base64.encodeToString(raw64, Base64.NO_WRAP)
+        Base64.encodeToString(raw64, Base64.NO_WRAP)
     }
 
-    fun publicKeySpkiBase64(): String {
+    fun publicKeySpkiBase64(): String = synchronized(keystoreLock) {
         val spki = ks().getCertificate(LOG_SIGN_ALIAS)?.publicKey?.encoded ?: ByteArray(0)
-        return Base64.encodeToString(spki, Base64.NO_WRAP)
+        Base64.encodeToString(spki, Base64.NO_WRAP)
     }
 
-    fun protectionLabel(): String = try {
-        val key = ks().getKey(STATE_SEAL_ALIAS, null) as? SecretKey ?: return "未作成"
-        val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-            .getKeySpec(key, KeyInfo::class.java) as KeyInfo
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            when (info.securityLevel) {
-                KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
-                KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
-                else -> "ソフトウェア保護"
+    fun protectionLabel(): String = synchronized(keystoreLock) {
+        try {
+            val key = ks().getKey(STATE_SEAL_ALIAS, null) as? SecretKey ?: return "未作成"
+            val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                .getKeySpec(key, KeyInfo::class.java) as KeyInfo
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                when (info.securityLevel) {
+                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
+                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                    else -> "ソフトウェア保護"
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア保護"
             }
-        } else {
-            @Suppress("DEPRECATION")
-            if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア保護"
+        } catch (_: Throwable) {
+            "AndroidKeyStore"
         }
-    } catch (_: Throwable) {
-        "AndroidKeyStore"
     }
 }
 
@@ -501,6 +520,10 @@ class ItizuAnchorFileStore(
     private val dir: File,
     private val keys: ItizuKeystoreManager,
 ) {
+    companion object {
+        private const val MAX_ANCHOR_BYTES = 1024 * 1024 // 1 MiB
+    }
+
     private val sealFile get() = File(dir, "itizu_state.seal")
 
     @Synchronized
@@ -508,8 +531,10 @@ class ItizuAnchorFileStore(
         val f = sealFile
         if (!f.exists()) return ItizuAnchorReadStatus.MISSING to null
         return try {
+            val fileLen = f.length()
+            if (fileLen < 38L || fileLen > MAX_ANCHOR_BYTES) return ItizuAnchorReadStatus.INVALID to null
             val raw = f.readBytes()
-            if (raw.size < 4 + 2 + 32) return ItizuAnchorReadStatus.INVALID to null
+            if (raw.size < 4 + 2 + 32 || raw.size > MAX_ANCHOR_BYTES) return ItizuAnchorReadStatus.INVALID to null
             val len = ByteBuffer.wrap(raw, 0, 4).int
             if (len !in 2..(raw.size - 36)) return ItizuAnchorReadStatus.INVALID to null
             val body = raw.copyOfRange(4, 4 + len)
@@ -530,19 +555,33 @@ class ItizuAnchorFileStore(
         val body = encode(snapshot).toString().toByteArray(Charsets.UTF_8)
         val mac = keys.seal(body)
         val ecdsaSig = keys.signEcdsaP256Base64(body)
-        val tmp = File(dir, "itizu_state.seal.tmp")
-        FileOutputStream(tmp).use { out ->
-            out.write(ByteBuffer.allocate(4).putInt(body.size).array())
-            out.write(body)
-            out.write(mac)
-            out.fd.sync()
+        val tmp = File(dir, "itizu_state.seal.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(ByteBuffer.allocate(4).putInt(body.size).array())
+                out.write(body)
+                out.write(mac)
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(sealFile)) {
+                val backup = File(dir, "itizu_state.seal.${System.nanoTime()}.bak")
+                val movedOld = sealFile.exists() && sealFile.renameTo(backup)
+                if (tmp.renameTo(sealFile)) {
+                    if (movedOld) backup.delete()
+                } else {
+                    if (movedOld) backup.renameTo(sealFile)
+                    throw java.io.IOException("Failed to atomically persist itizu_state.seal")
+                }
+            }
+            val macHex = mac.joinToString("") { "%02x".format(it) }
+            return macHex to ecdsaSig
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        } finally {
+            body.fill(0)
+            mac.fill(0)
         }
-        if (!tmp.renameTo(sealFile)) {
-            sealFile.delete()
-            tmp.renameTo(sealFile)
-        }
-        val macHex = mac.joinToString("") { "%02x".format(it) }
-        return macHex to ecdsaSig
     }
 
     private fun encode(s: ItizuAnchorSnapshot): JSONObject = JSONObject().apply {
@@ -559,8 +598,8 @@ class ItizuAnchorFileStore(
         put("spotName", s.spotName)
         put("municipality", s.municipality)
         put("areaGroup", s.areaGroup)
-        put("targetLat", s.targetLat)
-        put("targetLon", s.targetLon)
+        put("targetLat", if (s.targetLat.isFinite()) s.targetLat else 0.0)
+        put("targetLon", if (s.targetLon.isFinite()) s.targetLon else 0.0)
         put("drawnAtUtcMs", s.drawnAtUtcMs)
         put("drawnElapsedMs", s.drawnElapsedMs)
         put("drawnBootCount", s.drawnBootCount)
@@ -583,8 +622,8 @@ class ItizuAnchorFileStore(
         spotName = o.optString("spotName"),
         municipality = o.optString("municipality"),
         areaGroup = o.optString("areaGroup"),
-        targetLat = o.optDouble("targetLat"),
-        targetLon = o.optDouble("targetLon"),
+        targetLat = o.optDouble("targetLat", 0.0).takeIf { it.isFinite() } ?: 0.0,
+        targetLon = o.optDouble("targetLon", 0.0).takeIf { it.isFinite() } ?: 0.0,
         drawnAtUtcMs = o.optLong("drawnAtUtcMs"),
         drawnElapsedMs = o.optLong("drawnElapsedMs"),
         drawnBootCount = o.optInt("drawnBootCount", -1),

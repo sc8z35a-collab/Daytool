@@ -34,6 +34,7 @@ class PassKeystoreManager {
         const val LOG_SIGN_ALIAS = "pass_log_sign_v1"
         const val STATE_SEAL_ALIAS = "pass_state_seal_v1"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private val keystoreLock = Any()
         private val PEPPER_LABEL = "BPASS26/pepper/v1".toByteArray()
         private val SEED_LABEL = "BPASS26/mldsa-seed/v1".toByteArray()
         private val SEAL_LABEL = "BPASS26/state-seal/v1".toByteArray()
@@ -43,21 +44,22 @@ class PassKeystoreManager {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
-    fun keysPresent(): Boolean = try {
-        val ks = keyStore()
-        ks.containsAlias(PEPPER_ALIAS) && ks.containsAlias(LOG_SIGN_ALIAS) && ks.containsAlias(STATE_SEAL_ALIAS)
-    } catch (_: Throwable) {
-        false
+    fun keysPresent(): Boolean = synchronized(keystoreLock) {
+        try {
+            val ks = keyStore()
+            ks.containsAlias(PEPPER_ALIAS) && ks.containsAlias(LOG_SIGN_ALIAS) && ks.containsAlias(STATE_SEAL_ALIAS)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     /** Creates the three keys if needed; returns the protection level actually obtained. */
-    @Synchronized
-    fun ensureKeys(): ProtectionLevel {
+    fun ensureKeys(): ProtectionLevel = synchronized(keystoreLock) {
         val ks = keyStore()
         if (!ks.containsAlias(PEPPER_ALIAS)) generateHmac(PEPPER_ALIAS)
         if (!ks.containsAlias(STATE_SEAL_ALIAS)) generateHmac(STATE_SEAL_ALIAS)
         if (!ks.containsAlias(LOG_SIGN_ALIAS)) generateEc(LOG_SIGN_ALIAS)
-        return protectionLevel()
+        protectionLevel()
     }
 
     /** Tries StrongBox + unlocked-device first, then relaxes one property at a time. */
@@ -110,12 +112,12 @@ class PassKeystoreManager {
         }
     }
 
-    private fun hmac(alias: String, vararg parts: ByteArray): ByteArray {
+    private fun hmac(alias: String, vararg parts: ByteArray): ByteArray = synchronized(keystoreLock) {
         val key = keyStore().getKey(alias, null) as? SecretKey ?: error("missing key $alias")
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(key)
         for (p in parts) mac.update(p)
-        return mac.doFinal()
+        mac.doFinal()
     }
 
     /** Hardware pepper for the vault (32 bytes). Callers wipe it after use. */
@@ -126,51 +128,60 @@ class PassKeystoreManager {
 
     fun seal(data: ByteArray): ByteArray = hmac(STATE_SEAL_ALIAS, SEAL_LABEL, data)
 
-    fun verifySeal(data: ByteArray, mac: ByteArray): Boolean = try {
-        MessageDigest.isEqual(seal(data), mac)
-    } catch (_: Throwable) {
-        false
+    fun verifySeal(data: ByteArray, mac: ByteArray): Boolean {
+        var computed: ByteArray? = null
+        return try {
+            computed = seal(data)
+            MessageDigest.isEqual(computed, mac)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            computed?.fill(0)
+        }
     }
 
     /** ECDSA P-256 over SHA-256(message) with the log key, raw r||s (64 bytes). */
-    fun signLog(message: ByteArray): ByteArray {
+    fun signLog(message: ByteArray): ByteArray = synchronized(keystoreLock) {
         val key = keyStore().getKey(LOG_SIGN_ALIAS, null) as? PrivateKey ?: error("missing log key")
         val der = Signature.getInstance("SHA256withECDSA").run {
             initSign(key)
             update(message)
             sign()
         }
-        return TeppekiCrypto.derSignatureToP1363(der)
+        TeppekiCrypto.derSignatureToP1363(der)
     }
 
     /** X.509 SubjectPublicKeyInfo of the log key. */
-    fun logPublicKeySpki(): ByteArray =
+    fun logPublicKeySpki(): ByteArray = synchronized(keystoreLock) {
         keyStore().getCertificate(LOG_SIGN_ALIAS)?.publicKey?.encoded ?: error("missing log key")
+    }
 
-    fun protectionLevel(): ProtectionLevel = try {
-        val key = keyStore().getKey(PEPPER_ALIAS, null) as? SecretKey
-        if (key == null) {
-            ProtectionLevel(false, "未作成")
-        } else {
-            val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
-                .getKeySpec(key, KeyInfo::class.java) as KeyInfo
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                when (info.securityLevel) {
-                    KeyProperties.SECURITY_LEVEL_STRONGBOX -> ProtectionLevel(true, "StrongBox HSM")
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> ProtectionLevel(false, "TEE ハードウェア保護")
-                    else -> ProtectionLevel(false, "ソフトウェア保護")
-                }
+    fun protectionLevel(): ProtectionLevel = synchronized(keystoreLock) {
+        try {
+            val key = keyStore().getKey(PEPPER_ALIAS, null) as? SecretKey
+            if (key == null) {
+                ProtectionLevel(false, "未作成")
             } else {
-                @Suppress("DEPRECATION")
-                if (info.isInsideSecureHardware) ProtectionLevel(false, "TEE ハードウェア保護") else ProtectionLevel(false, "ソフトウェア保護")
+                val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE)
+                    .getKeySpec(key, KeyInfo::class.java) as KeyInfo
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    when (info.securityLevel) {
+                        KeyProperties.SECURITY_LEVEL_STRONGBOX -> ProtectionLevel(true, "StrongBox HSM")
+                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> ProtectionLevel(false, "TEE ハードウェア保護")
+                        else -> ProtectionLevel(false, "ソフトウェア保護")
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    if (info.isInsideSecureHardware) ProtectionLevel(false, "TEE ハードウェア保護") else ProtectionLevel(false, "ソフトウェア保護")
+                }
             }
+        } catch (_: Throwable) {
+            ProtectionLevel(false, "AndroidKeyStore")
         }
-    } catch (_: Throwable) {
-        ProtectionLevel(false, "AndroidKeyStore")
     }
 
     /** Removes the PASS keys (only used when the vault itself is deleted). */
-    fun deleteKeys() {
+    fun deleteKeys() = synchronized(keystoreLock) {
         val ks = keyStore()
         for (a in listOf(PEPPER_ALIAS, LOG_SIGN_ALIAS, STATE_SEAL_ALIAS)) {
             try {

@@ -44,6 +44,8 @@ class PassAudioOutputGuard(
     private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val handler = Handler(Looper.getMainLooper())
     private var started = false
+    private var deviceCallbackRegistered = false
+    private var receiverRegistered = false
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
@@ -80,26 +82,47 @@ class PassAudioOutputGuard(
         emptyList()
     }
 
+    @Synchronized
     fun start() {
         if (started) return
-        started = true
-        audio.registerAudioDeviceCallback(deviceCallback, handler)
-        val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            ContextCompat.registerReceiver(context, noisyReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        try {
+            audio.registerAudioDeviceCallback(deviceCallback, handler)
+            deviceCallbackRegistered = true
+            val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                ContextCompat.registerReceiver(context, noisyReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            }
+            receiverRegistered = true
+            started = true
+        } catch (t: Throwable) {
+            if (deviceCallbackRegistered) {
+                try {
+                    audio.unregisterAudioDeviceCallback(deviceCallback)
+                } catch (_: Throwable) {}
+                deviceCallbackRegistered = false
+            }
+            receiverRegistered = false
+            started = false
+            throw t
         }
     }
 
+    @Synchronized
     fun stop() {
-        if (!started) return
         started = false
-        try {
-            audio.unregisterAudioDeviceCallback(deviceCallback)
-        } catch (_: Throwable) {}
-        try {
-            context.unregisterReceiver(noisyReceiver)
-        } catch (_: Throwable) {}
+        if (deviceCallbackRegistered) {
+            deviceCallbackRegistered = false
+            try {
+                audio.unregisterAudioDeviceCallback(deviceCallback)
+            } catch (_: Throwable) {}
+        }
+        if (receiverRegistered) {
+            receiverRegistered = false
+            try {
+                context.unregisterReceiver(noisyReceiver)
+            } catch (_: Throwable) {}
+        }
     }
 }

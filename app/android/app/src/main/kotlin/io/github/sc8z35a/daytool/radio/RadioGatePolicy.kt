@@ -72,7 +72,9 @@ object RadioGatePolicy {
             MemoryBudget(maxAnonMb = STANDARD_MAX_ANON_MB, maxMmapWsMb = STANDARD_MAX_MMAP_MB)
         }
         // Cap working set safely within 3.5 GB total budget and 35% of device RAM.
-        val deviceCap = (deviceTotalRamMb * 35) / 100
+        val deviceCap = ((deviceTotalRamMb.coerceAtLeast(0).toLong() * 35L) / 100L)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
         val cappedTotal = minOf(MAX_TOTAL_RAM_MB, maxOf(1024, deviceCap))
         val anon = minOf(raw.maxAnonMb, cappedTotal / 3)
         val mmap = minOf(raw.maxMmapWsMb, maxOf(256, cappedTotal - anon))
@@ -134,10 +136,13 @@ object RadioGatePolicy {
         }
     }
 
+    private val SAFE_PACK_FILE_NAME = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
+
     fun isSafePackFileName(fileName: String): Boolean {
         val trimmed = fileName.trim()
         if (trimmed.isEmpty() || trimmed.length > 96) return false
         if (trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..")) return false
+        if (!SAFE_PACK_FILE_NAME.matches(trimmed)) return false
         return trimmed.endsWith(".rdpk") || trimmed.endsWith(".onnx")
     }
 
@@ -148,16 +153,52 @@ object RadioGatePolicy {
         "raw.githubusercontent.com",
     )
 
+    internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
+        val h = rawHost.trim().trimStart('[').trimEnd(']').lowercase()
+        if (h.isEmpty()) return true
+        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+            return true
+        }
+        if (h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" ||
+            h.startsWith("fe80:") || h.startsWith("fc") && h.contains(':') || h.startsWith("fd") && h.contains(':') ||
+            h.startsWith("::ffff:")
+        ) {
+            return true
+        }
+        val ipv4 = h.split('.')
+        if (ipv4.size == 4 && ipv4.all { part -> part.isNotEmpty() && part.all { it.isDigit() } }) {
+            val octets = ipv4.map { it.toIntOrNull() ?: return true }
+            if (octets.any { it !in 0..255 }) return true
+            val a = octets[0]
+            val b = octets[1]
+            if (a == 0 || a == 10 || a == 127) return true
+            if (a == 169 && b == 254) return true
+            if (a == 172 && b in 16..31) return true
+            if (a == 192 && b == 168) return true
+            if (a == 100 && b in 64..127) return true
+        }
+        return false
+    }
+
     fun isAllowedPackUrl(url: String): Boolean {
+        if (url.any { it.code < 0x20 || it.code == 0x7F }) return false
         val trimmed = url.trim()
-        if (!trimmed.startsWith("https://") || trimmed.length <= 12 || trimmed.contains(' ')) {
+        if (trimmed.length <= 12 || trimmed.length > 2048) return false
+        if (trimmed.any { it.isWhitespace() || it == '\\' }) {
             return false
         }
-        val hostStart = "https://".length
-        val slash = trimmed.indexOf('/', hostStart)
-        val rawHost = if (slash > hostStart) trimmed.substring(hostStart, slash) else trimmed.substring(hostStart)
-        val host = rawHost.substringBefore(':').lowercase()
-        return host.isNotEmpty() && !host.contains('@')
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.rawUserInfo.isNullOrEmpty() || (uri.rawAuthority?.contains('@') == true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isEmpty() || !host.contains('.') || isPrivateOrLoopbackHost(host)) return false
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return false
+        return true
     }
 
     fun isAllowedRedirectHost(host: String): Boolean {
