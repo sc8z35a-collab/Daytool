@@ -6,6 +6,7 @@ use crate::error::{Result, SimCodecError};
 
 pub const MAX_EXPORT_DIM: u32 = 4_096;
 pub const MAX_APNG_FRAMES: usize = 600;
+pub const MAX_APNG_TOTAL_RGBA_BYTES: usize = 256 * 1024 * 1024; // 256 MiB aggregate cap
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TelemetrySample {
@@ -80,6 +81,14 @@ pub fn encode_apng_rgba(width: u32, height: u32, fps: u16, frames: &[&[u8]]) -> 
         .checked_mul(height as usize)
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| SimCodecError::QuotaExceeded("APNG buffer overflow".into()))?;
+    let total_rgba = expected
+        .checked_mul(frames.len())
+        .ok_or_else(|| SimCodecError::QuotaExceeded("APNG total bytes overflow".into()))?;
+    if total_rgba > MAX_APNG_TOTAL_RGBA_BYTES {
+        return Err(SimCodecError::QuotaExceeded(format!(
+            "APNG aggregate raw bytes {total_rgba} exceeds 256 MiB ceiling"
+        )));
+    }
     for (idx, frame) in frames.iter().enumerate() {
         if frame.len() != expected {
             return Err(SimCodecError::InvalidInput(format!(
@@ -117,29 +126,32 @@ pub fn encode_apng_rgba(width: u32, height: u32, fps: u16, frames: &[&[u8]]) -> 
 }
 
 fn sanitize_csv_cell(s: &str) -> String {
-    let clean: String = s
+    let filtered: String = s
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(64)
         .collect();
+    // Strip leading '-' to prevent spreadsheet formula injection (e.g. "-1+1", "-cmd|...")
+    let clean = filtered.trim_start_matches('-');
     if clean.is_empty() {
         "unknown".to_string()
     } else {
-        clean
+        clean.to_string()
     }
 }
 
 fn safe_f64(v: f64) -> f64 {
-    if v.is_finite() {
-        v
-    } else {
+    if !v.is_finite() || v == 0.0 {
         0.0
+    } else {
+        v
     }
 }
 
 /// Encodes physical telemetry time-series as strict RFC-4180 CSV with formula-injection protection.
 pub fn encode_telemetry_csv(preset_id: &str, samples: &[TelemetrySample]) -> String {
-    let mut out = String::with_capacity(128 + samples.len() * 112);
+    let cap = 128usize.saturating_add(samples.len().saturating_mul(112));
+    let mut out = String::with_capacity(cap.min(16 * 1024 * 1024));
     out.push_str(
         "preset_id,frame_index,sim_time_s,quality_tier,active_bodies,active_particles,kinetic_energy_j,potential_energy_j,thermal_energy_j,optical_flux_w,max_temp_k,frame_ms,audio_peak_linear\n",
     );

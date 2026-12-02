@@ -9,6 +9,9 @@
 #include "audio/sim_modal_audio.hpp"
 #include "core/sim_sbir_reader.hpp"
 #include "core/sim_types.hpp"
+#include "optics/sim_optics_gi.hpp"
+#include "physics/sim_fluid_thermal.hpp"
+#include "physics/sim_rigid_world.hpp"
 #include "sim_engine_c_api.h"
 
 namespace {
@@ -233,6 +236,228 @@ void TestSbir1ParserSecurityAndTamperRejection() {
     std::cout << "[PASS] SBIR1 binary IR security validation (CRC32, NaN, range bounds, truncation) passed.\n";
 }
 
+void TestFix1200AgentACycle01Regressions() {
+    // 1. Monotonic thermal downgrade & ClampFinite inverted/non-finite bounds [A-002..A-005]
+    {
+        bool downgraded = false;
+        const auto cinema_base = simbench::ResolveEffectiveProfile(
+            SIM_TIER_CINEMA_ULTRA_24, SIM_THERMAL_NONE, &downgraded);
+        const auto cinema_sev = simbench::ResolveEffectiveProfile(
+            SIM_TIER_CINEMA_ULTRA_24, SIM_THERMAL_SEVERE, &downgraded);
+        Require(cinema_sev.max_particles <= cinema_base.max_particles,
+                "SEVERE downgrade must not raise max_particles above requested tier");
+        Require(cinema_sev.rc_cascades <= cinema_base.rc_cascades,
+                "SEVERE downgrade must not raise rc_cascades above requested tier");
+
+        const auto fluid_base = simbench::ResolveEffectiveProfile(
+            SIM_TIER_FLUID_120, SIM_THERMAL_NONE, nullptr);
+        const auto fluid_mod = simbench::ResolveEffectiveProfile(
+            SIM_TIER_FLUID_120, SIM_THERMAL_MODERATE, &downgraded);
+        Require(fluid_mod.max_particles <= fluid_base.max_particles,
+                "MODERATE downgrade must not raise FLUID_120 max_particles");
+        Require(fluid_mod.max_bodies <= fluid_base.max_bodies,
+                "MODERATE downgrade must not raise FLUID_120 max_bodies");
+
+        const float clamped_inv = simbench::ClampFinite(5.0f, 10.0f, 2.0f, 0.0f);
+        Require(clamped_inv == 0.0f, "ClampFinite returns safe fallback on inverted lo > hi");
+        const float clamped_nan = simbench::ClampFinite(std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, 0.5f);
+        Require(clamped_nan == 0.5f, "ClampFinite returns fallback on NaN");
+    }
+
+    // 2. CRC32 null guard + SBIR1 unknown flags / duplicate ID / zero-density dynamic [A-006..A-013]
+    {
+        Require(simbench::ComputeCrc32Ieee(nullptr, 16) == 0u, "CRC32 null guard");
+
+        // Unknown header flag bit (0x80) rejected
+        auto bad_flag = BuildMinimalValidSbir1(0x80u, -9.81f);
+        simbench::SceneBlueprint parsed;
+        std::string err;
+        Require(!simbench::ParseSbir1Buffer(bad_flag.data(), bad_flag.size(), &parsed, &err),
+                "unknown SBIR1 header flag bit must be rejected");
+
+        // Dynamic body with density == 0 rejected
+        auto zero_dens = BuildMinimalValidSbir1(simbench::kFlagSignedVerified, -9.81f);
+        // Body floats start at header(40) + 8 = 48; density is float index 8 -> offset 48 + 32 = 80
+        float zero_f = 0.0f;
+        std::memcpy(zero_dens.data() + 80, &zero_f, sizeof(float));
+        const uint32_t new_crc = simbench::ComputeCrc32Ieee(zero_dens.data(), zero_dens.size() - 4);
+        std::memcpy(zero_dens.data() + zero_dens.size() - 4, &new_crc, sizeof(uint32_t));
+        Require(!simbench::ParseSbir1Buffer(zero_dens.data(), zero_dens.size(), &parsed, &err),
+                "dynamic body with zero density must be rejected");
+    }
+
+    // 3. RigidWorld ice melting mass update, break_torque, and NaN/coincident explosion guards [A-014..A-028]
+    {
+        simbench::SceneBlueprint bp;
+        bp.world_width = 32.0f;
+        bp.world_height = 18.0f;
+        bp.gravity_y = -9.81f;
+
+        simbench::RigidBodyRecord ice;
+        ice.id = 1;
+        ice.body_type = 1;
+        ice.shape_kind = 1;
+        ice.material_id = 4;  // ice
+        ice.x = 0.0f;
+        ice.y = 0.0f;
+        ice.half_w = 1.0f;
+        ice.half_h = 1.0f;
+        ice.density = 917.0f;
+        ice.temperature_k = 320.0f;  // above melting point
+        bp.bodies.push_back(ice);
+
+        simbench::RigidBodyRecord arm;
+        arm.id = 2;
+        arm.body_type = 1;
+        arm.shape_kind = 1;
+        arm.material_id = 0;
+        arm.x = 4.0f;
+        arm.y = 0.0f;
+        arm.omega = 25.0f;
+        arm.half_w = 1.0f;
+        arm.half_h = 0.3f;
+        arm.density = 2000.0f;
+        bp.bodies.push_back(arm);
+
+        simbench::JointRecord weld;
+        weld.id = 1;
+        weld.joint_kind = 3;  // Weld
+        weld.body_a = 1;
+        weld.body_b = 2;
+        weld.anchor_x = 2.0f;
+        weld.anchor_y = 0.0f;
+        weld.stiffness = 1.0f;
+        weld.breakable = 1;
+        weld.break_torque = 1.0f;  // tiny torque threshold -> must break under omega diff
+        bp.joints.push_back(weld);
+
+        simbench::RigidWorld rw;
+        rw.LoadFromBlueprint(bp, 64);
+        const float initial_mass = rw.Bodies()[0].mass;
+        rw.Step(1.0f / 60.0f, 4, true, nullptr);
+        Require(rw.Bodies()[0].mass < initial_mass, "melting ice must recompute reduced mass");
+        Require(rw.BrokenJointCount() == 1u, "weld joint must break when torque exceeds break_torque");
+
+        // NaN and coincident explosion must not corrupt body velocities
+        rw.ApplyExplosion(std::numeric_limits<float>::quiet_NaN(), 0.0f, 5.0f, 100.0f);
+        rw.ApplyExplosion(rw.Bodies()[0].x, rw.Bodies()[0].y, 5.0f, 50.0f);
+        Require(std::isfinite(rw.Bodies()[0].vx) && std::isfinite(rw.Bodies()[0].vy),
+                "body velocity must remain finite after NaN/coincident explosion");
+    }
+
+    // 4. OpticsGiEngine axis-parallel AABB non-intersection + directional sun + thermal incandescence [A-040..A-047]
+    {
+        simbench::SceneBlueprint bp;
+        bp.world_width = 32.0f;
+        bp.world_height = 18.0f;
+        // Static opaque box sitting above y=4..6, x=-2..2
+        simbench::RigidBodyRecord box;
+        box.id = 1;
+        box.body_type = 0;
+        box.shape_kind = 1;
+        box.material_id = 0;  // opaque steel
+        box.x = 0.0f;
+        box.y = 5.0f;
+        box.half_w = 2.0f;
+        box.half_h = 1.0f;
+        bp.bodies.push_back(box);
+
+        // Horizontal laser at y = 0 pointing +X (strictly misses box at y=4..6!)
+        simbench::OpticalLightRecord laser;
+        laser.id = 1;
+        laser.light_kind = 1;
+        laser.x = -10.0f;
+        laser.y = 0.0f;
+        laser.dir_x = 1.0f;
+        laser.dir_y = 0.0f;
+        laser.intensity = 10.0f;
+        laser.thermal_power_w = 100.0f;
+        bp.lights.push_back(laser);
+
+        // Directional sun light
+        simbench::OpticalLightRecord sun;
+        sun.id = 2;
+        sun.light_kind = 2;
+        sun.x = 0.0f;
+        sun.y = 8.0f;
+        sun.dir_x = 0.0f;
+        sun.dir_y = -1.0f;
+        sun.intensity = 3.0f;
+        bp.lights.push_back(sun);
+
+        simbench::RigidWorld rw;
+        rw.LoadFromBlueprint(bp, 64);
+        simbench::FluidThermalWorld fw;
+        const auto prof = simbench::ResolveEffectiveProfile(
+            SIM_TIER_BALANCED_60, SIM_THERMAL_NONE, nullptr);
+        fw.LoadFromBlueprint(bp, prof);
+        // Inject intense heat at (6.0, -3.0) to trigger thermal incandescence GI feedback
+        fw.InjectOpticalHeat(6.0f, -3.0f, 8000.0f, 0.5f);
+        fw.Step(1.0f / 60.0f, prof, rw);
+
+        simbench::OpticsGiEngine optics;
+        optics.LoadFromBlueprint(bp);
+        optics.Step(1.0f / 60.0f, prof, true, rw, fw);
+
+        Require(!optics.RaySegments().empty(), "horizontal laser emitted at least one ray segment");
+        Require(optics.RaySegments()[0].x1 > 10.0f,
+                "axis-parallel laser at y=0 must NOT falsely hit box at y=4..6");
+        float max_rad = 0.0f;
+        for (const auto& cell : optics.RadianceField()) {
+            Require(std::isfinite(cell.r) && std::isfinite(cell.g) && std::isfinite(cell.b),
+                    "radiance field finite");
+            max_rad = std::max(max_rad, cell.r);
+        }
+        Require(max_rad > 0.01f, "directional sun + incandescence produced positive GI radiance");
+    }
+
+    // 5. ModalAudioSynth zero-crossing voice persistence & disable reset [A-048..A-053]
+    {
+        simbench::ModalAudioSynth synth(48000);
+        synth.SetTierLimits(8, 4);
+        simbench::CollisionImpulseEvent ev;
+        ev.x = 0.0f;
+        ev.y = 0.0f;
+        ev.impulse = 40.0f;
+        ev.mass_kg = 2.0f;
+        ev.material_a = 4;  // Glass chime
+        synth.IngestFrameCollisions({ev}, 32.0f, 1.0f);
+        std::vector<float> pcm(512 * 2, 0.0f);
+        synth.RenderStereo(pcm.data(), 512);
+        // Render a second buffer to confirm voice survives past zero-crossings
+        std::fill(pcm.begin(), pcm.end(), 0.0f);
+        synth.RenderStereo(pcm.data(), 512);
+        float second_peak = 0.0f;
+        for (float s : pcm) {
+            second_peak = std::max(second_peak, std::fabs(s));
+        }
+        Require(second_peak > 1e-4f,
+                "ringing glass voice must survive zero crossings instead of dying prematurely");
+        synth.SetEnabled(false);
+        synth.RenderStereo(pcm.data(), 512);
+        Require(synth.LastPeakLinear() == 0.0f, "disabling synth clears LastPeakLinear");
+    }
+
+    // 6. C ABI input validation guards [A-067..A-074]
+    {
+        SimEngineHandle* h = sim_engine_create(SIM_TIER_BALANCED_60, 48000);
+        Require(h != nullptr, "engine create");
+        Require(sim_engine_set_thermal_status(h, 99u) != 0, "out-of-range thermal status rejected");
+        Require(sim_engine_apply_touch_impulse(h, std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, 1.0f, 0u) != 0,
+                "NaN touch impulse rejected");
+        Require(sim_engine_apply_touch_impulse(h, 0.0f, 0.0f, 1.0f, 1.0f, 99u) != 0,
+                "invalid tool mode rejected");
+        std::vector<uint8_t> small_buf(16, 0u);
+        Require(sim_engine_export_dual_gear_cinema_frame(h, 64, 64, 1, 0, small_buf.data(), small_buf.size()) != 0,
+                "undersized RGBA export buffer rejected");
+        Require(sim_engine_export_dual_gear_cinema_frame(h, 8192, 8192, 1, 0, small_buf.data(), small_buf.size()) != 0,
+                "oversized export dimensions rejected");
+        sim_engine_destroy(h);
+    }
+
+    std::cout << "[PASS] 1200 FIX Agent A Cycle 01 regression tests passed.\n";
+}
+
 }  // namespace
 
 int main() {
@@ -241,6 +466,7 @@ int main() {
     TestIdeaBModalAudioLimiterAndStormProtection();
     TestIdeaCDualGearAndThermalAndMemoryCap();
     TestSbir1ParserSecurityAndTamperRejection();
+    TestFix1200AgentACycle01Regressions();
     std::cout << "ALL SIM_CORE HOST TESTS PASSED.\n";
     return 0;
 }

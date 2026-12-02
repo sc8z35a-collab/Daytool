@@ -9,7 +9,7 @@ use aes_gcm::{Aes256Gcm, KeyInit as _};
 use chacha20poly1305::ChaCha20Poly1305;
 use hkdf::Hkdf;
 use sha2::Sha512;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::{CommonError, Result};
 use crate::secure::SecureBuf;
@@ -17,6 +17,8 @@ use crate::secure::SecureBuf;
 pub const TAG_LEN: usize = 16;
 /// Bytes added by [`DualKey::seal_in_place`].
 pub const DUAL_OVERHEAD: usize = 2 * TAG_LEN;
+/// NIST SP 800-38D AES-GCM single-message plaintext limit (2^36 - 32 bytes).
+const MAX_AES_GCM_PLAINTEXT_LEN: u64 = (1u64 << 36) - 32;
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DualKey {
@@ -56,17 +58,41 @@ impl DualKey {
     /// Encrypts `buf` in place and appends both tags (`buf.len()` grows by 32).
     /// Both layers authenticate the same `aad`.
     pub fn seal_in_place(&self, counter: u64, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
-        let (n_aes, n_chacha) = self.nonces(counter);
+        let Some(needed_cap) = buf.len().checked_add(DUAL_OVERHEAD) else {
+            buf.zeroize();
+            return Err(CommonError::Crypto("plaintext length overflow"));
+        };
+        if (buf.len() as u64) > MAX_AES_GCM_PLAINTEXT_LEN {
+            buf.zeroize();
+            return Err(CommonError::Crypto("plaintext exceeds AES-GCM limit"));
+        }
+        // Ensure capacity for both tags without reallocating a plaintext buffer in place
+        // (Vec::reserve can move plaintext to a new heap block leaving the old copy unwiped).
+        if buf.capacity() < needed_cap {
+            let mut next = Vec::new();
+            if next.try_reserve_exact(needed_cap).is_err() {
+                buf.zeroize();
+                return Err(CommonError::Crypto("aead buffer allocation failed"));
+            }
+            next.extend_from_slice(buf);
+            buf.zeroize();
+            *buf = next;
+        }
+        let (n_aes_raw, n_chacha_raw) = self.nonces(counter);
+        let n_aes = Zeroizing::new(n_aes_raw);
+        let n_chacha = Zeroizing::new(n_chacha_raw);
         let aes =
             Aes256Gcm::new_from_slice(&self.k_aes).map_err(|_| CommonError::Crypto("aes key"))?;
-        let tag1 = match aes.encrypt_inout_detached(&n_aes.into(), aad, buf.as_mut_slice().into()) {
-            Ok(t) => t,
-            Err(_) => {
-                buf.zeroize();
-                return Err(CommonError::Crypto("aes-gcm seal"));
-            }
-        };
+        let mut tag1 =
+            match aes.encrypt_inout_detached((&*n_aes).into(), aad, buf.as_mut_slice().into()) {
+                Ok(t) => t,
+                Err(_) => {
+                    buf.zeroize();
+                    return Err(CommonError::Crypto("aes-gcm seal"));
+                }
+            };
         buf.extend_from_slice(&tag1);
+        tag1.as_mut_slice().zeroize();
         let chacha = match ChaCha20Poly1305::new_from_slice(&self.k_chacha) {
             Ok(c) => c,
             Err(_) => {
@@ -74,15 +100,19 @@ impl DualKey {
                 return Err(CommonError::Crypto("chacha key"));
             }
         };
-        let tag2 =
-            match chacha.encrypt_inout_detached(&n_chacha.into(), aad, buf.as_mut_slice().into()) {
-                Ok(t) => t,
-                Err(_) => {
-                    buf.zeroize();
-                    return Err(CommonError::Crypto("chacha seal"));
-                }
-            };
+        let mut tag2 = match chacha.encrypt_inout_detached(
+            (&*n_chacha).into(),
+            aad,
+            buf.as_mut_slice().into(),
+        ) {
+            Ok(t) => t,
+            Err(_) => {
+                buf.zeroize();
+                return Err(CommonError::Crypto("chacha seal"));
+            }
+        };
         buf.extend_from_slice(&tag2);
+        tag2.as_mut_slice().zeroize();
         Ok(())
     }
 
@@ -90,20 +120,23 @@ impl DualKey {
     /// Any modification of ciphertext, tags or AAD returns [`CommonError::Tampered`].
     pub fn open_in_place(&self, counter: u64, aad: &[u8], buf: &mut Vec<u8>) -> Result<()> {
         if buf.len() < DUAL_OVERHEAD {
+            buf.zeroize();
             return Err(CommonError::Tampered("ciphertext shorter than tags".into()));
         }
-        let (n_aes, n_chacha) = self.nonces(counter);
+        let (n_aes_raw, n_chacha_raw) = self.nonces(counter);
+        let n_aes = Zeroizing::new(n_aes_raw);
+        let n_chacha = Zeroizing::new(n_chacha_raw);
         let chacha = ChaCha20Poly1305::new_from_slice(&self.k_chacha)
             .map_err(|_| CommonError::Crypto("chacha key"))?;
         let outer_len = buf.len() - TAG_LEN;
-        let mut tag2 = [0u8; TAG_LEN];
+        let mut tag2 = Zeroizing::new([0u8; TAG_LEN]);
         tag2.copy_from_slice(&buf[outer_len..]);
         if chacha
             .decrypt_inout_detached(
-                &n_chacha.into(),
+                (&*n_chacha).into(),
                 aad,
                 (&mut buf[..outer_len]).into(),
-                &tag2.into(),
+                (&*tag2).into(),
             )
             .is_err()
         {
@@ -112,6 +145,7 @@ impl DualKey {
                 "outer ChaCha20-Poly1305 tag mismatch".into(),
             ));
         }
+        buf[outer_len..].zeroize();
         buf.truncate(outer_len);
         let aes = match Aes256Gcm::new_from_slice(&self.k_aes) {
             Ok(a) => a,
@@ -121,13 +155,13 @@ impl DualKey {
             }
         };
         let inner_len = buf.len() - TAG_LEN;
-        let mut tag1 = [0u8; TAG_LEN];
+        let mut tag1 = Zeroizing::new([0u8; TAG_LEN]);
         tag1.copy_from_slice(&buf[inner_len..]);
         let res = aes.decrypt_inout_detached(
-            &n_aes.into(),
+            (&*n_aes).into(),
             aad,
             (&mut buf[..inner_len]).into(),
-            &tag1.into(),
+            (&*tag1).into(),
         );
         if res.is_err() {
             // The buffer now holds AES-CTR garbage; never hand it out.
@@ -136,6 +170,7 @@ impl DualKey {
                 "inner AES-256-GCM tag mismatch".into(),
             ));
         }
+        buf[inner_len..].zeroize();
         buf.truncate(inner_len);
         Ok(())
     }
@@ -157,14 +192,12 @@ pub fn seal_small(key: &DualKey, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>
 }
 
 pub fn open_small(key: &DualKey, aad: &[u8], sealed: &[u8]) -> Result<SecureBuf> {
-    let mut buf = sealed.to_vec();
-    let res = key.open_in_place(0, aad, &mut buf);
-    let out = match res {
-        Ok(()) => Ok(SecureBuf::from_slice(&buf)),
-        Err(e) => Err(e),
-    };
-    buf.zeroize();
-    out
+    if sealed.len() < DUAL_OVERHEAD {
+        return Err(CommonError::Tampered("ciphertext shorter than tags".into()));
+    }
+    let mut buf = Zeroizing::new(sealed.to_vec());
+    key.open_in_place(0, aad, &mut buf)?;
+    Ok(SecureBuf::from_slice(&buf))
 }
 
 #[cfg(test)]
@@ -237,5 +270,30 @@ mod tests {
             b[i] ^= 0x80;
             assert!(k.open_in_place(5, b"aad", &mut b).is_err(), "byte {i}");
         }
+    }
+
+    #[test]
+    fn dual_tight_capacity_reallocation_and_short_open_small() {
+        let k = DualKey::derive(b"ikm-tight", b"salt-tight", b"info-tight");
+        // Exact-capacity Vec forces zeroizing pre-reallocation path in seal_in_place
+        let mut tight = Vec::with_capacity(11);
+        tight.extend_from_slice(b"secret-data");
+        assert_eq!(tight.capacity(), 11);
+        k.seal_in_place(42, b"aad", &mut tight).unwrap();
+        assert_eq!(tight.len(), 11 + DUAL_OVERHEAD);
+        let mut reopened = tight.clone();
+        k.open_in_place(42, b"aad", &mut reopened).unwrap();
+        assert_eq!(reopened, b"secret-data");
+
+        // Short inputs rejected before allocation in open_small and zeroized in open_in_place
+        assert!(open_small(&k, b"aad", &[0xAA; DUAL_OVERHEAD - 1]).is_err());
+        let mut short_buf = vec![0xBB; DUAL_OVERHEAD - 1];
+        assert!(k.open_in_place(0, b"aad", &mut short_buf).is_err());
+        assert!(short_buf.iter().all(|&b| b == 0));
+
+        // seal_small + open_small roundtrip
+        let sealed = seal_small(&k, b"slot", b"master-key-32bytes").unwrap();
+        let opened = open_small(&k, b"slot", &sealed).unwrap();
+        assert_eq!(opened.as_slice(), b"master-key-32bytes");
     }
 }

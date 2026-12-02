@@ -59,8 +59,27 @@ inline TierProfile ResolveEffectiveProfile(
     bool* out_downgraded
 ) {
     const uint32_t idx = static_cast<uint32_t>(requested) <= 3u ? static_cast<uint32_t>(requested) : 2u;
-    TierProfile p = kTierProfiles[idx];
+    const TierProfile base = kTierProfiles[idx];
+    TierProfile p = base;
     bool downgraded = false;
+
+    auto clamp_down_to = [](TierProfile& dst, const TierProfile& cap) {
+        dst.render_scale = std::min(dst.render_scale, cap.render_scale);
+        dst.msaa_samples = std::min(dst.msaa_samples, cap.msaa_samples);
+        dst.max_bodies = std::min(dst.max_bodies, cap.max_bodies);
+        dst.physics_substeps = std::min(dst.physics_substeps, cap.physics_substeps);
+        dst.full_ccd = dst.full_ccd && cap.full_ccd;
+        dst.max_particles = std::min(dst.max_particles, cap.max_particles);
+        dst.grid_w = std::min(dst.grid_w, cap.grid_w);
+        dst.grid_h = std::min(dst.grid_h, cap.grid_h);
+        dst.pbf_iterations = std::min(dst.pbf_iterations, cap.pbf_iterations);
+        dst.rc_cascades = std::min(dst.rc_cascades, cap.rc_cascades);
+        dst.max_ray_bounces = std::min(dst.max_ray_bounces, cap.max_ray_bounces);
+        dst.spectral_dispersion = dst.spectral_dispersion && cap.spectral_dispersion;
+        dst.hdr_bloom = dst.hdr_bloom && cap.hdr_bloom;
+        dst.max_audio_voices = std::min(dst.max_audio_voices, cap.max_audio_voices);
+        dst.modes_per_voice = std::min(dst.modes_per_voice, cap.modes_per_voice);
+    };
 
     if (thermal == SIM_THERMAL_MODERATE) {
         downgraded = true;
@@ -69,18 +88,38 @@ inline TierProfile ResolveEffectiveProfile(
             p.rc_cascades -= 1;
         }
         if (p.tier == SIM_TIER_FLUID_120) {
-            p = kTierProfiles[SIM_TIER_BALANCED_60];
-            p.rc_cascades = 3;
+            const TierProfile balanced = kTierProfiles[SIM_TIER_BALANCED_60];
+            p.tier = balanced.tier;
+            p.id = balanced.id;
+            p.target_fps = balanced.target_fps;
+            clamp_down_to(p, balanced);
+            p.rc_cascades = std::min<uint32_t>(p.rc_cascades, 3u);
         }
-    } else if (thermal >= SIM_THERMAL_SEVERE) {
+    } else if (static_cast<uint32_t>(thermal) >= static_cast<uint32_t>(SIM_THERMAL_SEVERE)) {
         downgraded = true;
-        p = kTierProfiles[SIM_TIER_STUDIO_HIGH_30];
-        p.render_scale = 0.75f;
+        const TierProfile studio = kTierProfiles[SIM_TIER_STUDIO_HIGH_30];
+        p.tier = studio.tier;
+        p.id = studio.id;
+        p.target_fps = std::min(p.target_fps, studio.target_fps);
+        clamp_down_to(p, studio);
+        p.render_scale = std::min(p.render_scale, 0.75f);
         p.msaa_samples = 1;
-        p.max_particles = p.max_particles / 2;
+        p.max_particles = std::min(p.max_particles, studio.max_particles / 2u);
         p.rc_cascades = 0;
         p.hdr_bloom = false;
-        p.max_ray_bounces = 2;
+        p.spectral_dispersion = false;
+        p.max_ray_bounces = std::min<uint32_t>(p.max_ray_bounces, 2u);
+
+        if (static_cast<uint32_t>(thermal) >= static_cast<uint32_t>(SIM_THERMAL_CRITICAL)) {
+            p.render_scale = std::min(p.render_scale, 0.65f);
+            p.max_bodies = std::min<uint32_t>(p.max_bodies, 512u);
+            p.physics_substeps = std::min<uint32_t>(p.physics_substeps, 2u);
+            p.max_particles = std::min<uint32_t>(p.max_particles, 4096u);
+            p.pbf_iterations = std::min<uint32_t>(p.pbf_iterations, 2u);
+            p.max_ray_bounces = std::min<uint32_t>(p.max_ray_bounces, 1u);
+            p.max_audio_voices = std::min<uint32_t>(p.max_audio_voices, 4u);
+            p.modes_per_voice = std::min<uint32_t>(p.modes_per_voice, 4u);
+        }
     }
 
     if (out_downgraded != nullptr) {
@@ -241,8 +280,11 @@ inline bool IsFiniteInRange(float v, float lo, float hi) {
 }
 
 inline float ClampFinite(float v, float lo, float hi, float fallback = 0.0f) {
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) {
+        return std::isfinite(fallback) ? fallback : 0.0f;
+    }
     if (!std::isfinite(v)) {
-        return fallback;
+        return std::isfinite(fallback) ? std::clamp(fallback, lo, hi) : lo;
     }
     return std::clamp(v, lo, hi);
 }

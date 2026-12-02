@@ -113,15 +113,44 @@ class SyncService {
     }
   }
 
-  Future<void> startMonitoring() async {
+  Future<void>? _startMonitoringInFlight;
+
+  Future<void> startMonitoring({bool autoSync = true}) {
+    if (_disposed) return Future<void>.value();
+    final existing = _startMonitoringInFlight;
+    if (existing != null) return existing;
+    final next = _startMonitoringInternal(autoSync: autoSync);
+    _startMonitoringInFlight = next;
+    return next.whenComplete(() {
+      if (identical(_startMonitoringInFlight, next)) {
+        _startMonitoringInFlight = null;
+      }
+    });
+  }
+
+  Future<void> _startMonitoringInternal({required bool autoSync}) async {
     if (_disposed) return;
-    final pending = await _db.countPendingSyncItems();
+    var pending = 0;
+    try {
+      pending = await _db.countPendingSyncItems();
+    } catch (_) {}
     if (_disposed) return;
-    final lastSynced = await _db.getLastSyncedAt();
+    var lastSynced = 0;
+    try {
+      lastSynced = await _db.getLastSyncedAt();
+    } catch (_) {}
     if (_disposed) return;
-    final session = await _sessionStore.readSession();
+    AuthSession? session;
+    try {
+      session = await _sessionStore.readSession();
+    } catch (_) {}
     if (_disposed) return;
-    final disabledByUser = await (_isSyncDisabledByUser?.call() ?? false);
+    var disabledByUser = false;
+    try {
+      disabledByUser = await (_isSyncDisabledByUser?.call() ?? false);
+    } catch (_) {
+      disabledByUser = true;
+    }
     if (_disposed) return;
 
     final conn = _connectivity;
@@ -135,7 +164,9 @@ class SyncService {
       }
       if (_disposed) return;
 
-      await _connSub?.cancel();
+      final oldSub = _connSub;
+      _connSub = null;
+      await oldSub?.cancel();
       if (_disposed) return;
       _connSub = conn.onConnectivityChanged.listen((results) {
         if (_disposed) return;
@@ -178,7 +209,7 @@ class SyncService {
       ),
     );
 
-    if (!disabledByUser && online && session != null && !session.reauthRequired) {
+    if (autoSync && !disabledByUser && online && session != null && !session.reauthRequired) {
       unawaited(syncIfPossible(force: false));
     }
   }
@@ -190,12 +221,31 @@ class SyncService {
     _emit(_state.copyWith(pendingCount: pending));
   }
 
-  Future<void> onReauthenticated(AuthSession freshSession) async {
+  Future<void> onReauthenticated(
+    AuthSession freshSession, {
+    bool persistSession = true,
+  }) async {
     if (_disposed) return;
-    await _sessionStore.writeSession(
-      freshSession.copyWith(reauthRequired: false),
-    );
+    if (persistSession) {
+      await _sessionStore.writeSession(
+        freshSession.copyWith(reauthRequired: false),
+      );
+      if (_disposed) return;
+    }
+    final disabledByUser = await (_isSyncDisabledByUser?.call() ?? false);
     if (_disposed) return;
+    if (disabledByUser) {
+      final pending = await _db.countPendingSyncItems();
+      if (_disposed) return;
+      _emit(
+        _state.copyWith(
+          phase: SyncPhase.disabled,
+          pendingCount: pending,
+          message: 'クラウド同期はオフです（端末内にだけ保存しています）',
+        ),
+      );
+      return;
+    }
     _emit(
       _state.copyWith(
         phase: _state.isOnline ? SyncPhase.idle : SyncPhase.offline,
@@ -239,6 +289,27 @@ class SyncService {
         unawaited(Future<void>(() => syncIfPossible(force: rerunForce)));
       }
     }
+  }
+
+  Future<void> _exitSyncing({
+    required SyncPhase phase,
+    String? message,
+    bool clearMessage = false,
+  }) async {
+    if (_disposed) return;
+    var pending = _state.pendingCount;
+    try {
+      pending = await _db.countPendingSyncItems();
+    } catch (_) {}
+    if (_disposed) return;
+    _emit(
+      _state.copyWith(
+        phase: phase,
+        pendingCount: pending,
+        message: message,
+        clearMessage: clearMessage,
+      ),
+    );
   }
 
   Future<bool> _syncOnce({required bool force}) async {
@@ -315,6 +386,8 @@ class SyncService {
     }
 
     if (_disposed) return false;
+    _trailingSyncTimer?.cancel();
+    _trailingSyncTimer = null;
     _lastAttemptAt = now;
     final initialPending = await _db.countPendingSyncItems();
     _emit(
@@ -331,7 +404,9 @@ class SyncService {
       if (session.isAccessTokenLikelyExpired) {
         session = await _refreshAndPersist(session);
         if (session == null) {
-          // Refresh token expired/revoked — non-blocking reauthRequired state already emitted
+          if (_state.phase == SyncPhase.syncing) {
+            await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
+          }
           return false;
         }
       }
@@ -339,7 +414,21 @@ class SyncService {
       final activeUserId = session.user.id;
       var lastServerTimeMs = await _db.getLastSyncedAt();
       for (var round = 0; round < maxRoundsPerSync; round++) {
-        if (_disposed || _isSyncBlockedBySecurity?.call() == true) return false;
+        if (_disposed) return false;
+        if (await (_isSyncDisabledByUser?.call() ?? false)) {
+          await _exitSyncing(
+            phase: SyncPhase.disabled,
+            message: 'クラウド同期はオフです（端末内にだけ保存しています）',
+          );
+          return false;
+        }
+        if (_isSyncBlockedBySecurity?.call() == true) {
+          await _exitSyncing(
+            phase: SyncPhase.idle,
+            message: 'セキュリティ保護により同期を一時保留中（オフライン利用可能）',
+          );
+          return false;
+        }
         final payload = await _buildSyncPayload();
         SyncResponseData response;
         try {
@@ -351,6 +440,9 @@ class SyncService {
           if (e.isAccessTokenExpired) {
             session = await _refreshAndPersist(session!);
             if (session == null) {
+              if (_state.phase == SyncPhase.syncing) {
+                await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
+              }
               return false;
             }
             response = await _apiClient.sync(
@@ -362,9 +454,24 @@ class SyncService {
           }
         }
 
-        if (_disposed || _isSyncBlockedBySecurity?.call() == true) return false;
+        if (_disposed) return false;
+        if (await (_isSyncDisabledByUser?.call() ?? false)) {
+          await _exitSyncing(
+            phase: SyncPhase.disabled,
+            message: 'クラウド同期はオフです（端末内にだけ保存しています）',
+          );
+          return false;
+        }
+        if (_isSyncBlockedBySecurity?.call() == true) {
+          await _exitSyncing(
+            phase: SyncPhase.idle,
+            message: 'セキュリティ保護により同期を一時保留中（オフライン利用可能）',
+          );
+          return false;
+        }
         final liveSession = await _sessionStore.readSession();
         if (liveSession == null || liveSession.user.id != activeUserId) {
+          await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
           return false;
         }
 
@@ -401,7 +508,10 @@ class SyncService {
           await _db.setLastSyncedAt(response.serverTimeMs);
           return true;
         });
-        if (!committed) return false;
+        if (!committed) {
+          await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
+          return false;
+        }
 
         final cursorAdvanced = response.serverTimeMs > lastServerTimeMs;
         lastServerTimeMs = response.serverTimeMs;
@@ -420,9 +530,12 @@ class SyncService {
           phase: SyncPhase.synced,
           isOnline: true,
           pendingCount: remainingPending,
-          lastSyncedAtMs: lastServerTimeMs,
+          lastSyncedAtMs: lastServerTimeMs > 0 ? lastServerTimeMs : _state.lastSyncedAtMs,
         ),
       );
+      if (remainingPending > 0 && !_disposed && _minSyncCooldown > Duration.zero) {
+        _scheduleTrailingSync(_minSyncCooldown);
+      }
       return true;
     } on ApiException catch (e) {
       final pending = await _db.countPendingSyncItems();
@@ -516,12 +629,16 @@ class SyncService {
 
     Map<String, dynamic>? deviceProfileToSend;
     if (_deviceProfileProvider != null) {
-      final currentProfile = await _deviceProfileProvider();
-      final lastHash = await _db.getMeta('last_device_spec_hash');
-      if (currentProfile != null &&
-          currentProfile['specHash'] is String &&
-          currentProfile['specHash'] != lastHash) {
-        deviceProfileToSend = currentProfile;
+      try {
+        final currentProfile = await _deviceProfileProvider();
+        final lastHash = await _db.getMeta('last_device_spec_hash');
+        if (currentProfile != null &&
+            currentProfile['specHash'] is String &&
+            currentProfile['specHash'] != lastHash) {
+          deviceProfileToSend = currentProfile;
+        }
+      } catch (_) {
+        // Optional telemetry must never block settings/export-log synchronization.
       }
     }
 

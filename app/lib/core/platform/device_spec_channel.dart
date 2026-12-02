@@ -64,6 +64,7 @@ class CodecCapability {
     required int bitrateBps,
   }) {
     if (!available || !hardwareAccelerated) return false;
+    if (width <= 0 || height <= 0 || fps <= 0 || bitrateBps < 0) return false;
     final longSide = width >= height ? width : height;
     final shortSide = width >= height ? height : width;
     final capLong = maxWidth >= maxHeight ? maxWidth : maxHeight;
@@ -76,46 +77,72 @@ class CodecCapability {
     return true;
   }
 
+  static int _safeInt(Object? raw, int fallback, {int min = 0}) {
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is double && raw.isFinite) {
+      parsed = raw.toInt();
+    } else {
+      parsed = null;
+    }
+    if (parsed == null) return fallback;
+    return parsed < min ? min : parsed;
+  }
+
+  static String _safeString(Object? raw, String fallback) =>
+      raw is String ? raw : fallback;
+
   factory CodecCapability.fromMap(Map<Object?, Object?> raw) {
-    final rawMatrix = (raw['supportedMatrix'] as Map<Object?, Object?>?) ?? const {};
+    final rawMatrixObj = raw['supportedMatrix'];
+    final rawMatrix = rawMatrixObj is Map<Object?, Object?> ? rawMatrixObj : const {};
     final matrix = <String, List<int>>{};
     for (final entry in rawMatrix.entries) {
       final key = entry.key?.toString() ?? '';
       final rawList = entry.value;
       if (rawList is! List<Object?>) continue;
-      final list = rawList.whereType<num>().map((e) => e.toInt()).toList();
+      final list = rawList
+          .where((e) => e is num && e.isFinite)
+          .map((e) => (e as num).toInt())
+          .toList();
       matrix[key] = list;
     }
 
-    final rawRanges =
-        (raw['fpsRangeByResolution'] as Map<Object?, Object?>?) ?? const {};
+    final rawRangesObj = raw['fpsRangeByResolution'];
+    final rawRanges = rawRangesObj is Map<Object?, Object?> ? rawRangesObj : const {};
     final fpsRanges = <String, List<int>>{};
     for (final entry in rawRanges.entries) {
       final key = entry.key?.toString() ?? '';
       final rawList = entry.value;
       if (rawList is! List<Object?>) continue;
-      final list = rawList.whereType<num>().map((e) => e.toInt()).toList();
+      final list = rawList
+          .where((e) => e is num && e.isFinite)
+          .map((e) => (e as num).toInt())
+          .toList();
       if (list.length >= 2) {
         fpsRanges[key] = list;
       }
     }
 
+    final rawWidthAlign = _safeInt(raw['widthAlignment'], 2, min: 0);
+    final rawHeightAlign = _safeInt(raw['heightAlignment'], 2, min: 0);
+
     return CodecCapability(
-      codecKey: (raw['codecKey'] as String?) ?? '',
-      mimeType: (raw['mimeType'] as String?) ?? '',
-      available: (raw['available'] as bool?) ?? false,
-      hardwareAccelerated: (raw['hardwareAccelerated'] as bool?) ?? false,
-      encoderName: raw['encoderName'] as String?,
-      maxWidth: (raw['maxWidth'] as num?)?.toInt() ?? 0,
-      maxHeight: (raw['maxHeight'] as num?)?.toInt() ?? 0,
-      widthAlignment: (raw['widthAlignment'] as num?)?.toInt() ?? 2,
-      heightAlignment: (raw['heightAlignment'] as num?)?.toInt() ?? 2,
-      minFrameRate: (raw['minFrameRate'] as num?)?.toInt() ?? 1,
-      maxFrameRate: (raw['maxFrameRate'] as num?)?.toInt() ?? 0,
-      minBitrateBps: (raw['minBitrateBps'] as num?)?.toInt() ?? 0,
-      maxBitrateBps: (raw['maxBitrateBps'] as num?)?.toInt() ?? 0,
-      supportsCbr: (raw['supportsCbr'] as bool?) ?? false,
-      supportsVbr: (raw['supportsVbr'] as bool?) ?? false,
+      codecKey: _safeString(raw['codecKey'], ''),
+      mimeType: _safeString(raw['mimeType'], ''),
+      available: raw['available'] == true,
+      hardwareAccelerated: raw['hardwareAccelerated'] == true,
+      encoderName: raw['encoderName'] is String ? raw['encoderName'] as String : null,
+      maxWidth: _safeInt(raw['maxWidth'], 0),
+      maxHeight: _safeInt(raw['maxHeight'], 0),
+      widthAlignment: rawWidthAlign >= 1 ? rawWidthAlign : 2,
+      heightAlignment: rawHeightAlign >= 1 ? rawHeightAlign : 2,
+      minFrameRate: _safeInt(raw['minFrameRate'], 1, min: 1),
+      maxFrameRate: _safeInt(raw['maxFrameRate'], 0),
+      minBitrateBps: _safeInt(raw['minBitrateBps'], 0),
+      maxBitrateBps: _safeInt(raw['maxBitrateBps'], 0),
+      supportsCbr: raw['supportsCbr'] == true,
+      supportsVbr: raw['supportsVbr'] == true,
       supportedMatrix: matrix,
       fpsRangeByResolution: fpsRanges,
     );
@@ -194,32 +221,38 @@ class DeviceSpec {
   }
 
   factory DeviceSpec.fromMap(Map<Object?, Object?> raw) {
-    final rawCodecs = (raw['codecs'] as Map<Object?, Object?>?) ?? const {};
+    final rawCodecsObj = raw['codecs'];
+    final rawCodecs = rawCodecsObj is Map<Object?, Object?> ? rawCodecsObj : const {};
     final codecs = <String, CodecCapability>{};
     for (final entry in rawCodecs.entries) {
       final k = entry.key?.toString() ?? '';
-      if (entry.value is Map<Object?, Object?>) {
+      if (k.isNotEmpty && entry.value is Map<Object?, Object?>) {
         codecs[k] = CodecCapability.fromMap(entry.value as Map<Object?, Object?>);
       }
     }
 
+    final rawAbisObj = raw['supportedAbis'];
+    final abis = rawAbisObj is List<Object?>
+        ? rawAbisObj.whereType<String>().where((s) => s.isNotEmpty).toList()
+        : <String>[];
+
     return DeviceSpec(
-      manufacturer: (raw['manufacturer'] as String?) ?? '取得不可',
-      model: (raw['model'] as String?) ?? '取得不可',
-      device: (raw['device'] as String?) ?? '取得不可',
-      socModel: (raw['socModel'] as String?) ?? '取得不可',
-      androidVersion: (raw['androidVersion'] as String?) ?? '取得不可',
-      sdkInt: (raw['sdkInt'] as num?)?.toInt() ?? 0,
-      totalRamBytes: (raw['totalRamBytes'] as num?)?.toInt() ?? 0,
-      availableRamBytes: (raw['availableRamBytes'] as num?)?.toInt() ?? 0,
-      cpuCores: (raw['cpuCores'] as num?)?.toInt() ?? 0,
-      supportedAbis: (raw['supportedAbis'] as List<Object?>? ?? const [])
-          .map((e) => e.toString())
-          .toList(),
+      manufacturer: CodecCapability._safeString(raw['manufacturer'], '取得不可'),
+      model: CodecCapability._safeString(raw['model'], '取得不可'),
+      device: CodecCapability._safeString(raw['device'], '取得不可'),
+      socModel: CodecCapability._safeString(raw['socModel'], '取得不可'),
+      androidVersion: CodecCapability._safeString(raw['androidVersion'], '取得不可'),
+      sdkInt: CodecCapability._safeInt(raw['sdkInt'], 0),
+      totalRamBytes: CodecCapability._safeInt(raw['totalRamBytes'], 0),
+      availableRamBytes: CodecCapability._safeInt(raw['availableRamBytes'], 0),
+      cpuCores: CodecCapability._safeInt(raw['cpuCores'], 0),
+      supportedAbis: abis,
       codecs: codecs,
-      specHash: (raw['specHash'] as String?) ?? '',
-      probedAtMs: (raw['probedAtMs'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
+      specHash: CodecCapability._safeString(raw['specHash'], ''),
+      probedAtMs: CodecCapability._safeInt(
+        raw['probedAtMs'],
+        DateTime.now().millisecondsSinceEpoch,
+      ),
     );
   }
 }

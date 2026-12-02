@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -18,7 +19,7 @@ public:
     explicit ModalAudioSynth(uint32_t sample_rate_hz = 48000);
 
     void Reset();
-    void SetEnabled(bool enabled) { enabled_ = enabled; }
+    void SetEnabled(bool enabled);
     bool IsEnabled() const { return enabled_; }
     void SetTierLimits(uint32_t max_voices, uint32_t modes_per_voice);
 
@@ -32,7 +33,7 @@ public:
     /// Renders stereo interleaved float PCM (`frame_count * 2` floats), guaranteed finite and <= 0.944 peak.
     size_t RenderStereo(float* out_interleaved, size_t frame_count);
 
-    float LastPeakLinear() const { return last_peak_; }
+    float LastPeakLinear() const { return last_peak_.load(std::memory_order_acquire); }
 
 private:
     struct ModeOsc {
@@ -61,7 +62,7 @@ private:
     uint32_t max_voices_ = 16;
     uint32_t modes_per_voice_ = 8;
     float cavitation_level_ = 0.0f;
-    float last_peak_ = 0.0f;
+    std::atomic<float> last_peak_{0.0f};
     uint32_t noise_state_ = 0x12345678u;
 
     // DC blocker state (stereo)

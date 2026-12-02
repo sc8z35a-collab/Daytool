@@ -90,12 +90,18 @@ class DatabaseKeyManager {
   }
 
   Future<String> _getOrCreateKeyHexInternal() async {
-    var seedHex = await _seedStore.read(_seedKey);
+    var seedHex = (await _seedStore.read(_seedKey))?.trim();
     if (seedHex == null || !isValidHex64(seedHex)) {
       final rng = Random.secure();
       final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
-      seedHex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      try {
+        seedHex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      } finally {
+        bytes.fillRange(0, bytes.length, 0);
+      }
       await _seedStore.write(_seedKey, seedHex);
+    } else {
+      seedHex = seedHex.toLowerCase();
     }
 
     final channel = _securityChannel;
@@ -119,8 +125,10 @@ class DatabaseKeyManager {
     return fallbackDigest.toString().toLowerCase();
   }
 
+  static final RegExp _hex64Pattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
   static bool isValidHex64(String value) =>
-      value.length == 64 && RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(value);
+      value.length == 64 && _hex64Pattern.hasMatch(value);
 }
 
 /// Verifies `SQLite3MultipleCiphers` is linked and active on [db].
@@ -140,7 +148,7 @@ void applyDatabaseKey(sqlite.Database db, String keyHex) {
     throw const EncryptedDatabaseException('Invalid 256-bit hex key');
   }
   assertSqliteEncryptionActive(db);
-  db.execute("PRAGMA key = \"x'$keyHex'\";");
+  db.execute("PRAGMA key = \"x'${keyHex.toLowerCase()}'\";");
   // Force header/page-1 decryption check right away.
   db.select('SELECT count(*) FROM sqlite_master;');
 }
@@ -163,6 +171,11 @@ void migratePlaintextToEncryptedIfNeeded({
 }) {
   if (!DatabaseKeyManager.isValidHex64(keyHex)) {
     throw const EncryptedDatabaseException('Invalid 256-bit hex key');
+  }
+  if (p.canonicalize(plaintextFile.path) == p.canonicalize(encryptedFile.path)) {
+    throw const EncryptedDatabaseException(
+      'Plaintext and encrypted database paths must be distinct.',
+    );
   }
   if (encryptedFile.existsSync()) {
     _secureDeleteSqliteSet(plaintextFile);
@@ -191,7 +204,7 @@ void migratePlaintextToEncryptedIfNeeded({
     final rekeyDb = sqlite.sqlite3.open(tmpFile.path);
     try {
       assertSqliteEncryptionActive(rekeyDb);
-      rekeyDb.execute("PRAGMA rekey = \"x'$keyHex'\";");
+      rekeyDb.execute("PRAGMA rekey = \"x'${keyHex.toLowerCase()}'\";");
     } finally {
       rekeyDb.close();
     }
@@ -218,6 +231,10 @@ void _secureDeleteSqliteSet(File base) {
   for (final suffix in const ['', '-wal', '-shm', '-journal']) {
     final f = suffix.isEmpty ? base : File('${base.path}$suffix');
     try {
+      if (FileSystemEntity.isLinkSync(f.path)) {
+        Link(f.path).deleteSync();
+        continue;
+      }
       if (f.existsSync()) {
         final len = f.lengthSync();
         if (len > 0) {
@@ -239,7 +256,11 @@ void _secureDeleteSqliteSet(File base) {
       }
     } catch (_) {
       try {
-        if (f.existsSync()) f.deleteSync();
+        if (FileSystemEntity.isLinkSync(f.path)) {
+          Link(f.path).deleteSync();
+        } else if (f.existsSync()) {
+          f.deleteSync();
+        }
       } catch (_) {}
     }
   }
@@ -270,6 +291,7 @@ QueryExecutor openEncryptedAppDatabase({
     final keyHex = await manager.getOrCreateKeyHex();
     final legacyPlaintext = File(p.join(dir.path, 'daytool_local.sqlite'));
     final encryptedFile = File(p.join(dir.path, 'daytool_local_enc.sqlite'));
+    await encryptedFile.parent.create(recursive: true);
 
     migratePlaintextToEncryptedIfNeeded(
       plaintextFile: legacyPlaintext,

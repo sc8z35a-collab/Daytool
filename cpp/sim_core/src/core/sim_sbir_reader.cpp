@@ -1,6 +1,8 @@
 #include "core/sim_sbir_reader.hpp"
 
+#include <cmath>
 #include <cstring>
+#include <unordered_set>
 
 namespace simbench {
 
@@ -11,6 +13,8 @@ constexpr uint32_t kMaxJointsFull = 4096;
 constexpr uint32_t kMaxEmittersFull = 256;
 constexpr uint32_t kMaxLightsFull = 128;
 constexpr uint64_t kMaxParticlesFull = 65536;
+constexpr uint8_t kKnownHeaderFlagsMask =
+    kFlagOptoThermal | kFlagModalAudio | kFlagLockAuthoredPhysics | kFlagSignedVerified;
 
 uint16_t ReadU16Le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -45,6 +49,9 @@ bool Fail(std::string* out_error, const char* msg) {
 }  // namespace
 
 uint32_t ComputeCrc32Ieee(const uint8_t* data, size_t len) {
+    if (data == nullptr || len == 0) {
+        return 0u;
+    }
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; ++i) {
         crc ^= static_cast<uint32_t>(data[i]);
@@ -84,6 +91,9 @@ bool ParseSbir1Buffer(
         return Fail(out_error, "invalid authored_tier");
     }
     const uint8_t flags = data[7];
+    if ((flags & ~kKnownHeaderFlagsMask) != 0u) {
+        return Fail(out_error, "unknown SBIR1 header flags");
+    }
     const bool signed_verified = (flags & kFlagSignedVerified) != 0u;
     const uint32_t quota_div = signed_verified ? 1u : 2u;
 
@@ -129,6 +139,8 @@ bool ParseSbir1Buffer(
     }
 
     size_t cur = 48;
+    std::unordered_set<uint32_t> body_ids;
+    body_ids.reserve(body_count);
     bp.bodies.reserve(body_count);
     for (uint32_t i = 0; i < body_count; ++i) {
         RigidBodyRecord b;
@@ -153,7 +165,8 @@ bool ParseSbir1Buffer(
         b.temperature_k = ReadF32Le(data + cur); cur += 4;
         b.break_impulse = ReadF32Le(data + cur); cur += 4;
 
-        if (b.body_type > 2u || b.shape_kind > 4u || b.material_id > 7u ||
+        if (b.body_type > 2u || b.shape_kind > 4u || b.material_id > 7u || b.flags != 0u ||
+            (b.body_type == 1u && b.density <= 0.0f) ||
             !IsFiniteInRange(b.x, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(b.y, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(b.angle, -1000.0f, 1000.0f) ||
@@ -170,9 +183,14 @@ bool ParseSbir1Buffer(
             !IsFiniteInRange(b.break_impulse, 0.0f, 1000000.0f)) {
             return Fail(out_error, "rigid body record out of bounds");
         }
+        if (!body_ids.insert(b.id).second) {
+            return Fail(out_error, "duplicate rigid body id");
+        }
         bp.bodies.push_back(b);
     }
 
+    std::unordered_set<uint32_t> joint_ids;
+    joint_ids.reserve(joint_count);
     bp.joints.reserve(joint_count);
     for (uint32_t i = 0; i < joint_count; ++i) {
         JointRecord j;
@@ -195,11 +213,15 @@ bool ParseSbir1Buffer(
         j.break_force = ReadF32Le(data + cur); cur += 4;
         j.break_torque = ReadF32Le(data + cur); cur += 4;
 
-        if (j.joint_kind > 3u ||
+        if (j.joint_kind > 3u || j.breakable > 1u || j.motor_enabled > 1u || j.reserved != 0u ||
+            j.body_a == j.body_b ||
+            body_ids.find(j.body_a) == body_ids.end() ||
+            body_ids.find(j.body_b) == body_ids.end() ||
             !IsFiniteInRange(j.anchor_x, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(j.anchor_y, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(j.axis_x, -10.0f, 10.0f) ||
             !IsFiniteInRange(j.axis_y, -10.0f, 10.0f) ||
+            (j.joint_kind == 2u && std::hypot(j.axis_x, j.axis_y) < 1e-4f) ||
             !IsFiniteInRange(j.stiffness, 0.0f, 1000000.0f) ||
             !IsFiniteInRange(j.damping, 0.0f, 100000.0f) ||
             !IsFiniteInRange(j.motor_speed, -500.0f, 500.0f) ||
@@ -208,10 +230,15 @@ bool ParseSbir1Buffer(
             !IsFiniteInRange(j.break_torque, 0.0f, 1000000.0f)) {
             return Fail(out_error, "joint record out of bounds");
         }
+        if (!joint_ids.insert(j.id).second) {
+            return Fail(out_error, "duplicate joint id");
+        }
         bp.joints.push_back(j);
     }
 
     uint64_t initial_particles = 0;
+    std::unordered_set<uint32_t> emitter_ids;
+    emitter_ids.reserve(emitter_count);
     bp.emitters.reserve(emitter_count);
     for (uint32_t i = 0; i < emitter_count; ++i) {
         FluidEmitterRecord e;
@@ -232,21 +259,28 @@ bool ParseSbir1Buffer(
         e.viscosity = ReadF32Le(data + cur); cur += 4;
 
         initial_particles += static_cast<uint64_t>(e.initial_count);
-        if (e.fluid_kind > 6u || initial_particles > kMaxParticlesFull / quota_div ||
+        if (e.fluid_kind > 6u || e.enabled > 1u || e.reserved != 0u ||
+            initial_particles > kMaxParticlesFull / quota_div ||
             !IsFiniteInRange(e.x, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(e.y, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(e.dir_x, -10.0f, 10.0f) ||
             !IsFiniteInRange(e.dir_y, -10.0f, 10.0f) ||
             !IsFiniteInRange(e.speed, 0.0f, 500.0f) ||
+            (e.speed > 0.0f && std::hypot(e.dir_x, e.dir_y) < 1e-4f) ||
             !IsFiniteInRange(e.spread_rad, 0.0f, 6.29f) ||
             !IsFiniteInRange(e.rate_per_sec, 0.0f, 20000.0f) ||
             !IsFiniteInRange(e.temperature_k, 10.0f, 6000.0f) ||
             !IsFiniteInRange(e.viscosity, 0.0f, 100.0f)) {
             return Fail(out_error, "emitter record out of bounds");
         }
+        if (!emitter_ids.insert(e.id).second) {
+            return Fail(out_error, "duplicate emitter id");
+        }
         bp.emitters.push_back(e);
     }
 
+    std::unordered_set<uint32_t> light_ids;
+    light_ids.reserve(light_count);
     bp.lights.reserve(light_count);
     for (uint32_t i = 0; i < light_count; ++i) {
         OpticalLightRecord l;
@@ -267,11 +301,13 @@ bool ParseSbir1Buffer(
         l.thermal_power_w = ReadF32Le(data + cur); cur += 4;
         l.beam_radius = ReadF32Le(data + cur); cur += 4;
 
-        if (l.light_kind > 2u ||
+        if (l.light_kind > 2u || l.spectral_dispersion > 1u ||
+            l.opto_thermal_enabled > 1u || l.reserved != 0u ||
             !IsFiniteInRange(l.x, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(l.y, -1000.0f, 1000.0f) ||
             !IsFiniteInRange(l.dir_x, -10.0f, 10.0f) ||
             !IsFiniteInRange(l.dir_y, -10.0f, 10.0f) ||
+            ((l.light_kind == 1u || l.light_kind == 2u) && std::hypot(l.dir_x, l.dir_y) < 1e-4f) ||
             !IsFiniteInRange(l.color_r, 0.0f, 10.0f) ||
             !IsFiniteInRange(l.color_g, 0.0f, 10.0f) ||
             !IsFiniteInRange(l.color_b, 0.0f, 10.0f) ||
@@ -279,6 +315,9 @@ bool ParseSbir1Buffer(
             !IsFiniteInRange(l.thermal_power_w, 0.0f, 5000.0f) ||
             !IsFiniteInRange(l.beam_radius, 0.01f, 50.0f)) {
             return Fail(out_error, "light record out of bounds");
+        }
+        if (!light_ids.insert(l.id).second) {
+            return Fail(out_error, "duplicate light id");
         }
         bp.lights.push_back(l);
     }

@@ -53,18 +53,24 @@ abstract class GoogleTokenFetcher {
 
 class RealGoogleTokenFetcher implements GoogleTokenFetcher {
   bool _initialized = false;
+  String? _initializedClientId;
   Future<void>? _initFuture;
 
   Future<void> _ensureInitialized(String serverClientId) {
-    if (_initialized) return Future<void>.value();
+    final trimmed = serverClientId.trim();
+    if (_initialized && (_initializedClientId == trimmed || trimmed.isEmpty)) {
+      return Future<void>.value();
+    }
     final pending = _initFuture;
     if (pending != null) return pending;
     final next = GoogleSignIn.instance
         .initialize(
-          serverClientId: serverClientId.isEmpty ? null : serverClientId,
+          serverClientId: trimmed.isEmpty ? null : trimmed,
         )
         .then((_) {
           _initialized = true;
+          _initializedClientId = trimmed;
+          _initFuture = null;
         })
         .catchError((Object error, StackTrace st) {
           _initFuture = null;
@@ -202,9 +208,9 @@ class AuthController extends Notifier<AuthState> {
       );
 
       try {
-        await syncService.startMonitoring();
+        await syncService.startMonitoring(autoSync: false);
         if (opRef.mounted && epoch == _opEpoch) {
-          await syncService.onReauthenticated(session);
+          await syncService.onReauthenticated(session, persistSession: false);
         }
       } catch (_) {}
       return true;

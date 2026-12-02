@@ -86,9 +86,14 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
         if (bytes == null || !mounted) return;
         try {
           final saved = await ref.read(pluginExporterChannelProvider).saveToDownloads(bytes: bytes, fileName: pkg.fileName);
-          _snack('保存しました: ${saved.relativePath}');
+          final location = saved.relativePath.trim().isNotEmpty
+              ? saved.relativePath
+              : (saved.displayName.trim().isNotEmpty ? saved.displayName : pkg.fileName);
+          _snack('保存しました: $location');
         } on PluginExportException catch (e) {
           _snack(e.message, error: true);
+        } catch (_) {
+          _snack('プラグインの保存に失敗しました', error: true);
         }
       });
 
@@ -104,6 +109,8 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
               );
         } on PluginExportException catch (e) {
           _snack(e.message, error: true);
+        } catch (_) {
+          _snack('プラグインの共有に失敗しました', error: true);
         }
       });
 
@@ -145,7 +152,7 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
           child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 1.6)),
         ),
         error: (err, _) => Center(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -155,6 +162,11 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
                 const Text('プラグイン情報を読み込めませんでした', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 4),
                 Text('$err', textAlign: TextAlign.center, style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted)),
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: () => ref.invalidate(pluginManifestProvider),
+                  child: const Text('再読み込み'),
+                ),
               ],
             ),
           ),
@@ -201,7 +213,11 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
               icon: _busyAction == 'save'
                   ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.6, color: DaytoolColors.background))
                   : const Icon(Icons.download_rounded, size: 17),
-              label: const Text('Download/DAYTOOL に保存'),
+              label: const Text(
+                'Download/DAYTOOL に保存',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ),
           const SizedBox(width: 10),
@@ -211,7 +227,7 @@ class _AiPluginScreenState extends ConsumerState<AiPluginScreen> {
             icon: _busyAction == 'share'
                 ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.6))
                 : const Icon(Icons.ios_share_rounded, size: 16),
-            label: const Text('共有'),
+            label: const Text('共有', maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
         ],
       ),
@@ -406,7 +422,9 @@ class _PackageTile extends StatelessWidget {
     return DaytoolPressable(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: DaytoolMotion.fast,
+        duration: DaytoolMotion.reduceMotion(context)
+            ? Duration.zero
+            : DaytoolMotion.fast,
         curve: DaytoolMotion.smooth,
         padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
         decoration: BoxDecoration(
@@ -582,14 +600,24 @@ class PluginManualScreen extends ConsumerWidget {
           child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 1.6)),
         ),
         error: (err, _) => Center(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),
-            child: Text(
-              err is PluginIntegrityException
-                  ? '説明書の改ざんまたは破損を検出したため表示を中止しました（SHA-256 不一致）'
-                  : '説明書を読み込めませんでした: $err',
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: DaytoolColors.danger, fontSize: 12.5),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  err is PluginIntegrityException
+                      ? '説明書の改ざんまたは破損を検出したため表示を中止しました（SHA-256 不一致）'
+                      : '説明書を読み込めませんでした: $err',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(color: DaytoolColors.danger, fontSize: 12.5),
+                ),
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: () => ref.invalidate(pluginManualProvider),
+                  child: const Text('再読み込み'),
+                ),
+              ],
             ),
           ),
         ),

@@ -53,8 +53,23 @@ class SecureSessionStore implements SessionStore {
       '$_sealPrefixV2$deviceId|$raw';
 
   Future<void> _clearSessionLocked() async {
-    await _storage.delete(key: _sessionKey);
-    await _storage.delete(key: _sessionMacKey);
+    Object? firstError;
+    StackTrace? firstStack;
+    try {
+      await _storage.delete(key: _sessionKey);
+    } catch (e, st) {
+      firstError = e;
+      firstStack = st;
+    }
+    try {
+      await _storage.delete(key: _sessionMacKey);
+    } catch (e, st) {
+      firstError ??= e;
+      firstStack ??= st;
+    }
+    if (firstError != null) {
+      Error.throwWithStackTrace(firstError, firstStack!);
+    }
   }
 
   @override
@@ -85,11 +100,15 @@ class SecureSessionStore implements SessionStore {
         // Lossless migration path for existing v1 MACs sealed directly over `raw`.
         final legacyV1Ok = await _security.verifyIntegrityHmac(raw, storedMac);
         if (legacyV1Ok) {
-          final upgradedMac = await _security.computeIntegrityHmac(
-            _v2MacInput(decoded.deviceId, raw),
-          );
-          if (upgradedMac != null && upgradedMac.isNotEmpty) {
-            await _storage.write(key: _sessionMacKey, value: upgradedMac);
+          try {
+            final upgradedMac = await _security.computeIntegrityHmac(
+              _v2MacInput(decoded.deviceId, raw),
+            );
+            if (upgradedMac != null && upgradedMac.isNotEmpty) {
+              await _storage.write(key: _sessionMacKey, value: upgradedMac);
+            }
+          } catch (_) {
+            // Opportunistic MAC upgrade failure must not invalidate a verified v1 session.
           }
           return decoded;
         }
@@ -114,8 +133,15 @@ class SecureSessionStore implements SessionStore {
             'Unable to compute hardware HMAC for session seal (Fail-Close).',
           );
         }
-        await _storage.write(key: _sessionKey, value: encoded);
-        await _storage.write(key: _sessionMacKey, value: mac);
+        try {
+          await _storage.write(key: _sessionKey, value: encoded);
+          await _storage.write(key: _sessionMacKey, value: mac);
+        } catch (_) {
+          try {
+            await _clearSessionLocked();
+          } catch (_) {}
+          rethrow;
+        }
       });
 
   @override
@@ -127,7 +153,7 @@ class SecureSessionStore implements SessionStore {
         if (cached != null && cached.isNotEmpty) {
           return cached;
         }
-        final existing = await _storage.read(key: _deviceIdKey);
+        final existing = (await _storage.read(key: _deviceIdKey))?.trim();
         if (existing != null && existing.isNotEmpty) {
           _cachedDeviceId = existing;
           return existing;
