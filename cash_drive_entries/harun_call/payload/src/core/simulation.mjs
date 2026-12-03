@@ -98,43 +98,71 @@ function computeReplayChecksum(obj) {
 /** Novel Idea #3: Compact deterministic input replay recorder (bounded strictly <= 64 KiB). */
 export class ChaosReplayRecorder {
   constructor(meta) {
+    const safeStage = STAGES.some((s) => s.id === meta?.stageId) ? meta.stageId : STAGES[0].id;
+    const safeDiff = Object.hasOwn(DIFFICULTIES, meta?.difficultyId) ? meta.difficultyId : "normal";
     this.meta = {
       v: 1,
-      stageId: meta.stageId,
-      difficultyId: meta.difficultyId,
-      seedHex: meta.seedHex,
-      createdAt: meta.createdAt || 0,
+      stageId: safeStage,
+      difficultyId: safeDiff,
+      seedHex: String(meta?.seedHex ?? "").slice(0, 64),
+      createdAt: Number.isFinite(meta?.createdAt) ? Math.floor(meta.createdAt) : 0,
     };
     this.events = []; // [tick, pad, flickCode]
   }
 
   record(tick, pad, flick) {
     if (this.events.length >= 4096) return;
-    const safeTick = Math.max(0, tick | 0);
+    const prevTick = this.events.length > 0 ? this.events[this.events.length - 1][0] : 0;
+    const rawTick = Number.isFinite(tick) ? Math.floor(tick) : prevTick;
+    const safeTick = Math.max(prevTick, Math.min(MAX_ENDLESS_REPLAY_TICKS, Math.max(0, rawTick)));
     const safePad = ((pad | 0) % 4 + 4) % 4;
     const fc = flick === "down" ? 1 : flick === "up" ? 2 : 0;
     this.events.push([safeTick, safePad, fc]);
   }
 
   serializeCapped(summary = {}) {
-    const clonedEvents = this.events.slice();
-    const obj = {
-      ...this.meta,
-      score: summary.score || 0,
-      rank: summary.rank || "C",
-      maxCombo: summary.maxCombo || 0,
-      durationTicks: Number.isInteger(summary.durationTicks) && summary.durationTicks > 0 ? summary.durationTicks : 0,
-      checksum: 0,
-      events: clonedEvents,
-    };
-    obj.checksum = computeReplayChecksum(obj);
-    let json = JSON.stringify(obj);
-    while (REPLAY_TEXT_ENCODER.encode(json).length > MAX_REPLAY_BYTES - 128 && obj.events.length > 0) {
-      obj.events.pop();
+    const safeScore = Number.isFinite(summary.score) && summary.score >= 0 ? Math.floor(summary.score) : 0;
+    const safeRank =
+      typeof summary.rank === "string" && summary.rank.length > 0 && summary.rank.length <= 4 && !summary.rank.includes("|")
+        ? summary.rank
+        : "C";
+    const safeMaxCombo =
+      Number.isInteger(summary.maxCombo) && summary.maxCombo >= 0 ? summary.maxCombo : 0;
+    const safeDuration =
+      Number.isInteger(summary.durationTicks) && summary.durationTicks > 0
+        ? Math.min(MAX_ENDLESS_REPLAY_TICKS, summary.durationTicks)
+        : 0;
+    const makePayload = (evCount) => {
+      const obj = {
+        ...this.meta,
+        score: safeScore,
+        rank: safeRank,
+        maxCombo: safeMaxCombo,
+        durationTicks: safeDuration,
+        checksum: 0,
+        events: this.events.slice(0, evCount),
+      };
       obj.checksum = computeReplayChecksum(obj);
-      json = JSON.stringify(obj);
+      return JSON.stringify(obj);
+    };
+    const byteCap = MAX_REPLAY_BYTES - 128;
+    let json = makePayload(this.events.length);
+    if (REPLAY_TEXT_ENCODER.encode(json).length <= byteCap) {
+      return json;
     }
-    return json;
+    let lo = 0;
+    let hi = this.events.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      const cand = makePayload(mid);
+      if (REPLAY_TEXT_ENCODER.encode(cand).length <= byteCap) {
+        lo = mid;
+        json = cand;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return makePayload(lo);
   }
 
   static parseVerified(rawJson) {
@@ -145,21 +173,42 @@ export class ChaosReplayRecorder {
     if (
       !obj ||
       typeof obj !== "object" ||
+      Array.isArray(obj) ||
       obj.v !== 1 ||
       typeof obj.stageId !== "string" ||
+      !STAGES.some((s) => s.id === obj.stageId) ||
       typeof obj.difficultyId !== "string" ||
+      !Object.hasOwn(DIFFICULTIES, obj.difficultyId) ||
       typeof obj.seedHex !== "string" ||
+      obj.seedHex.length > 128 ||
+      obj.seedHex.includes("|") ||
+      typeof obj.score !== "number" ||
+      !Number.isFinite(obj.score) ||
+      obj.score < 0 ||
+      typeof obj.rank !== "string" ||
+      obj.rank.length === 0 ||
+      obj.rank.length > 4 ||
+      obj.rank.includes("|") ||
+      typeof obj.maxCombo !== "number" ||
+      !Number.isInteger(obj.maxCombo) ||
+      obj.maxCombo < 0 ||
+      (obj.durationTicks !== undefined &&
+        (!Number.isInteger(obj.durationTicks) ||
+          obj.durationTicks < 0 ||
+          obj.durationTicks > MAX_ENDLESS_REPLAY_TICKS)) ||
       !Array.isArray(obj.events) ||
       obj.events.length > 4096
     ) {
       throw new Error("INVALID_REPLAY_FORMAT");
     }
+    let prevTick = 0;
     for (const ev of obj.events) {
       if (
         !Array.isArray(ev) ||
         ev.length !== 3 ||
         !Number.isInteger(ev[0]) ||
-        ev[0] < 0 ||
+        ev[0] < prevTick ||
+        ev[0] > MAX_ENDLESS_REPLAY_TICKS ||
         !Number.isInteger(ev[1]) ||
         ev[1] < 0 ||
         ev[1] > 3 ||
@@ -169,6 +218,7 @@ export class ChaosReplayRecorder {
       ) {
         throw new Error("INVALID_REPLAY_EVENT");
       }
+      prevTick = ev[0];
     }
     const expected = computeReplayChecksum(obj);
     if (obj.checksum !== expected) {
@@ -184,9 +234,9 @@ const FLICK_FROM_CODE = ["none", "down", "up"];
 export class HarunCallSimulation {
   constructor({ stageId = "stage1", difficultyId = "normal", seedHex = "0123456789abcdef0123456789abcdef" } = {}) {
     this.stage = STAGES.find((s) => s.id === stageId) || STAGES[0];
-    this.difficulty = DIFFICULTIES[difficultyId] || DIFFICULTIES.normal;
-    this.seedHex = seedHex;
-    this.prng = new Xoshiro128StarStar(seedHex);
+    this.difficulty = Object.hasOwn(DIFFICULTIES, difficultyId) ? DIFFICULTIES[difficultyId] : DIFFICULTIES.normal;
+    this.seedHex = String(seedHex ?? "0123456789abcdef0123456789abcdef").slice(0, 64);
+    this.prng = new Xoshiro128StarStar(this.seedHex);
     this.thermal = new ThermalAutomaton2D(THERMAL_GRID_SIZE);
     this.recorder = new ChaosReplayRecorder({
       stageId: this.stage.id,
@@ -248,7 +298,7 @@ export class HarunCallSimulation {
     this.tick += 1;
     const validExternal =
       typeof externalSongSec === "number" && Number.isFinite(externalSongSec) && externalSongSec >= 0;
-    this.songSec = validExternal ? externalSongSec : this.tick * FIXED_DT;
+    this.songSec = validExternal ? Math.max(this.songSec, externalSongSec) : this.tick * FIXED_DT;
 
     if (this.feverTicks > 0) this.feverTicks -= 1;
     if (this.overheatLockTicks > 0) this.overheatLockTicks -= 1;

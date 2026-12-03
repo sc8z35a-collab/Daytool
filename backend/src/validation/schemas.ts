@@ -217,13 +217,34 @@ const TOOL_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 export async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
   const contentType = request.headers.get('content-type');
-  if (contentType !== null) {
-    const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
-    if (mediaType !== 'application/json') {
+  if (contentType === null) {
+    throw new HttpError(
+      415,
+      'UNSUPPORTED_MEDIA_TYPE',
+      'Content-Type header must be application/json.',
+    );
+  }
+  const [rawMediaType, ...params] = contentType.split(';');
+  const mediaType = rawMediaType?.trim().toLowerCase() ?? '';
+  if (mediaType !== 'application/json') {
+    throw new HttpError(
+      415,
+      'UNSUPPORTED_MEDIA_TYPE',
+      'Content-Type must be application/json.',
+    );
+  }
+  for (const param of params) {
+    const trimmedParam = param.trim();
+    if (!trimmedParam) continue;
+    const eq = trimmedParam.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmedParam.slice(0, eq).trim().toLowerCase();
+    const val = trimmedParam.slice(eq + 1).trim().replace(/^"|"$/g, '').toLowerCase();
+    if (key === 'charset' && val !== 'utf-8') {
       throw new HttpError(
         415,
         'UNSUPPORTED_MEDIA_TYPE',
-        'Content-Type must be application/json.',
+        'Content-Type charset must be utf-8.',
       );
     }
   }

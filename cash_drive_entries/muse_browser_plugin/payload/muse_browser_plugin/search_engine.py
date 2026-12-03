@@ -19,6 +19,7 @@ import concurrent.futures
 import html
 from html.parser import HTMLParser
 import json
+import math
 import os
 import re
 import signal
@@ -36,10 +37,12 @@ from typing import Any, Callable
 
 from .config import PluginConfig
 from .security import (
-    SafeRedirectHandler,
+    build_safe_opener,
     detect_muse_environment,
     ensure_loopback_no_proxy,
+    read_response_bounded,
     sanitize_untrusted_text,
+    validate_url_and_resolve,
     wrap_untrusted_content,
 )
 from .telemetry import TelemetryLogger
@@ -62,6 +65,7 @@ _TRACKING_PARAMS = frozenset(
 )
 _XML_UNSAFE_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _SECRET_QUERY_RE = re.compile(r"(?i)([?&](?:key|api_key|apikey|token|secret)=)[^&\s]+")
+_AUTH_TOKEN_RE = re.compile(r"(?i)\b((?:Bearer|Bot|Token)\s+)[A-Za-z0-9._~+/=-]{6,}")
 
 
 @dataclass
@@ -82,7 +86,7 @@ def canonicalize_url(url: str) -> str:
     try:
         parsed = urllib.parse.urlsplit(raw)
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port
     except ValueError:
         return raw
@@ -107,6 +111,15 @@ def canonicalize_url(url: str) -> str:
 
 def rrf_fuse(hits_by_engine: dict[str, list[SearchHit]], *, k: int = 60, limit: int = 10) -> list[SearchHit]:
     """Reciprocal Rank Fusion (RRF) across heterogeneous search engines."""
+    if isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k) or k < 1:
+        safe_k = 60
+    else:
+        safe_k = max(1, int(k))
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit):
+        safe_limit = 10
+    else:
+        safe_limit = max(1, min(100, int(limit)))
+
     merged: dict[str, SearchHit] = {}
     for engine_name, hits in hits_by_engine.items():
         seen_in_engine: set[str] = set()
@@ -120,7 +133,7 @@ def rrf_fuse(hits_by_engine: dict[str, list[SearchHit]], *, k: int = 60, limit: 
             if key in seen_in_engine:
                 continue
             seen_in_engine.add(key)
-            contrib = 1.0 / (k + idx)
+            contrib = 1.0 / (safe_k + idx)
             if key not in merged:
                 merged[key] = SearchHit(
                     title=hit.title,
@@ -144,7 +157,7 @@ def rrf_fuse(hits_by_engine: dict[str, list[SearchHit]], *, k: int = 60, limit: 
 
     ranked = sorted(merged.values(), key=lambda h: (-h.score, h.rank))
     out: list[SearchHit] = []
-    for pos, item in enumerate(ranked[: max(1, limit)], start=1):
+    for pos, item in enumerate(ranked[:safe_limit], start=1):
         item.rank = pos
         item.score = round(item.score, 6)
         out.append(item)
@@ -158,30 +171,49 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+def _decompress_single_bounded(raw: bytes, wbits: int, max_bytes: int) -> bytes:
+    decomp = zlib.decompressobj(wbits)
+    out = bytearray()
+    mv = memoryview(raw)
+    step = 65_536
+    hit_cap = False
+    for off in range(0, len(mv), step):
+        remaining = max_bytes - len(out)
+        if remaining <= 0:
+            hit_cap = True
+            break
+        out.extend(decomp.decompress(mv[off : off + step], remaining))
+        if decomp.unconsumed_tail:
+            hit_cap = True
+            break
+    if not hit_cap and len(out) < max_bytes and not decomp.unconsumed_tail:
+        tail = decomp.flush()
+        out.extend(tail[: max_bytes - len(out)])
+    return bytes(out)
+
+
 def _decompress_search_bytes(raw: bytes, encoding: str, max_bytes: int) -> bytes:
-    enc = encoding.strip().lower()
-    if not enc or enc == "identity":
-        return raw[:max_bytes]
-    try:
-        if enc in ("gzip", "x-gzip"):
-            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-        elif enc == "deflate":
-            decomp = zlib.decompressobj(zlib.MAX_WBITS)
-        else:
-            return raw[:max_bytes]
-        out = decomp.decompress(raw, max_bytes)
-        if len(out) < max_bytes:
-            out += decomp.flush(max_bytes - len(out))
-        return out[:max_bytes]
-    except zlib.error:
-        if enc == "deflate":
-            try:
-                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
-                out = decomp.decompress(raw, max_bytes)
-                return out[:max_bytes]
-            except zlib.error:
-                return raw[:max_bytes]
-        return raw[:max_bytes]
+    cap = max(1024, int(max_bytes))
+    encodings = [e.strip().lower() for e in (encoding or "").split(",") if e.strip()]
+    if not encodings:
+        return raw[:cap]
+    if len(encodings) > 3:
+        raise ValueError(f"EXCESSIVE_CONTENT_ENCODING_DEPTH:{len(encodings)}")
+    data = raw
+    for enc in reversed(encodings):
+        if enc in ("", "identity"):
+            continue
+        try:
+            if enc in ("gzip", "x-gzip"):
+                data = _decompress_single_bounded(data, 16 + zlib.MAX_WBITS, cap)
+            elif enc == "deflate":
+                try:
+                    data = _decompress_single_bounded(data, zlib.MAX_WBITS, cap)
+                except zlib.error:
+                    data = _decompress_single_bounded(data, -zlib.MAX_WBITS, cap)
+        except (zlib.error, OSError, EOFError):
+            return raw[:cap]
+    return data[:cap]
 
 
 def _http_get_text(
@@ -192,6 +224,7 @@ def _http_get_text(
     bypass_proxy: bool = False,
     max_bytes: int = 2 * 1024 * 1024,
 ) -> tuple[int, str]:
+    validated = validate_url_and_resolve(url, allow_local_host=bypass_proxy)
     req_headers = {
         "User-Agent": (
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -202,19 +235,17 @@ def _http_get_text(
     }
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers, method="GET")
-    handlers: list[Any] = [
-        SafeRedirectHandler(max_redirects=5, allow_local_host=bypass_proxy),
-        urllib.request.HTTPSHandler(context=_ssl_context()),
-    ]
-    if bypass_proxy:
-        handlers.append(urllib.request.ProxyHandler({}))
-    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(validated.url, headers=req_headers, method="GET")
+    opener, _ = build_safe_opener(
+        validated,
+        ssl_context=_ssl_context(),
+        max_redirects=5,
+        allow_local_host=bypass_proxy,
+        bypass_proxy=bypass_proxy,
+    )
     with opener.open(req, timeout=timeout) as resp:
         status = int(getattr(resp, "status", 200))
-        data = resp.read(max_bytes + 1)
-        if len(data) > max_bytes:
-            data = data[:max_bytes]
+        data = read_response_bounded(resp, max_bytes=max_bytes, timeout_sec=timeout)
         enc = resp.headers.get("Content-Encoding", "") if resp.headers else ""
         decoded_bytes = _decompress_search_bytes(data, enc, max_bytes)
         return status, decoded_bytes.decode("utf-8", errors="replace")
@@ -302,25 +333,52 @@ class SearxngManager:
                 stderr=lf,
                 start_new_session=True,
             )
-        pid_fd = os.open(
-            str(self._pid_file),
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
-        with os.fdopen(pid_fd, "w", encoding="utf-8") as pf:
-            pf.write(str(proc.pid))
-        deadline = time.monotonic() + wait_sec
+        try:
+            pid_fd = os.open(
+                str(self._pid_file),
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            with os.fdopen(pid_fd, "w", encoding="utf-8") as pf:
+                pf.write(str(proc.pid))
+        except OSError:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            return {"ok": False, "error": "PID_FILE_WRITE_FAILED", **self.status()}
+        deadline = time.monotonic() + max(0.2, float(wait_sec))
         while time.monotonic() < deadline:
             exit_code = proc.poll()
             if exit_code is not None:
+                if self._pid_file.is_file() and not self._pid_file.is_symlink():
+                    try:
+                        self._pid_file.unlink()
+                    except OSError:
+                        pass
                 return {"ok": False, "error": f"SEARXNG_EXITED_{exit_code}", **self.status()}
             if self.is_healthy(timeout=1.0):
                 return {"ok": True, "started": True, **self.status()}
             time.sleep(0.35)
+        # Cleanly terminate hung startup process so it does not leak or trigger ResourceWarning
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        if self._pid_file.is_file() and not self._pid_file.is_symlink():
+            try:
+                self._pid_file.unlink()
+            except OSError:
+                pass
         return {"ok": False, "error": "SEARXNG_START_TIMEOUT", **self.status()}
 
     def stop(self) -> dict[str, Any]:
         pid = self._read_pid()
+        still_alive = False
         if pid and _pid_is_searxng(pid):
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -328,14 +386,21 @@ class SearxngManager:
                     if not _pid_alive(pid):
                         break
                     time.sleep(0.1)
+                if _pid_alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+                    for _ in range(5):
+                        if not _pid_alive(pid):
+                            break
+                        time.sleep(0.05)
+                still_alive = _pid_alive(pid)
             except OSError:
-                pass
-        if self._pid_file.is_file() and not self._pid_file.is_symlink():
+                still_alive = _pid_alive(pid)
+        if not still_alive and self._pid_file.is_file() and not self._pid_file.is_symlink():
             try:
                 self._pid_file.unlink()
             except OSError:
                 pass
-        return {"ok": True, **self.status()}
+        return {"ok": not still_alive, **self.status()}
 
     def _read_pid(self) -> int | None:
         if not self._pid_file.is_file() or self._pid_file.is_symlink():
@@ -364,10 +429,10 @@ def _pid_is_searxng(pid: int) -> bool:
     if cmdline_path.is_file():
         try:
             raw = cmdline_path.read_bytes().decode("utf-8", errors="ignore").lower()
-            return "searx" in raw
+            return "searx.webapp" in raw or "searxng" in raw
         except OSError:
             return False
-    return True
+    return False
 
 
 # --- Individual Engine Query Adapters ---
@@ -484,7 +549,10 @@ def query_duckduckgo_html(
     for idx, (raw_href, raw_title, raw_snip) in enumerate(parser.results[:20], start=1):
         href = html.unescape(raw_href)
         if "uddg=" in href:
-            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+            except ValueError:
+                qs = {}
             if "uddg" in qs and qs["uddg"]:
                 href = qs["uddg"][0]
         if href.startswith("//"):
@@ -630,8 +698,9 @@ def query_hackernews(
         if not isinstance(it, dict):
             continue
         title = str(it.get("title") or it.get("story_title") or "").strip()
-        oid = str(it.get("objectID") or "")
-        link = str(it.get("url") or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")).strip()
+        oid = str(it.get("objectID") or "").strip()
+        fallback_hn = f"https://news.ycombinator.com/item?id={urllib.parse.quote(oid, safe='')}" if oid else ""
+        link = str(it.get("url") or fallback_hn).strip()
         pts = it.get("points", 0)
         if title and link:
             hits.append(
@@ -770,10 +839,12 @@ def _collapse_ws(text: str) -> str:
 
 def _scrub_engine_error(raw_err: str, secrets_to_mask: tuple[str, ...]) -> str:
     cleaned = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", raw_err)
+    cleaned = _AUTH_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     for sec in secrets_to_mask:
         if sec:
             cleaned = cleaned.replace(sec, "[REDACTED]")
             cleaned = cleaned.replace(urllib.parse.quote_plus(sec), "[REDACTED]")
+            cleaned = cleaned.replace(urllib.parse.quote(sec, safe=""), "[REDACTED]")
     return cleaned[:180]
 
 
@@ -904,17 +975,21 @@ class MetaSearchOrchestrator:
         for item in fused:
             t_clean, t_warn, _ = sanitize_untrusted_text(item.title)
             s_clean, s_warn, _ = sanitize_untrusted_text(item.snippet)
+            u_clean, u_warn, _ = sanitize_untrusted_text(item.url)
+            p_clean, p_warn, _ = sanitize_untrusted_text(item.published)
             all_warnings.extend(t_warn)
             all_warnings.extend(s_warn)
+            all_warnings.extend(u_warn)
+            all_warnings.extend(p_warn)
             sanitized_results.append(
                 {
                     "rank": item.rank,
                     "title": t_clean,
-                    "url": item.url,
+                    "url": u_clean,
                     "snippet": s_clean,
                     "engines": item.engines,
                     "rrf_score": item.score,
-                    "published": item.published,
+                    "published": p_clean,
                 }
             )
 

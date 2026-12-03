@@ -32,6 +32,7 @@ interface DecodeResponse {
     appIntegrity?: {
       appRecognitionVerdict?: string;
       packageName?: string;
+      certificateSha256Digest?: string[];
     };
     deviceIntegrity?: {
       deviceRecognitionVerdict?: string[];
@@ -47,6 +48,11 @@ interface DecodeResponse {
 const MAX_INTEGRITY_AGE_MS = 5 * 60 * 1000;
 const MAX_INTEGRITY_FUTURE_SKEW_MS = 60 * 1000;
 const PLAY_INTEGRITY_FETCH_TIMEOUT_MS = 10_000;
+const MAX_PLAY_INTEGRITY_RESPONSE_BYTES = 256 * 1024;
+const MAX_INTEGRITY_TOKEN_LENGTH = 16_384;
+const MAX_REQUEST_HASH_LENGTH = 512;
+const ANDROID_PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const BLOCKED_ACCESS_RISK_SIGNALS = new Set([
   'UNKNOWN_CAPTURING',
   'UNKNOWN_CONTROLLING',
@@ -69,25 +75,106 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel();
+            throw new Error('Play Integrity response exceeds size limit');
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(merged);
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new Error('Play Integrity response exceeds size limit');
+  }
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf);
+}
+
+function normalizeCertDigestToHex(raw: string): string | null {
+  const trimmed = raw.trim();
+  const hexCandidate = trimmed.replace(/:/g, '').toLowerCase();
+  if (SHA256_HEX_RE.test(hexCandidate)) {
+    return hexCandidate;
+  }
+  // Google Play Integrity encodes certificateSha256Digest as base64url (no padding) of 32 SHA-256 bytes.
+  let b64 = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    return null;
+  }
+  const rem = b64.length % 4;
+  if (rem === 1) return null;
+  if (rem !== 0) b64 += '='.repeat(4 - rem);
+  try {
+    const bin = atob(b64);
+    if (bin.length !== 32) return null;
+    let hex = '';
+    for (let i = 0; i < bin.length; i++) {
+      hex += bin.charCodeAt(i).toString(16).padStart(2, '0');
+    }
+    return hex;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyPlayIntegrityToken(options: {
   integrityToken: string;
   expectedPackageName: string;
   expectedRequestHash: string;
   accessToken: string;
+  expectedSigningDigests?: string[];
   requireStrongIntegrity?: boolean;
   fetcher?: typeof fetch;
   nowMs?: number;
 }): Promise<PlayIntegrityVerdict> {
   if (
-    !options.expectedPackageName.trim() ||
-    /[\s\x00-\x1f\x7f]/.test(options.expectedPackageName) ||
+    !ANDROID_PACKAGE_RE.test(options.expectedPackageName) ||
+    options.expectedPackageName.length > 255 ||
     !options.accessToken.trim() ||
-    /[\r\n\x00]/.test(options.accessToken)
+    /[\s\x00-\x1f\x7f]/.test(options.accessToken)
   ) {
     throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid Play Integrity verifier configuration.');
   }
-  if (!options.integrityToken.trim() || !options.expectedRequestHash.trim()) {
-    throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing Play Integrity token or request hash.');
+  if (
+    !options.integrityToken.trim() ||
+    options.integrityToken.length > MAX_INTEGRITY_TOKEN_LENGTH ||
+    !options.expectedRequestHash.trim() ||
+    options.expectedRequestHash.length > MAX_REQUEST_HASH_LENGTH
+  ) {
+    throw new HttpError(401, 'PLAY_INTEGRITY_INVALID', 'Missing or oversized Play Integrity token or request hash.');
+  }
+
+  let normalizedAllowedDigests: string[] | undefined;
+  if (options.expectedSigningDigests && options.expectedSigningDigests.length > 0) {
+    normalizedAllowedDigests = [];
+    for (const d of options.expectedSigningDigests) {
+      const hex = normalizeCertDigestToHex(d);
+      if (!hex) {
+        throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid EXPECTED_SIGNING_SHA256 entry.');
+      }
+      normalizedAllowedDigests.push(hex);
+    }
   }
 
   const fetcher = options.fetcher ?? fetch;
@@ -99,6 +186,7 @@ export async function verifyPlayIntegrityToken(options: {
   try {
     const fetchInit: RequestInit = {
       method: 'POST',
+      redirect: 'error',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${options.accessToken}`,
@@ -127,7 +215,8 @@ export async function verifyPlayIntegrityToken(options: {
 
   let parsed: DecodeResponse;
   try {
-    const raw: unknown = await res.json();
+    const rawText = await readBoundedResponseText(res, MAX_PLAY_INTEGRITY_RESPONSE_BYTES);
+    const raw: unknown = JSON.parse(rawText);
     if (!isPlainObject(raw)) {
       throw new Error('Non-object JSON');
     }
@@ -157,6 +246,7 @@ export async function verifyPlayIntegrityToken(options: {
   const ts = /^\d+$/.test(rawTs) ? Number(rawTs) : Number.NaN;
   if (
     !Number.isSafeInteger(ts) ||
+    ts <= 0 ||
     nowMs - ts > MAX_INTEGRITY_AGE_MS ||
     ts - nowMs > MAX_INTEGRITY_FUTURE_SKEW_MS
   ) {
@@ -175,6 +265,26 @@ export async function verifyPlayIntegrityToken(options: {
   const appRecognized = appIntegrity?.appRecognitionVerdict === 'PLAY_RECOGNIZED';
   if (!appRecognized) {
     throw new HttpError(401, 'PLAY_INTEGRITY_UNRECOGNIZED_APP', 'App is not PLAY_RECOGNIZED.');
+  }
+
+  if (normalizedAllowedDigests && normalizedAllowedDigests.length > 0) {
+    const rawDigests = appIntegrity?.certificateSha256Digest;
+    const reportedHexDigests = Array.isArray(rawDigests)
+      ? rawDigests
+          .filter((d): d is string => typeof d === 'string')
+          .map((d) => normalizeCertDigestToHex(d))
+          .filter((d): d is string => d !== null)
+      : [];
+    const matched = reportedHexDigests.some((reported) =>
+      normalizedAllowedDigests.some((allowed) => constantTimeEqual(reported, allowed)),
+    );
+    if (!matched) {
+      throw new HttpError(
+        401,
+        'PLAY_INTEGRITY_SIGNING_MISMATCH',
+        'Play Integrity signing certificate digest mismatch.',
+      );
+    }
   }
 
   const deviceIntegrityObj = isPlainObject(payload.deviceIntegrity)
