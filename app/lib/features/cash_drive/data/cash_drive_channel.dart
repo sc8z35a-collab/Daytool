@@ -12,15 +12,54 @@ class CashDriveChannel {
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/cash_drive_events');
   static Stream<Map<String, dynamic>>? _runtimeEventsStream;
 
-  static Map<String, dynamic> _asStringMap(Map<dynamic, dynamic> raw) =>
-      raw.map((k, v) => MapEntry(k.toString(), v));
+  static Map<String, dynamic> _asStringMap(Object? raw) {
+    if (raw is! Map) return const <String, dynamic>{};
+    final out = <String, dynamic>{};
+    raw.forEach((k, v) {
+      if (k != null) {
+        out[k.toString()] = v;
+      }
+    });
+    return out;
+  }
 
   Stream<Map<String, dynamic>> runtimeEvents() {
-    return _runtimeEventsStream ??= _events
-        .receiveBroadcastStream()
-        .where((e) => e is Map)
-        .map((e) => _asStringMap(e as Map))
-        .asBroadcastStream();
+    if (_runtimeEventsStream != null) {
+      return _runtimeEventsStream!;
+    }
+    StreamSubscription<dynamic>? upstream;
+    late final StreamController<Map<String, dynamic>> controller;
+    controller = StreamController<Map<String, dynamic>>.broadcast(
+      onListen: () {
+        upstream ??= _events.receiveBroadcastStream().listen(
+          (e) {
+            if (e is Map && !controller.isClosed) {
+              controller.add(_asStringMap(e));
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (!controller.isClosed) {
+              controller.addError(err, st);
+            }
+          },
+        );
+      },
+      onCancel: () {
+        final sub = upstream;
+        upstream = null;
+        if (sub != null) {
+          unawaited(sub.cancel());
+        }
+        if (identical(_runtimeEventsStream, controller.stream)) {
+          _runtimeEventsStream = null;
+        }
+        if (!controller.isClosed) {
+          unawaited(controller.close());
+        }
+      },
+    );
+    _runtimeEventsStream = controller.stream;
+    return controller.stream;
   }
 
   Future<void> enterCashDrive() async {
@@ -35,24 +74,23 @@ class CashDriveChannel {
     required String expectedManifestSha256,
     required String trustTier,
   }) async {
-    final raw = await _methods.invokeMapMethod<String, dynamic>('probeEnvironment', {
+    final raw = await _methods.invokeMethod<Object?>('probeEnvironment', {
       'expectedManifestSha256': expectedManifestSha256,
       'trustTier': trustTier,
     });
-    return CashDriveEnvironment.fromMap(raw ?? const {});
+    return CashDriveEnvironment.fromMap(_asStringMap(raw));
   }
 
   Future<Map<String, CashDriveEntryRuntimeState>> getRuntimeStates() async {
-    final raw = await _methods.invokeMapMethod<String, dynamic>('getRuntimeStates');
-    if (raw == null) return const {};
+    final raw = await _methods.invokeMethod<Object?>('getRuntimeStates');
+    if (raw is! Map) return const {};
     final out = <String, CashDriveEntryRuntimeState>{};
-    for (final e in raw.entries) {
-      if (e.value is Map) {
-        out[e.key] = CashDriveEntryRuntimeState.fromMap(
-          _asStringMap(e.value as Map),
-        );
+    raw.forEach((k, v) {
+      if (k != null && v is Map) {
+        final key = k.toString();
+        out[key] = CashDriveEntryRuntimeState.fromMap(_asStringMap(v));
       }
-    }
+    });
     return out;
   }
 
@@ -72,12 +110,12 @@ class CashDriveChannel {
   }
 
   Future<List<CashDriveFailureCapsule>> listFailureCapsules(String entryId) async {
-    final raw = await _methods.invokeListMethod<dynamic>('listFailureCapsules', {
+    final raw = await _methods.invokeMethod<Object?>('listFailureCapsules', {
       'entryId': entryId,
     });
-    if (raw == null) return const [];
+    if (raw is! List) return const [];
     return raw
-        .whereType<Map>()
+        .whereType<Map<Object?, Object?>>()
         .map((m) => CashDriveFailureCapsule.fromMap(_asStringMap(m)))
         .toList(growable: false);
   }
@@ -106,21 +144,31 @@ class CashDriveChannel {
     required String entryId,
     required Uint8List passphraseBytes,
   }) async {
-    final res = await _methods.invokeMapMethod<String, dynamic>('exportSnapshotSaf', {
-      'entryId': entryId,
-      'passphrase': passphraseBytes,
-    });
-    return res ?? const {'cancelled': true};
+    try {
+      final raw = await _methods.invokeMethod<Object?>('exportSnapshotSaf', {
+        'entryId': entryId,
+        'passphrase': passphraseBytes,
+      });
+      if (raw is! Map) return const {'cancelled': true};
+      return _asStringMap(raw);
+    } finally {
+      passphraseBytes.fillRange(0, passphraseBytes.length, 0);
+    }
   }
 
   Future<Map<String, dynamic>> importSnapshotSaf({
     String entryId = '',
     required Uint8List passphraseBytes,
   }) async {
-    final res = await _methods.invokeMapMethod<String, dynamic>('importSnapshotSaf', {
-      'entryId': entryId,
-      'passphrase': passphraseBytes,
-    });
-    return res ?? const {'cancelled': true};
+    try {
+      final raw = await _methods.invokeMethod<Object?>('importSnapshotSaf', {
+        'entryId': entryId,
+        'passphrase': passphraseBytes,
+      });
+      if (raw is! Map) return const {'cancelled': true};
+      return _asStringMap(raw);
+    } finally {
+      passphraseBytes.fillRange(0, passphraseBytes.length, 0);
+    }
   }
 }

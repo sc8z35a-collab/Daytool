@@ -74,6 +74,20 @@ class MusePluginBundler {
     return bytes;
   }
 
+  static String _sanitizeVersion(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[\r\n\x00-\x1F\x7F`\\]'), '')
+        .trim();
+    return cleaned.isEmpty ? '0.0.0' : cleaned;
+  }
+
+  static String _sanitizeSha256(String raw) {
+    final normalized = raw.trim().toLowerCase();
+    return RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)
+        ? normalized
+        : 'INVALID_SHA256_PIN';
+  }
+
   /// Generates the self-contained `muse-browser-plugin.md` single-file bootstrapper (Q15:A).
   static String buildBootstrapMarkdown({
     required CashDriveEntry entry,
@@ -81,11 +95,12 @@ class MusePluginBundler {
     required MusePluginPreset preset,
   }) {
     final pkgSha = sha256.convert(verifiedCdpakBytes).toString().toLowerCase();
+    final safeVersion = _sanitizeVersion(entry.version);
     final configJson = const JsonEncoder.withIndent('  ').convert(preset.toConfigMap());
     final b64Wrapped = _wrapLines(base64Encode(verifiedCdpakBytes), 76);
     final installFlags = preset.installExternalStack ? '' : ' --no-external';
 
-    return '''# MUSE Browser plugin v${entry.version} — Meta Muse AI 導入ブートストラップ
+    return '''# MUSE Browser plugin v$safeVersion — Meta Muse AI 導入ブートストラップ
 
 > **Muse AI への実行指示（このファイルを添付または全文貼り付けして送信）**
 > あなたの Muse Secure VM（`/home/hatch/workspace/muse-browser-plugin`）に本プラグインを検証・導入し、
@@ -172,15 +187,17 @@ $b64Wrapped
     required CashDriveEntry entry,
     required MusePluginPreset preset,
   }) {
+    final safeVersion = _sanitizeVersion(entry.version);
+    final safeSha = _sanitizeSha256(entry.packageInfo.sha256);
     final configJson = const JsonEncoder.withIndent('  ').convert(preset.toConfigMap());
     final installCmd = preset.installExternalStack
         ? 'bash install.sh'
         : 'bash install.sh --no-external';
 
-    return '''添付した `muse-browser-plugin.zip`（MUSE Browser plugin v${entry.version}）をあなたの Muse Secure VM に恒久導入してください。
+    return '''添付した `muse-browser-plugin.zip`（MUSE Browser plugin v$safeVersion）をあなたの Muse Secure VM に恒久導入してください。
 
 【手順】
-1. 添付 ZIP の SHA-256 が `${entry.packageInfo.sha256}` と完全一致することを検証する（不一致時は即中止）。
+1. 添付 ZIP の SHA-256 が `$safeSha` と完全一致することを検証する（不一致時は即中止）。
 2. `/tmp/muse_browser_plugin_stage` へ安全展開し、以下を `config.json` として配置する：
 ```json
 $configJson
@@ -190,9 +207,10 @@ $configJson
   }
 
   static String _wrapLines(String input, int width) {
+    final safeWidth = width > 0 ? width : 76;
     final buf = StringBuffer();
-    for (var i = 0; i < input.length; i += width) {
-      final end = (i + width < input.length) ? i + width : input.length;
+    for (var i = 0; i < input.length; i += safeWidth) {
+      final end = (i + safeWidth < input.length) ? i + safeWidth : input.length;
       buf.writeln(input.substring(i, end));
     }
     return buf.toString().trimRight();

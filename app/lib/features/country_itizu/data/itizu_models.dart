@@ -88,6 +88,43 @@ const String kItizuGenesisHashSha512 =
     '0000000000000000000000000000000000000000000000000000000000000000'
     '0000000000000000000000000000000000000000000000000000000000000000';
 
+const int _kItizuMaxDateTimeMs = 8640000000000000;
+final RegExp _kItizuHex64Re = RegExp(r'^[0-9a-fA-F]{64}$');
+final RegExp _kItizuXmlInvalidCtrlRe = RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]');
+
+String _itizuStr(Object? raw, [String fallback = '']) =>
+    raw is String ? raw : fallback;
+
+bool _itizuBool(Object? raw, [bool fallback = false]) =>
+    raw is bool ? raw : fallback;
+
+int _itizuInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  return raw.toInt();
+}
+
+int _itizuNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final v = raw.toInt();
+  return v < 0 ? 0 : v;
+}
+
+double _itizuDouble(Object? raw, [double fallback = 0.0]) {
+  if (raw is! num) return fallback;
+  final d = raw.toDouble();
+  return d.isFinite ? d : fallback;
+}
+
+double _itizuNonNegDouble(Object? raw, [double fallback = 0.0]) {
+  final d = _itizuDouble(raw, fallback);
+  return d < 0.0 ? 0.0 : d;
+}
+
+DateTime _itizuSafeUtcFromMs(int ms) {
+  final clamped = ms.clamp(-_kItizuMaxDateTimeMs, _kItizuMaxDateTimeMs);
+  return DateTime.fromMillisecondsSinceEpoch(clamped, isUtc: true);
+}
+
 class ItizuSpot {
   const ItizuSpot({
     required this.id,
@@ -114,20 +151,45 @@ class ItizuSpot {
   final List<double> horizonProfileDeg;
 
   factory ItizuSpot.fromJson(Map<String, dynamic> j) {
-    final rawH = (j['horizonProfileDeg'] as List<dynamic>? ?? const <dynamic>[])
-        .map((e) => (e as num).toDouble())
-        .toList();
+    final id = _itizuStr(j['id']).trim();
+    final name = _itizuStr(j['name']).trim();
+    final municipality = _itizuStr(j['municipality']).trim();
+    final areaGroup = _itizuStr(j['areaGroup']).trim();
+    final rawLat = j['lat'];
+    final rawLon = j['lon'];
+    if (id.isEmpty ||
+        name.isEmpty ||
+        rawLat is! num ||
+        rawLon is! num ||
+        !rawLat.isFinite ||
+        !rawLon.isFinite) {
+      throw const ItizuSpotCatalogIntegrityException('スポット項目に必須フィールド欠落または不正座標があります');
+    }
+    final lat = rawLat.toDouble();
+    final lon = rawLon.toDouble();
+    if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+      throw const ItizuSpotCatalogIntegrityException('スポット座標が緯度・経度範囲外です');
+    }
+    final rawHList = j['horizonProfileDeg'];
+    final List<double> horizon;
+    if (rawHList is List && rawHList.length == 36) {
+      horizon = rawHList
+          .map((e) => _itizuDouble(e, 10.0).clamp(0.0, 89.0))
+          .toList(growable: false);
+    } else {
+      horizon = List<double>.filled(36, 10.0);
+    }
     return ItizuSpot(
-      id: j['id'] as String,
-      name: j['name'] as String,
-      municipality: j['municipality'] as String,
-      areaGroup: j['areaGroup'] as String,
-      lat: (j['lat'] as num).toDouble(),
-      lon: (j['lon'] as num).toDouble(),
-      elevationM: (j['elevationM'] as num).toDouble(),
-      surfaceHint: j['surfaceHint'] as String? ?? 'paved',
-      note: j['note'] as String? ?? '',
-      horizonProfileDeg: rawH.length == 36 ? rawH : List<double>.filled(36, 10.0),
+      id: id,
+      name: name,
+      municipality: municipality,
+      areaGroup: areaGroup,
+      lat: lat,
+      lon: lon,
+      elevationM: _itizuDouble(j['elevationM'], 0.0),
+      surfaceHint: _itizuStr(j['surfaceHint'], 'paved'),
+      note: _itizuStr(j['note']),
+      horizonProfileDeg: horizon,
     );
   }
 }
@@ -175,26 +237,54 @@ class ItizuSpotCatalog {
     bool enforcePin = true,
   }) {
     final digest = crypto.sha256.convert(bytes).toString().toLowerCase();
-    if (enforcePin && digest != kExpectedItizuSpotDbSha256.toLowerCase()) {
+    final expectedPin = kExpectedItizuSpotDbSha256.trim().toLowerCase();
+    if (enforcePin && (!_kItizuHex64Re.hasMatch(expectedPin) || digest != expectedPin)) {
       throw ItizuSpotCatalogIntegrityException(
         'スポットDB整合性検証エラー（期待ハッシュ不一致: $digest）',
       );
     }
-    final decoded = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
-    final rawSpots = decoded['spots'] as List<dynamic>? ?? const <dynamic>[];
-    final spots = rawSpots
-        .whereType<Map<String, dynamic>>()
-        .map(ItizuSpot.fromJson)
-        .toList(growable: false);
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(bytes));
+    } catch (_) {
+      throw const ItizuSpotCatalogIntegrityException('スポットDB JSON 解析エラー');
+    }
+    if (decoded is! Map<String, dynamic>) {
+      throw const ItizuSpotCatalogIntegrityException('スポットDB ルートJSON形式不正');
+    }
+    final rawSpots = decoded['spots'];
+    if (rawSpots is! List) {
+      throw const ItizuSpotCatalogIntegrityException('スポット配列が欠落しています');
+    }
+    final spots = <ItizuSpot>[];
+    final seenIds = <String>{};
+    for (final item in rawSpots) {
+      if (item is! Map) {
+        if (enforcePin) {
+          throw const ItizuSpotCatalogIntegrityException('スポット配列に不正な非オブジェクト要素が含まれています');
+        }
+        continue;
+      }
+      final map = <String, dynamic>{};
+      item.forEach((k, v) {
+        if (k != null) map[k.toString()] = v;
+      });
+      final spot = ItizuSpot.fromJson(map);
+      if (!seenIds.add(spot.id)) {
+        throw ItizuSpotCatalogIntegrityException('重複スポットIDを検知しました: ${spot.id}');
+      }
+      spots.add(spot);
+    }
     if (enforcePin && spots.length != kExpectedItizuSpotCount) {
       throw ItizuSpotCatalogIntegrityException(
         'スポット件数不一致（${spots.length} != $kExpectedItizuSpotCount）',
       );
     }
+    final datasetVer = _itizuStr(decoded['datasetVersion']).trim();
     return ItizuSpotCatalog(
-      datasetVersion: decoded['datasetVersion'] as String? ?? kExpectedItizuSpotDatasetVersion,
+      datasetVersion: datasetVer.isEmpty ? kExpectedItizuSpotDatasetVersion : datasetVer,
       sha256Hex: digest,
-      spots: spots,
+      spots: List<ItizuSpot>.unmodifiable(spots),
     );
   }
 }
@@ -221,15 +311,18 @@ class ItizuInstalledPack {
   final int totalBytes;
 
   factory ItizuInstalledPack.fromMap(Map<String, dynamic> m) {
+    final pmtiles = _itizuStr(m['pmtilesPath']).trim();
+    final packId = _itizuStr(m['packId']).trim();
+    final attr = _itizuStr(m['attribution']).trim();
     return ItizuInstalledPack(
-      packId: m['packId'] as String? ?? 'aichi_offline_pack',
-      packVersion: m['packVersion'] as String? ?? '',
-      osmSnapshotDate: m['osmSnapshotDate'] as String? ?? '',
-      attribution: m['attribution'] as String? ?? '© OpenStreetMap contributors',
-      pmtilesPath: m['pmtilesPath'] as String?,
-      hasGraph: m['hasGraph'] as bool? ?? false,
-      hasHorizonTable: m['hasHorizonTable'] as bool? ?? false,
-      totalBytes: (m['totalBytes'] as num?)?.toInt() ?? 0,
+      packId: packId.isEmpty ? 'aichi_offline_pack' : packId,
+      packVersion: _itizuStr(m['packVersion']),
+      osmSnapshotDate: _itizuStr(m['osmSnapshotDate']),
+      attribution: attr.isEmpty ? '© OpenStreetMap contributors' : attr,
+      pmtilesPath: pmtiles.isEmpty ? null : pmtiles,
+      hasGraph: _itizuBool(m['hasGraph']),
+      hasHorizonTable: _itizuBool(m['hasHorizonTable']),
+      totalBytes: _itizuNonNegInt(m['totalBytes']),
     );
   }
 }
@@ -279,28 +372,31 @@ class ItizuEnvironment {
     final rawPack = m['installedPack'];
     ItizuInstalledPack? pack;
     if (rawPack is Map) {
-      pack = ItizuInstalledPack.fromMap(
-        rawPack.map((k, v) => MapEntry(k.toString(), v)),
-      );
+      final packMap = <String, dynamic>{};
+      rawPack.forEach((k, v) {
+        if (k != null) packMap[k.toString()] = v;
+      });
+      pack = ItizuInstalledPack.fromMap(packMap);
     }
+    final ks = _itizuStr(m['keystoreProtection']).trim();
     return ItizuEnvironment(
-      apiLevel: (m['apiLevel'] as num?)?.toInt() ?? 36,
-      is64Bit: m['is64Bit'] as bool? ?? true,
-      manufacturer: m['manufacturer'] as String? ?? '',
-      model: m['model'] as String? ?? '',
-      isXiaomiHyperOs: m['isXiaomiHyperOs'] as bool? ?? false,
-      hasFineLocation: m['hasFineLocation'] as bool? ?? false,
-      gpsProviderEnabled: m['gpsProviderEnabled'] as bool? ?? false,
-      hasBarometer: m['hasBarometer'] as bool? ?? false,
-      hasGnssMeasurements: m['hasGnssMeasurements'] as bool? ?? false,
-      isOfflineNetwork: m['isOfflineNetwork'] as bool? ?? false,
-      isIgnoringBatteryOptimizations: m['isIgnoringBatteryOptimizations'] as bool? ?? false,
-      locationPowerSaverMode: (m['locationPowerSaverMode'] as num?)?.toInt() ?? -1,
-      thermalStatus: (m['thermalStatus'] as num?)?.toInt() ?? 0,
-      thermalHeadroom: (m['thermalHeadroom'] as num?)?.toDouble() ?? 0.0,
-      keystoreProtection: m['keystoreProtection'] as String? ?? 'AndroidKeyStore',
-      publicKeySpkiBase64: m['publicKeySpkiBase64'] as String? ?? '',
-      gnssHardwareModel: m['gnssHardwareModel'] as String? ?? '',
+      apiLevel: _itizuNonNegInt(m['apiLevel'], 36),
+      is64Bit: _itizuBool(m['is64Bit'], true),
+      manufacturer: _itizuStr(m['manufacturer']),
+      model: _itizuStr(m['model']),
+      isXiaomiHyperOs: _itizuBool(m['isXiaomiHyperOs']),
+      hasFineLocation: _itizuBool(m['hasFineLocation']),
+      gpsProviderEnabled: _itizuBool(m['gpsProviderEnabled']),
+      hasBarometer: _itizuBool(m['hasBarometer']),
+      hasGnssMeasurements: _itizuBool(m['hasGnssMeasurements']),
+      isOfflineNetwork: _itizuBool(m['isOfflineNetwork']),
+      isIgnoringBatteryOptimizations: _itizuBool(m['isIgnoringBatteryOptimizations']),
+      locationPowerSaverMode: _itizuInt(m['locationPowerSaverMode'], -1),
+      thermalStatus: _itizuNonNegInt(m['thermalStatus']),
+      thermalHeadroom: _itizuNonNegDouble(m['thermalHeadroom']),
+      keystoreProtection: ks.isEmpty ? 'AndroidKeyStore' : ks,
+      publicKeySpkiBase64: _itizuStr(m['publicKeySpkiBase64']),
+      gnssHardwareModel: _itizuStr(m['gnssHardwareModel']),
       installedPack: pack,
     );
   }
@@ -344,15 +440,18 @@ class ItizuSatellitePoint {
       };
 
   factory ItizuSatellitePoint.fromMap(Map<String, dynamic> m) {
+    final az = _itizuDouble(m['az'] ?? m['azimuthDeg'], 0.0);
+    final el = _itizuDouble(m['el'] ?? m['elevationDeg'], 0.0).clamp(0.0, 90.0);
+    final cn0 = _itizuNonNegDouble(m['cn0'] ?? m['cn0DbHz'], 0.0);
     return ItizuSatellitePoint(
-      constellation: ((m['constellation'] ?? m['c']) as num?)?.toInt() ?? 1,
-      svid: ((m['svid'] ?? m['s']) as num?)?.toInt() ?? 0,
-      azimuthDeg: (m['az'] as num?)?.toDouble() ?? 0.0,
-      elevationDeg: (m['el'] as num?)?.toDouble() ?? 0.0,
-      cn0DbHz: (m['cn0'] as num?)?.toDouble() ?? 0.0,
-      isL5: (m['l5'] as bool?) ?? false,
-      usedInFix: ((m['used'] ?? m['u']) as bool?) ?? false,
-      adrValid: (m['adr'] as bool?) ?? false,
+      constellation: _itizuNonNegInt(m['constellation'] ?? m['c'], 1),
+      svid: _itizuNonNegInt(m['svid'] ?? m['s'], 0),
+      azimuthDeg: az,
+      elevationDeg: el,
+      cn0DbHz: cn0,
+      isL5: _itizuBool(m['l5'] ?? m['hasL5'] ?? m['isL5']),
+      usedInFix: _itizuBool(m['used'] ?? m['u'] ?? m['usedInFix']),
+      adrValid: _itizuBool(m['adr'] ?? m['adrValid']),
     );
   }
 }
@@ -436,50 +535,141 @@ class ItizuGnssSnapshot {
   final int utcTimeMs;
   final int elapsedMs;
 
-  factory ItizuGnssSnapshot.fromEventMap(Map<String, dynamic> m) {
-    final rawSky = m['skyplot'] as List<dynamic>? ?? const <dynamic>[];
-    final sky = rawSky
-        .whereType<Map<dynamic, dynamic>>()
-        .map((e) => ItizuSatellitePoint.fromMap(e.map((k, v) => MapEntry(k.toString(), v))))
-        .toList(growable: false);
+  ItizuGnssSnapshot copyWith({
+    bool? accepted,
+    String? rejectionReason,
+    bool? unlocked,
+    int? consecutiveInsideCount,
+    double? geodesicDistanceM,
+    double? weightedAccuracyM,
+    double? rawLat,
+    double? rawLon,
+    double? displayLat,
+    double? displayLon,
+    bool? isOffRoute,
+    bool? isDeadReckoning,
+    bool? isOfflineGnss,
+    double? speedKmh,
+    double? maxSpeedKmh,
+    double? cumulativeDistanceM,
+    double? elevationM,
+    double? elevationGainM,
+    String? elevationMode,
+    bool? altitudeAnomaly,
+    int? satellitesUsed,
+    int? l5LockCount,
+    int? qzssLockCount,
+    int? nlosRejectedCount,
+    double? meanBasebandCn0DbHz,
+    double? spoofCheckScore,
+    String? adaptiveTier,
+    bool? fullTrackingActive,
+    int? thermalStatus,
+    double? thermalHeadroom,
+    bool? thermalThrottled,
+    bool? thermalSevere,
+    int? stallRecoveries,
+    bool? stallRecovering,
+    List<ItizuSatellitePoint>? skyplot,
+    int? utcTimeMs,
+    int? elapsedMs,
+  }) {
     return ItizuGnssSnapshot(
-      accepted: m['accepted'] as bool? ?? false,
-      rejectionReason: m['rejectionReason'] as String? ?? 'NONE',
-      unlocked: m['unlocked'] as bool? ?? false,
-      consecutiveInsideCount: (m['consecutiveInsideCount'] as num?)?.toInt() ?? 0,
-      geodesicDistanceM: (m['geodesicDistanceM'] as num?)?.toDouble() ?? 0.0,
-      weightedAccuracyM: (m['weightedAccuracyM'] as num?)?.toDouble() ?? 999.0,
-      rawLat: (m['rawLat'] as num?)?.toDouble() ?? 0.0,
-      rawLon: (m['rawLon'] as num?)?.toDouble() ?? 0.0,
-      displayLat: (m['displayLat'] as num?)?.toDouble() ?? 0.0,
-      displayLon: (m['displayLon'] as num?)?.toDouble() ?? 0.0,
-      isOffRoute: m['isOffRoute'] as bool? ?? false,
-      isDeadReckoning: m['isDeadReckoning'] as bool? ?? false,
-      isOfflineGnss: m['isOfflineGnss'] as bool? ?? true,
-      speedKmh: (m['speedKmh'] as num?)?.toDouble() ?? 0.0,
-      maxSpeedKmh: (m['maxSpeedKmh'] as num?)?.toDouble() ?? 0.0,
-      cumulativeDistanceM: (m['cumulativeDistanceM'] as num?)?.toDouble() ?? 0.0,
-      elevationM: (m['elevationM'] as num?)?.toDouble() ?? 0.0,
-      elevationGainM: (m['elevationGainM'] as num?)?.toDouble() ?? 0.0,
-      elevationMode: m['elevationMode'] as String? ?? 'DEM_GNSS',
-      altitudeAnomaly: m['altitudeAnomaly'] as bool? ?? false,
-      satellitesUsed: (m['satellitesUsed'] as num?)?.toInt() ?? 0,
-      l5LockCount: (m['l5LockCount'] as num?)?.toInt() ?? 0,
-      qzssLockCount: (m['qzssLockCount'] as num?)?.toInt() ?? 0,
-      nlosRejectedCount: (m['nlosRejectedCount'] as num?)?.toInt() ?? 0,
-      meanBasebandCn0DbHz: (m['meanBasebandCn0DbHz'] as num?)?.toDouble() ?? 0.0,
-      spoofCheckScore: (m['spoofCheckScore'] as num?)?.toDouble() ?? 1.0,
-      adaptiveTier: m['adaptiveTier'] as String? ?? 'CRUISING_1HZ',
-      fullTrackingActive: m['fullTrackingActive'] as bool? ?? false,
-      thermalStatus: (m['thermalStatus'] as num?)?.toInt() ?? 0,
-      thermalHeadroom: (m['thermalHeadroom'] as num?)?.toDouble() ?? 0.0,
-      thermalThrottled: m['thermalThrottled'] as bool? ?? false,
-      thermalSevere: m['thermalSevere'] as bool? ?? false,
-      stallRecoveries: (m['stallRecoveries'] as num?)?.toInt() ?? 0,
-      stallRecovering: false,
+      accepted: accepted ?? this.accepted,
+      rejectionReason: rejectionReason ?? this.rejectionReason,
+      unlocked: unlocked ?? this.unlocked,
+      consecutiveInsideCount: consecutiveInsideCount ?? this.consecutiveInsideCount,
+      geodesicDistanceM: geodesicDistanceM ?? this.geodesicDistanceM,
+      weightedAccuracyM: weightedAccuracyM ?? this.weightedAccuracyM,
+      rawLat: rawLat ?? this.rawLat,
+      rawLon: rawLon ?? this.rawLon,
+      displayLat: displayLat ?? this.displayLat,
+      displayLon: displayLon ?? this.displayLon,
+      isOffRoute: isOffRoute ?? this.isOffRoute,
+      isDeadReckoning: isDeadReckoning ?? this.isDeadReckoning,
+      isOfflineGnss: isOfflineGnss ?? this.isOfflineGnss,
+      speedKmh: speedKmh ?? this.speedKmh,
+      maxSpeedKmh: maxSpeedKmh ?? this.maxSpeedKmh,
+      cumulativeDistanceM: cumulativeDistanceM ?? this.cumulativeDistanceM,
+      elevationM: elevationM ?? this.elevationM,
+      elevationGainM: elevationGainM ?? this.elevationGainM,
+      elevationMode: elevationMode ?? this.elevationMode,
+      altitudeAnomaly: altitudeAnomaly ?? this.altitudeAnomaly,
+      satellitesUsed: satellitesUsed ?? this.satellitesUsed,
+      l5LockCount: l5LockCount ?? this.l5LockCount,
+      qzssLockCount: qzssLockCount ?? this.qzssLockCount,
+      nlosRejectedCount: nlosRejectedCount ?? this.nlosRejectedCount,
+      meanBasebandCn0DbHz: meanBasebandCn0DbHz ?? this.meanBasebandCn0DbHz,
+      spoofCheckScore: spoofCheckScore ?? this.spoofCheckScore,
+      adaptiveTier: adaptiveTier ?? this.adaptiveTier,
+      fullTrackingActive: fullTrackingActive ?? this.fullTrackingActive,
+      thermalStatus: thermalStatus ?? this.thermalStatus,
+      thermalHeadroom: thermalHeadroom ?? this.thermalHeadroom,
+      thermalThrottled: thermalThrottled ?? this.thermalThrottled,
+      thermalSevere: thermalSevere ?? this.thermalSevere,
+      stallRecoveries: stallRecoveries ?? this.stallRecoveries,
+      stallRecovering: stallRecovering ?? this.stallRecovering,
+      skyplot: skyplot ?? this.skyplot,
+      utcTimeMs: utcTimeMs ?? this.utcTimeMs,
+      elapsedMs: elapsedMs ?? this.elapsedMs,
+    );
+  }
+
+  factory ItizuGnssSnapshot.fromEventMap(Map<String, dynamic> m) {
+    final rawSky = m['skyplot'];
+    final sky = rawSky is List
+        ? rawSky
+            .whereType<Map<dynamic, dynamic>>()
+            .map((e) {
+              final map = <String, dynamic>{};
+              e.forEach((k, v) {
+                if (k != null) map[k.toString()] = v;
+              });
+              return ItizuSatellitePoint.fromMap(map);
+            })
+            .toList(growable: false)
+        : const <ItizuSatellitePoint>[];
+    final rej = _itizuStr(m['rejectionReason']).trim();
+    final elevMode = _itizuStr(m['elevationMode']).trim();
+    final tier = _itizuStr(m['adaptiveTier']).trim();
+    return ItizuGnssSnapshot(
+      accepted: _itizuBool(m['accepted']),
+      rejectionReason: rej.isEmpty ? 'NONE' : rej,
+      unlocked: _itizuBool(m['unlocked']),
+      consecutiveInsideCount: _itizuNonNegInt(m['consecutiveInsideCount']),
+      geodesicDistanceM: _itizuNonNegDouble(m['geodesicDistanceM']),
+      weightedAccuracyM: _itizuNonNegDouble(m['weightedAccuracyM'], 999.0),
+      rawLat: _itizuDouble(m['rawLat']).clamp(-90.0, 90.0),
+      rawLon: _itizuDouble(m['rawLon']).clamp(-180.0, 180.0),
+      displayLat: _itizuDouble(m['displayLat']).clamp(-90.0, 90.0),
+      displayLon: _itizuDouble(m['displayLon']).clamp(-180.0, 180.0),
+      isOffRoute: _itizuBool(m['isOffRoute']),
+      isDeadReckoning: _itizuBool(m['isDeadReckoning']),
+      isOfflineGnss: _itizuBool(m['isOfflineGnss'], true),
+      speedKmh: _itizuNonNegDouble(m['speedKmh']),
+      maxSpeedKmh: _itizuNonNegDouble(m['maxSpeedKmh']),
+      cumulativeDistanceM: _itizuNonNegDouble(m['cumulativeDistanceM']),
+      elevationM: _itizuDouble(m['elevationM']),
+      elevationGainM: _itizuNonNegDouble(m['elevationGainM']),
+      elevationMode: elevMode.isEmpty ? 'DEM_GNSS' : elevMode,
+      altitudeAnomaly: _itizuBool(m['altitudeAnomaly']),
+      satellitesUsed: _itizuNonNegInt(m['satellitesUsed']),
+      l5LockCount: _itizuNonNegInt(m['l5LockCount']),
+      qzssLockCount: _itizuNonNegInt(m['qzssLockCount']),
+      nlosRejectedCount: _itizuNonNegInt(m['nlosRejectedCount']),
+      meanBasebandCn0DbHz: _itizuNonNegDouble(m['meanBasebandCn0DbHz']),
+      spoofCheckScore: _itizuDouble(m['spoofCheckScore'], 1.0).clamp(0.0, 1.0),
+      adaptiveTier: tier.isEmpty ? 'CRUISING_1HZ' : tier,
+      fullTrackingActive: _itizuBool(m['fullTrackingActive']),
+      thermalStatus: _itizuNonNegInt(m['thermalStatus']),
+      thermalHeadroom: _itizuNonNegDouble(m['thermalHeadroom']),
+      thermalThrottled: _itizuBool(m['thermalThrottled']),
+      thermalSevere: _itizuBool(m['thermalSevere']),
+      stallRecoveries: _itizuNonNegInt(m['stallRecoveries']),
+      stallRecovering: _itizuBool(m['stallRecovering']),
       skyplot: sky,
-      utcTimeMs: (m['utcTimeMs'] as num?)?.toInt() ?? 0,
-      elapsedMs: (m['elapsedMs'] as num?)?.toInt() ?? 0,
+      utcTimeMs: _itizuNonNegInt(m['utcTimeMs']),
+      elapsedMs: _itizuNonNegInt(m['elapsedMs']),
     );
   }
 }
@@ -508,7 +698,7 @@ class ItizuExportFormatter {
     required String signatureBase64,
     required String publicKeySpkiBase64,
   }) {
-    final dt = DateTime.fromMillisecondsSinceEpoch(arrivedAtUtcMs, isUtc: true);
+    final dt = _itizuSafeUtcFromMs(arrivedAtUtcMs);
     final ym = '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}';
     List<dynamic> proofList = const <dynamic>[];
     try {
@@ -550,6 +740,7 @@ class ItizuExportFormatter {
         ? points.where((p) => p.cumulativeDistanceM.isFinite && p.cumulativeDistanceM >= safeTrim).toList()
         : points;
     final escaped = trackName
+        .replaceAll(_kItizuXmlInvalidCtrlRe, '')
         .replaceAll('&', '&amp;')
         .replaceAll('<', '&lt;')
         .replaceAll('>', '&gt;')
@@ -570,8 +761,9 @@ class ItizuExportFormatter {
       ..writeln('    <trkseg>');
     for (final p in kept) {
       if (!p.lat.isFinite || !p.lon.isFinite) continue;
+      if (p.lat < -90.0 || p.lat > 90.0 || p.lon < -180.0 || p.lon > 180.0) continue;
       final ele = p.elevationM.isFinite ? p.elevationM : 0.0;
-      final iso = DateTime.fromMillisecondsSinceEpoch(p.timestampUtcMs, isUtc: true).toIso8601String();
+      final iso = _itizuSafeUtcFromMs(p.timestampUtcMs).toIso8601String();
       buf
         ..writeln('      <trkpt lat="${p.lat.toStringAsFixed(6)}" lon="${p.lon.toStringAsFixed(6)}">')
         ..writeln('        <ele>${ele.toStringAsFixed(1)}</ele>')
@@ -593,8 +785,10 @@ class ItizuExportFormatter {
     int segments = 64,
   }) {
     const earthR = 6371008.8;
-    final safeSegments = segments < 3 ? 3 : segments;
-    final safeRadius = radiusMeters.isFinite && radiusMeters >= 0 ? radiusMeters : 300.0;
+    final safeSegments = segments.clamp(3, 512);
+    final safeRadius = radiusMeters.isFinite && radiusMeters >= 0
+        ? radiusMeters.clamp(0.0, 2000000.0)
+        : 300.0;
     final safeLat = centerLat.isFinite ? centerLat.clamp(-89.9, 89.9) : 35.1709;
     final safeLon = centerLon.isFinite ? centerLon.clamp(-180.0, 180.0) : 136.8815;
     final latRad = safeLat * math.pi / 180.0;
@@ -604,9 +798,11 @@ class ItizuExportFormatter {
       final theta = (2.0 * math.pi * i) / safeSegments;
       final dNorth = safeRadius * math.cos(theta);
       final dEast = safeRadius * math.sin(theta);
-      final lat = safeLat + (dNorth / earthR) * (180.0 / math.pi);
-      final lon = safeLon + (dEast / (earthR * cosLat)) * (180.0 / math.pi);
-      ring.add([lon, lat]);
+      final lat = (safeLat + (dNorth / earthR) * (180.0 / math.pi)).clamp(-90.0, 90.0);
+      var lon = safeLon + (dEast / (earthR * cosLat)) * (180.0 / math.pi);
+      if (lon > 180.0) lon -= 360.0;
+      if (lon < -180.0) lon += 360.0;
+      ring.add([lon.clamp(-180.0, 180.0), lat]);
     }
     return ring;
   }

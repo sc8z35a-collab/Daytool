@@ -70,11 +70,12 @@ class MusePluginPreset {
     bool? redactQueriesInLogs,
     bool? blockTrackersAndMedia,
   }) {
+    final safeTabs = (maxConcurrentTabs ?? this.maxConcurrentTabs).clamp(1, 3);
     return MusePluginPreset(
       searchMode: searchMode ?? this.searchMode,
       browserMode: browserMode ?? this.browserMode,
       tokenBudget: tokenBudget ?? this.tokenBudget,
-      maxConcurrentTabs: maxConcurrentTabs ?? this.maxConcurrentTabs,
+      maxConcurrentTabs: safeTabs,
       persistentProfile: persistentProfile ?? this.persistentProfile,
       installExternalStack: installExternalStack ?? this.installExternalStack,
       redactQueriesInLogs: redactQueriesInLogs ?? this.redactQueriesInLogs,
@@ -107,4 +108,29 @@ class MusePluginPreset {
       'max_redirects': 5,
     };
   }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MusePluginPreset &&
+          other.searchMode == searchMode &&
+          other.browserMode == browserMode &&
+          other.tokenBudget == tokenBudget &&
+          other.maxConcurrentTabs.clamp(1, 3) == maxConcurrentTabs.clamp(1, 3) &&
+          other.persistentProfile == persistentProfile &&
+          other.installExternalStack == installExternalStack &&
+          other.redactQueriesInLogs == redactQueriesInLogs &&
+          other.blockTrackersAndMedia == blockTrackersAndMedia;
+
+  @override
+  int get hashCode => Object.hash(
+        searchMode,
+        browserMode,
+        tokenBudget,
+        maxConcurrentTabs.clamp(1, 3),
+        persistentProfile,
+        installExternalStack,
+        redactQueriesInLogs,
+        blockTrackersAndMedia,
+      );
 }
