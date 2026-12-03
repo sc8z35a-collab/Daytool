@@ -1,6 +1,7 @@
 import { HttpError, htmlResponse, jsonResponse, listVar, readJson } from '../env.js';
 import { verifyGoogleIdToken } from '../auth/google_jwks.js';
 import { appendAudit } from '../security/audit_log.js';
+import { bytesToBase64Url } from '../util/encoding.js';
 import type { Deps } from './auth.js';
 
 /**
@@ -26,14 +27,26 @@ async function verifyTurnstile(deps: Deps, token: string, ip: string | null): Pr
   if (!secret) throw new HttpError(500, 'SERVER_MISCONFIGURED', 'TURNSTILE_SECRET_KEY is not configured.');
   const form = new URLSearchParams({ secret, response: token });
   if (ip) form.set('remoteip', ip);
-  const res = await deps.fetcher('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
-  const body = (await res.json()) as { success?: boolean };
-  if (!body.success) throw new HttpError(403, 'TURNSTILE_FAILED', 'Human verification failed.');
+  const init: RequestInit = { method: 'POST', body: form };
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    init.signal = AbortSignal.timeout(10_000);
+  }
+  const res = await deps.fetcher('https://challenges.cloudflare.com/turnstile/v0/siteverify', init);
+  if (!res.ok) throw new HttpError(502, 'TURNSTILE_UNAVAILABLE', `Turnstile siteverify HTTP ${res.status}`);
+  const body = (await res.json()) as unknown;
+  if (!body || typeof body !== 'object' || (body as { success?: unknown }).success !== true) {
+    throw new HttpError(403, 'TURNSTILE_FAILED', 'Human verification failed.');
+  }
 }
 
 export async function handleDeleteAccountWeb(request: Request, deps: Deps): Promise<Response> {
-  const body = await readJson<{ credential?: string; turnstileToken?: string }>(request);
-  if (!body.credential || !body.turnstileToken) throw new HttpError(400, 'INVALID_REQUEST', 'credential and turnstileToken are required.');
+  const body = await readJson<{ credential?: unknown; turnstileToken?: unknown }>(request);
+  if (
+    typeof body.credential !== 'string' || !body.credential || body.credential.length > 16384 ||
+    typeof body.turnstileToken !== 'string' || !body.turnstileToken || body.turnstileToken.length > 4096
+  ) {
+    throw new HttpError(400, 'INVALID_REQUEST', 'credential and turnstileToken are required.');
+  }
   await verifyTurnstile(deps, body.turnstileToken, request.headers.get('cf-connecting-ip'));
   const google = await verifyGoogleIdToken(body.credential, {
     allowedClientIds: listVar(deps.env.GOOGLE_CLIENT_IDS),
@@ -56,7 +69,9 @@ export function handleDeleteAccountPage(deps: Deps): Response {
   const siteKey = escapeHtml(deps.env.TURNSTILE_SITE_KEY ?? '');
   const contact = escapeHtml(deps.env.ACCOUNT_DELETION_CONTACT ?? '');
   const appName = escapeHtml(deps.env.API_ISSUER ?? 'App');
-  const nonce = crypto.randomUUID().replace(/-/g, '');
+  const nonceBytes = new Uint8Array(16);
+  crypto.getRandomValues(nonceBytes);
+  const nonce = bytesToBase64Url(nonceBytes);
   const html = `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${appName} アカウント削除</title>
@@ -75,14 +90,26 @@ export function handleDeleteAccountPage(deps: Deps): Response {
 <p>お問い合わせ: ${contact}</p>
 <script nonce="${nonce}">
 let turnstileToken = null;
+let submitting = false;
 window.onTurnstile = (t) => { turnstileToken = t; };
 window.onGoogle = async (resp) => {
   const out = document.getElementById('result');
+  if (submitting) return;
   if (!turnstileToken) { out.textContent = '先に「人間であることの確認」を完了してください。'; return; }
   if (!confirm('本当に削除しますか？この操作は取り消せません。')) return;
-  const r = await fetch('/v1/account/delete-web', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential: resp.credential, turnstileToken }) });
-  const j = await r.json().catch(() => ({}));
-  out.textContent = r.ok ? (j.message || '削除しました。') : ('削除できませんでした: ' + ((j.error && j.error.message) || r.status));
+  submitting = true;
+  const tokenToSend = turnstileToken;
+  turnstileToken = null;
+  try {
+    const r = await fetch('/v1/account/delete-web', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ credential: resp.credential, turnstileToken: tokenToSend }) });
+    const j = await r.json().catch(() => ({}));
+    out.textContent = r.ok ? (j.message || '削除しました。') : ('削除できませんでした: ' + ((j.error && j.error.message) || r.status));
+  } catch {
+    out.textContent = '通信エラーが発生しました。再試行してください。';
+  } finally {
+    submitting = false;
+    if (window.turnstile && typeof window.turnstile.reset === 'function') window.turnstile.reset();
+  }
 };
 </script>
 </body></html>`;

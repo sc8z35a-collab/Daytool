@@ -46,21 +46,27 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq osmium-tool
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --no-input --quiet cryptography
           TMP_PM="$(mktemp -d)"
+          trap 'rm -rf "${TMP_PM}"' EXIT
           PM_SHA="3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f"
-          curl -fsSL --retry 3 --retry-delay 2 "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz" -o "${TMP_PM}/go-pmtiles.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 300 \
+            -o "${TMP_PM}/go-pmtiles.tar.gz" -- \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz"
           echo "${PM_SHA}  ${TMP_PM}/go-pmtiles.tar.gz" | sha256sum -c -
-          tar -xzf "${TMP_PM}/go-pmtiles.tar.gz" -C "${TMP_PM}"
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_PM}/go-pmtiles.tar.gz" -C "${TMP_PM}"
           mkdir -p "${HOME}/.local/bin"
           cp -f "${TMP_PM}/pmtiles" "${HOME}/.local/bin/pmtiles"
           chmod +x "${HOME}/.local/bin/pmtiles"
-          rm -rf "${TMP_PM}"
           echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
           "${HOME}/.local/bin/pmtiles" version
 
       - name: Verify spot DB & offline pack builder self-test
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
+          set -euo pipefail
           python3 scripts/country_itizu_spot_pin.py --verify
           python3 scripts/build_aichi_offline_pack.py --self-test
 
@@ -70,6 +76,9 @@ jobs:
         env:
           ITIZU_PACK_ED25519_SEED_BASE64: ${{ secrets.ITIZU_PACK_ED25519_SEED_BASE64 }}
           USE_EPHEMERAL: ${{ inputs.use_ephemeral_test_key }}
+          INCLUDE_OSM: ${{ inputs.include_geofabrik_osm }}
+          INCLUDE_PMTILES: ${{ inputs.include_protomaps_pmtiles }}
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
           umask 077
@@ -80,6 +89,10 @@ jobs:
           if [[ -n "${ITIZU_PACK_ED25519_SEED_BASE64}" ]]; then
             printf '%s' "${ITIZU_PACK_ED25519_SEED_BASE64}" | tr -d '[:space:]' | base64 --decode > "${SEED_PATH}"
             chmod 600 "${SEED_PATH}"
+            if [[ ! -f "${SEED_PATH}" || -L "${SEED_PATH}" || "$(stat -c %s "${SEED_PATH}")" -ne 32 ]]; then
+              echo "::error::Decoded ITIZU_PACK_ED25519_SEED_BASE64 must be exactly 32 raw bytes." >&2
+              exit 1
+            fi
             echo "key_mode=production_secret" >> "${GITHUB_OUTPUT}"
           elif [[ "${USE_EPHEMERAL}" == "true" ]]; then
             python3 scripts/build_aichi_offline_pack.py keygen --out-dir "${KEY_DIR}" >/dev/null
@@ -95,7 +108,10 @@ jobs:
           from pathlib import Path
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
           from cryptography.hazmat.primitives import serialization
-          priv = Ed25519PrivateKey.from_private_bytes(Path(sys.argv[1]).read_bytes())
+          raw = Path(sys.argv[1]).read_bytes()
+          if len(raw) != 32:
+              raise SystemExit("Ed25519 seed must be 32 bytes")
+          priv = Ed25519PrivateKey.from_private_bytes(raw)
           print(priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex())
           PY
           )"
@@ -108,8 +124,8 @@ jobs:
             echo "| 項目 | 値 |"
             echo "| :--- | :--- |"
             echo "| **Ed25519 Public Key Pin (\`ITIZU_PACK_ED25519_PUBKEY_HEX\`)** | \`${PUB_HEX}\` |"
-            echo "| **Geofabrik OSM 道路グラフ** | \`${{ inputs.include_geofabrik_osm }}\` |"
-            echo "| **Protomaps 愛知ベクター地図** | \`${{ inputs.include_protomaps_pmtiles }}\` |"
+            echo "| **Geofabrik OSM 道路グラフ** | \`${INCLUDE_OSM}\` |"
+            echo "| **Protomaps 愛知ベクター地図** | \`${INCLUDE_PMTILES}\` |"
             echo ""
             echo "> [!IMPORTANT]"
             echo "> リポジトリの **Settings → Secrets and variables → Actions → Variables** に \`ITIZU_PACK_ED25519_PUBKEY_HEX\` = \`${PUB_HEX}\` を登録すると、次回リリース APK/AAB ビルド時に自動で公開鍵がピン留めされます。"
@@ -125,6 +141,7 @@ jobs:
           INCLUDE_OSM: ${{ inputs.include_geofabrik_osm }}
           INCLUDE_PMTILES: ${{ inputs.include_protomaps_pmtiles }}
           PMTILES_URL: ${{ inputs.pmtiles_download_url }}
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
           WORK="${RUNNER_TEMP}/aichi_pack_work"
@@ -132,12 +149,19 @@ jobs:
           OSM_ARG=""
           if [[ "${INCLUDE_OSM}" == "true" ]]; then
             echo "Downloading Geofabrik Chubu OSM PBF..."
-            curl -fsSL "https://download.geofabrik.de/asia/japan/chubu-latest.osm.pbf" -o "${WORK}/chubu-latest.osm.pbf"
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 600 \
+              -o "${WORK}/chubu-latest.osm.pbf" -- \
+              "https://download.geofabrik.de/asia/japan/chubu-latest.osm.pbf"
             OSM_ARG="${WORK}/chubu-latest.osm.pbf"
           fi
           PMTILES_ARG=""
           if [[ -n "${PMTILES_URL}" ]]; then
-            curl -fsSL "${PMTILES_URL}" -o "${WORK}/aichi_vector.pmtiles"
+            if [[ ! "${PMTILES_URL}" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "::error::pmtiles_download_url must be a valid https:// URL without whitespace" >&2
+              exit 1
+            fi
+            curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 600 \
+              -o "${WORK}/aichi_vector.pmtiles" -- "${PMTILES_URL}"
             PMTILES_ARG="${WORK}/aichi_vector.pmtiles"
           elif [[ "${INCLUDE_PMTILES}" == "true" ]]; then
             bash scripts/itizu_pack_ceremony.sh extract-pmtiles "${WORK}/aichi_vector.pmtiles" 14
@@ -165,4 +189,10 @@ jobs:
       - name: Cleanup temporary Ed25519 key material
         if: always()
         shell: bash
-        run: rm -rf "${RUNNER_TEMP}/itizu_ed25519_keys"
+        run: |
+          set -euo pipefail
+          KEY_DIR="${RUNNER_TEMP}/itizu_ed25519_keys"
+          if [[ -d "${KEY_DIR}" ]]; then
+            find "${KEY_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf "${KEY_DIR}"
+          fi

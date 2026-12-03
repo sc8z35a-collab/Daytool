@@ -64,8 +64,13 @@ class SsManganActivity : Activity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "ss-mangan-io") }
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ss-mangan-io").apply { isDaemon = true }
+    }
     private val terminated = AtomicBoolean(false)
+    private val handshakeCompleted = AtomicBoolean(false)
+    private val navGeneration = java.util.concurrent.atomic.AtomicLong(0L)
+    private var handshakeTimeoutRunnable: Runnable? = null
 
     private var sessionNonce: String = ""
     private var config = SsManganConfigStore.Config()
@@ -73,6 +78,7 @@ class SsManganActivity : Activity() {
     private var brokerMessenger: Messenger? = null
     private var brokerBindAttempted = false
     private var localProxyPort: Int = 0
+    private var activeDialog: AlertDialog? = null
 
     private var transport: SsManganTransportClient? = null
     private var webViewHost: SsManganWebViewHost? = null
@@ -132,11 +138,14 @@ class SsManganActivity : Activity() {
                 val payload = msg.peekData() ?: Bundle()
                 when (msg.what) {
                     SsManganBrokerService.MSG_HANDSHAKE -> {
+                        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                        handshakeTimeoutRunnable = null
                         val ok = payload.getBoolean(SsManganBrokerService.KEY_OK, false)
                         if (!ok) {
                             panicWipeAndKill("HANDSHAKE_REJECTED")
                             return
                         }
+                        if (!handshakeCompleted.compareAndSet(false, true)) return
                         config = SsManganConfigStore.Config(
                             webSearchPresetId = payload.getString(SsManganBrokerService.KEY_CFG_WEB_PRESET, "startpage"),
                             dohResolverId = payload.getString(SsManganBrokerService.KEY_CFG_DOH_PRESET, "cloudflare_odoh"),
@@ -231,13 +240,21 @@ class SsManganActivity : Activity() {
         registerBackGuard()
 
         val brokerIntent = Intent(this, SsManganBrokerService::class.java)
-        brokerBindAttempted = true
         val bound = runCatching {
             bindService(brokerIntent, brokerConn, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
+        brokerBindAttempted = bound
         if (!bound) {
             panicWipeAndKill("BROKER_BIND_FAILED")
+            return
         }
+        val timeout = Runnable {
+            if (!handshakeCompleted.get() && !terminated.get()) {
+                panicWipeAndKill("HANDSHAKE_TIMEOUT")
+            }
+        }
+        handshakeTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 5_000L)
     }
 
     private fun buildMinimalistUi() {
@@ -574,15 +591,18 @@ class SsManganActivity : Activity() {
         }
 
         if (searchModeJson && (config.hasBraveByok || config.hasCustomSearxng)) {
+            val gen = navGeneration.incrementAndGet()
             statusStrip.text = "隔離メタ検索を実行中（isolatedProcess検疫 + uBlacklist再ランク）..."
             runWorker {
                 try {
                     val out = client.executeJsonMetaSearch(raw, currentCategory)
                     postUi {
+                        if (navGeneration.get() != gen) return@postUi
                         renderJsonSearchResults(out.resultsJson, out.activeEngines, out.latencyMs)
                     }
-                } catch (t: Throwable) {
+                } catch (t: Exception) {
                     postUi {
+                        if (navGeneration.get() != gen) return@postUi
                         statusStrip.text = "JSON検索失敗（フェイルクローズ）：${t.message ?: "unknown"}"
                     }
                 }
@@ -616,11 +636,13 @@ class SsManganActivity : Activity() {
             return
         }
         val client = transport ?: return
+        val gen = navGeneration.incrementAndGet()
         statusStrip.text = "Airlock ゼロJS検疫取得中（スクリプト・画像・X-Requested-With ゼロ）..."
         runWorker {
             try {
                 val doc = client.fetchAndSanitizeAirlock(rawUrl)
                 postUi {
+                    if (navGeneration.get() != gen) return@postUi
                     webViewHost?.destroyViewOnly()
                     val av = airlockView ?: SsManganAirlockView(
                         context = this,
@@ -645,8 +667,9 @@ class SsManganActivity : Activity() {
                     updateActiveTab(title, finalUrl, elevated = false)
                     statusStrip.text = "Airlock ゼロJS表示中 · 外部通信停止済"
                 }
-            } catch (t: Throwable) {
+            } catch (t: Exception) {
                 postUi {
+                    if (navGeneration.get() != gen) return@postUi
                     statusStrip.text = "Airlock 取得失敗（遮断）：${t.message ?: "error"}"
                 }
             }
@@ -659,7 +682,8 @@ class SsManganActivity : Activity() {
             statusStrip.text = "許可されない URL のため WebView 昇格を拒否しました"
             return
         }
-        AlertDialog.Builder(this)
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = AlertDialog.Builder(this)
             .setTitle("隔離 WebView へ昇格しますか？")
             .setMessage(
                 "動的サイト表示のため Android System WebView へ昇格します。\n" +
@@ -687,23 +711,29 @@ class SsManganActivity : Activity() {
             statusStrip.text = "匿名出口未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
             return
         }
+        navGeneration.incrementAndGet()
         reportDiag(SsManganGatePolicy.DiagEventCode.WEBVIEW_ELEVATED, 0, 1)
         // Resolve host via DoH in background to populate Rust loopback proxy cache
         val hostName = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
         if (hostName.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(hostName)) {
             runWorker { runCatching { client.resolveHostViaDoh(hostName) } }
         }
-        val wv = host.createOrRotateView(url)
-        contentHost.removeAllViews()
-        contentHost.addView(
-            wv,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            ),
-        )
-        updateActiveTab(hostName.ifBlank { url }, url, elevated = true)
-        statusStrip.text = "隔離 WebView 表示中（プロファイル自動焼却監視）"
+        try {
+            val wv = host.createOrRotateView(url)
+            contentHost.removeAllViews()
+            contentHost.addView(
+                wv,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            updateActiveTab(hostName.ifBlank { url }, url, elevated = true)
+            statusStrip.text = "隔離 WebView 表示中（プロファイル自動焼却監視）"
+        } catch (t: Exception) {
+            statusStrip.text = "隔離 WebView 初期化失敗（遮断）：${t.javaClass.simpleName}"
+            showFailClosedPlaceholder()
+        }
     }
 
     private fun renderJsonSearchResults(summary: org.json.JSONObject, engines: List<String>, latencyMs: Int) {
@@ -711,6 +741,7 @@ class SsManganActivity : Activity() {
         val results: JSONArray = summary.optJSONArray("results") ?: JSONArray()
         val hidden = summary.optInt("hidden_count", 0)
         val dedup = summary.optInt("deduplicated_count", 0)
+        val shownLimit = minOf(results.length(), 100)
         statusStrip.text = "検索完了 ${latencyMs}ms · ${results.length()}件（除外 $hidden · 重複統合 $dedup · ${engines.joinToString("+")}）"
 
         val list = LinearLayout(this).apply {
@@ -727,13 +758,13 @@ class SsManganActivity : Activity() {
                 },
             )
         }
-        for (i in 0 until results.length()) {
+        for (i in 0 until shownLimit) {
             val item = results.optJSONObject(i) ?: continue
-            val title = item.optString("title", "")
+            val title = item.optString("title", "").filter { it.code >= 0x20 && it.code != 0x7F }.take(200)
             val url = item.optString("url", "")
             if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) continue
-            val host = item.optString("host", "")
-            val snippet = item.optString("snippet", "")
+            val host = item.optString("host", "").filter { it.code >= 0x20 && it.code != 0x7F }.take(128)
+            val snippet = item.optString("snippet", "").filter { it.code >= 0x20 && it.code != 0x7F }.take(400)
             val boosted = item.optBoolean("boosted", false)
             val idnWarn = item.optBoolean("idn_warning", false)
 
@@ -809,7 +840,8 @@ class SsManganActivity : Activity() {
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or
                 EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }
-        AlertDialog.Builder(this)
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = AlertDialog.Builder(this)
             .setTitle("ページ内検索")
             .setView(input)
             .setNegativeButton("解除") { _, _ -> webViewHost?.findInPage("") }
@@ -889,6 +921,21 @@ class SsManganActivity : Activity() {
         }
     }
 
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        panicWipeAndKill("BACK_EXIT")
+    }
+
+    override fun onPause() {
+        webViewHost?.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webViewHost?.onResume()
+    }
+
     /** Q5:A Zero-Persistence: background transition immediately wipes and terminates `:ss_mangan`. */
     override fun onStop() {
         super.onStop()
@@ -905,6 +952,10 @@ class SsManganActivity : Activity() {
     }
 
     private fun releaseResourcesOnly() {
+        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        handshakeTimeoutRunnable = null
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = null
         runCatching { if (::queryInput.isInitialized) queryInput.text?.clear() }
         runCatching { secureClipboard?.clearIfOurs() }
         runCatching { secureClipboard?.release() }

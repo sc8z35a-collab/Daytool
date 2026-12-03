@@ -77,11 +77,13 @@ class SsManganBrokerService : Service() {
         fun issueLaunchNonce(config: SsManganConfigStore.Config): String {
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
             pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
-            if (pendingNonces.size >= MAX_PENDING_NONCES) {
-                pendingNonces.clear()
+            while (pendingNonces.size >= MAX_PENDING_NONCES) {
+                val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
+                    ?: break
+                pendingNonces.remove(oldestKey)
             }
             val bytes = ByteArray(16).also(rng::nextBytes)
-            val nonce = bytes.joinToString("") { "%02x".format(it) }
+            val nonce = bytes.joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
             bytes.fill(0)
             pendingNonces[nonce] = PendingLaunch(
                 expiresAtElapsedMs = nowElapsed + SsManganGatePolicy.SESSION_NONCE_TTL_MS,
@@ -93,6 +95,28 @@ class SsManganBrokerService : Service() {
         private fun unlinkSessionDeath(session: ActiveSession) {
             val dr = session.deathRecipient ?: return
             runCatching { session.clientMessenger.binder.unlinkToDeath(dr, 0) }
+        }
+
+        private fun isSymlink(file: File): Boolean =
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+            } else {
+                runCatching {
+                    val parent = file.parentFile ?: return@runCatching false
+                    val expected = File(parent.canonicalFile, file.name)
+                    expected.canonicalPath != expected.absolutePath
+                }.getOrDefault(false)
+            }
+
+        private fun deleteRecursivelyNoFollow(target: File): Boolean {
+            if (!target.exists() && !isSymlink(target)) return false
+            if (isSymlink(target)) {
+                return runCatching { target.delete() }.getOrDefault(false)
+            }
+            if (target.isDirectory) {
+                target.listFiles()?.forEach { child -> deleteRecursivelyNoFollow(child) }
+            }
+            return runCatching { target.delete() }.getOrDefault(false)
         }
 
         /**
@@ -107,8 +131,8 @@ class SsManganBrokerService : Service() {
                 File(context.applicationContext.cacheDir, "WebView"),
             )
             for (dir in candidates) {
-                if (dir.exists()) {
-                    if (runCatching { dir.deleteRecursively() }.getOrDefault(false)) {
+                if (dir.exists() || isSymlink(dir)) {
+                    if (deleteRecursivelyNoFollow(dir)) {
                         deletedDirs++
                     }
                 }
@@ -146,24 +170,27 @@ class SsManganBrokerService : Service() {
     }
 
     private lateinit var workerThread: HandlerThread
+    private lateinit var workerHandler: Handler
     private lateinit var serviceMessenger: Messenger
     private lateinit var securityEngine: SecurityEngine
 
     override fun onCreate() {
         super.onCreate()
         securityEngine = SecurityEngine(applicationContext)
-        workerThread = HandlerThread("mangan-broker").apply { start() }
-        serviceMessenger = Messenger(
-            object : Handler(workerThread.looper) {
-                override fun handleMessage(msg: Message) {
-                    handleBrokerMessage(msg)
-                }
-            },
-        )
+        workerThread = HandlerThread("mangan-broker").apply {
+            isDaemon = true
+            start()
+        }
+        workerHandler = object : Handler(workerThread.looper) {
+            override fun handleMessage(msg: Message) {
+                handleBrokerMessage(msg)
+            }
+        }
+        serviceMessenger = Messenger(workerHandler)
     }
 
     private fun handleBrokerMessage(msg: Message) {
-        if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
+        if (msg.sendingUid != android.os.Process.myUid()) return
         val data = msg.peekData() ?: return
         val replyTo = msg.replyTo
         val nonce = data.getString(KEY_NONCE, "").orEmpty()
@@ -184,7 +211,18 @@ class SsManganBrokerService : Service() {
                         replyTo.binder.linkToDeath(deathRecipient, 0)
                         true
                     }.getOrDefault(false)
-                    activeSessions[nonce] = ActiveSession(replyTo, if (linked) deathRecipient else null)
+                    if (!linked) {
+                        sendReply(
+                            replyTo,
+                            MSG_HANDSHAKE,
+                            Bundle().apply {
+                                putBoolean(KEY_OK, false)
+                                putString(KEY_ERROR, "DEATH_LINK_FAILED")
+                            },
+                        )
+                        return
+                    }
+                    activeSessions[nonce] = ActiveSession(replyTo, deathRecipient)
                     diagBuffer.record(SsManganGatePolicy.DiagEventCode.SESSION_STARTED)
                     runCatching {
                         securityEngine.appendSecuaAuditEvent(
@@ -257,7 +295,16 @@ class SsManganBrokerService : Service() {
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
     override fun onDestroy() {
-        workerThread.quitSafely()
+        for ((nonce, _) in activeSessions.entries.toList()) {
+            activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+        }
+        pendingNonces.clear()
+        if (::workerHandler.isInitialized) {
+            workerHandler.removeCallbacksAndMessages(null)
+        }
+        if (::workerThread.isInitialized) {
+            workerThread.quitSafely()
+        }
         super.onDestroy()
     }
 }

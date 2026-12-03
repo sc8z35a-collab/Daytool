@@ -17,8 +17,10 @@ export function bytesToBase64Url(bytes: Uint8Array): string {
 
 export function base64UrlToBytes(input: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]*={0,2}$/.test(input)) throw new Error('Invalid base64url input');
+  if (input.includes('=') && input.length % 4 !== 0) throw new Error('Invalid base64url padding');
   const normalized = input.replace(/=+$/, '').replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4;
+  if (pad === 1) throw new Error('Invalid base64url length');
   const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
@@ -47,10 +49,13 @@ export function hexToBytes(hex: string): Uint8Array {
 }
 
 export function base64ToBytes(input: string): Uint8Array {
-  const normalized = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) throw new Error('Invalid base64 input');
-  const pad = normalized.length % 4;
-  const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
+  const compact = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) throw new Error('Invalid base64 input');
+  if (compact.includes('=') && compact.length % 4 !== 0) throw new Error('Invalid base64 padding');
+  const unpadded = compact.replace(/=+$/, '');
+  const pad = unpadded.length % 4;
+  if (pad === 1) throw new Error('Invalid base64 length');
+  const padded = pad === 0 ? unpadded : unpadded + '='.repeat(4 - pad);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -95,10 +100,13 @@ export function timingSafeEqual(a: string, b: string): boolean {
 
 /** Deterministic JSON (sorted keys) for hashing. */
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((v) => canonicalJson(v)).join(',')}]`;
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined || typeof v === 'function' || typeof v === 'symbol' ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
   const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
+    .filter(([, v]) => v !== undefined && typeof v !== 'function' && typeof v !== 'symbol')
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 }
@@ -111,5 +119,5 @@ export function normalizeCertDigest(value: string): string {
   const trimmed = value.trim();
   const hex = trimmed.replace(/:/g, '');
   if (/^[0-9a-fA-F]{64}$/.test(hex)) return bytesToBase64Url(hexToBytes(hex));
-  return trimmed.replace(/=+$/, '');
+  return trimmed.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

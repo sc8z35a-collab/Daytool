@@ -29,7 +29,13 @@ export interface AccessClaims {
   scope?: string;
 }
 
+const MAX_KEY_CACHE_ENTRIES = 16;
+const MAX_TOKEN_LENGTH = 8192;
 const keyCache = new Map<string, CryptoKey>();
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
 
 async function hmacKey(secret: string): Promise<CryptoKey> {
   if (!secret || secret.length < 32) {
@@ -38,6 +44,10 @@ async function hmacKey(secret: string): Promise<CryptoKey> {
   const cached = keyCache.get(secret);
   if (cached) return cached;
   const key = await crypto.subtle.importKey('raw', utf8(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+  if (keyCache.size >= MAX_KEY_CACHE_ENTRIES) {
+    const oldest = keyCache.keys().next().value;
+    if (oldest !== undefined) keyCache.delete(oldest);
+  }
   keyCache.set(secret, key);
   return key;
 }
@@ -46,6 +56,9 @@ export async function signAccessToken(
   claims: Omit<AccessClaims, 'iat' | 'exp' | 'jti'> & { ttlSeconds: number; nowSeconds?: number },
   keys: SigningKeys,
 ): Promise<{ token: string; expiresAt: number }> {
+  if (!Number.isFinite(claims.ttlSeconds) || claims.ttlSeconds <= 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Access token TTL must be a positive finite number.');
+  }
   const iat = claims.nowSeconds ?? Math.floor(Date.now() / 1000);
   const exp = iat + claims.ttlSeconds;
   const body: AccessClaims = { iss: claims.iss, sub: claims.sub, did: claims.did, iat, exp, jti: crypto.randomUUID() };
@@ -56,19 +69,30 @@ export async function signAccessToken(
 }
 
 export async function verifyAccessToken(token: string, keys: SigningKeys, expectedIssuer: string, nowSeconds?: number): Promise<AccessClaims> {
+  if (typeof token !== 'string' || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token.');
+  }
   const parts = token.split('.');
   if (parts.length !== 3) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token.');
   const [h, p, s] = parts as [string, string, string];
 
-  let header: { alg?: string; kid?: string };
-  let claims: AccessClaims;
+  let headerRaw: unknown;
+  let claimsRaw: unknown;
   try {
-    header = base64UrlToJson(h);
-    claims = base64UrlToJson(p);
+    headerRaw = base64UrlToJson(h);
+    claimsRaw = base64UrlToJson(p);
   } catch {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Undecodable access token.');
   }
-  if (header.alg !== 'HS256') throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unexpected alg.');
+  if (!isPlainObject(headerRaw) || !isPlainObject(claimsRaw)) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Access token header and payload must be JSON objects.');
+  }
+  const header = headerRaw as { alg?: unknown; typ?: unknown; kid?: unknown };
+  const claims = claimsRaw as unknown as AccessClaims;
+
+  if (header.alg !== 'HS256' || header.typ !== 'at+jwt' || typeof header.kid !== 'string' || !header.kid) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unexpected alg or typ.');
+  }
 
   const ring = keys.verifyKeys && keys.verifyKeys.length > 0 ? keys.verifyKeys : keys.previous ? [keys.current, keys.previous] : [keys.current];
   const matched = ring.find((entry) => entry.kid === header.kid);
@@ -85,9 +109,20 @@ export async function verifyAccessToken(token: string, keys: SigningKeys, expect
   if (!ok) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Signature mismatch.');
 
   const now = nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (claims.iss !== expectedIssuer || !claims.sub || !claims.did) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid claims.');
-  if (typeof claims.exp !== 'number' || claims.exp <= now) throw new HttpError(401, 'ACCESS_TOKEN_EXPIRED', 'Access token expired.');
-  if (typeof claims.iat !== 'number' || claims.iat > now + 60) throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'iat in the future.');
+  if (
+    claims.iss !== expectedIssuer ||
+    typeof claims.sub !== 'string' || !claims.sub ||
+    typeof claims.did !== 'string' || !claims.did ||
+    typeof claims.jti !== 'string' || !claims.jti
+  ) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid claims.');
+  }
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp) || claims.exp <= now) {
+    throw new HttpError(401, 'ACCESS_TOKEN_EXPIRED', 'Access token expired.');
+  }
+  if (typeof claims.iat !== 'number' || !Number.isFinite(claims.iat) || claims.iat > now + 60) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'iat in the future.');
+  }
   return claims;
 }
 

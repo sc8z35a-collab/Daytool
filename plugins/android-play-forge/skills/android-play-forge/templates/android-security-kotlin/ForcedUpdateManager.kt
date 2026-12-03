@@ -10,6 +10,7 @@ import com.google.android.play.core.install.InstallStateUpdatedListener
 import com.google.android.play.core.install.model.AppUpdateType
 import com.google.android.play.core.install.model.InstallStatus
 import com.google.android.play.core.install.model.UpdateAvailability
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
 
 /**
@@ -28,7 +29,7 @@ class ForcedUpdateManager(
     /** Fallback when decision.forcedUpdate is true but Play In-App Update is unavailable (e.g. Play Store cache lag). */
     private val onForcedUpdateUnavailable: (decision: AppConfigDecision) -> Unit = { onUserDeclinedForcedUpdate() },
 ) {
-    private val manager: AppUpdateManager = AppUpdateManagerFactory.create(activity)
+    private val manager: AppUpdateManager = AppUpdateManagerFactory.create(activity.applicationContext)
     private var lastRequestedType: Int = AppUpdateType.FLEXIBLE
     private var flexibleListener: InstallStateUpdatedListener? = null
 
@@ -58,24 +59,42 @@ class ForcedUpdateManager(
 
     suspend fun apply(decision: AppConfigDecision) {
         if (decision.update == "none" && !decision.killed) return
-        val info = runCatching { manager.appUpdateInfo.await() }.getOrNull()
-        val type = if (decision.forcedUpdate || decision.killed) AppUpdateType.IMMEDIATE else AppUpdateType.FLEXIBLE
+        val info = try {
+            manager.appUpdateInfo.await()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+        val isForced = decision.forcedUpdate || decision.killed
+        val type = if (isForced) AppUpdateType.IMMEDIATE else AppUpdateType.FLEXIBLE
         if (info == null || info.updateAvailability() != UpdateAvailability.UPDATE_AVAILABLE || !info.isUpdateTypeAllowed(type)) {
-            if (decision.forcedUpdate || decision.killed) {
+            if (isForced) {
                 // Never silently bypass a server-mandated forced update or kill switch.
                 onForcedUpdateUnavailable(decision)
             }
             return
         }
-        start(info, type)
+        val started = start(info, type)
+        if (!started && isForced) {
+            onForcedUpdateUnavailable(decision)
+        }
     }
 
     /** Call from onResume: resumes an IMMEDIATE update the user left half-way, or finishes a downloaded FLEXIBLE update. */
     suspend fun resumeIfInProgress(onFlexibleDownloaded: (() -> Unit)? = null) {
-        val info = runCatching { manager.appUpdateInfo.await() }.getOrNull() ?: return
+        val info = try {
+            manager.appUpdateInfo.await()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return
+        }
         when {
             info.updateAvailability() == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS -> {
-                start(info, AppUpdateType.IMMEDIATE)
+                if (!start(info, AppUpdateType.IMMEDIATE)) {
+                    onUserDeclinedForcedUpdate()
+                }
             }
             info.installStatus() == InstallStatus.DOWNLOADED -> {
                 onFlexibleDownloaded?.invoke()
@@ -88,9 +107,12 @@ class ForcedUpdateManager(
         manager.completeUpdate()
     }
 
-    private fun start(info: AppUpdateInfo, type: Int) {
-        if (!info.isUpdateTypeAllowed(type)) return
+    private fun start(info: AppUpdateInfo, type: Int): Boolean {
+        if (activity.isFinishing || activity.isDestroyed) return false
+        if (!info.isUpdateTypeAllowed(type)) return false
         lastRequestedType = type
-        manager.startUpdateFlowForResult(info, launcher, AppUpdateOptions.newBuilder(type).build())
+        return runCatching {
+            manager.startUpdateFlowForResult(info, launcher, AppUpdateOptions.newBuilder(type).build())
+        }.getOrDefault(false)
     }
 }

@@ -17,6 +17,9 @@ export async function issueRefreshToken(
   storage: Storage,
   params: { userId: string; deviceId: string; ttlSeconds: number; now: number; familyId?: string },
 ): Promise<IssuedRefreshToken> {
+  if (!params.userId || !params.deviceId || !Number.isFinite(params.ttlSeconds) || params.ttlSeconds <= 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid refresh token issuance parameters.');
+  }
   const token = randomToken(32);
   const familyId = params.familyId ?? crypto.randomUUID();
   const expiresAt = params.now + params.ttlSeconds;
@@ -46,8 +49,11 @@ export async function rotateRefreshToken(
   presented: string,
   params: { ttlSeconds: number; now: number; onReuse?: (familyId: string, userId: string) => Promise<void> | void },
 ): Promise<RotationResult> {
-  if (!presented || presented.length < 20 || presented.length > 200) {
+  if (typeof presented !== 'string' || presented.length < 20 || presented.length > 200) {
     throw new HttpError(401, 'INVALID_REFRESH_TOKEN', 'Malformed refresh token.');
+  }
+  if (!Number.isFinite(params.ttlSeconds) || params.ttlSeconds <= 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Refresh token TTL must be positive.');
   }
   const hash = await sha256Hex(presented);
   const record = await storage.getRefreshToken(hash);
@@ -88,6 +94,7 @@ export async function rotateRefreshToken(
 }
 
 export async function revokeRefreshToken(storage: Storage, presented: string, now: number): Promise<void> {
+  if (typeof presented !== 'string' || presented.length < 20 || presented.length > 200) return;
   const record = await storage.getRefreshToken(await sha256Hex(presented));
   if (record) await storage.revokeFamily(record.familyId, 'logout', now);
 }

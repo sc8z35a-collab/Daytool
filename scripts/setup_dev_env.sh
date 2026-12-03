@@ -57,7 +57,7 @@ fi
 
 # 2. Python audio / ONNX 1.32.0 / cryptography (Radio + Rocin'Time + Country Itizu)
 if command -v python3 >/dev/null 2>&1; then
-  if ! python3 -c "import numpy, scipy, soundfile, onnx, onnxruntime, cryptography; assert onnxruntime.__version__ == '1.32.0'" >/dev/null 2>&1; then
+  if ! python3 -c "import sys, numpy, scipy, soundfile, onnx, onnxruntime, cryptography; sys.exit(0 if onnxruntime.__version__ == '1.32.0' else 1)" >/dev/null 2>&1; then
     echo "Installing Python audio, ONNX 1.32.0 & cryptography packages..."
     python3 -m pip install --quiet --no-input \
       "numpy>=2.0" "scipy>=1.14" "soundfile>=0.12" "onnx>=1.17" "onnxruntime==1.32.0" "cryptography>=42.0"
@@ -82,9 +82,9 @@ if [[ ! -x "${WASMTIME_DIR}/wasmtime" ]]; then
   echo "Installing pinned Wasmtime v${WASMTIME_VERSION}..."
   WT_CACHE="${HOME}/.cache/daytool_radio_sdk/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
   if [[ ! -f "${WT_CACHE}" ]] || [[ "$(sha256_file "${WT_CACHE}")" != "${WASMTIME_SHA256}" ]]; then
-    WT_TMP="${WT_CACHE}.tmp.$$"
+    WT_TMP="$(mktemp "${WT_CACHE}.tmp.XXXXXX")"
     SETUP_TMP_FILES+=("${WT_TMP}")
-    curl -fsSL --retry 3 --retry-delay 2 -o "${WT_TMP}" \
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 2 -o "${WT_TMP}" -- \
       "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz"
     ACTUAL_WT="$(sha256_file "${WT_TMP}")"
     if [[ "${ACTUAL_WT}" != "${WASMTIME_SHA256}" ]]; then
@@ -94,10 +94,10 @@ if [[ ! -x "${WASMTIME_DIR}/wasmtime" ]]; then
     fi
     mv -f "${WT_TMP}" "${WT_CACHE}"
   fi
-  WT_STAGE="${WASMTIME_DIR}.stage.$$"
+  WT_STAGE="$(mktemp -d "${WASMTIME_DIR}.stage.XXXXXX")"
   SETUP_TMP_FILES+=("${WT_STAGE}")
-  rm -rf "${WT_STAGE}" && mkdir -p "${WT_STAGE}"
-  tar -xJf "${WT_CACHE}" --strip-components=1 -C "${WT_STAGE}"
+  tar --no-same-owner --no-same-permissions -xJf "${WT_CACHE}" --strip-components=1 -C "${WT_STAGE}"
+  chmod +x "${WT_STAGE}/wasmtime"
   test -x "${WT_STAGE}/wasmtime"
   rm -rf "${WASMTIME_DIR}"
   mv "${WT_STAGE}" "${WASMTIME_DIR}"
@@ -109,9 +109,9 @@ if [[ ! -x "${PMTILES_DIR}/pmtiles" ]]; then
   echo "Installing pinned go-pmtiles v${PMTILES_VERSION}..."
   PM_CACHE="${HOME}/.cache/daytool_radio_sdk/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"
   if [[ ! -f "${PM_CACHE}" ]] || [[ "$(sha256_file "${PM_CACHE}")" != "${PMTILES_SHA256}" ]]; then
-    PM_TMP="${PM_CACHE}.tmp.$$"
+    PM_TMP="$(mktemp "${PM_CACHE}.tmp.XXXXXX")"
     SETUP_TMP_FILES+=("${PM_TMP}")
-    curl -fsSL --retry 3 --retry-delay 2 -o "${PM_TMP}" \
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 2 -o "${PM_TMP}" -- \
       "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VERSION}/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"
     ACTUAL_PM="$(sha256_file "${PM_TMP}")"
     if [[ "${ACTUAL_PM}" != "${PMTILES_SHA256}" ]]; then
@@ -121,10 +121,9 @@ if [[ ! -x "${PMTILES_DIR}/pmtiles" ]]; then
     fi
     mv -f "${PM_TMP}" "${PM_CACHE}"
   fi
-  PM_STAGE="${PMTILES_DIR}.stage.$$"
+  PM_STAGE="$(mktemp -d "${PMTILES_DIR}.stage.XXXXXX")"
   SETUP_TMP_FILES+=("${PM_STAGE}")
-  rm -rf "${PM_STAGE}" && mkdir -p "${PM_STAGE}"
-  tar -xzf "${PM_CACHE}" -C "${PM_STAGE}"
+  tar --no-same-owner --no-same-permissions -xzf "${PM_CACHE}" -C "${PM_STAGE}"
   chmod +x "${PM_STAGE}/pmtiles"
   test -x "${PM_STAGE}/pmtiles"
   rm -rf "${PMTILES_DIR}"
@@ -182,7 +181,8 @@ fi
 touch "${HOME}/.bashrc"
 grep -qxF 'export PATH="${HOME}/.local/bin:${PATH}"' "${HOME}/.bashrc" || \
   echo 'export PATH="${HOME}/.local/bin:${PATH}"' >> "${HOME}/.bashrc"
-grep -qxF "export RADIO_ONNXRUNTIME_DIR=\"${ORT_DIR}\"" "${HOME}/.bashrc" || \
-  echo "export RADIO_ONNXRUNTIME_DIR=\"${ORT_DIR}\"" >> "${HOME}/.bashrc"
+ORT_EXPORT_LINE="export RADIO_ONNXRUNTIME_DIR=$(printf '%q' "${ORT_DIR}")"
+grep -qxF "${ORT_EXPORT_LINE}" "${HOME}/.bashrc" || \
+  printf '%s\n' "${ORT_EXPORT_LINE}" >> "${HOME}/.bashrc"
 
 echo "DAYTOOL full dev environment ready (ORT=${ORT_DIR}, wasmtime=$("${HOME}/.local/bin/wasmtime" --version), pmtiles=$("${HOME}/.local/bin/pmtiles" version | awk '{print $2}' | tr -d ','), rust=${RUST_PINNED}, cargo-ndk=$(cargo ndk --version 2>/dev/null || echo n/a))"

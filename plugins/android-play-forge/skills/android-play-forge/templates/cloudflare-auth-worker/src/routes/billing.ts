@@ -50,8 +50,12 @@ interface DeveloperNotification {
 }
 
 export async function handleVerifyPurchase(request: Request, deps: Deps, userId: string): Promise<Response> {
-  const body = await readJson<{ kind?: string; productId?: string; purchaseToken?: string; consumable?: boolean }>(request);
-  if ((body.kind !== 'product' && body.kind !== 'subscription') || !body.productId || !body.purchaseToken) {
+  const body = await readJson<{ kind?: unknown; productId?: unknown; purchaseToken?: unknown; consumable?: unknown }>(request);
+  if (
+    (body.kind !== 'product' && body.kind !== 'subscription') ||
+    typeof body.productId !== 'string' || !body.productId ||
+    typeof body.purchaseToken !== 'string' || !body.purchaseToken
+  ) {
     throw new HttpError(400, 'INVALID_REQUEST', 'kind, productId and purchaseToken are required.');
   }
   const user = await deps.storage.getUser(userId);
@@ -120,28 +124,38 @@ export async function handleRtdnWebhook(request: Request, deps: Deps): Promise<R
 
   const envelope = await readJson<PubSubPushEnvelope>(request);
   const encoded = envelope.message?.data;
-  if (!encoded) throw new HttpError(400, 'INVALID_RTDN', 'Missing Pub/Sub message.data.');
+  if (typeof encoded !== 'string' || !encoded || encoded.length > 65536) {
+    throw new HttpError(400, 'INVALID_RTDN', 'Missing Pub/Sub message.data.');
+  }
 
-  let notification: DeveloperNotification;
+  let notificationRaw: unknown;
   try {
-    notification = JSON.parse(fromUtf8(base64ToBytes(encoded))) as DeveloperNotification;
+    notificationRaw = JSON.parse(fromUtf8(base64ToBytes(encoded)));
   } catch {
     throw new HttpError(400, 'INVALID_RTDN', 'Undecodable RTDN payload.');
   }
+  if (typeof notificationRaw !== 'object' || notificationRaw === null || Array.isArray(notificationRaw)) {
+    throw new HttpError(400, 'INVALID_RTDN', 'RTDN payload must be a JSON object.');
+  }
+  const notification = notificationRaw as DeveloperNotification;
 
-  if (notification.packageName && notification.packageName !== deps.env.APP_PACKAGE_NAME) {
+  const isTestNotification = typeof notification.testNotification === 'object' && notification.testNotification !== null;
+  if (notification.packageName !== undefined && notification.packageName !== deps.env.APP_PACKAGE_NAME) {
     throw new HttpError(400, 'PACKAGE_MISMATCH', 'RTDN packageName does not match APP_PACKAGE_NAME.');
+  }
+  if (!isTestNotification && notification.packageName !== deps.env.APP_PACKAGE_NAME) {
+    throw new HttpError(400, 'PACKAGE_MISMATCH', 'RTDN packageName is required and must match APP_PACKAGE_NAME.');
   }
 
   const nowSec = deps.nowSeconds();
   const messageId = envelope.message?.messageId;
-  if (messageId) {
+  if (typeof messageId === 'string' && messageId.length > 0 && messageId.length <= 200) {
     const fresh = await deps.storage.consumeOnce(`rtdn:${messageId}`, nowSec + 86_400, nowSec);
     if (!fresh) return jsonResponse({ ok: true, duplicate: true });
   }
 
-  if (notification.testNotification) {
-    await appendAudit(deps.storage, { actor: 'rtdn', action: 'rtdn_test', detail: { version: notification.testNotification.version ?? '1.0' } });
+  if (isTestNotification) {
+    await appendAudit(deps.storage, { actor: 'rtdn', action: 'rtdn_test', detail: { version: notification.testNotification?.version ?? '1.0' } });
     return jsonResponse({ ok: true, handled: 'test' });
   }
 
@@ -153,14 +167,14 @@ export async function handleRtdnWebhook(request: Request, deps: Deps): Promise<R
     now: nowSec * 1000,
   };
 
-  if (notification.voidedPurchaseNotification?.purchaseToken) {
+  if (typeof notification.voidedPurchaseNotification?.purchaseToken === 'string' && notification.voidedPurchaseNotification.purchaseToken) {
     const v = notification.voidedPurchaseNotification;
     const kind = v.productType === 1 ? 'subscription' : 'product';
     const sync = await syncPurchaseFromPlay(
       {
         kind,
         purchaseToken: v.purchaseToken!,
-        ...(v.orderId ? { orderId: v.orderId } : {}),
+        ...(typeof v.orderId === 'string' && v.orderId ? { orderId: v.orderId } : {}),
         reason: `voided_rtdn_${v.refundType ?? 0}`,
         forceRevoke: true,
       },
@@ -174,13 +188,13 @@ export async function handleRtdnWebhook(request: Request, deps: Deps): Promise<R
     return jsonResponse({ ok: true, handled: 'voided', ...sync });
   }
 
-  if (notification.oneTimeProductNotification?.purchaseToken) {
+  if (typeof notification.oneTimeProductNotification?.purchaseToken === 'string' && notification.oneTimeProductNotification.purchaseToken) {
     const o = notification.oneTimeProductNotification;
     const sync = await syncPurchaseFromPlay(
       {
         kind: 'product',
         purchaseToken: o.purchaseToken!,
-        ...(o.sku ? { productId: o.sku } : {}),
+        ...(typeof o.sku === 'string' && o.sku ? { productId: o.sku } : {}),
         reason: `rtdn_product_${o.notificationType ?? 0}`,
         forceRevoke: o.notificationType === 2,
       },
@@ -194,13 +208,13 @@ export async function handleRtdnWebhook(request: Request, deps: Deps): Promise<R
     return jsonResponse({ ok: true, handled: 'one_time_product', ...sync });
   }
 
-  if (notification.subscriptionNotification?.purchaseToken) {
+  if (typeof notification.subscriptionNotification?.purchaseToken === 'string' && notification.subscriptionNotification.purchaseToken) {
     const s = notification.subscriptionNotification;
     const sync = await syncPurchaseFromPlay(
       {
         kind: 'subscription',
         purchaseToken: s.purchaseToken!,
-        ...(s.subscriptionId ? { productId: s.subscriptionId } : {}),
+        ...(typeof s.subscriptionId === 'string' && s.subscriptionId ? { productId: s.subscriptionId } : {}),
         reason: `rtdn_sub_${s.notificationType ?? 0}`,
         forceRevoke: s.notificationType === 12, // SUBSCRIPTION_REVOKED
       },

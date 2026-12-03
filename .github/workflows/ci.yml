@@ -46,7 +46,11 @@ jobs:
           git diff --exit-code -- lib/core/db/app_database.g.dart
 
       - name: Verify bundled plugin integrity & manifest hash
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
+          set -euo pipefail
           python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
           python3 scripts/package_plugin.py --verify
           python3 tools/muse_browser_plugin/gen_manifest.py --verify
@@ -54,9 +58,13 @@ jobs:
           python3 scripts/package_cash_drive.py --verify
 
       - name: Verify Country Itizu Aichi spot pin & offline pack self-test
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
+          set -euo pipefail
           python3 scripts/country_itizu_spot_pin.py --verify
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --no-input --quiet cryptography
           python3 scripts/build_aichi_offline_pack.py --self-test
 
       - name: Analyze
@@ -262,19 +270,24 @@ jobs:
           set -euo pipefail
           WT_VER="51.0.0"
           WT_SHA="a18020674fac4107f329bc9ed720ea9c88e4b30a61e8a527787bcce051123d32"
-          WT_TAR="${RUNNER_TEMP}/wasmtime-v${WT_VER}-x86_64-linux.tar.xz"
-          curl -fsSL --retry 3 --retry-delay 2 -o "${WT_TAR}" \
+          WT_TAR="$(mktemp "${RUNNER_TEMP}/wasmtime-v${WT_VER}-x86_64-linux.XXXXXX.tar.xz")"
+          trap 'rm -f "${WT_TAR}"' EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 30 --max-time 300 \
+            -o "${WT_TAR}" -- \
             "https://github.com/bytecodealliance/wasmtime/releases/download/v${WT_VER}/wasmtime-v${WT_VER}-x86_64-linux.tar.xz"
           echo "${WT_SHA}  ${WT_TAR}" | sha256sum -c -
           mkdir -p "${HOME}/.wasmtime/bin"
-          tar -xJf "${WT_TAR}" --strip-components=1 -C "${HOME}/.wasmtime/bin" "wasmtime-v${WT_VER}-x86_64-linux/wasmtime"
+          tar --no-same-owner --no-same-permissions -xJf "${WT_TAR}" --strip-components=1 \
+            -C "${HOME}/.wasmtime/bin" "wasmtime-v${WT_VER}-x86_64-linux/wasmtime"
           echo "${HOME}/.wasmtime/bin" >> "${GITHUB_PATH}"
 
       - name: 3-way independent 2036 cross-decryption (CLI + Wasmtime WASI + Python ref) & Dual PQC ceremony
         shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet cryptography
+          python3 -m pip install --no-input --quiet cryptography
           python3 scripts/ref_decryptor.py kat --kat docs/rocintime/KAT_VECTORS.json
           cargo build --manifest-path rust/rocintime_core/Cargo.toml --bin rocintime-cli --release
           wasmtime --version
@@ -285,6 +298,10 @@ jobs:
 
           cli = "rust/rocintime_core/target/release/rocintime-cli"
           wasm = "rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm"
+
+          def require(cond: bool, msg: str) -> None:
+              if not cond:
+                  raise SystemExit(msg)
 
           with tempfile.TemporaryDirectory() as td:
               td_p = Path(td)
@@ -310,7 +327,7 @@ jobs:
                   "--enforce-budget", "--fast-kdf", "--pk-hex", pk.hex(),
               ], text=True)
               info = json.loads(out)
-              assert info["embedded_wasm"] is True, "30 KiB text must auto-embed signed decryptor.wasm"
+              require(info["embedded_wasm"] is True, "30 KiB text must auto-embed signed decryptor.wasm")
               rc_file = td_p / "recovery.txt"
               rc_file.write_text("\n".join(info["recovery_sheet"]) + "\n", encoding="utf-8")
 
@@ -325,7 +342,7 @@ jobs:
                   "--out-dir", str(cli_dir), "--passphrase", "CI-2036-Pass!",
                   "--pk-hex", pk.hex(),
               ])
-              assert (cli_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              require((cli_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes(), "CLI output mismatch")
 
               # 3b. Unlock via Wasmtime running rocintime_wasm.wasm (BOTH passphrase AND --recovery-file!)
               wasm_pw_dir = td_p / "wasm_pw_out"
@@ -338,14 +355,14 @@ jobs:
                   "--out-dir", "/work/wasm_pw_out", "--passphrase", "CI-2036-Pass!",
                   "--pk-hex", pk.hex(),
               ])
-              assert (wasm_pw_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              require((wasm_pw_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes(), "WASM passphrase mismatch")
               subprocess.check_call([
                   "wasmtime", f"--dir={td_p}::/work", wasm,
                   "--in", "/work/capsule.zip", "--sig-hex", sig.hex(),
                   "--out-dir", "/work/wasm_rc_out", "--recovery-file", "/work/recovery.txt",
                   "--pk-hex", pk.hex(),
               ])
-              assert (wasm_rc_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              require((wasm_rc_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes(), "WASM recovery mismatch")
 
               # 3c. Unlock via independent pure-Python reference decryptor (scripts/ref_decryptor.py)
               py_dir = td_p / "py_out"
@@ -355,7 +372,7 @@ jobs:
                   "--out-dir", str(py_dir), "--recovery-file", str(rc_file),
                   "--pk-hex", pk.hex(),
               ])
-              assert (py_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes()
+              require((py_dir / "ci_secret_2036.txt").read_bytes() == src.read_bytes(), "Python ref output mismatch")
               print("CI_3WAY_CLI_WASM_PYTHON_CROSS_DECRYPT_AND_PQC_OK")
           PY
 
@@ -374,7 +391,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install native build, Clang LibFuzzer & FLAC verification tools
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build flac libflac-dev clang libclang-rt-18-dev
 
@@ -386,6 +405,8 @@ jobs:
           echo "RADIO_ONNXRUNTIME_DIR=${ORT_DIR}" >> "${GITHUB_ENV}"
 
       - name: Verify offline .rdpk pack builder (16-bit & 24-bit, 16 KB alignment)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
         run: python3 tools/rdpk_builder/test_rdpk_builder.py
 
       - name: Build & test radio_core with ASan/UBSan + ONNX Runtime 1.32.0 INT8 + RT zero-alloc hook
@@ -412,7 +433,7 @@ jobs:
           cmake --build cpp/radio_core/build_ci_fuzz --target fuzz_rdpk_loader --parallel
           CORP="${RUNNER_TEMP}/rdpk_fuzz_corpus"
           mkdir -p "${CORP}"
-          python3 tools/rdpk_builder/rdpk_builder.py --out "${CORP}/seed16.rdpk" --bits 16 --synthetic >/dev/null
+          PYTHONDONTWRITEBYTECODE=1 python3 tools/rdpk_builder/rdpk_builder.py --out "${CORP}/seed16.rdpk" --bits 16 --synthetic >/dev/null
           ASAN_OPTIONS=detect_leaks=0 \
             cpp/radio_core/build_ci_fuzz/fuzz_rdpk_loader "${CORP}" -max_total_time=10 -max_len=65536 -print_final_stats=1
 
@@ -467,7 +488,9 @@ jobs:
 
       - name: Install Flutter deps & build Debug APK (verifies JNI + ONNX + .rdpk packaging)
         working-directory: app
+        shell: bash
         run: |
+          set -euo pipefail
           flutter pub get
           dart run build_runner build
           flutter build apk --debug
@@ -476,6 +499,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          shopt -s nullglob
           APK="app/build/app/outputs/flutter-apk/app-debug.apk"
           test -f "${APK}"
           listing="$(unzip -l "${APK}")"
@@ -493,20 +517,57 @@ jobs:
               exit 1
             fi
           done
-          NDK="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -1)"
-          OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump | head -1)"
-          TMP_SO="${RUNNER_TEMP}/apk_so_check"
-          rm -rf "${TMP_SO}" && mkdir -p "${TMP_SO}"
+          ndk_candidates=("${ANDROID_HOME:?ANDROID_HOME must be set}"/ndk/*)
+          if [[ "${#ndk_candidates[@]}" -eq 0 ]]; then
+            echo "::error::No Android NDK found under ${ANDROID_HOME}/ndk" >&2
+            exit 1
+          fi
+          NDK="$(printf '%s\n' "${ndk_candidates[@]}" | sort -V | tail -n 1)"
+          objdump_candidates=("${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump)
+          if [[ "${#objdump_candidates[@]}" -eq 0 || ! -x "${objdump_candidates[0]}" ]]; then
+            echo "::error::llvm-objdump not found in NDK ${NDK}" >&2
+            exit 1
+          fi
+          OBJDUMP="${objdump_candidates[0]}"
+          TMP_SO="$(mktemp -d "${RUNNER_TEMP}/apk_so_check.XXXXXX")"
+          trap 'rm -rf "${TMP_SO}"' EXIT
           unzip -q -o "${APK}" "lib/arm64-v8a/libradio_core.so" "lib/arm64-v8a/libonnxruntime.so" \
             "lib/x86_64/libradio_core.so" "lib/x86_64/libonnxruntime.so" -d "${TMP_SO}"
+          checked=0
           for so in "${TMP_SO}"/lib/*/*.so; do
-            bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
-            if [[ -n "${bad}" ]]; then
-              echo "::error::${so} is not 16 KB aligned!"
+            checked=$((checked + 1))
+            "${OBJDUMP}" -p "${so}" | awk '
+              /LOAD/ {
+                loads++
+                a = $NF
+                if (a !~ /^2\*\*[0-9]+$/) {
+                  print $0
+                  bad = 1
+                  next
+                }
+                sub(/^2\*\*/, "", a)
+                if (a + 0 < 14) {
+                  print $0
+                  bad = 1
+                }
+              }
+              END {
+                if (loads == 0) {
+                  print "NO_LOAD_SEGMENTS"
+                  exit 2
+                }
+                if (bad) exit 1
+              }
+            ' || {
+              echo "::error::${so} failed 16 KB ELF LOAD alignment check!" >&2
               exit 1
-            fi
+            }
             echo "APK 16 KB ELF OK: ${so#${TMP_SO}/}"
           done
+          if [[ "${checked}" -lt 4 ]]; then
+            echo "::error::Expected 4 extracted .so files, checked ${checked}" >&2
+            exit 1
+          fi
 
       - name: Kotlin unit tests (TEPPEKI + PASS + Radio policies)
         working-directory: app/android

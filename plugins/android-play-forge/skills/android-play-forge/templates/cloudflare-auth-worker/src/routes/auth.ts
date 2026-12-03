@@ -38,8 +38,19 @@ export async function signInRequestHash(nonce: string, deviceId: string, deviceP
 export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<Response> {
   const { env, storage } = deps;
   const body = await readJson<GoogleSignInBody>(request);
-  if (typeof body.idToken !== 'string' || typeof body.nonce !== 'string' || body.nonce.length < 16) {
+  if (
+    typeof body.idToken !== 'string' ||
+    body.idToken.length === 0 ||
+    body.idToken.length > 16384 ||
+    typeof body.nonce !== 'string' ||
+    body.nonce.length < 16 ||
+    body.nonce.length > 128 ||
+    /[\s\x00-\x1f]/.test(body.nonce)
+  ) {
     throw new HttpError(400, 'INVALID_REQUEST', 'idToken and nonce are required.');
+  }
+  if (body.integrityToken !== undefined && (typeof body.integrityToken !== 'string' || body.integrityToken.length > 16384)) {
+    throw new HttpError(400, 'INVALID_REQUEST', 'integrityToken must be a bounded string.');
   }
   if (typeof body.deviceId !== 'string' || !DEVICE_ID_RE.test(body.deviceId)) {
     throw new HttpError(400, 'INVALID_DEVICE_ID', 'deviceId must be 16-64 url-safe characters.');
@@ -129,8 +140,8 @@ export async function handleGoogleSignIn(request: Request, deps: Deps): Promise<
 
 export async function handleRefresh(request: Request, deps: Deps): Promise<Response> {
   const { env, storage } = deps;
-  const body = await readJson<{ refreshToken?: string }>(request);
-  const presented = body.refreshToken ?? '';
+  const body = await readJson<{ refreshToken?: unknown }>(request);
+  const presented = typeof body.refreshToken === 'string' ? body.refreshToken : '';
   const now = deps.nowSeconds();
 
   if (!presented || presented.length < 20 || presented.length > 200) {
@@ -190,9 +201,9 @@ export async function handleRefresh(request: Request, deps: Deps): Promise<Respo
 }
 
 export async function handleLogout(request: Request, deps: Deps): Promise<Response> {
-  const body = await readJson<{ refreshToken?: string }>(request);
+  const body = await readJson<{ refreshToken?: unknown }>(request);
   const now = deps.nowSeconds();
-  if (body.refreshToken && body.refreshToken.length >= 20 && body.refreshToken.length <= 200) {
+  if (typeof body.refreshToken === 'string' && body.refreshToken.length >= 20 && body.refreshToken.length <= 200) {
     const existing = await deps.storage.getRefreshToken(await sha256Hex(body.refreshToken));
     if (existing) {
       const device = await deps.storage.getDevice(existing.userId, existing.deviceId);

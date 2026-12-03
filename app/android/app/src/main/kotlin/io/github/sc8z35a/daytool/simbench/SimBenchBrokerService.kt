@@ -51,11 +51,13 @@ class SimBenchBrokerService : Service() {
         fun issueSessionNonce(): String {
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
             pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
-            if (pendingNonces.size >= MAX_PENDING_NONCES) {
-                pendingNonces.clear()
+            while (pendingNonces.size >= MAX_PENDING_NONCES) {
+                val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
+                    ?: break
+                pendingNonces.remove(oldestKey)
             }
             val raw = ByteArray(16).also { rng.nextBytes(it) }
-            val hex = raw.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            val hex = raw.joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 0xFF) }
             raw.fill(0)
             pendingNonces[hex] = IssuedNonce(hex, nowElapsed + SimBenchGatePolicy.SESSION_NONCE_TTL_MS)
             diagBuffer.record("NONCE_ISSUED", "ttl_15s")
@@ -63,7 +65,9 @@ class SimBenchBrokerService : Service() {
         }
 
         fun consumeSessionNonce(nonce: String?): Boolean {
-            if (nonce.isNullOrBlank() || nonce.length != 32) return false
+            if (nonce.isNullOrBlank() || nonce.length != 32 || !nonce.all { it in '0'..'9' || it in 'a'..'f' }) {
+                return false
+            }
             val entry = pendingNonces.remove(nonce) ?: return false
             val ok = android.os.SystemClock.elapsedRealtime() <= entry.expiresAtElapsedMs
             diagBuffer.record(if (ok) "NONCE_ACCEPTED" else "NONCE_EXPIRED")
@@ -98,65 +102,87 @@ class SimBenchBrokerService : Service() {
     }
 
     private lateinit var workerThread: HandlerThread
+    private lateinit var workerHandler: Handler
     private lateinit var messenger: Messenger
 
     override fun onCreate() {
         super.onCreate()
-        workerThread = HandlerThread("simbench-broker").apply { start() }
-        messenger = Messenger(
-            object : Handler(workerThread.looper) {
-                override fun handleMessage(msg: Message) {
-                    if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
-                    val payload = msg.peekData() ?: return
-                    when (msg.what) {
-                        MSG_HANDSHAKE -> {
-                            val nonce = payload.getString(EXTRA_NONCE)
-                            val ok = consumeSessionNonce(nonce)
-                            val reply = msg.replyTo
-                            if (ok && reply != null) {
-                                val binder = reply.binder
-                                val dr = IBinder.DeathRecipient {
-                                    activeWorkers.remove(binder)
-                                    notifyStateChanged()
-                                }
-                                val linked = runCatching {
-                                    binder.linkToDeath(dr, 0)
-                                    true
-                                }.getOrDefault(false)
-                                activeWorkers[binder] = ActiveWorker(reply, if (linked) dr else null)
-                            }
-                            reply?.let {
-                                runCatching {
-                                    it.send(
-                                        Message.obtain(null, MSG_HANDSHAKE).apply {
-                                            data = Bundle().apply {
-                                                putBoolean(RESULT_ACCEPTED, ok)
-                                                putString(RESULT_REASON, if (ok) "OK" else "INVALID_OR_EXPIRED_NONCE")
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-                            notifyStateChanged()
-                        }
-                        MSG_HEARTBEAT_DIAG -> {
-                            val code = payload.getString(EXTRA_EVENT_CODE).orEmpty()
-                            val detail = payload.getString(EXTRA_EVENT_DETAIL).orEmpty()
-                            if (code.isNotEmpty()) {
-                                diagBuffer.record(code, detail)
+        workerThread = HandlerThread("simbench-broker").apply {
+            isDaemon = true
+            start()
+        }
+        workerHandler = object : Handler(workerThread.looper) {
+            override fun handleMessage(msg: Message) {
+                if (msg.sendingUid != android.os.Process.myUid()) return
+                val payload = msg.peekData() ?: return
+                when (msg.what) {
+                    MSG_HANDSHAKE -> {
+                        val nonce = payload.getString(EXTRA_NONCE)
+                        val reply = msg.replyTo
+                        var accepted = false
+                        var reason = "INVALID_OR_EXPIRED_NONCE"
+                        if (reply != null && consumeSessionNonce(nonce)) {
+                            val binder = reply.binder
+                            val dr = IBinder.DeathRecipient {
+                                activeWorkers.remove(binder)
                                 notifyStateChanged()
                             }
+                            val linked = runCatching {
+                                binder.linkToDeath(dr, 0)
+                                true
+                            }.getOrDefault(false)
+                            if (linked) {
+                                activeWorkers[binder] = ActiveWorker(reply, dr)
+                                accepted = true
+                                reason = "OK"
+                            } else {
+                                reason = "DEATH_LINK_FAILED"
+                            }
+                        }
+                        reply?.let {
+                            runCatching {
+                                it.send(
+                                    Message.obtain(null, MSG_HANDSHAKE).apply {
+                                        data = Bundle().apply {
+                                            putBoolean(RESULT_ACCEPTED, accepted)
+                                            putString(RESULT_REASON, reason)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        notifyStateChanged()
+                    }
+                    MSG_HEARTBEAT_DIAG -> {
+                        val callerBinder = msg.replyTo?.binder
+                        if (callerBinder == null || !activeWorkers.containsKey(callerBinder)) return
+                        val code = payload.getString(EXTRA_EVENT_CODE).orEmpty()
+                        val detail = payload.getString(EXTRA_EVENT_DETAIL).orEmpty()
+                        if (code.isNotEmpty()) {
+                            diagBuffer.record(code, detail)
+                            notifyStateChanged()
                         }
                     }
                 }
-            },
-        )
+            }
+        }
+        messenger = Messenger(workerHandler)
     }
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
-        workerThread.quitSafely()
+        for ((binder, worker) in activeWorkers.entries.toList()) {
+            worker.deathRecipient?.let { dr -> runCatching { binder.unlinkToDeath(dr, 0) } }
+            activeWorkers.remove(binder)
+        }
+        pendingNonces.clear()
+        if (::workerHandler.isInitialized) {
+            workerHandler.removeCallbacksAndMessages(null)
+        }
+        if (::workerThread.isInitialized) {
+            workerThread.quitSafely()
+        }
         super.onDestroy()
     }
 }

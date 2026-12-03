@@ -51,8 +51,8 @@ if [[ "${MODE}" == "--wasm" ]]; then
   echo "Building 2036 standalone WASI decryptor (wasm32-wasip2, release)..."
   (cd "${CRATE}" && cargo build --locked --target wasm32-wasip2 --no-default-features --bin rocintime_wasm --release)
   WASM="${CRATE}/target/wasm32-wasip2/release/rocintime_wasm.wasm"
-  if [[ ! -f "${WASM}" ]]; then
-    echo "::error::missing ${WASM}" >&2
+  if [[ ! -s "${WASM}" ]]; then
+    echo "::error::missing or empty ${WASM}" >&2
     exit 1
   fi
   SIZE="$(stat -c %s "${WASM}" 2>/dev/null || stat -f %z "${WASM}")"
@@ -108,9 +108,13 @@ if [[ -z "${OBJDUMP}" ]]; then
 fi
 
 if [[ "${MODE}" != "--verify-only" ]]; then
-  # Guard: release Android .so MUST NEVER enable `test-short-lock`.
+  # Guard: release Android .so MUST NEVER enable short-lock debug features.
   targets=()
   for abi in ${ABIS}; do targets+=(-t "${abi}"); done
+  if (( ${#targets[@]} == 0 )); then
+    echo "::error::ROCINTIME_ABIS resolved to empty ABI list" >&2
+    exit 2
+  fi
   (cd "${CRATE}" && cargo ndk "${targets[@]}" --platform "${MIN_API}" -o "${OUT}" build --release --locked --features android-jni)
 fi
 
@@ -122,10 +126,13 @@ for abi in ${ABIS}; do
     status=1
     continue
   fi
-  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB pages on Android 15/16/17+).
-  bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB pages on Android 15/16/17+), and >= 1 LOAD segment must exist.
+  bad="$("${OBJDUMP}" -p "${so}" | awk '
+    /LOAD/ { n++; a=$NF; sub(/2\*\*/, "", a); if (a !~ /^[0-9]+$/ || a+0 < 14) print $0 }
+    END { if (n == 0) print "NO_LOAD_SEGMENTS" }
+  ')"
   if [[ -n "${bad}" ]]; then
-    echo "::error::${abi}: LOAD segment not 16 KB aligned:" >&2
+    echo "::error::${abi}: LOAD segment missing or not 16 KB aligned:" >&2
     echo "${bad}" >&2
     status=1
   else

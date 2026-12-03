@@ -58,27 +58,39 @@ class SandboxedWebRunner(
     private var webView: WebView? = null
     private var ephemeralProfileName: String? = null
     @Volatile
+    private var destroyed = false
+    @Volatile
     private var verifiedFiles: Map<String, ByteArray> = emptyMap()
 
     private fun readBoundedStream(input: InputStream, maxBytes: Int, errCode: String): ByteArray {
         val bos = java.io.ByteArrayOutputStream()
         val buf = ByteArray(16_384)
         var total = 0L
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            total += n
-            if (total > maxBytes.toLong()) {
-                throw SecurityException(errCode)
+        try {
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                total += n
+                if (total > maxBytes.toLong()) {
+                    throw SecurityException(errCode)
+                }
+                bos.write(buf, 0, n)
             }
-            bos.write(buf, 0, n)
+        } finally {
+            buf.fill(0)
         }
         return bos.toByteArray()
     }
 
     private fun isSafeRelativeAssetPath(path: String): Boolean {
         if (path.isEmpty() || path.length > 512) return false
-        if (path.startsWith("/") || path.contains("..") || path.contains("\\") || path.contains('\u0000')) {
+        if (path != path.trim()) return false
+        if (path.any { it.code < 0x20 || it.code == 0x7F }) return false
+        if (path.startsWith("/") || path.contains("..") || path.contains("\\")) {
+            return false
+        }
+        if (path.split('/').any { it.isEmpty() || it == "." || it == ".." }) {
             return false
         }
         return true
@@ -92,81 +104,99 @@ class SandboxedWebRunner(
         if (!isSafeRelativeAssetPath(cdpakAssetPath) || !isSafeRelativeAssetPath(entrypoint)) {
             throw SecurityException("CDPAK_UNSAFE_ASSET_PATH")
         }
-        val expectedArchiveSha = expectedCdpakSha256.trim().lowercase()
+        val expectedArchiveSha = expectedCdpakSha256.trim().lowercase(java.util.Locale.ROOT)
         if (expectedArchiveSha.length != 64 || !expectedArchiveSha.all { it in '0'..'9' || it in 'a'..'f' }) {
             throw SecurityException("CDPAK_INVALID_EXPECTED_SHA256")
         }
         val raw = context.assets.open("flutter_assets/$cdpakAssetPath").use { stream ->
             readBoundedStream(stream, MAX_CDPAK_ARCHIVE_BYTES, "CDPAK_ARCHIVE_TOO_LARGE")
         }
-        val actualSha = sha256Hex(raw)
-        if (!MessageDigest.isEqual(
-                actualSha.toByteArray(Charsets.US_ASCII),
-                expectedArchiveSha.toByteArray(Charsets.US_ASCII),
-            )
-        ) {
-            throw SecurityException("CDPAK_SHA256_MISMATCH")
-        }
         val indexDigests = mutableMapOf<String, String>()
         val rawEntries = linkedMapOf<String, ByteArray>()
-        var totalUncompressed = 0L
-        var entryCount = 0
-        ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
-            var entry = zis.nextEntry
-            while (entry != null) {
-                entryCount++
-                if (entryCount > MAX_CDPAK_ENTRIES) {
-                    throw SecurityException("CDPAK_TOO_MANY_ENTRIES")
-                }
-                if (!entry.isDirectory) {
-                    val name = entry.name
-                    if (!isSafeRelativeAssetPath(name)) {
-                        throw SecurityException("CDPAK_UNSAFE_PATH")
-                    }
-                    val remaining = (MAX_CDPAK_UNCOMPRESSED_BYTES.toLong() - totalUncompressed)
-                        .coerceAtMost(MAX_CDPAK_ENTRY_BYTES.toLong())
-                        .toInt()
-                    if (remaining < 0) {
-                        throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
-                    }
-                    val bytes = readBoundedStream(zis, remaining, "CDPAK_ENTRY_TOO_LARGE")
-                    totalUncompressed += bytes.size.toLong()
-                    if (totalUncompressed > MAX_CDPAK_UNCOMPRESSED_BYTES.toLong()) {
-                        throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
-                    }
-                    if (name == "__cdpak_index.json") {
-                        val idx = JSONObject(String(bytes, Charsets.UTF_8))
-                        val arr = idx.optJSONArray("files")
-                        if (arr != null) {
-                            for (i in 0 until arr.length()) {
-                                val f = arr.getJSONObject(i)
-                                val p = f.getString("path")
-                                if (!isSafeRelativeAssetPath(p)) {
-                                    throw SecurityException("CDPAK_INDEX_UNSAFE_PATH")
-                                }
-                                indexDigests[p] = f.getString("sha256").trim().lowercase()
-                            }
-                        }
-                    } else {
-                        if (rawEntries.containsKey(name)) {
-                            throw SecurityException("CDPAK_DUPLICATE_ENTRY:$name")
-                        }
-                        rawEntries[name] = bytes
-                    }
-                }
-                zis.closeEntry()
-                entry = zis.nextEntry
+        try {
+            val actualSha = sha256Hex(raw)
+            if (!MessageDigest.isEqual(
+                    actualSha.toByteArray(Charsets.US_ASCII),
+                    expectedArchiveSha.toByteArray(Charsets.US_ASCII),
+                )
+            ) {
+                throw SecurityException("CDPAK_SHA256_MISMATCH")
             }
+            var totalUncompressed = 0L
+            var entryCount = 0
+            var seenIndex = false
+            ZipInputStream(ByteArrayInputStream(raw)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    entryCount++
+                    if (entryCount > MAX_CDPAK_ENTRIES) {
+                        throw SecurityException("CDPAK_TOO_MANY_ENTRIES")
+                    }
+                    if (!entry.isDirectory) {
+                        val name = entry.name
+                        if (!isSafeRelativeAssetPath(name)) {
+                            throw SecurityException("CDPAK_UNSAFE_PATH")
+                        }
+                        val remaining = (MAX_CDPAK_UNCOMPRESSED_BYTES.toLong() - totalUncompressed)
+                            .coerceAtMost(MAX_CDPAK_ENTRY_BYTES.toLong())
+                            .toInt()
+                        if (remaining < 0) {
+                            throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
+                        }
+                        val bytes = readBoundedStream(zis, remaining, "CDPAK_ENTRY_TOO_LARGE")
+                        totalUncompressed += bytes.size.toLong()
+                        if (totalUncompressed > MAX_CDPAK_UNCOMPRESSED_BYTES.toLong()) {
+                            throw SecurityException("CDPAK_UNCOMPRESSED_TOO_LARGE")
+                        }
+                        if (name == "__cdpak_index.json") {
+                            if (seenIndex) {
+                                throw SecurityException("CDPAK_DUPLICATE_INDEX")
+                            }
+                            seenIndex = true
+                            val idx = JSONObject(String(bytes, Charsets.UTF_8))
+                            val arr = idx.optJSONArray("files")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val f = arr.getJSONObject(i)
+                                    val p = f.getString("path")
+                                    if (!isSafeRelativeAssetPath(p)) {
+                                        throw SecurityException("CDPAK_INDEX_UNSAFE_PATH")
+                                    }
+                                    val digest = f.getString("sha256").trim().lowercase(java.util.Locale.ROOT)
+                                    if (digest.length != 64 || !digest.all { it in '0'..'9' || it in 'a'..'f' }) {
+                                        throw SecurityException("CDPAK_INDEX_INVALID_DIGEST:$p")
+                                    }
+                                    if (indexDigests.put(p, digest) != null) {
+                                        throw SecurityException("CDPAK_INDEX_DUPLICATE_PATH:$p")
+                                    }
+                                }
+                            }
+                        } else {
+                            if (rawEntries.containsKey(name)) {
+                                throw SecurityException("CDPAK_DUPLICATE_ENTRY:$name")
+                            }
+                            rawEntries[name] = bytes
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        } finally {
+            raw.fill(0)
         }
         if (indexDigests.isEmpty()) {
             throw SecurityException("CDPAK_INDEX_MISSING")
+        }
+        if (rawEntries.size != indexDigests.size) {
+            throw SecurityException("CDPAK_INDEX_COMPLETENESS_MISMATCH")
         }
         val verified = linkedMapOf<String, ByteArray>()
         for ((path, data) in rawEntries) {
             val expected = indexDigests[path]
                 ?: throw SecurityException("CDPAK_UNINDEXED_FILE:$path")
             val actualFileSha = sha256Hex(data)
-            if (expected.length != 64 || !MessageDigest.isEqual(
+            if (!MessageDigest.isEqual(
                     actualFileSha.toByteArray(Charsets.US_ASCII),
                     expected.toByteArray(Charsets.US_ASCII),
                 )
@@ -266,6 +296,7 @@ class SandboxedWebRunner(
                     "cashDriveBridge",
                     setOf(origin),
                 ) { _, message, sourceOrigin, isMainFrame, replyProxy ->
+                    if (destroyed) return@addWebMessageListener
                     val raw = message.data ?: return@addWebMessageListener
                     val validation = CashDriveGatePolicy.validateWebMessageRpc(
                         entryId = entryId,
@@ -294,7 +325,9 @@ class SandboxedWebRunner(
                         return@addWebMessageListener
                     }
                     onRpcRequest(validation.method, validation.key, value) { responseJson ->
-                        runCatching { replyProxy.postMessage(responseJson) }
+                        if (!destroyed) {
+                            runCatching { replyProxy.postMessage(responseJson) }
+                        }
                     }
                 }
             }
@@ -305,11 +338,76 @@ class SandboxedWebRunner(
                 WebViewCompat.addDocumentStartJavaScript(wv, pacingScript, setOf(origin))
             }
 
+            // Fail-closed WebChromeClient: deny permissions, geolocation, file chooser, popups, and JS dialogs.
+            wv.webChromeClient = object : android.webkit.WebChromeClient() {
+                override fun onPermissionRequest(request: android.webkit.PermissionRequest?) {
+                    runCatching { request?.deny() }
+                }
+
+                override fun onGeolocationPermissionsShowPrompt(
+                    originArg: String?,
+                    callback: android.webkit.GeolocationPermissions.Callback?,
+                ) {
+                    runCatching { callback?.invoke(originArg, false, false) }
+                }
+
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: android.webkit.ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    runCatching { filePathCallback?.onReceiveValue(null) }
+                    return true
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean = false
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: android.webkit.JsPromptResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+            }
+
             wv.webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest,
                 ): WebResourceResponse {
+                    val method = request.method?.uppercase(java.util.Locale.ROOT).orEmpty()
+                    if (method != "GET" && method != "HEAD") {
+                        return forbiddenResponse()
+                    }
                     val url = request.url?.toString().orEmpty()
                     if (!CashDriveGatePolicy.isAllowedVirtualRequest(entryId, url)) {
                         return forbiddenResponse()
@@ -322,6 +420,23 @@ class SandboxedWebRunner(
                     request: WebResourceRequest,
                 ): Boolean {
                     return !CashDriveGatePolicy.isAllowedVirtualRequest(entryId, request.url?.toString().orEmpty())
+                }
+
+                override fun onReceivedSslError(
+                    view: WebView?,
+                    handler: android.webkit.SslErrorHandler?,
+                    error: android.net.http.SslError?,
+                ) {
+                    handler?.cancel()
+                }
+
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView?,
+                    handler: android.webkit.HttpAuthHandler?,
+                    hostArg: String?,
+                    realm: String?,
+                ) {
+                    handler?.cancel()
                 }
 
                 override fun onRenderProcessGone(
@@ -359,9 +474,15 @@ class SandboxedWebRunner(
     }
 
     fun destroy() {
+        destroyed = true
         val wv = webView
         webView = null
         if (wv != null) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                runCatching { WebViewCompat.removeWebMessageListener(wv, "cashDriveBridge") }
+            }
+            runCatching { wv.webChromeClient = null }
+            runCatching { wv.webViewClient = WebViewClient() }
             runCatching { wv.stopLoading() }
             runCatching { wv.loadUrl("about:blank") }
             runCatching { wv.clearHistory() }
@@ -380,7 +501,9 @@ class SandboxedWebRunner(
                 CookieManager.getInstance().removeAllCookies(null)
             }
         }
+        val oldFiles = verifiedFiles
         verifiedFiles = emptyMap()
+        oldFiles.values.forEach { it.fill(0) }
     }
 
     private fun wipeSingleProfileState(wv: WebView) {
@@ -403,7 +526,7 @@ class SandboxedWebRunner(
             ByteArrayInputStream(ByteArray(0)),
         )
 
-    private fun mimeTypeFor(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
+    private fun mimeTypeFor(path: String): String = when (path.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT)) {
         "html", "htm" -> "text/html"
         "js", "mjs" -> "application/javascript"
         "css" -> "text/css"
@@ -420,8 +543,8 @@ class SandboxedWebRunner(
     }
 
     private fun isTextMime(path: String): Boolean =
-        path.substringAfterLast('.', "").lowercase() in setOf("html", "htm", "js", "mjs", "css", "json", "svg")
+        path.substringAfterLast('.', "").lowercase(java.util.Locale.ROOT) in setOf("html", "htm", "js", "mjs", "css", "json", "svg")
 
     private fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
 }

@@ -81,20 +81,28 @@ class SsManganConfigStore(
                 SsManganGatePolicy.isValidCustomSearxngUrl(customSearxngUrl)
 
         /** Redacted map safe for Flutter UI display (never echoes raw BYOK API key). */
-        fun toPublicMap(): Map<String, Any> = mapOf(
-            "webSearchPresetId" to webSearchPresetId,
-            "dohResolverId" to dohResolverId,
-            "hasBraveByok" to hasBraveByok,
-            "braveApiKeyMasked" to if (hasBraveByok) "••••••••${braveApiKey.takeLast(4)}" else "",
-            "customSearxngUrl" to customSearxngUrl,
-            "externalProxyType" to externalProxyType,
-            "externalProxyHost" to externalProxyHost,
-            "externalProxyPort" to externalProxyPort,
-            "hasExternalProxy" to hasExternalProxy,
-            "airlockDefaultEnabled" to airlockDefaultEnabled,
-            "fingerprintObserverEnabled" to fingerprintObserverEnabled,
-            "uBlacklistRules" to uBlacklistRules,
-        )
+        fun toPublicMap(): Map<String, Any> {
+            val trimmed = braveApiKey.trim()
+            val masked = when {
+                trimmed.isEmpty() -> ""
+                trimmed.length >= 12 -> "••••••••${trimmed.takeLast(4)}"
+                else -> "••••••••"
+            }
+            return mapOf(
+                "webSearchPresetId" to webSearchPresetId,
+                "dohResolverId" to dohResolverId,
+                "hasBraveByok" to hasBraveByok,
+                "braveApiKeyMasked" to masked,
+                "customSearxngUrl" to customSearxngUrl,
+                "externalProxyType" to externalProxyType,
+                "externalProxyHost" to externalProxyHost,
+                "externalProxyPort" to externalProxyPort,
+                "hasExternalProxy" to hasExternalProxy,
+                "airlockDefaultEnabled" to airlockDefaultEnabled,
+                "fingerprintObserverEnabled" to fingerprintObserverEnabled,
+                "uBlacklistRules" to uBlacklistRules,
+            )
+        }
     }
 
     private val rng = SecureRandom()
@@ -102,12 +110,56 @@ class SsManganConfigStore(
     val rootDir: File
         get() = File(context.applicationContext.filesDir, "ss_mangan").apply { mkdirs() }
 
-    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
-        val len = file.length()
-        if (len <= 0L || len > maxBytes.toLong()) {
-            throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+    private fun isSymlink(file: File): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+        } else {
+            runCatching {
+                val parent = file.parentFile ?: return@runCatching false
+                val expected = File(parent.canonicalFile, file.name)
+                expected.canonicalPath != expected.absolutePath
+            }.getOrDefault(false)
         }
-        return file.readBytes()
+
+    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
+        if (isSymlink(file)) {
+            throw SecurityException("Refusing to read symbolic link: ${file.name}")
+        }
+        val bos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        try {
+            java.io.FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes.toLong()) {
+                        throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+                    }
+                    bos.write(buf, 0, n)
+                }
+            }
+        } finally {
+            buf.fill(0)
+        }
+        if (total <= 0L) {
+            throw SecurityException("Encrypted file empty: ${file.name}")
+        }
+        return bos.toByteArray()
+    }
+
+    private fun deleteRecursivelyNoFollow(target: File) {
+        if (!target.exists() && !isSymlink(target)) return
+        if (isSymlink(target)) {
+            runCatching { target.delete() }
+            return
+        }
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child -> deleteRecursivelyNoFollow(child) }
+        }
+        runCatching { target.delete() }
     }
 
     private fun getOrCreateWrapKey(): SecretKey {
@@ -131,7 +183,7 @@ class SsManganConfigStore(
         }
         return try {
             generate(strongBox = true)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             generate(strongBox = false)
         }
     }
@@ -142,33 +194,50 @@ class SsManganConfigStore(
             listOf(rootDir),
         )
         val wrapKey = getOrCreateWrapKey()
-        if (seedFile.isFile && seedFile.length() >= GCM_MIN_LEN) {
+        if (seedFile.exists() || isSymlink(seedFile)) {
+            if (!seedFile.isFile || isSymlink(seedFile)) {
+                throw SecurityException("SS Mangan master seed file is invalid or symlinked")
+            }
             val raw = readBoundedFile(seedFile, MAX_SEED_FILE_BYTES)
+            if (raw.size < GCM_MIN_LEN) {
+                raw.fill(0)
+                throw SecurityException("SS Mangan master seed file is truncated/corrupted")
+            }
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = cipher.doFinal(ct)
+            var plain: ByteArray? = null
             return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                plain = cipher.doFinal(ct)
                 bytesToHex(plain)
             } finally {
-                plain.fill(0)
+                raw.fill(0)
+                iv.fill(0)
+                ct.fill(0)
+                plain?.fill(0)
             }
         }
         val seed = ByteArray(32)
         rng.nextBytes(seed)
+        var iv: ByteArray? = null
+        var ct: ByteArray? = null
+        var packed: ByteArray? = null
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
-            val iv = cipher.iv
-            val ct = cipher.doFinal(seed)
-            val packed = ByteArray(iv.size + ct.size)
+            iv = cipher.iv
+            ct = cipher.doFinal(seed)
+            packed = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, packed, 0, iv.size)
             System.arraycopy(ct, 0, packed, iv.size, ct.size)
             writeAtomic(seedFile, packed)
             bytesToHex(seed)
         } finally {
             seed.fill(0)
+            iv?.fill(0)
+            ct?.fill(0)
+            packed?.fill(0)
         }
     }
 
@@ -210,11 +279,15 @@ class SsManganConfigStore(
 
     fun readConfig(): Config = synchronized(storeLock) {
         val f = MediaPathPolicy.requireContainedWithin(File(rootDir, CONFIG_FILE), listOf(rootDir))
-        if (!f.isFile || f.length() < GCM_MIN_LEN) return Config()
+        if (!f.exists() || isSymlink(f) || !f.isFile || f.length() < GCM_MIN_LEN) return Config()
+        var raw: ByteArray? = null
+        var iv: ByteArray? = null
+        var ct: ByteArray? = null
         return try {
-            val raw = readBoundedFile(f, MAX_CONFIG_FILE_BYTES)
-            val iv = raw.copyOfRange(0, GCM_IV_LEN)
-            val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
+            raw = readBoundedFile(f, MAX_CONFIG_FILE_BYTES)
+            if (raw.size < GCM_MIN_LEN) return Config()
+            iv = raw.copyOfRange(0, GCM_IV_LEN)
+            ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, deriveConfigKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD("ss_mangan:config:v1".toByteArray(Charsets.UTF_8))
@@ -236,8 +309,12 @@ class SsManganConfigStore(
                 fingerprintObserverEnabled = json.optBoolean("fingerprintObserverEnabled", true),
                 uBlacklistRules = json.optString("uBlacklistRules", DEFAULT_UBLACKLIST_RULES),
             )
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             Config()
+        } finally {
+            raw?.fill(0)
+            iv?.fill(0)
+            ct?.fill(0)
         }
     }
 
@@ -271,34 +348,54 @@ class SsManganConfigStore(
             .put("uBlacklistRules", config.uBlacklistRules.take(32_768))
 
         val plain = json.toString().toByteArray(Charsets.UTF_8)
+        var iv: ByteArray? = null
+        var ct: ByteArray? = null
+        var packed: ByteArray? = null
         try {
-            val iv = ByteArray(GCM_IV_LEN).also(rng::nextBytes)
+            iv = ByteArray(GCM_IV_LEN).also(rng::nextBytes)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, deriveConfigKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             cipher.updateAAD("ss_mangan:config:v1".toByteArray(Charsets.UTF_8))
-            val ct = cipher.doFinal(plain)
-            val packed = ByteArray(iv.size + ct.size)
+            ct = cipher.doFinal(plain)
+            packed = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, packed, 0, iv.size)
             System.arraycopy(ct, 0, packed, iv.size, ct.size)
             val f = MediaPathPolicy.requireContainedWithin(File(rootDir, CONFIG_FILE), listOf(rootDir))
             writeAtomic(f, packed)
         } finally {
             plain.fill(0)
+            iv?.fill(0)
+            ct?.fill(0)
+            packed?.fill(0)
         }
     }
 
-    /** Crypto-shreds stored BYOK keys and config completely. */
+    /** Crypto-shreds stored BYOK keys and config completely (Keystore key first, then symlink-safe wipe). */
     fun wipeAllStoredConfig() = synchronized(storeLock) {
-        runCatching { rootDir.deleteRecursively() }
         runCatching {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (ks.containsAlias(WRAP_KEY_ALIAS)) {
                 ks.deleteEntry(WRAP_KEY_ALIAS)
             }
         }
+        runCatching { deleteRecursivelyNoFollow(rootDir) }
+    }
+
+    private fun fsyncDirectory(dir: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                java.nio.channels.FileChannel.open(
+                    dir.toPath(),
+                    java.nio.file.StandardOpenOption.READ,
+                ).use { it.force(true) }
+            }
+        }
     }
 
     private fun writeAtomic(target: File, data: ByteArray) {
+        if (isSymlink(target)) {
+            throw SecurityException("Refusing atomic write to symbolic link: ${target.name}")
+        }
         val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
         parent.mkdirs()
         val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
@@ -308,7 +405,30 @@ class SsManganConfigStore(
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (tmp.renameTo(target)) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    )
+                    fsyncDirectory(parent)
+                    return
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    fsyncDirectory(parent)
+                    return
+                }
+            }
+            if (tmp.renameTo(target)) {
+                fsyncDirectory(parent)
+                return
+            }
             val backup = File(parent, "${target.name}.${System.nanoTime()}.bak")
             val hadTarget = target.exists()
             if (hadTarget && !target.renameTo(backup)) {
@@ -319,6 +439,7 @@ class SsManganConfigStore(
                 throw IllegalStateException("atomic replace failed for ${target.name}")
             }
             if (hadTarget) runCatching { backup.delete() }
+            fsyncDirectory(parent)
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }

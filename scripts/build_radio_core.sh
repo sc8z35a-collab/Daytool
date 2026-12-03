@@ -89,7 +89,7 @@ fi
 
 ORT_ARGS=()
 ORT_DIR=""
-if [[ "${RADIO_DISABLE_ONNXRUNTIME:-0}" != "1" ]]; then
+if [[ "${MODE}" != "--verify-only" && "${RADIO_DISABLE_ONNXRUNTIME:-0}" != "1" ]]; then
   if [[ -n "${RADIO_ONNXRUNTIME_DIR:-}" && -f "${RADIO_ONNXRUNTIME_DIR}/include/onnxruntime_c_api.h" ]]; then
     ORT_DIR="${RADIO_ONNXRUNTIME_DIR}"
   else
@@ -100,9 +100,16 @@ fi
 
 atomic_copy() {
   local src="$1" dst="$2"
-  local tmp="${dst}.tmp.$$"
-  cp -f "${src}" "${tmp}"
-  mv -f "${tmp}" "${dst}"
+  if [[ -L "${dst}" ]]; then
+    echo "::error::Refusing to overwrite symlink: ${dst}" >&2
+    return 1
+  fi
+  local tmp
+  tmp="$(mktemp "${dst}.tmp.XXXXXX")"
+  if ! cp -f "${src}" "${tmp}" || ! mv -f "${tmp}" "${dst}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
 }
 
 if [[ "${MODE}" != "--verify-only" ]]; then
@@ -140,9 +147,12 @@ verify_elf_16k() {
     return 1
   fi
   local bad
-  bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+  bad="$("${OBJDUMP}" -p "${so}" | awk '
+    /LOAD/ { n++; a=$NF; sub(/2\*\*/, "", a); if (a !~ /^[0-9]+$/ || a+0 < 14) print $0 }
+    END { if (n == 0) print "NO_LOAD_SEGMENTS" }
+  ')"
   if [[ -n "${bad}" ]]; then
-    echo "::error::${abi} (${label}): LOAD segment not 16 KB aligned:" >&2
+    echo "::error::${abi} (${label}): LOAD segment missing or not 16 KB aligned:" >&2
     echo "${bad}" >&2
     return 1
   fi

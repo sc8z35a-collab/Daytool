@@ -25,10 +25,14 @@ object SimNativeBridge {
     fun ensureCoreLoaded(): Boolean {
         if (!coreLoadAttempted) {
             coreLoadAttempted = true
-            coreAvailable = runCatching {
+            coreAvailable = try {
                 System.loadLibrary("sim_core")
                 true
-            }.getOrDefault(false)
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            } catch (_: Exception) {
+                false
+            }
         }
         return coreAvailable
     }
@@ -37,16 +41,94 @@ object SimNativeBridge {
     fun ensureCodecLoaded(): Boolean {
         if (!codecLoadAttempted) {
             codecLoadAttempted = true
-            codecAvailable = runCatching {
+            codecAvailable = try {
                 System.loadLibrary("sim_codec")
                 true
-            }.getOrDefault(false)
+            } catch (_: UnsatisfiedLinkError) {
+                false
+            } catch (_: Exception) {
+                false
+            }
         }
         return codecAvailable
     }
 
     val isCoreAvailable: Boolean get() = ensureCoreLoaded()
     val isCodecAvailable: Boolean get() = ensureCodecLoaded()
+
+    internal const val MAX_RENDER_DIM = 4096
+    internal const val MAX_RENDER_BYTES = 64L * 1024L * 1024L
+
+    fun safeLoadSbir1(handlePtr: Long, sbirBytes: ByteArray): Boolean {
+        if (handlePtr == 0L || !isCoreAvailable) return false
+        if (sbirBytes.isEmpty() || sbirBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) return false
+        return try {
+            nativeLoadSbir1(handlePtr, sbirBytes)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun safeStep(handlePtr: Long, dtSeconds: Float): Boolean {
+        if (handlePtr == 0L || !isCoreAvailable || !dtSeconds.isFinite()) return false
+        val clampedDt = dtSeconds.coerceIn(1e-4f, 0.25f)
+        return try {
+            nativeStep(handlePtr, clampedDt)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun safeApplyTouch(handlePtr: Long, nx: Float, ny: Float, vx: Float, vy: Float, toolMode: Int) {
+        if (handlePtr == 0L || !isCoreAvailable) return
+        if (!nx.isFinite() || !ny.isFinite() || !vx.isFinite() || !vy.isFinite()) return
+        runCatching {
+            nativeApplyTouch(
+                handlePtr,
+                nx.coerceIn(0f, 1f),
+                ny.coerceIn(0f, 1f),
+                vx.coerceIn(-1000f, 1000f),
+                vy.coerceIn(-1000f, 1000f),
+                toolMode.coerceIn(0, 3),
+            )
+        }
+    }
+
+    fun safeRenderRgba(handlePtr: Long, width: Int, height: Int): ByteArray? {
+        if (handlePtr == 0L || !isCoreAvailable) return null
+        if (width !in 1..MAX_RENDER_DIM || height !in 1..MAX_RENDER_DIM) return null
+        val expectedBytes = width.toLong() * height.toLong() * 4L
+        if (expectedBytes <= 0L || expectedBytes > MAX_RENDER_BYTES) return null
+        return try {
+            nativeRenderRgba(handlePtr, width, height)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun safeQuarantineBlueprintJson(rawJson: ByteArray): ByteArray? {
+        if (!isCodecAvailable || rawJson.isEmpty() || rawJson.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
+            return null
+        }
+        return try {
+            nativeQuarantineBlueprintJson(rawJson)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun safeEncodePngRgba(width: Int, height: Int, rgba: ByteArray): ByteArray? {
+        if (!isCodecAvailable || width !in 1..MAX_RENDER_DIM || height !in 1..MAX_RENDER_DIM) return null
+        val expectedBytes = width.toLong() * height.toLong() * 4L
+        if (expectedBytes <= 0L || expectedBytes > MAX_RENDER_BYTES || rgba.size.toLong() < expectedBytes) {
+            return null
+        }
+        return try {
+            nativeEncodePngRgba(width, height, rgba)
+        } catch (_: Exception) {
+            null
+        }
+    }
 
     // --- libsim_core.so (C++20) ---
     @JvmStatic external fun nativeEnforceNonDumpable(): Boolean

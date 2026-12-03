@@ -84,6 +84,13 @@ export async function signAccessToken(
   },
   secret: string,
 ): Promise<{ token: string; expiresAtMs: number }> {
+  if (!params.userId.trim() || !params.deviceId.trim() || !params.email.trim()) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      'Access token userId, deviceId, and email must be non-empty.',
+    );
+  }
   if (
     !Number.isSafeInteger(params.ttlSeconds) ||
     params.ttlSeconds < 1 ||
@@ -192,7 +199,8 @@ export async function verifyAccessToken(
     payload.sub.length === 0 ||
     typeof payload.deviceId !== 'string' ||
     payload.deviceId.length === 0 ||
-    typeof payload.email !== 'string'
+    typeof payload.email !== 'string' ||
+    payload.email.trim().length === 0
   ) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token claims.');
   }
@@ -204,7 +212,9 @@ export async function verifyAccessToken(
   if (
     typeof payload.iat !== 'number' ||
     !Number.isFinite(payload.iat) ||
-    payload.iat > nowSec + MAX_IAT_FUTURE_SKEW_SECONDS
+    payload.iat <= 0 ||
+    payload.iat > nowSec + MAX_IAT_FUTURE_SKEW_SECONDS ||
+    payload.exp <= payload.iat
   ) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token issued-at claim.');
   }

@@ -190,6 +190,47 @@ def canonical_manifest_bytes(manifest: dict) -> bytes:
     )
 
 
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _walk_pack_input_files(input_dir: Path) -> list[Path]:
+    if input_dir.is_symlink() or not input_dir.is_dir():
+        raise ValueError(f"Input directory missing or symlinked: {input_dir}")
+    collected: list[Path] = []
+    for root, dirs, fnames in os.walk(input_dir, followlinks=False):
+        root_p = Path(root)
+        for d in sorted(dirs):
+            dp = root_p / d
+            if dp.is_symlink():
+                raise ValueError(f"Refusing to pack symlinked directory: {dp}")
+        dirs[:] = sorted(dirs)
+        for fn in sorted(fnames):
+            fp = root_p / fn
+            if fp.is_symlink():
+                raise ValueError(f"Refusing to pack symlink: {fp}")
+            if fp.is_file():
+                collected.append(fp)
+    return sorted(collected)
+
+
 def keygen_ed25519(out_dir: Path) -> tuple[Path, Path, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     priv = Ed25519PrivateKey.generate()
@@ -227,12 +268,7 @@ def keygen_ed25519(out_dir: Path) -> tuple[Path, Path, str]:
         )
         + "\n"
     )
-    tmp_pub = out_dir / f".itizu_pub_{os.getpid()}.tmp"
-    try:
-        tmp_pub.write_text(pub_payload, encoding="utf-8")
-        os.replace(tmp_pub, pub_path)
-    finally:
-        tmp_pub.unlink(missing_ok=True)
+    _atomic_write_bytes(pub_path, pub_payload.encode("utf-8"))
     return seed_path, pub_path, pub_hex
 
 
@@ -245,6 +281,8 @@ def build_signed_pack(
 ) -> dict:
     if len(seed_bytes) != 32:
         raise ValueError("Ed25519 seed must be 32 bytes")
+    if out_zip.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked output ZIP: {out_zip}")
     priv = Ed25519PrivateKey.from_private_bytes(seed_bytes)
     pub_hex = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
 
@@ -252,11 +290,7 @@ def build_signed_pack(
     file_entries: list[tuple[str, bytes]] = []
     total_size = 0
 
-    for path in sorted(input_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        if path.is_symlink():
-            raise ValueError(f"Refusing to pack symlink: {path}")
+    for path in _walk_pack_input_files(input_dir):
         rel = validate_safe_relpath(path.relative_to(input_dir).as_posix())
         if rel in (MANIFEST_NAME, SIGNATURE_NAME):
             continue
@@ -297,16 +331,28 @@ def build_signed_pack(
 
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     fixed_dt = (2026, 12, 1, 0, 0, 0)
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for rel, payload in [
-            (MANIFEST_NAME, manifest_bytes),
-            (SIGNATURE_NAME, sig_bytes),
-            *file_entries,
-        ]:
-            zi = zipfile.ZipInfo(filename=rel, date_time=fixed_dt)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.external_attr = 0o644 << 16
-            zf.writestr(zi, payload)
+    fd, tmp_zip_name = tempfile.mkstemp(prefix=f".{out_zip.name}.", suffix=".tmp", dir=str(out_zip.parent))
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_zip_name, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for rel, payload in [
+                (MANIFEST_NAME, manifest_bytes),
+                (SIGNATURE_NAME, sig_bytes),
+                *file_entries,
+            ]:
+                zi = zipfile.ZipInfo(filename=rel, date_time=fixed_dt)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o644 << 16
+                zf.writestr(zi, payload)
+        if out_zip.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlinked output ZIP: {out_zip}")
+        os.replace(tmp_zip_name, out_zip)
+    except Exception:
+        try:
+            os.unlink(tmp_zip_name)
+        except OSError:
+            pass
+        raise
     return manifest
 
 
@@ -334,7 +380,7 @@ def _read_zip_entry_bounded(
 
 def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
     norm_pub_hex = expected_pubkey_hex.strip().lower()
-    if len(norm_pub_hex) != 64:
+    if len(norm_pub_hex) != 64 or any(c not in "0123456789abcdef" for c in norm_pub_hex):
         raise ValueError("Expected Ed25519 public key hex to be exactly 64 hex characters")
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(norm_pub_hex))
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -384,9 +430,10 @@ def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
             raise ValueError("Manifest signingPublicKeyHex does not match pinned verifier key")
 
         listed_files = manifest.get("files")
-        if not isinstance(listed_files, list):
-            raise ValueError("Manifest 'files' must be a list")
+        if not isinstance(listed_files, list) or len(listed_files) == 0:
+            raise ValueError("Manifest 'files' must be a non-empty list")
         expected_paths = {MANIFEST_NAME, SIGNATURE_NAME}
+        actual_payload_bytes = 0
         for item in listed_files:
             if not isinstance(item, dict):
                 raise ValueError("Manifest file entry must be an object")
@@ -411,6 +458,13 @@ def verify_signed_pack(zip_path: Path, expected_pubkey_hex: str) -> dict:
             actual_sha = hashlib.sha256(payload).hexdigest()
             if not hmac.compare_digest(actual_sha, expected_sha.lower()):
                 raise ValueError(f"SHA-256 mismatch for {rel}")
+            actual_payload_bytes += len(payload)
+
+        declared_total = manifest.get("totalUncompressedBytes")
+        if isinstance(declared_total, bool) or declared_total != actual_payload_bytes:
+            raise ValueError(
+                f"Manifest totalUncompressedBytes ({declared_total!r}) != actual ({actual_payload_bytes})"
+            )
 
         extra_entries = set(by_name.keys()) - expected_paths
         if extra_entries:
@@ -548,43 +602,65 @@ def extract_osm_bicycle_graph_from_geojson(
         fh.seek(0)
         if stripped.startswith("{") and '"FeatureCollection"' in stripped[:200]:
             doc = json.load(fh)
-            for feat in doc.get("features", []):
-                process_feature(feat)
+            if not isinstance(doc, dict) or not isinstance(doc.get("features"), list):
+                raise ValueError("GeoJSON FeatureCollection must be a JSON object with a 'features' list")
+            for feat in doc["features"]:
+                if isinstance(feat, dict):
+                    process_feature(feat)
         else:
             for line in fh:
                 clean = line.lstrip("\x1e").strip()
                 if not clean:
                     continue
-                process_feature(json.loads(clean))
+                feat = json.loads(clean)
+                if isinstance(feat, dict):
+                    process_feature(feat)
 
     graph = {"schemaVersion": 1, "region": "Aichi", "nodes": nodes, "edges": edges}
-    out_graph_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_graph = out_graph_path.with_name(f".{out_graph_path.name}.{os.getpid()}.tmp")
-    try:
-        tmp_graph.write_text(
-            json.dumps(graph, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
-            encoding="utf-8",
-        )
-        os.replace(tmp_graph, out_graph_path)
-    finally:
-        tmp_graph.unlink(missing_ok=True)
+    graph_bytes = json.dumps(
+        graph, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+    _atomic_write_bytes(out_graph_path, graph_bytes)
     return graph
 
 
 def build_horizon_table_from_spots_json(spots_json: Path, out_bin: Path) -> int:
     """Compile verified 120-spot Aichi 36-azimuth horizon profiles into binary `ITZH0001`."""
+    if spots_json.is_symlink() or not spots_json.is_file():
+        raise ValueError(f"Spots JSON missing or symlinked: {spots_json}")
     data = json.loads(spots_json.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("spots"), list):
+        raise ValueError("Spots JSON root must be an object with a 'spots' list")
     entries: list[tuple[int, int, list[float]]] = []
-    for s in data.get("spots", []):
-        lat_e4 = round(float(s["lat"]) * 10_000)
-        lon_e4 = round(float(s["lon"]) * 10_000)
-        profile = [float(v) for v in s.get("horizonProfileDeg", [10.0] * 36)]
-        if len(profile) != 36:
-            raise ValueError(f"Spot {s.get('id')} must have 36 horizon bins")
+    for idx, s in enumerate(data["spots"]):
+        if not isinstance(s, dict):
+            raise ValueError(f"Spot #{idx} must be an object")
+        lat = s.get("lat")
+        lon = s.get("lon")
+        if (
+            isinstance(lat, bool)
+            or isinstance(lon, bool)
+            or not isinstance(lat, (int, float))
+            or not isinstance(lon, (int, float))
+            or not math.isfinite(lat)
+            or not math.isfinite(lon)
+            or not (-90.0 <= float(lat) <= 90.0)
+            or not (-180.0 <= float(lon) <= 180.0)
+        ):
+            raise ValueError(f"Spot {s.get('id', idx)} has invalid coordinates: ({lat!r}, {lon!r})")
+        lat_e4 = round(float(lat) * 10_000)
+        lon_e4 = round(float(lon) * 10_000)
+        raw_profile = s.get("horizonProfileDeg", [10.0] * 36)
+        if not isinstance(raw_profile, list) or len(raw_profile) != 36:
+            raise ValueError(f"Spot {s.get('id', idx)} must have 36 horizon bins")
+        profile: list[float] = []
+        for v in raw_profile:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"Spot {s.get('id', idx)} has non-finite horizon angle: {v!r}")
+            profile.append(float(v))
         entries.append((lat_e4, lon_e4, profile))
     blob = encode_horizon_table(entries)
-    out_bin.parent.mkdir(parents=True, exist_ok=True)
-    out_bin.write_bytes(blob)
+    _atomic_write_bytes(out_bin, blob)
     return len(entries)
 
 
@@ -608,12 +684,15 @@ def run_self_test() -> None:
             observer_lat=35.05,
             observer_lon=137.55,
         )
-        assert horizons[0] > 8.0, f"Expected elevated north ridge horizon, got {horizons[0]}"
-        assert horizons[18] < 1.0, f"Expected flat south horizon, got {horizons[18]}"
+        if not (horizons[0] > 8.0):
+            raise RuntimeError(f"Expected elevated north ridge horizon, got {horizons[0]}")
+        if not (horizons[18] < 1.0):
+            raise RuntimeError(f"Expected flat south horizon, got {horizons[18]}")
 
         table_blob = encode_horizon_table([(350500, 1375500, horizons)])
         decoded = decode_horizon_table(table_blob)
-        assert len(decoded) == 1 and decoded[0][0] == 350500
+        if not (len(decoded) == 1 and decoded[0][0] == 350500):
+            raise RuntimeError("Decoded horizon table mismatch")
         (staging / "aichi_horizon_v1.bin").write_bytes(table_blob)
 
         # 1b. OSM GeoJSON -> Aichi bicycle graph extraction test (motorway excluded, tertiary kept)
@@ -648,15 +727,18 @@ def run_self_test() -> None:
             encoding="utf-8",
         )
         graph = extract_osm_bicycle_graph_from_geojson(sample_geojson, staging / "aichi_graph_v1.json")
-        assert len(graph["edges"]) == 2, f"Motorway must be filtered; expected 2 edges, got {len(graph['edges'])}"
-        assert all(e["highway"] != "motorway" for e in graph["edges"])
+        if len(graph["edges"]) != 2:
+            raise RuntimeError(f"Motorway must be filtered; expected 2 edges, got {len(graph['edges'])}")
+        if not all(e["highway"] != "motorway" for e in graph["edges"]):
+            raise RuntimeError("Motorway edge leaked into bicycle graph")
 
         # 2. Ed25519 keygen, build, verify
         seed_path, _, pub_hex = keygen_ed25519(key_dir)
         out_zip = root / "aichi_pack_test.zip"
         build_signed_pack(staging, out_zip, seed_path.read_bytes(), "2026.12.01-selftest")
         verified = verify_signed_pack(out_zip, pub_hex)
-        assert verified["packVersion"] == "2026.12.01-selftest"
+        if verified["packVersion"] != "2026.12.01-selftest":
+            raise RuntimeError("Verified packVersion mismatch")
 
         # 3. Negative test: tampered payload file MUST fail
         tampered_zip = root / "tampered.zip"
@@ -668,7 +750,7 @@ def run_self_test() -> None:
                 dst.writestr(item, body)
         try:
             verify_signed_pack(tampered_zip, pub_hex)
-            raise AssertionError("Tampered pack should have been rejected")
+            raise RuntimeError("Tampered pack should have been rejected")
         except ValueError:
             pass
 
@@ -680,7 +762,7 @@ def run_self_test() -> None:
             dst.writestr("../evil.txt", b"pwn")
         try:
             verify_signed_pack(slip_zip, pub_hex)
-            raise AssertionError("Zip-Slip pack should have been rejected")
+            raise RuntimeError("Zip-Slip pack should have been rejected")
         except ValueError:
             pass
 
@@ -688,6 +770,8 @@ def run_self_test() -> None:
 
 
 def main(argv: Iterable[str] | None = None) -> int:
+    from cryptography.exceptions import InvalidSignature
+
     parser = argparse.ArgumentParser(description="Country Itizu Aichi Offline Pack tool.")
     parser.add_argument("--self-test", action="store_true", help="Run built-in crypto & DEM tests.")
     sub = parser.add_subparsers(dest="cmd")
@@ -715,34 +799,44 @@ def main(argv: Iterable[str] | None = None) -> int:
     p_vf.add_argument("--pubkey-hex", required=True)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
-    if args.self_test:
-        run_self_test()
-        return 0
-    if args.cmd == "keygen":
-        seed_path, pub_path, pub_hex = keygen_ed25519(Path(args.out_dir))
-        print(f"Generated Ed25519 keypair:\n  seed (0600, keep offline): {seed_path}\n  pub: {pub_path}\n  pubkey_hex: {pub_hex}")
-        return 0
-    if args.cmd == "build-graph-from-geojson":
-        g = extract_osm_bicycle_graph_from_geojson(Path(args.geojson), Path(args.out_graph), max_nodes=args.max_nodes)
-        print(f"Extracted Aichi bicycle graph: {len(g['nodes'])} nodes, {len(g['edges'])} edges -> {args.out_graph}")
-        return 0
-    if args.cmd == "build-horizon-from-spots":
-        n = build_horizon_table_from_spots_json(Path(args.spots), Path(args.out_bin))
-        print(f"Compiled ITZH0001 horizon table: {n} entries -> {args.out_bin}")
-        return 0
-    if args.cmd == "build":
-        m = build_signed_pack(
-            Path(args.input_dir),
-            Path(args.out_zip),
-            Path(args.seed_file).read_bytes(),
-            args.pack_version,
-        )
-        print(f"Built signed pack {args.out_zip} ({len(m['files'])} files, {m['totalUncompressedBytes']} bytes)")
-        return 0
-    if args.cmd == "verify":
-        m = verify_signed_pack(Path(args.zip), args.pubkey_hex)
-        print(f"VERIFIED pack {m['packId']} v{m['packVersion']} ({len(m['files'])} files)")
-        return 0
+    try:
+        if args.self_test:
+            run_self_test()
+            return 0
+        if args.cmd == "keygen":
+            seed_path, pub_path, pub_hex = keygen_ed25519(Path(args.out_dir))
+            print(f"Generated Ed25519 keypair:\n  seed (0600, keep offline): {seed_path}\n  pub: {pub_path}\n  pubkey_hex: {pub_hex}")
+            return 0
+        if args.cmd == "build-graph-from-geojson":
+            g = extract_osm_bicycle_graph_from_geojson(Path(args.geojson), Path(args.out_graph), max_nodes=args.max_nodes)
+            print(f"Extracted Aichi bicycle graph: {len(g['nodes'])} nodes, {len(g['edges'])} edges -> {args.out_graph}")
+            return 0
+        if args.cmd == "build-horizon-from-spots":
+            n = build_horizon_table_from_spots_json(Path(args.spots), Path(args.out_bin))
+            print(f"Compiled ITZH0001 horizon table: {n} entries -> {args.out_bin}")
+            return 0
+        if args.cmd == "build":
+            seed_path = Path(args.seed_file)
+            if seed_path.is_symlink() or not seed_path.is_file():
+                raise ValueError(f"Seed file missing or symlinked: {seed_path}")
+            seed_bytes = seed_path.read_bytes()
+            if len(seed_bytes) != 32:
+                raise ValueError(f"Ed25519 seed file must be exactly 32 bytes, got {len(seed_bytes)}")
+            m = build_signed_pack(
+                Path(args.input_dir),
+                Path(args.out_zip),
+                seed_bytes,
+                args.pack_version,
+            )
+            print(f"Built signed pack {args.out_zip} ({len(m['files'])} files, {m['totalUncompressedBytes']} bytes)")
+            return 0
+        if args.cmd == "verify":
+            m = verify_signed_pack(Path(args.zip), args.pubkey_hex)
+            print(f"VERIFIED pack {m['packId']} v{m['packVersion']} ({len(m['files'])} files)")
+            return 0
+    except (ValueError, OSError, zipfile.BadZipFile, json.JSONDecodeError, InvalidSignature) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     parser.print_help()
     return 1

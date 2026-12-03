@@ -27,7 +27,7 @@ export interface RouterOptions {
 // Per-isolate breaker for Google-dependent routes ONLY (does not block /v1/auth/refresh or /logout).
 const googleBreaker = new CircuitBreaker();
 
-const SENSITIVE_PREFIXES = ['/v1/auth/', '/v1/account/delete-web', '/v1/billing/rtdn'];
+const SENSITIVE_PREFIXES = ['/v1/auth/', '/v1/account/delete-web', '/v1/billing/rtdn', '/v1/admin/'];
 const GOOGLE_DEPENDENT_PATHS = new Set(['/v1/auth/google', '/v1/account/delete-web']);
 
 export async function routeRequest(request: Request, env: Env, options: RouterOptions = {}): Promise<Response> {
@@ -44,11 +44,18 @@ export async function routeRequest(request: Request, env: Env, options: RouterOp
     nowSeconds,
     rateLimiter,
   };
-  const url = new URL(request.url);
-  const path = url.pathname;
+  let path = '<invalid-url>';
   const method = request.method.toUpperCase();
 
   try {
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      throw new HttpError(400, 'INVALID_URL', 'Malformed request URL.');
+    }
+    path = url.pathname;
+
     if (method === 'GET' && path === '/v1/health') return jsonResponse({ ok: true });
     if (method === 'GET' && path === '/account/delete') return handleDeleteAccountPage(deps);
 
@@ -115,8 +122,9 @@ async function trackGoogle(run: () => Promise<Response>): Promise<Response> {
     googleBreaker.record(true);
     return res;
   } catch (err) {
-    // Only upstream (5xx) failures count towards the breaker; client errors do not.
-    googleBreaker.record(!(err instanceof HttpError && err.status >= 500));
+    // Only client (4xx) errors are non-upstream; 5xx and raw network/timeout errors trip the breaker.
+    const isClientError = err instanceof HttpError && err.status < 500;
+    googleBreaker.record(isClientError);
     throw err;
   }
 }

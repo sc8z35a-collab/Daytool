@@ -12,6 +12,7 @@ import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.PurchasesUpdatedListener
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -59,7 +60,15 @@ class PlayBillingManagerV9(
             }
 
             override fun onBillingServiceDisconnected() {
-                // enableAutoServiceReconnection() re-establishes the connection on the next call.
+                // Avoid hanging connect() forever if the service disconnects before setup completes.
+                if (cont.isActive) {
+                    cont.resume(
+                        BillingResult.newBuilder()
+                            .setResponseCode(BillingClient.BillingResponseCode.SERVICE_DISCONNECTED)
+                            .setDebugMessage("Billing service disconnected before setup completed")
+                            .build(),
+                    )
+                }
             }
         })
     }
@@ -97,9 +106,12 @@ class PlayBillingManagerV9(
             BillingClient.ProductType.SUBS -> product.subscriptionOfferDetails?.firstOrNull()?.offerToken
             else -> product.oneTimePurchaseOfferDetailsList?.firstOrNull()?.offerToken
         }
+        if (product.productType == BillingClient.ProductType.SUBS) {
+            require(!offerToken.isNullOrBlank()) { "offerToken is required for subscription purchases" }
+        }
         val productParams = BillingFlowParams.ProductDetailsParams.newBuilder()
             .setProductDetails(product)
-            .apply { offerToken?.let { setOfferToken(it) } }
+            .apply { if (!offerToken.isNullOrBlank()) setOfferToken(offerToken) }
             .build()
         val flow = BillingFlowParams.newBuilder()
             .setProductDetailsParamsList(listOf(productParams))
@@ -145,16 +157,19 @@ class PlayBillingManagerV9(
             val kind = forcedKind ?: if (productId in subscriptionProductIds) "subscription" else "product"
             val consumable = kind == "product" && productId in consumableProductIds
             scope.launch {
-                val granted = runCatching {
-                    verifyOnServer(kind, productId, purchase.purchaseToken, consumable)
-                }.onFailure { err ->
+                try {
+                    val granted = verifyOnServer(kind, productId, purchase.purchaseToken, consumable)
+                    onEntitlementChanged(productId, granted)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Exception) {
+                    // Do not revoke existing entitlements on transient server/network errors; retry on next restore.
                     val failed = BillingResult.newBuilder()
                         .setResponseCode(BillingClient.BillingResponseCode.ERROR)
                         .setDebugMessage(err.message ?: "Server verification failed")
                         .build()
                     onPurchaseError(failed, "verifyOnServer($productId) failed")
-                }.getOrDefault(false)
-                onEntitlementChanged(productId, granted)
+                }
             }
         }
     }

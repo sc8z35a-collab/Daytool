@@ -27,12 +27,16 @@ data class RiskAssessment(val level: RiskLevel, val signals: List<String>)
  * makes the final call together with Play Integrity verdicts.
  */
 class RaspSecurityGuard(
-    private val context: Context,
+    context: Context,
     /** SHA-256 of the Play app-signing certificate AND the upload certificate (hex, colons optional). */
     allowedSigningCertSha256: Set<String>,
     private val isProductionBuild: Boolean,
 ) {
-    private val allowedCerts = allowedSigningCertSha256.map { normalizeHex(it) }.filter { it.isNotEmpty() }.toSet()
+    private val appContext = context.applicationContext
+    private val allowedCerts = allowedSigningCertSha256
+        .map { normalizeHex(it) }
+        .filter { SHA256_HEX_RE.matches(it) }
+        .toSet()
 
     fun assess(): RiskAssessment {
         val high = mutableListOf<String>()
@@ -47,7 +51,7 @@ class RaspSecurityGuard(
         hookIndicators().takeIf { it.isNotEmpty() }?.let { medium += "hook:" + it.joinToString("|") }
 
         if (isProductionBuild && isDebuggableApk()) high += "debuggable_production_build"
-        if (isProductionBuild && Debug.isDebuggerConnected()) high += "debugger_attached"
+        if (isProductionBuild && (Debug.isDebuggerConnected() || Debug.waitingForDebugger())) high += "debugger_attached"
         if (isProductionBuild && allowedCerts.isEmpty()) {
             // Fail closed in production so omitting allowedSigningCertSha256 never disables tamper checks.
             high += "missing_allowed_cert_config"
@@ -63,11 +67,13 @@ class RaspSecurityGuard(
         return RiskAssessment(level, high + medium + low)
     }
 
-    private fun developerOptionsEnabled(): Boolean =
-        Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
+    private fun developerOptionsEnabled(): Boolean = runCatching {
+        Settings.Global.getInt(appContext.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
+    }.getOrDefault(false)
 
-    private fun adbEnabled(): Boolean =
-        Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+    private fun adbEnabled(): Boolean = runCatching {
+        Settings.Global.getInt(appContext.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
+    }.getOrDefault(false)
 
     private fun looksLikeEmulator(): Boolean {
         val fp = Build.FINGERPRINT.lowercase(Locale.ROOT)
@@ -97,7 +103,7 @@ class RaspSecurityGuard(
         }.getOrDefault(emptyList())
     }
 
-    private fun isDebuggableApk(): Boolean = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    private fun isDebuggableApk(): Boolean = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     private fun signingCertificateAllowed(): Boolean {
         val digests = currentSigningCertDigests()
@@ -107,22 +113,27 @@ class RaspSecurityGuard(
 
     @Suppress("DEPRECATION")
     private fun currentSigningCertDigests(): List<String> = runCatching {
-        val pm = context.packageManager
+        val pm = appContext.packageManager
         val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
+                pm.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong()))
             } else {
-                pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
             }
             val signing = info.signingInfo ?: return@runCatching emptyList<String>()
-            if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
+            // Use apkContentsSigners (the active cert(s) that signed this APK) rather than historical rotated certs.
+            signing.apkContentsSigners
         } else {
-            pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES).signatures
+            pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNATURES).signatures
         }
         signatures.orEmpty().map { sig ->
-            MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02X".format(it) }
+            MessageDigest.getInstance("SHA-256").digest(sig.toByteArray()).joinToString("") { "%02X".format(Locale.ROOT, it) }
         }
     }.getOrDefault(emptyList())
 
     private fun normalizeHex(value: String): String = value.replace(":", "").trim().uppercase(Locale.ROOT)
+
+    companion object {
+        private val SHA256_HEX_RE = Regex("^[0-9A-F]{64}$")
+    }
 }

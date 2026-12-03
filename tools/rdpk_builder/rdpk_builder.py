@@ -91,17 +91,63 @@ def encode_stereo_pcm(frames_lr: List[Tuple[float, float]], sample_format: int) 
     return bytes(out)
 
 
+MAX_WAV_FRAMES = SAMPLE_RATE_HZ * 600  # 10-minute safety cap per WAV region
+
+
+def _validate_int_range(raw: object, name: str, lo: int, hi: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{name} must be an integer, got {raw!r}")
+    if not (lo <= raw <= hi):
+        raise ValueError(f"{name} out of range [{lo}, {hi}]: {raw}")
+    return raw
+
+
+def _atomic_write_chunks(path: Path, chunks: List[bytes]) -> str:
+    import tempfile
+
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file_hasher = hashlib.sha256()
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks:
+                f.write(chunk)
+                file_hasher.update(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return file_hasher.hexdigest()
+
+
 def read_wav_stereo_float(path: Path) -> List[Tuple[float, float]]:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{path}: WAV input missing or symlinked")
     with wave.open(str(path), "rb") as wf:
+        if wf.getcomptype() != "NONE":
+            raise ValueError(f"{path}: unsupported compressed WAV type {wf.getcomptype()!r}")
         if wf.getframerate() != SAMPLE_RATE_HZ:
             raise ValueError(f"{path}: expected {SAMPLE_RATE_HZ} Hz, got {wf.getframerate()} Hz")
         nch = wf.getnchannels()
         sw = wf.getsampwidth()
         nframes = wf.getnframes()
-        if nch <= 0:
+        if nch <= 0 or nch > 8:
             raise ValueError(f"{path}: invalid channel count {nch}")
+        if sw not in (2, 3):
+            raise ValueError(f"{path}: unsupported sample width {sw}")
         if nframes <= 0:
             raise ValueError(f"{path}: empty WAV file (0 frames)")
+        if nframes > MAX_WAV_FRAMES:
+            raise ValueError(f"{path}: WAV frame count {nframes} exceeds safety cap {MAX_WAV_FRAMES}")
         raw = wf.readframes(nframes)
 
     frames: List[Tuple[float, float]] = []
@@ -162,8 +208,11 @@ def build_rdpk_pack(
 ) -> dict:
     if not instruments_spec:
         raise ValueError("instruments_spec must not be empty")
-    if hot_head_ms < 0:
-        raise ValueError(f"hot_head_ms must be non-negative, got {hot_head_ms}")
+    station_id = _validate_int_range(station_id, "station_id", 0, 0xFFFFFFFF)
+    if sample_format not in (FMT_PCM16_STEREO, FMT_PCM24_STEREO):
+        raise ValueError(f"Unsupported sample_format: {sample_format}")
+    if isinstance(hot_head_ms, bool) or not isinstance(hot_head_ms, int) or hot_head_ms < 0:
+        raise ValueError(f"hot_head_ms must be a non-negative integer, got {hot_head_ms!r}")
     hot_head_frames_target = int((SAMPLE_RATE_HZ * hot_head_ms) / 1000)
     inst_entries: List[bytes] = []
     reg_entries: List[bytes] = []
@@ -173,7 +222,7 @@ def build_rdpk_pack(
 
     region_cursor = 0
     for inst in instruments_spec:
-        inst_id = int(inst["instrument_id"])
+        inst_id = _validate_int_range(inst["instrument_id"], "instrument_id", 0, 0xFFFF)
         if inst_id in seen_inst_ids:
             raise ValueError(f"Duplicate instrument_id in pack spec: {inst_id}")
         seen_inst_ids.add(inst_id)
@@ -186,6 +235,19 @@ def build_rdpk_pack(
             total_frames = len(pcm_frames)
             if total_frames == 0:
                 raise ValueError(f"Instrument {inst_id} has an empty PCM region")
+            lokey = _validate_int_range(reg.get("lokey", 0), "lokey", 0, 127)
+            hikey = _validate_int_range(reg.get("hikey", 127), "hikey", 0, 127)
+            if lokey > hikey:
+                raise ValueError(f"Instrument {inst_id}: lokey ({lokey}) > hikey ({hikey})")
+            pitch_kc = _validate_int_range(reg.get("pitch_keycenter", 60), "pitch_keycenter", 0, 127)
+            lovel = _validate_int_range(reg.get("lovel", 0), "lovel", 0, 127)
+            hivel = _validate_int_range(reg.get("hivel", 127), "hivel", 0, 127)
+            if lovel > hivel:
+                raise ValueError(f"Instrument {inst_id}: lovel ({lovel}) > hivel ({hivel})")
+            rr_count = _validate_int_range(reg.get("rr_count", 1), "rr_count", 1, 255)
+            rr_index = _validate_int_range(reg.get("rr_index", 0), "rr_index", 0, rr_count - 1)
+            articulation = _validate_int_range(reg.get("articulation", 0), "articulation", 0, 255)
+            tune_cents = _validate_int_range(reg.get("tune_cents", 0), "tune_cents", -32768, 32767)
             hh_frames = min(total_frames, hot_head_frames_target)
             hh_bytes = encode_stereo_pcm(pcm_frames[:hh_frames], sample_format)
             body_bytes = encode_stereo_pcm(pcm_frames[hh_frames:], sample_format)
@@ -195,7 +257,7 @@ def build_rdpk_pack(
             hot_blob += hh_bytes
             body_blob += body_bytes
 
-            loop_mode = int(reg.get("loop_mode", 1))
+            loop_mode = _validate_int_range(reg.get("loop_mode", 1), "loop_mode", 0, 255)
             default_loop_start = max(0, min(total_frames - 2, hh_frames + 64))
             loop_start = int(reg.get("loop_start_frame", default_loop_start))
             loop_end = int(reg.get("loop_end_frame", max(loop_start + 16, total_frames - 32)))
@@ -207,17 +269,17 @@ def build_rdpk_pack(
             reg_entries.append(
                 REGION_STRUCT.pack(
                     inst_id,
-                    int(reg.get("lokey", 0)),
-                    int(reg.get("hikey", 127)),
-                    int(reg.get("pitch_keycenter", 60)),
-                    int(reg.get("lovel", 0)),
-                    int(reg.get("hivel", 127)),
-                    int(reg.get("rr_index", 0)),
-                    int(reg.get("rr_count", 1)),
-                    int(reg.get("articulation", 0)),
+                    lokey,
+                    hikey,
+                    pitch_kc,
+                    lovel,
+                    hivel,
+                    rr_index,
+                    rr_count,
+                    articulation,
                     loop_mode,
                     0,  # reserved0
-                    int(reg.get("tune_cents", 0)),
+                    tune_cents,
                     0,  # reserved1
                     total_frames,
                     hh_frames,
@@ -236,16 +298,20 @@ def build_rdpk_pack(
             )
             region_cursor += 1
 
+        min_note = _validate_int_range(inst.get("min_note", 21), "min_note", 0, 127)
+        max_note = _validate_int_range(inst.get("max_note", 108), "max_note", 0, 127)
+        if min_note > max_note:
+            raise ValueError(f"Instrument {inst_id}: min_note ({min_note}) > max_note ({max_note})")
         name_bytes = encode_utf8_fixed_name(str(inst.get("name", f"Instrument {inst_id}")))
         inst_entries.append(
             INST_STRUCT.pack(
                 inst_id,
-                int(inst.get("category", 0)),
-                int(inst.get("gm_program", 0)),
-                int(inst.get("min_note", 21)),
-                int(inst.get("max_note", 108)),
-                int(inst.get("default_pan", 64)),
-                int(inst.get("default_reverb_send", 52)),
+                _validate_int_range(inst.get("category", 0), "category", 0, 255),
+                _validate_int_range(inst.get("gm_program", 0), "gm_program", 0, 127),
+                min_note,
+                max_note,
+                _validate_int_range(inst.get("default_pan", 64), "default_pan", 0, 127),
+                _validate_int_range(inst.get("default_reverb_send", 52), "default_reverb_send", 0, 127),
                 first_region,
                 len(regions),
                 _finite_float(inst.get("gain_db", 0.0), "gain_db"),
@@ -289,21 +355,11 @@ def build_rdpk_pack(
         b"\x00" * 24,
     )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    file_hasher = hashlib.sha256()
-    tmp_path = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
     pad1 = b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table)))
     pad2 = b"\x00" * (body_offset - (hot_offset + len(hot_blob)))
-    try:
-        with tmp_path.open("wb") as f:
-            for chunk in (header, inst_table, reg_table, pad1, hot_blob, pad2, body_blob):
-                f.write(chunk)
-                file_hasher.update(chunk)
-        os.replace(tmp_path, output_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
-    file_sha256 = file_hasher.hexdigest()
+    file_sha256 = _atomic_write_chunks(
+        output_path, [header, inst_table, reg_table, pad1, bytes(hot_blob), pad2, bytes(body_blob)]
+    )
     return {
         "file": output_path.name,
         "station_id": station_id,
@@ -334,11 +390,18 @@ def main() -> int:
 
     if args.wav_dir:
         wav_root = Path(args.wav_dir)
+        if wav_root.is_symlink() or not wav_root.is_dir():
+            raise SystemExit(f"--wav-dir is not a valid directory: {wav_root}")
         by_inst: dict[int, List[dict]] = {}
         for wav_file in sorted(wav_root.glob("*.wav")):
             parts = wav_file.stem.split("_")
-            inst_id = int(parts[0])
-            root_midi = int(parts[1]) if len(parts) > 1 else 60
+            try:
+                inst_id = int(parts[0])
+                root_midi = int(parts[1]) if len(parts) > 1 else 60
+            except ValueError as exc:
+                raise SystemExit(
+                    f"WAV filename must start with <instId>[_<rootMidi>].wav, got {wav_file.name!r}"
+                ) from exc
             pcm = read_wav_stereo_float(wav_file)
             by_inst.setdefault(inst_id, []).append(
                 {
@@ -348,6 +411,8 @@ def main() -> int:
                     "pcm_frames": pcm,
                 }
             )
+        if not by_inst:
+            raise SystemExit(f"No .wav files found in --wav-dir: {wav_root}")
         for inst_id, regs in sorted(by_inst.items()):
             specs.append({"instrument_id": inst_id, "name": f"Imported Inst {inst_id}", "regions": regs})
     elif args.synthetic:
@@ -378,13 +443,7 @@ def main() -> int:
     meta = build_rdpk_pack(Path(args.out), args.station_id, fmt, specs)
     if args.manifest_out:
         manifest_path = Path(args.manifest_out)
-        manifest_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_manifest = manifest_path.with_name(f".{manifest_path.name}.{os.getpid()}.tmp")
-        try:
-            tmp_manifest.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp_manifest, manifest_path)
-        finally:
-            tmp_manifest.unlink(missing_ok=True)
+        _atomic_write_chunks(manifest_path, [(json.dumps(meta, indent=2) + "\n").encode("utf-8")])
     print(json.dumps(meta, indent=2))
     return 0
 

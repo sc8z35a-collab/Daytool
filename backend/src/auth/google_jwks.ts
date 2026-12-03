@@ -140,11 +140,23 @@ function parseMaxAgeMs(cacheControlHeader: string | null): number {
   return Math.min(seconds * 1000, 6 * 60 * 60 * 1000);
 }
 
+const JWKS_FETCH_TIMEOUT_MS = 10_000;
+
 async function fetchJwks(
   jwksUrl: string,
   forceRefresh: boolean,
   fetcher: typeof fetch = fetch,
 ): Promise<Map<string, GoogleJwksKey>> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(jwksUrl);
+  } catch {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'GOOGLE_JWKS_URL is not a valid URL.');
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'GOOGLE_JWKS_URL must use https.');
+  }
+
   const now = Date.now();
   if (!forceRefresh) {
     const memHit = memoryJwksCache.get(jwksUrl);
@@ -169,9 +181,13 @@ async function fetchJwks(
   if (!response) {
     let fetched: Response;
     try {
-      fetched = await fetcher(jwksUrl, {
+      const fetchInit: RequestInit = {
         headers: { accept: 'application/json' },
-      });
+        ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS) }
+          : {}),
+      };
+      fetched = await fetcher(jwksUrl, fetchInit);
     } catch {
       throw new HttpError(
         502,
@@ -199,7 +215,7 @@ async function fetchJwks(
     throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Invalid JSON from Google JWKS endpoint.');
   }
 
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.keys)) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
     throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Missing keys array in Google JWKS.');
   }
 
@@ -215,6 +231,9 @@ async function fetchJwks(
   for (const key of parsed.keys) {
     if (
       key &&
+      typeof key === 'object' &&
+      !Array.isArray(key) &&
+      key.d === undefined &&
       typeof key.kid === 'string' &&
       key.kid.length > 0 &&
       key.kty === 'RSA' &&
@@ -278,13 +297,13 @@ export async function verifyGoogleIdToken(
   const payload = decodeJwtPart<Record<string, unknown>>(payloadB64, 'payload');
 
   if (header.alg !== 'RS256') {
-    throw new HttpError(401, 'UNSUPPORTED_ALG', `Unsupported Google ID token alg: ${header.alg ?? 'none'}`);
+    throw new HttpError(401, 'UNSUPPORTED_ALG', 'Unsupported Google ID token alg.');
   }
   if (header.typ !== undefined && header.typ !== 'JWT') {
     throw new HttpError(401, 'INVALID_ID_TOKEN', 'Unsupported Google ID token typ.');
   }
-  if (!header.kid || typeof header.kid !== 'string') {
-    throw new HttpError(401, 'MISSING_KID', 'Google ID token header missing kid.');
+  if (!header.kid || typeof header.kid !== 'string' || header.kid.length > 128 || /[\x00-\x1f\x7f]/.test(header.kid)) {
+    throw new HttpError(401, 'MISSING_KID', 'Google ID token header missing or invalid kid.');
   }
 
   const jwksUrl = options.jwksUrl || DEFAULT_JWKS_URL;
@@ -304,7 +323,7 @@ export async function verifyGoogleIdToken(
     }
   }
   if (!jwk) {
-    throw new HttpError(401, 'UNKNOWN_KID', `Google signing key ${header.kid} not found.`);
+    throw new HttpError(401, 'UNKNOWN_KID', 'Google signing key not found.');
   }
 
   let cryptoKey: CryptoKey;

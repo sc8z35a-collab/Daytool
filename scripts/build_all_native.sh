@@ -48,7 +48,10 @@ done
 if [[ "${VERIFY_ONLY}" -eq 1 ]]; then
   "${ROOT}/scripts/build_pass_core.sh" --verify-only
   "${ROOT}/scripts/build_rocintime_core.sh" --verify-only
-  test -f "${ROOT}/app/android/app/src/main/assets/rocintime/decryptor.wasm"
+  if [[ ! -s "${ROOT}/app/android/app/src/main/assets/rocintime/decryptor.wasm" ]]; then
+    echo "::error::missing or empty decryptor.wasm" >&2
+    exit 1
+  fi
   "${ROOT}/scripts/build_radio_core.sh" --verify-only
   "${ROOT}/scripts/build_sim_core.sh" --verify-only
   echo "ALL_DAYTOOL_NATIVE_ARTIFACTS_VERIFIED"
@@ -66,10 +69,15 @@ echo "=== [2/4] Building Rocin'Time v1.0 native core (librocintime_core.so + dec
 "${ROOT}/scripts/build_rocintime_core.sh"
 "${ROOT}/scripts/build_rocintime_core.sh" --wasm
 mkdir -p "${ROOT}/app/android/app/src/main/assets/rocintime"
+WASM_SRC="${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm"
 WASM_DST="${ROOT}/app/android/app/src/main/assets/rocintime/decryptor.wasm"
-WASM_TMP="${WASM_DST}.tmp.$$"
+if [[ ! -s "${WASM_SRC}" ]]; then
+  echo "::error::missing or empty built WASM: ${WASM_SRC}" >&2
+  exit 1
+fi
+WASM_TMP="$(mktemp "${WASM_DST}.tmp.XXXXXX")"
 trap 'rm -f "${WASM_TMP}"' EXIT
-cp -f "${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime_wasm.wasm" "${WASM_TMP}"
+cp -f "${WASM_SRC}" "${WASM_TMP}"
 mv -f "${WASM_TMP}" "${WASM_DST}"
 trap - EXIT
 

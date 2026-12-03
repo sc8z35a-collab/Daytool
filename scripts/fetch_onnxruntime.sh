@@ -30,10 +30,13 @@ elif [[ $# -ne 0 ]]; then
   exit 2
 fi
 
-ACTIVE_TMP_FILES=()
+ACTIVE_TMP_PATHS=()
 cleanup_tmp() {
-  for f in "${ACTIVE_TMP_FILES[@]}"; do
-    rm -f "$f"
+  local f
+  for f in "${ACTIVE_TMP_PATHS[@]:-}"; do
+    if [[ -n "${f}" ]]; then
+      rm -rf "${f}"
+    fi
   done
 }
 trap cleanup_tmp EXIT
@@ -72,12 +75,13 @@ download_verified() {
     "https://maven-central.storage-download.googleapis.com/maven2/${rel_path}"
     "https://repo1.maven.org/maven2/${rel_path}"
   )
-  local tmp="${dest}.tmp.$$"
-  ACTIVE_TMP_FILES+=("${tmp}")
+  local tmp
+  tmp="$(mktemp "${dest}.tmp.XXXXXX")"
+  ACTIVE_TMP_PATHS+=("${tmp}")
   local ok=0
   for u in "${urls[@]}"; do
     log "Fetching ${u} ..."
-    if curl -fsSL --retry 3 --retry-delay 2 -o "${tmp}" "${u}"; then
+    if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 2 -o "${tmp}" -- "${u}"; then
       ok=1
       break
     fi
@@ -127,7 +131,9 @@ download_verified \
   "${JAR_SHA256}"
 
 log "Extracting verified ONNX Runtime ${ORT_VERSION} headers & native libraries..."
-python3 - "${AAR}" "${JAR}" "${OUT_DIR}" <<'PY'
+STAGE_DIR="$(mktemp -d "${CACHE_ROOT}/.ort-${ORT_VERSION}.stage.XXXXXX")"
+ACTIVE_TMP_PATHS+=("${STAGE_DIR}")
+python3 -B - "${AAR}" "${JAR}" "${STAGE_DIR}" <<'PY'
 import pathlib, sys, zipfile
 
 aar = pathlib.Path(sys.argv[1])
@@ -166,13 +172,18 @@ if not (got_arm64 and got_x86_64):
     raise SystemExit("AAR missing required Android arm64-v8a or x86_64 libonnxruntime.so")
 
 with zipfile.ZipFile(jar) as z:
-    (out / "lib/linux-x64/libonnxruntime.so").write_bytes(
-        z.read("ai/onnxruntime/native/linux-x64/libonnxruntime.so")
-    )
+    jar_target = "ai/onnxruntime/native/linux-x64/libonnxruntime.so"
+    info = z.getinfo(jar_target)
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == 0o120000:
+        raise SystemExit(f"Refusing symlink entry in JAR: {jar_target}")
+    (out / "lib/linux-x64/libonnxruntime.so").write_bytes(z.read(info))
 PY
 
-ln -sf libonnxruntime.so "${OUT_DIR}/lib/linux-x64/libonnxruntime.so.1"
-printf 'ort=%s\naar_sha256=%s\njar_sha256=%s\n' "${ORT_VERSION}" "${AAR_SHA256}" "${JAR_SHA256}" > "${MARKER}"
+ln -sf libonnxruntime.so "${STAGE_DIR}/lib/linux-x64/libonnxruntime.so.1"
+printf 'ort=%s\naar_sha256=%s\njar_sha256=%s\n' "${ORT_VERSION}" "${AAR_SHA256}" "${JAR_SHA256}" > "${STAGE_DIR}/.verified-${ORT_VERSION}"
+rm -rf "${OUT_DIR}"
+mv "${STAGE_DIR}" "${OUT_DIR}"
 
 if [[ "${PRINT_ONLY}" -eq 1 ]]; then
   echo "${OUT_DIR}"

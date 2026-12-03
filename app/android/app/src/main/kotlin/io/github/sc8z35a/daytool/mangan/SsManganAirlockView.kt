@@ -38,11 +38,20 @@ class SsManganAirlockView(
         )
     }
 
+    private fun sanitizeLine(raw: String, maxLen: Int): String =
+        raw.filter { it.code >= 0x20 && it.code != 0x7F }.take(maxLen)
+
     fun renderDocument(doc: JSONObject) {
         container.removeAllViews()
-        val sourceUrl = doc.optString("source_url", "")
-        val title = doc.optString("title", sourceUrl)
-        val plainText = doc.optString("plain_text", "")
+        scrollTo(0, 0)
+        val sourceUrl = sanitizeLine(doc.optString("source_url", ""), 2048)
+        val title = sanitizeLine(doc.optString("title", sourceUrl), 300)
+        val rawPlainText = doc.optString("plain_text", "")
+        val plainText = if (rawPlainText.length > 200_000) {
+            rawPlainText.take(200_000) + "\n\n（本文が長いため 200,000 文字で安全に切り詰めました）"
+        } else {
+            rawPlainText
+        }
         val spaHint = doc.optBoolean("likely_requires_webview_elevation", false)
         val strippedHint = doc.optBoolean("stripped_img_or_script_hint", false)
         val links = doc.optJSONArray("links")
@@ -114,9 +123,11 @@ class SsManganAirlockView(
                 Button(context).apply {
                     text = "URLコピー(30s消去)"
                     textSize = 12f
-                    isEnabled = sourceUrl.isNotBlank()
+                    isEnabled = sourceAllowed
                     setOnClickListener {
-                        if (sourceUrl.isNotBlank()) onCopyUrl(sourceUrl)
+                        if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(sourceUrl)) {
+                            onCopyUrl(sourceUrl)
+                        }
                     }
                 },
                 LinearLayout.LayoutParams(
@@ -147,8 +158,8 @@ class SsManganAirlockView(
                 val item = links.optJSONObject(i) ?: continue
                 val linkUrl = item.optString("url", "")
                 if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(linkUrl)) continue
-                val label = item.optString("label", "")
-                val host = item.optString("host", "")
+                val label = sanitizeLine(item.optString("label", ""), 160)
+                val host = sanitizeLine(item.optString("host", ""), 128)
                 val idnWarn = item.optBoolean("idn_warning", false)
                 safeLinks.add(Triple(label, linkUrl, host to idnWarn))
             }

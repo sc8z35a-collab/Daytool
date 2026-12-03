@@ -1,4 +1,4 @@
-import type { RateLimitBinding } from '../env.js';
+import { HttpError, type RateLimitBinding } from '../env.js';
 import type { Storage } from '../adapters/storage.js';
 
 export interface RateLimiter {
@@ -11,8 +11,12 @@ export class BindingRateLimiter implements RateLimiter {
   constructor(private readonly binding: RateLimitBinding) {}
 
   async allow(key: string): Promise<boolean> {
-    const { success } = await this.binding.limit({ key });
-    return success;
+    try {
+      const { success } = await this.binding.limit({ key });
+      return success === true;
+    } catch {
+      throw new HttpError(503, 'RATE_LIMITER_UNAVAILABLE', 'Rate limiter temporarily unavailable.');
+    }
   }
 }
 
@@ -21,18 +25,25 @@ export class BindingRateLimiter implements RateLimiter {
  * Use it only for low-volume sensitive routes (sign-in, refresh, account deletion).
  */
 export class StorageRateLimiter implements RateLimiter {
+  private readonly safeLimit: number;
+  private readonly safeWindowSeconds: number;
+
   constructor(
     private readonly storage: Storage,
-    private readonly limit: number,
-    private readonly windowSeconds: number,
+    limit: number,
+    windowSeconds: number,
     private readonly nowSeconds: () => number = () => Math.floor(Date.now() / 1000),
-  ) {}
+  ) {
+    this.safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
+    this.safeWindowSeconds = Number.isFinite(windowSeconds) && windowSeconds >= 1 ? Math.floor(windowSeconds) : 60;
+  }
 
   async allow(key: string): Promise<boolean> {
+    if (this.safeLimit <= 0) return false;
     const now = this.nowSeconds();
-    const windowStart = now - (now % this.windowSeconds);
+    const windowStart = now - (now % this.safeWindowSeconds);
     const count = await this.storage.incrementCounter(`rl:${key}`, windowStart);
-    return count <= this.limit;
+    return count <= this.safeLimit;
   }
 }
 
@@ -45,10 +56,15 @@ function shortHash(input: string): string {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+function extractClientIp(request: Request): string {
+  const raw = request.headers.get('cf-connecting-ip') ?? request.headers.get('x-forwarded-for')?.split(',')[0] ?? '';
+  const cleaned = raw.trim().replace(/[^0-9a-fA-F:.,%-]/g, '').slice(0, 64);
+  return cleaned || 'unknown';
+}
+
 /** Legacy IP-only key (retained for backwards compatibility). Prefer authenticatedClientKey or unauthenticatedClientKey. */
 export function clientKey(request: Request, scope: string): string {
-  const ip = request.headers.get('cf-connecting-ip') ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-  return `${scope}:${ip}`;
+  return `${scope}:${extractClientIp(request)}`;
 }
 
 /**
@@ -56,9 +72,9 @@ export function clientKey(request: Request, scope: string): string {
  * mobile devices sharing a carrier NAT IP are less likely to throttle each other.
  */
 export function unauthenticatedClientKey(request: Request, scope: string, extraHint?: string): string {
-  const ip = request.headers.get('cf-connecting-ip') ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
-  const ua = request.headers.get('user-agent') ?? '';
-  const hint = extraHint ? `${ua}|${extraHint}` : ua;
+  const ip = extractClientIp(request);
+  const ua = (request.headers.get('user-agent') ?? '').slice(0, 256);
+  const hint = extraHint ? `${ua}|${extraHint.slice(0, 256)}` : ua;
   return `${scope}:${ip}:${shortHash(hint)}`;
 }
 

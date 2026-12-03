@@ -22,6 +22,7 @@ import re
 import sys
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -40,10 +41,11 @@ NPM_REGISTRY = "https://registry.npmjs.org"
 GRADLE_CURRENT = "https://services.gradle.org/versions/current"
 
 PRERELEASE_RE = re.compile(
-    r"(alpha|beta|\brc\b|-rc|\.rc|rc\d|\bcr\d|milestone|-m\d|preview|-dev|\.dev|snapshot|eap|-pre|\.pre|canary|nightly)",
+    r"(alpha|beta|\brc\b|-rc|\.rc|(?:^|[-._+\d])rc\d|(?:^|[-._+\d])cr\d|milestone|-m\d|preview|-dev|\.dev|snapshot|eap|-pre|\.pre|canary|nightly)",
     re.IGNORECASE,
 )
 USER_AGENT = "android-play-forge-version-check/2.2"
+MAX_FETCH_BYTES = 20 * 1024 * 1024  # 20 MiB cap against unbounded response bodies
 
 
 def is_prerelease(version: str) -> bool:
@@ -56,10 +58,16 @@ def version_key(version: str) -> tuple:
     return (nums, 0 if is_prerelease(version) else 1, version)
 
 
-def fetch(url: str, timeout: float = 20.0) -> bytes:
+def fetch(url: str, timeout: float = 20.0, max_bytes: int = MAX_FETCH_BYTES) -> bytes:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Refusing non-HTTPS URL: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (fixed https URLs)
-        return resp.read()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (https validated above)
+        data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Response from {parsed.netloc} exceeded {max_bytes} bytes")
+    return data
 
 
 def latest_stable(versions: list[str]) -> Optional[str]:
@@ -70,8 +78,18 @@ def latest_stable(versions: list[str]) -> Optional[str]:
 
 
 def maven_versions(base: str, coordinate: str) -> list[str]:
-    group, artifact = coordinate.split(":")
-    url = f"{base}/{group.replace('.', '/')}/{artifact}/maven-metadata.xml"
+    parts = coordinate.split(":")
+    if len(parts) != 2 or not all(parts):
+        raise ValueError(f"Invalid Maven coordinate: {coordinate!r}")
+    group, artifact = parts
+    group_segs = group.split(".")
+    if any(not seg or seg in (".", "..") or "/" in seg or "\\" in seg for seg in group_segs):
+        raise ValueError(f"Invalid Maven group: {group!r}")
+    if artifact in (".", "..") or "/" in artifact or "\\" in artifact:
+        raise ValueError(f"Invalid Maven artifact: {artifact!r}")
+    group_path = "/".join(urllib.parse.quote(seg, safe="") for seg in group_segs)
+    artifact_seg = urllib.parse.quote(artifact, safe="")
+    url = f"{base}/{group_path}/{artifact_seg}/maven-metadata.xml"
     xml = fetch(url).decode("utf-8", "replace")
     return re.findall(r"<version>([^<]+)</version>", xml)
 
@@ -95,7 +113,12 @@ def from_plugin_portal(plugin_id: str) -> Optional[str]:
 
 def from_gradle(_: str) -> Optional[str]:
     data = json.loads(fetch(GRADLE_CURRENT))
-    return data.get("version")
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    if not isinstance(version, str) or not version or is_prerelease(version):
+        return None
+    return version
 
 
 _sdk_xml_cache: dict[str, str] = {}
@@ -126,16 +149,41 @@ def from_sdk(prefix: str) -> Optional[str]:
 
 def from_flutter(_: str) -> Optional[str]:
     data = json.loads(fetch(FLUTTER_RELEASES, timeout=40))
-    stable = [r for r in data.get("releases", []) if r.get("channel") == "stable"]
+    if not isinstance(data, dict):
+        return None
+    releases = data.get("releases")
+    if not isinstance(releases, list):
+        return None
+    stable = [
+        r for r in releases
+        if isinstance(r, dict)
+        and r.get("channel") == "stable"
+        and isinstance(r.get("version"), str)
+        and r["version"]
+        and not is_prerelease(r["version"])
+    ]
     if not stable:
         return None
-    newest = max(stable, key=lambda r: r.get("release_date", ""))
-    return f"{newest['version']} (Dart {newest.get('dart_sdk_version', '?')}, {newest.get('release_date', '')[:10]})"
+    newest = max(stable, key=lambda r: str(r.get("release_date") or ""))
+    release_date = str(newest.get("release_date") or "")[:10]
+    dart_ver = newest.get("dart_sdk_version") or "?"
+    return f"{newest['version']} (Dart {dart_ver}, {release_date})"
 
 
 def from_npm(package: str) -> Optional[str]:
-    data = json.loads(fetch(f"{NPM_REGISTRY}/{package}"))
-    return data.get("dist-tags", {}).get("latest")
+    if not package or ".." in package.split("/") or any(c.isspace() for c in package):
+        raise ValueError(f"Invalid npm package name: {package!r}")
+    encoded = urllib.parse.quote(package, safe="@/")
+    data = json.loads(fetch(f"{NPM_REGISTRY}/{encoded}"))
+    if not isinstance(data, dict):
+        return None
+    dist_tags = data.get("dist-tags")
+    if not isinstance(dist_tags, dict):
+        return None
+    latest = dist_tags.get("latest")
+    if not isinstance(latest, str) or not latest or is_prerelease(latest):
+        return None
+    return latest
 
 
 @dataclass
@@ -209,12 +257,19 @@ class Row:
     status: str
 
 
-def load_pinned(catalog: Path) -> dict[str, str]:
+def load_pinned(catalog: Path, strict: bool = False) -> dict[str, str]:
     if not catalog.is_file():
+        if strict:
+            raise FileNotFoundError(f"Catalog file not found: {catalog}")
         return {}
-    data = tomllib.loads(catalog.read_text(encoding="utf-8"))
-    versions = {k: str(v) for k, v in data.get("versions", {}).items()}
-    return versions
+    try:
+        data = tomllib.loads(catalog.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"Failed to parse version catalog {catalog}: {exc}") from exc
+    raw_versions = data.get("versions", {})
+    if not isinstance(raw_versions, dict):
+        raise ValueError(f"Invalid [versions] table in {catalog}")
+    return {k: str(v) for k, v in raw_versions.items()}
 
 
 def compare(pinned: Optional[str], latest: Optional[str]) -> str:
@@ -232,20 +287,30 @@ def compare(pinned: Optional[str], latest: Optional[str]) -> str:
     return "pinned is newer than source (check)"
 
 
-def run(catalog: Path) -> list[Row]:
-    pinned = load_pinned(catalog)
+def run(catalog: Path, strict_catalog: bool = False) -> list[Row]:
+    pinned = load_pinned(catalog, strict=strict_catalog)
     rows: list[Row] = []
     for target in TARGETS:
+        pin = pinned.get(target.key)
         try:
             latest = SOURCES[target.source](target.query)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
             latest = None
-            status = f"unreachable ({exc.__class__.__name__})"
+            fetch_status = f"unreachable ({exc.__class__.__name__})"
         else:
-            status = ""
-        pin = pinned.get(target.key)
-        rows.append(Row(target.key, target.label, target.track, pin, latest, status or compare(pin, latest)))
+            fetch_status = ""
+        # Always flag pre-release pins even when primary sources are unreachable (offline CI).
+        if pin and is_prerelease(pin):
+            row_status = "ERROR: pinned value is a pre-release"
+        else:
+            row_status = fetch_status or compare(pin, latest)
+        rows.append(Row(target.key, target.label, target.track, pin, latest, row_status))
     return rows
+
+
+def _md_cell(value: Optional[str], default: str = "-") -> str:
+    text = default if not value else str(value)
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
 def to_markdown(rows: list[Row]) -> str:
@@ -254,7 +319,10 @@ def to_markdown(rows: list[Row]) -> str:
         "| :-- | :-- | :-- | :-- | :-- | :-- |",
     ]
     for r in rows:
-        lines.append(f"| `{r.key}` | {r.label} | {r.track} | {r.pinned or '-'} | {r.latest or '-'} | {r.status} |")
+        lines.append(
+            f"| `{_md_cell(r.key)}` | {_md_cell(r.label)} | {_md_cell(r.track)} "
+            f"| {_md_cell(r.pinned)} | {_md_cell(r.latest)} | {_md_cell(r.status)} |"
+        )
     lines.append("")
     lines.append(
         "Track rule: Flutter apps keep AGP/Gradle/KGP within the Flutter tooling's known range; "
@@ -265,12 +333,18 @@ def to_markdown(rows: list[Row]) -> str:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG, help="libs.versions.toml to compare against")
+    parser.add_argument("--catalog", type=Path, default=None, help="libs.versions.toml to compare against")
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     parser.add_argument("--fail-on-prerelease", action="store_true", help="exit 1 when a pinned value is a pre-release")
     args = parser.parse_args(argv)
 
-    rows = run(args.catalog)
+    explicit_catalog = args.catalog is not None
+    catalog_path = args.catalog if explicit_catalog else DEFAULT_CATALOG
+    try:
+        rows = run(catalog_path, strict_catalog=explicit_catalog)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     if args.format == "json":
         print(json.dumps([asdict(r) for r in rows], ensure_ascii=False, indent=2))
     else:

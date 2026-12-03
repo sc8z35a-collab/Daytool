@@ -21,6 +21,7 @@ class SimBenchShellScreen extends ConsumerStatefulWidget {
 
 class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
   late final SimBenchChannel _channel;
+  bool _dialogOpen = false;
 
   @override
   void initState() {
@@ -35,42 +36,56 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
   }
 
   Future<void> _showImportBlueprintDialog() async {
-    final submitted = await showDialog<String>(
-      context: context,
-      builder: (_) => const _SimBenchImportBlueprintDialog(),
-    );
+    if (_dialogOpen) return;
+    _dialogOpen = true;
+    String? submitted;
+    try {
+      submitted = await showDialog<String>(
+        context: context,
+        builder: (_) => const _SimBenchImportBlueprintDialog(),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (submitted != null && submitted.trim().isNotEmpty && mounted) {
       await ref.read(simBenchControllerProvider.notifier).importQuarantinedJson(submitted);
     }
   }
 
   Future<void> _confirmWipeAll() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        scrollable: true,
-        title: const Text(
-          'SimBench データを完全消去しますか？',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-        ),
-        content: const Text(
-          '稼働中の :sim_worker を終了し、暗号鍵・保存設定・検疫済みシーン・VkPipelineCache HMAC キャッシュをすべて消去します。',
-          style: TextStyle(fontSize: 12.5, height: 1.45),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(false),
-            child: const Text('キャンセル'),
+    if (_dialogOpen) return;
+    _dialogOpen = true;
+    bool? ok;
+    try {
+      ok = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          scrollable: true,
+          title: const Text(
+            'SimBench データを完全消去しますか？',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
           ),
-          FilledButton(
-            key: const ValueKey('simbench_confirm_wipe_btn'),
-            style: FilledButton.styleFrom(backgroundColor: DaytoolColors.danger),
-            onPressed: () => Navigator.of(dlgCtx).pop(true),
-            child: const Text('完全消去'),
+          content: const Text(
+            '稼働中の :sim_worker を終了し、暗号鍵・保存設定・検疫済みシーン・VkPipelineCache HMAC キャッシュをすべて消去します。',
+            style: TextStyle(fontSize: 12.5, height: 1.45),
           ),
-        ],
-      ),
-    );
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dlgCtx).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              key: const ValueKey('simbench_confirm_wipe_btn'),
+              style: FilledButton.styleFrom(backgroundColor: DaytoolColors.danger),
+              onPressed: () => Navigator.of(dlgCtx).pop(true),
+              child: const Text('完全消去'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (ok == true && mounted) {
       await ref.read(simBenchControllerProvider.notifier).wipeAllData();
     }
@@ -82,6 +97,9 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
     final notifier = ref.read(simBenchControllerProvider.notifier);
     final cfg = st.config;
     final env = st.env;
+    final envAllowed = env == null || env.allowed;
+    final canLaunch = !st.busy && envAllowed;
+    final canExport = canLaunch && st.exportProgressPercent == null;
 
     return Scaffold(
       backgroundColor: DaytoolColors.background,
@@ -105,7 +123,7 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
             key: const ValueKey('simbench_import_json_btn'),
             tooltip: '外部 JSON 検疫取込',
             icon: const Icon(Icons.upload_file_outlined, size: 20),
-            onPressed: st.busy ? null : _showImportBlueprintDialog,
+            onPressed: canLaunch ? _showImportBlueprintDialog : null,
           ),
           IconButton(
             key: const ValueKey('simbench_refresh_btn'),
@@ -126,6 +144,7 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                 borderColor: DaytoolColors.danger,
                 textColor: DaytoolColors.danger,
                 icon: Icons.error_outline_rounded,
+                onDismiss: notifier.clearMessages,
               ),
               const SizedBox(height: 10),
             ],
@@ -135,6 +154,7 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                 borderColor: DaytoolColors.ink,
                 textColor: DaytoolColors.ink,
                 icon: Icons.check_circle_outline_rounded,
+                onDismiss: notifier.clearMessages,
               ),
               const SizedBox(height: 10),
             ],
@@ -161,9 +181,34 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                         label: '現在の設定: ${cfg.qualityTier.shortLabel}',
                         positive: true,
                       ),
-                      const _StatusChip(label: 'プリセット 30 種', positive: true),
+                      _StatusChip(label: 'プリセット ${st.presets.length} 種', positive: true),
                     ],
                   ),
+                  if (env != null && !env.allowed && env.reasons.isNotEmpty) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: DaytoolColors.background,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: DaytoolColors.warning, width: 0.8),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final reason in env.reasons)
+                            Text(
+                              '• $reason',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                height: 1.4,
+                                color: DaytoolColors.warning,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 12),
                   Wrap(
                     spacing: 10,
@@ -171,31 +216,31 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                     children: [
                       FilledButton.icon(
                         key: const ValueKey('simbench_launch_btn'),
-                        onPressed: st.busy
-                            ? null
-                            : () => notifier.launchPreset(cfg.lastPresetId),
+                        onPressed: canLaunch
+                            ? () => notifier.launchPreset(cfg.lastPresetId)
+                            : null,
                         icon: const Icon(Icons.play_arrow_rounded, size: 18),
                         label: const Text('サンドボックスを起動'),
                       ),
                       OutlinedButton.icon(
                         key: const ValueKey('simbench_dual_gear_export_btn'),
-                        onPressed: st.busy
-                            ? null
-                            : () => notifier.startDualGearExport(
+                        onPressed: canExport
+                            ? () => notifier.startDualGearExport(
                                   presetId: cfg.lastPresetId,
                                   format: 'png',
-                                ),
+                                )
+                            : null,
                         icon: const Icon(Icons.movie_filter_outlined, size: 17),
                         label: const Text('案C: 24Hz 最高画質書き出し'),
                       ),
                       OutlinedButton.icon(
                         key: const ValueKey('simbench_csv_export_btn'),
-                        onPressed: st.busy
-                            ? null
-                            : () => notifier.startDualGearExport(
+                        onPressed: canExport
+                            ? () => notifier.startDualGearExport(
                                   presetId: cfg.lastPresetId,
                                   format: 'csv',
-                                ),
+                                )
+                            : null,
                         icon: const Icon(Icons.table_chart_outlined, size: 17),
                         label: const Text('CSV 計測出力'),
                       ),
@@ -203,13 +248,23 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                   ),
                   if (st.exportProgressPercent != null) ...[
                     const SizedBox(height: 12),
-                    LinearProgressIndicator(
-                      value: (st.exportProgressPercent! / 100.0).clamp(0.0, 1.0),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${st.exportStage ?? '書き出し中'} (${st.exportProgressPercent}%)',
-                      style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+                    Builder(
+                      builder: (_) {
+                        final safePct = st.exportProgressPercent!.clamp(0, 100);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            LinearProgressIndicator(
+                              value: (safePct / 100.0).clamp(0.0, 1.0),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '${st.exportStage ?? '書き出し中'} ($safePct%)',
+                              style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ],
                 ],
@@ -230,7 +285,9 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                       key: ValueKey('simbench_tier_${tier.id}'),
                       tier: tier,
                       selected: cfg.qualityTier == tier,
-                      onTap: () => notifier.updateConfig(cfg.copyWith(qualityTier: tier)),
+                      onTap: st.busy
+                          ? null
+                          : () => notifier.updateConfig(cfg.copyWith(qualityTier: tier)),
                     ),
                     if (tier != SimBenchQualityTier.values.last) const SizedBox(height: 8),
                   ],
@@ -257,7 +314,9 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                       style: TextStyle(fontSize: 11.5),
                     ),
                     value: cfg.optoThermalEnabled,
-                    onChanged: (v) => notifier.updateConfig(cfg.copyWith(optoThermalEnabled: v)),
+                    onChanged: st.busy
+                        ? null
+                        : (v) => notifier.updateConfig(cfg.copyWith(optoThermalEnabled: v)),
                   ),
                   const Divider(height: 1),
                   SwitchListTile(
@@ -272,7 +331,9 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                       style: TextStyle(fontSize: 11.5),
                     ),
                     value: cfg.modalAudioEnabled,
-                    onChanged: (v) => notifier.updateConfig(cfg.copyWith(modalAudioEnabled: v)),
+                    onChanged: st.busy
+                        ? null
+                        : (v) => notifier.updateConfig(cfg.copyWith(modalAudioEnabled: v)),
                   ),
                   const Divider(height: 1),
                   SwitchListTile(
@@ -287,7 +348,9 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                       style: TextStyle(fontSize: 11.5),
                     ),
                     value: cfg.lockAuthoredPhysics,
-                    onChanged: (v) => notifier.updateConfig(cfg.copyWith(lockAuthoredPhysics: v)),
+                    onChanged: st.busy
+                        ? null
+                        : (v) => notifier.updateConfig(cfg.copyWith(lockAuthoredPhysics: v)),
                   ),
                 ],
               ),
@@ -315,15 +378,24 @@ class _SimBenchShellScreenState extends ConsumerState<SimBenchShellScreen> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  for (final preset in st.filteredPresets) ...[
-                    _PresetRow(
-                      key: ValueKey('simbench_preset_${preset.id}'),
-                      preset: preset,
-                      isActive: cfg.lastPresetId == preset.id,
-                      onLaunch: st.busy ? null : () => notifier.launchPreset(preset.id),
-                    ),
-                    const SizedBox(height: 8),
-                  ],
+                  if (st.filteredPresets.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(
+                        'このカテゴリに該当するプリセットはありません',
+                        style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
+                      ),
+                    )
+                  else
+                    for (final preset in st.filteredPresets) ...[
+                      _PresetRow(
+                        key: ValueKey('simbench_preset_${preset.id}'),
+                        preset: preset,
+                        isActive: cfg.lastPresetId == preset.id,
+                        onLaunch: canLaunch ? () => notifier.launchPreset(preset.id) : null,
+                      ),
+                      const SizedBox(height: 8),
+                    ],
                 ],
               ),
             ),
@@ -402,17 +474,29 @@ class _SimBenchImportBlueprintDialogState
     extends State<_SimBenchImportBlueprintDialog> {
   final TextEditingController _ctrl = TextEditingController();
   bool _popped = false;
+  String? _inlineError;
 
   @override
   void dispose() {
+    _ctrl.clear();
     _ctrl.dispose();
     super.dispose();
   }
 
   void _popOnce(String? value) {
-    if (_popped) return;
+    if (_popped || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent == false) return;
     _popped = true;
     Navigator.of(context).pop(value);
+  }
+
+  void _handleSubmit() {
+    final trimmed = _ctrl.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() => _inlineError = 'ブループリント JSON を入力してください');
+      return;
+    }
+    _popOnce(trimmed);
   }
 
   @override
@@ -436,9 +520,15 @@ class _SimBenchImportBlueprintDialogState
             key: const ValueKey('simbench_import_json_field'),
             controller: _ctrl,
             maxLines: 6,
-            decoration: const InputDecoration(
+            onChanged: (_) {
+              if (_inlineError != null) {
+                setState(() => _inlineError = null);
+              }
+            },
+            decoration: InputDecoration(
               hintText: '{"schema_version":1,"preset_id":"custom",...}',
-              border: OutlineInputBorder(),
+              border: const OutlineInputBorder(),
+              errorText: _inlineError,
             ),
           ),
         ],
@@ -450,7 +540,7 @@ class _SimBenchImportBlueprintDialogState
         ),
         FilledButton(
           key: const ValueKey('simbench_import_submit_btn'),
-          onPressed: () => _popOnce(_ctrl.text),
+          onPressed: _handleSubmit,
           child: const Text('検疫して起動'),
         ),
       ],
@@ -519,71 +609,73 @@ class _TierOptionTile extends StatelessWidget {
 
   final SimBenchQualityTier tier;
   final bool selected;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(10),
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: selected ? DaytoolColors.ink : DaytoolColors.background,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(
-            color: selected ? DaytoolColors.ink : DaytoolColors.border,
-            width: selected ? 1.4 : 0.9,
-          ),
+    return Material(
+      color: selected ? DaytoolColors.ink : DaytoolColors.background,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(
+          color: selected ? DaytoolColors.ink : DaytoolColors.border,
+          width: selected ? 1.4 : 0.9,
         ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Text(
-                  tier.shortLabel,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w700,
-                    color: selected ? Colors.white : DaytoolColors.ink,
-                  ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                  decoration: BoxDecoration(
-                    color: selected
-                        ? Colors.white.withValues(alpha: 0.16)
-                        : DaytoolColors.surface,
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: selected ? Colors.white38 : DaytoolColors.border,
-                    ),
-                  ),
-                  child: Text(
-                    tier.badgeLabel,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    tier.shortLabel,
                     style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: selected ? Colors.white : DaytoolColors.inkMuted,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? Colors.white : DaytoolColors.ink,
                     ),
                   ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-            Text(
-              tier.specSummary,
-              style: TextStyle(
-                fontSize: 11.5,
-                height: 1.35,
-                color: selected ? Colors.white70 : DaytoolColors.inkMuted,
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: selected
+                          ? Colors.white.withValues(alpha: 0.16)
+                          : DaytoolColors.surface,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(
+                        color: selected ? Colors.white38 : DaytoolColors.border,
+                      ),
+                    ),
+                    child: Text(
+                      tier.badgeLabel,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: selected ? Colors.white : DaytoolColors.inkMuted,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-          ],
+              const SizedBox(height: 4),
+              Text(
+                tier.specSummary,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.35,
+                  color: selected ? Colors.white70 : DaytoolColors.inkMuted,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -604,47 +696,53 @@ class _PresetRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(9),
-      onTap: onLaunch,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        decoration: BoxDecoration(
-          color: DaytoolColors.background,
-          borderRadius: BorderRadius.circular(9),
-          border: Border.all(
-            color: isActive ? DaytoolColors.ink : DaytoolColors.border,
-            width: isActive ? 1.2 : 0.8,
-          ),
+    return Material(
+      color: DaytoolColors.background,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(9),
+        side: BorderSide(
+          color: isActive ? DaytoolColors.ink : DaytoolColors.border,
+          width: isActive ? 1.2 : 0.8,
         ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    preset.titleJa,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w600,
-                      color: DaytoolColors.ink,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onLaunch,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      preset.titleJa,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: DaytoolColors.ink,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '${preset.subtitleJa} · 推奨 ${preset.defaultTier.targetFps} Hz',
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      color: DaytoolColors.inkMuted,
+                    const SizedBox(height: 2),
+                    Text(
+                      '${preset.subtitleJa} · 推奨 ${preset.defaultTier.targetFps} Hz',
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        color: DaytoolColors.inkMuted,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            const Icon(Icons.play_circle_outline_rounded, size: 22, color: DaytoolColors.ink),
-          ],
+              const SizedBox(width: 8),
+              Icon(
+                Icons.play_circle_outline_rounded,
+                size: 22,
+                color: onLaunch != null ? DaytoolColors.ink : DaytoolColors.inkMuted,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -686,12 +784,14 @@ class _NoticeBox extends StatelessWidget {
     required this.borderColor,
     required this.textColor,
     required this.icon,
+    this.onDismiss,
   });
 
   final String text;
   final Color borderColor;
   final Color textColor;
   final IconData icon;
+  final VoidCallback? onDismiss;
 
   @override
   Widget build(BuildContext context) {
@@ -713,6 +813,15 @@ class _NoticeBox extends StatelessWidget {
               style: TextStyle(fontSize: 12, height: 1.4, color: textColor),
             ),
           ),
+          if (onDismiss != null)
+            IconButton(
+              icon: Icon(Icons.close_rounded, size: 16, color: textColor),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+              visualDensity: VisualDensity.compact,
+              tooltip: '閉じる',
+              onPressed: onDismiss,
+            ),
         ],
       ),
     );

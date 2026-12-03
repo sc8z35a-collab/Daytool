@@ -5,6 +5,48 @@
 /// after the platform call.
 library;
 
+const int _kMaxValidUnixSeconds = 8640000000000;
+
+String _rtStr(Object? raw, [String fallback = '']) =>
+    raw is String ? raw : fallback;
+
+bool _rtBool(Object? raw, [bool fallback = false]) =>
+    raw is bool ? raw : fallback;
+
+int _rtNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final v = raw.toInt();
+  return v < 0 ? 0 : v;
+}
+
+int _rtFiniteInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  return raw.toInt();
+}
+
+List<String> _rtStringList(Object? raw) {
+  if (raw is! List) return const <String>[];
+  return raw
+      .where((e) => e != null)
+      .map((e) => e.toString())
+      .where((e) => e.isNotEmpty)
+      .toList(growable: false);
+}
+
+DateTime _safeUtcDateTime(int unixSeconds) {
+  final clamped = unixSeconds.clamp(0, _kMaxValidUnixSeconds);
+  return DateTime.fromMillisecondsSinceEpoch(clamped * 1000, isUtc: true);
+}
+
+double _finiteDouble(Object? raw, {double fallback = 0.0}) {
+  if (raw is! num) return fallback;
+  final value = raw.toDouble();
+  if (!value.isFinite) return fallback;
+  return value;
+}
+
+double _unitRatio(Object? raw) => _finiteDouble(raw).clamp(0.0, 1.0);
+
 class RocinTimeEnvironment {
   const RocinTimeEnvironment({
     required this.apiLevel,
@@ -35,20 +77,20 @@ class RocinTimeEnvironment {
   final int freeSpaceBytes;
 
   factory RocinTimeEnvironment.fromMap(Map<Object?, Object?> m) {
-    final rawReasons = (m['reasons'] as List<Object?>?) ?? const [];
+    final thermal = _rtStr(m['thermalStatus']).trim();
     return RocinTimeEnvironment(
-      apiLevel: (m['apiLevel'] as num?)?.toInt() ?? 0,
-      minRequiredApi: (m['minRequiredApi'] as num?)?.toInt() ?? 36,
-      is64Bit: m['is64Bit'] as bool? ?? false,
-      platformSupported: m['platformSupported'] as bool? ?? false,
-      nativeAvailable: m['nativeAvailable'] as bool? ?? false,
-      nativeVersion: m['nativeVersion'] as String? ?? '',
-      nativeLoadError: m['nativeLoadError'] as String? ?? '',
-      secuaZ1Allowed: m['secuaZ1Allowed'] as bool? ?? false,
-      reasons: rawReasons.map((e) => e.toString()).toList(growable: false),
-      thermalStatus: m['thermalStatus'] as String? ?? 'unknown',
-      thermalShouldThrottle: m['thermalShouldThrottle'] as bool? ?? false,
-      freeSpaceBytes: (m['freeSpaceBytes'] as num?)?.toInt() ?? 0,
+      apiLevel: _rtNonNegInt(m['apiLevel']),
+      minRequiredApi: _rtNonNegInt(m['minRequiredApi'], 36),
+      is64Bit: _rtBool(m['is64Bit']),
+      platformSupported: _rtBool(m['platformSupported']),
+      nativeAvailable: _rtBool(m['nativeAvailable']),
+      nativeVersion: _rtStr(m['nativeVersion']),
+      nativeLoadError: _rtStr(m['nativeLoadError']),
+      secuaZ1Allowed: _rtBool(m['secuaZ1Allowed']),
+      reasons: _rtStringList(m['reasons']),
+      thermalStatus: thermal.isEmpty ? 'unknown' : thermal,
+      thermalShouldThrottle: _rtBool(m['thermalShouldThrottle']),
+      freeSpaceBytes: _rtNonNegInt(m['freeSpaceBytes']),
     );
   }
 }
@@ -93,12 +135,15 @@ class RocinTimePickedFile {
   }
 
   factory RocinTimePickedFile.fromMap(Map<Object?, Object?> m) {
+    final name = _rtStr(m['name']).trim();
+    final mime = _rtStr(m['mime']).trim();
+    final rawType = _rtNonNegInt(m['entryType'], 1);
     return RocinTimePickedFile(
-      uri: m['uri'] as String? ?? '',
-      name: m['name'] as String? ?? 'item',
-      mime: m['mime'] as String? ?? 'application/octet-stream',
-      sizeBytes: (m['sizeBytes'] as num?)?.toInt() ?? 0,
-      entryType: (m['entryType'] as num?)?.toInt() ?? 1,
+      uri: _rtStr(m['uri']),
+      name: name.isEmpty ? 'item' : name,
+      mime: mime.isEmpty ? 'application/octet-stream' : mime,
+      sizeBytes: _rtNonNegInt(m['sizeBytes']),
+      entryType: rawType.clamp(1, 3),
     );
   }
 }
@@ -115,26 +160,12 @@ class RocinTimeCompatReport {
   final List<String> warnings;
 
   factory RocinTimeCompatReport.fromMap(Map<Object?, Object?> m) {
-    final raw = (m['warnings'] as List<Object?>?) ?? const [];
     return RocinTimeCompatReport(
-      score: (m['score'] as num?)?.toInt() ?? 0,
-      codecSummary: m['codecSummary'] as String? ?? '',
-      warnings: raw.map((e) => e.toString()).toList(growable: false),
+      score: _rtNonNegInt(m['score']).clamp(0, 100),
+      codecSummary: _rtStr(m['codecSummary']),
+      warnings: _rtStringList(m['warnings']),
     );
   }
-}
-
-const int _kMaxValidUnixSeconds = 8640000000000;
-
-DateTime _safeUtcDateTime(int unixSeconds) {
-  final clamped = unixSeconds.clamp(0, _kMaxValidUnixSeconds);
-  return DateTime.fromMillisecondsSinceEpoch(clamped * 1000, isUtc: true);
-}
-
-double _finiteDouble(Object? raw, {double fallback = 0.0}) {
-  final value = (raw as num?)?.toDouble();
-  if (value == null || !value.isFinite) return fallback;
-  return value;
 }
 
 class RocinTimeQuorum {
@@ -155,13 +186,12 @@ class RocinTimeQuorum {
   DateTime get unlockUtcDateTime => _safeUtcDateTime(unlockUtcUnix);
 
   factory RocinTimeQuorum.fromMap(Map<Object?, Object?> m) {
-    final relays = (m['verifiedRelays'] as List<Object?>?) ?? const [];
     return RocinTimeQuorum(
-      currentRound: (m['currentRound'] as num?)?.toInt() ?? 0,
-      unlockRound: (m['unlockRound'] as num?)?.toInt() ?? 0,
-      unlockUtcUnix: (m['unlockUtcUnix'] as num?)?.toInt() ?? 0,
-      lockRounds: (m['lockRounds'] as num?)?.toInt() ?? 0,
-      verifiedRelays: relays.map((e) => e.toString()).toList(growable: false),
+      currentRound: _rtNonNegInt(m['currentRound']),
+      unlockRound: _rtNonNegInt(m['unlockRound']),
+      unlockUtcUnix: _rtNonNegInt(m['unlockUtcUnix']),
+      lockRounds: _rtNonNegInt(m['lockRounds']),
+      verifiedRelays: _rtStringList(m['verifiedRelays']),
     );
   }
 }
@@ -214,23 +244,27 @@ class RocinTimeSealResult {
       );
 
   factory RocinTimeSealResult.fromMap(Map<Object?, Object?> m) {
-    final sheetRaw = m['recoverySheet'] as List<Object?>?;
-    final saved = (m['saved'] as Map<Object?, Object?>?) ?? const {};
-    final uris = (m['sourceMediaUris'] as List<Object?>?) ?? const [];
+    final sheetRaw = m['recoverySheet'];
+    final List<String>? sheet = sheetRaw is List
+        ? sheetRaw.where((e) => e != null).map((e) => e.toString()).toList(growable: false)
+        : null;
+    final savedRaw = m['saved'];
+    final saved = savedRaw is Map<Object?, Object?> ? savedRaw : const <Object?, Object?>{};
+    final mode = _rtStr(m['protectionMode']).trim();
     return RocinTimeSealResult(
-      outputZipBytes: (m['outputZipBytes'] as num?)?.toInt() ?? 0,
-      capsuleIdHex: m['capsuleIdHex'] as String? ?? '',
-      protectionMode: m['protectionMode'] as String? ?? 'two-factor-and',
-      createdRound: (m['createdRound'] as num?)?.toInt() ?? 0,
-      unlockRound: (m['unlockRound'] as num?)?.toInt() ?? 0,
-      unlockUtcUnix: (m['unlockUtcUnix'] as num?)?.toInt() ?? 0,
-      geometryTier: m['geometryTier'] as String? ?? '',
-      recoverySheet: sheetRaw?.map((e) => e.toString()).toList(growable: false),
-      healthySuperblocks: (m['healthySuperblocks'] as num?)?.toInt() ?? 0,
-      healthRatio: _finiteDouble(m['healthRatio']),
-      savedRelativePath: saved['relativePath'] as String? ?? '',
-      sourceMediaUris: uris.map((e) => e.toString()).toList(growable: false),
-      embeddedWasm: m['embeddedWasm'] as bool? ?? false,
+      outputZipBytes: _rtNonNegInt(m['outputZipBytes']),
+      capsuleIdHex: _rtStr(m['capsuleIdHex']),
+      protectionMode: mode.isEmpty ? 'two-factor-and' : mode,
+      createdRound: _rtNonNegInt(m['createdRound']),
+      unlockRound: _rtNonNegInt(m['unlockRound']),
+      unlockUtcUnix: _rtNonNegInt(m['unlockUtcUnix']),
+      geometryTier: _rtStr(m['geometryTier']),
+      recoverySheet: sheet,
+      healthySuperblocks: _rtNonNegInt(m['healthySuperblocks']),
+      healthRatio: _unitRatio(m['healthRatio']),
+      savedRelativePath: _rtStr(saved['relativePath']),
+      sourceMediaUris: _rtStringList(m['sourceMediaUris']),
+      embeddedWasm: _rtBool(m['embeddedWasm']),
     );
   }
 }
@@ -279,25 +313,25 @@ class RocinTimeHealthSummary {
   DateTime get unlockUtcDateTime => _safeUtcDateTime(unlockUtcUnix);
 
   factory RocinTimeHealthSummary.fromMap(Map<Object?, Object?> m) {
+    final mode = _rtStr(m['protection_mode']).trim();
     return RocinTimeHealthSummary(
-      capsuleIdHex: m['capsule_id_hex'] as String? ?? '',
-      protectionMode: m['protection_mode'] as String? ?? 'two-factor-and',
-      isTestOnlyDomain: m['is_test_only_domain'] as bool? ?? false,
-      createdRound: (m['created_round'] as num?)?.toInt() ?? 0,
-      unlockRound: (m['unlock_round'] as num?)?.toInt() ?? 0,
-      unlockUtcUnix: (m['unlock_utc_unix'] as num?)?.toInt() ?? 0,
-      usedCarving: m['used_carving'] as bool? ?? false,
-      geometryTier: m['geometry_tier'] as String? ?? '',
-      healthySuperblockCopies: (m['healthy_superblock_copies'] as num?)?.toInt() ?? 0,
-      totalShards: (m['total_shards'] as num?)?.toInt() ?? 0,
-      healthyShards: (m['healthy_shards'] as num?)?.toInt() ?? 0,
-      damagedShards: (m['damaged_shards'] as num?)?.toInt() ?? 0,
-      healthRatio: _finiteDouble(m['health_ratio']),
-      worstStripeMargin: (m['worst_stripe_margin'] as num?)?.toInt() ?? 0,
-      remainingBurstToleranceBytes:
-          (m['remaining_burst_tolerance_bytes'] as num?)?.toInt() ?? 0,
-      recoverable: m['recoverable'] as bool? ?? false,
-      needsRepair: m['needs_repair'] as bool? ?? false,
+      capsuleIdHex: _rtStr(m['capsule_id_hex']),
+      protectionMode: mode.isEmpty ? 'two-factor-and' : mode,
+      isTestOnlyDomain: _rtBool(m['is_test_only_domain']),
+      createdRound: _rtNonNegInt(m['created_round']),
+      unlockRound: _rtNonNegInt(m['unlock_round']),
+      unlockUtcUnix: _rtNonNegInt(m['unlock_utc_unix']),
+      usedCarving: _rtBool(m['used_carving']),
+      geometryTier: _rtStr(m['geometry_tier']),
+      healthySuperblockCopies: _rtNonNegInt(m['healthy_superblock_copies']),
+      totalShards: _rtNonNegInt(m['total_shards']),
+      healthyShards: _rtNonNegInt(m['healthy_shards']),
+      damagedShards: _rtNonNegInt(m['damaged_shards']),
+      healthRatio: _unitRatio(m['health_ratio']),
+      worstStripeMargin: _rtFiniteInt(m['worst_stripe_margin']),
+      remainingBurstToleranceBytes: _rtNonNegInt(m['remaining_burst_tolerance_bytes']),
+      recoverable: _rtBool(m['recoverable']),
+      needsRepair: _rtBool(m['needs_repair']),
     );
   }
 }
@@ -320,14 +354,15 @@ class RocinTimeScrubResult {
   final String savedRelativePath;
 
   factory RocinTimeScrubResult.fromMap(Map<Object?, Object?> m) {
-    final saved = (m['saved'] as Map<Object?, Object?>?) ?? const {};
+    final savedRaw = m['saved'];
+    final saved = savedRaw is Map<Object?, Object?> ? savedRaw : const <Object?, Object?>{};
     return RocinTimeScrubResult(
-      outputZipBytes: (m['outputZipBytes'] as num?)?.toInt() ?? 0,
-      repairedShards: (m['repairedShards'] as num?)?.toInt() ?? 0,
-      usedCarving: m['usedCarving'] as bool? ?? false,
-      healthySuperblocks: (m['healthySuperblocks'] as num?)?.toInt() ?? 0,
-      healthRatio: _finiteDouble(m['healthRatio']),
-      savedRelativePath: saved['relativePath'] as String? ?? '',
+      outputZipBytes: _rtNonNegInt(m['outputZipBytes']),
+      repairedShards: _rtNonNegInt(m['repairedShards']),
+      usedCarving: _rtBool(m['usedCarving']),
+      healthySuperblocks: _rtNonNegInt(m['healthySuperblocks']),
+      healthRatio: _unitRatio(m['healthRatio']),
+      savedRelativePath: _rtStr(saved['relativePath']),
     );
   }
 }
@@ -350,19 +385,19 @@ class RocinTimeUnlockResult {
   final List<String> exportedRelativePaths;
 
   factory RocinTimeUnlockResult.fromMap(Map<Object?, Object?> m) {
-    final files = (m['extractedFiles'] as List<Object?>?) ?? const [];
-    final exported = (m['exportedFiles'] as List<Object?>?) ?? const [];
+    final exportedRaw = m['exportedFiles'];
+    final exported = exportedRaw is List ? exportedRaw : const <Object?>[];
     final relPaths = exported
         .whereType<Map<Object?, Object?>>()
-        .map((e) => e['relativePath']?.toString() ?? '')
+        .map((e) => _rtStr(e['relativePath']))
         .where((s) => s.isNotEmpty)
         .toList(growable: false);
     return RocinTimeUnlockResult(
-      extractedFiles: files.map((e) => e.toString()).toList(growable: false),
-      repairedShards: (m['repairedShards'] as num?)?.toInt() ?? 0,
-      usedCarving: m['usedCarving'] as bool? ?? false,
-      unlockRound: (m['unlockRound'] as num?)?.toInt() ?? 0,
-      unlockUtcUnix: (m['unlockUtcUnix'] as num?)?.toInt() ?? 0,
+      extractedFiles: _rtStringList(m['extractedFiles']),
+      repairedShards: _rtNonNegInt(m['repairedShards']),
+      usedCarving: _rtBool(m['usedCarving']),
+      unlockRound: _rtNonNegInt(m['unlockRound']),
+      unlockUtcUnix: _rtNonNegInt(m['unlockUtcUnix']),
       exportedRelativePaths: relPaths,
     );
   }
@@ -386,13 +421,14 @@ class RocinTimeProgressEvent {
   final bool thermalShouldThrottle;
 
   factory RocinTimeProgressEvent.fromMap(Map<Object?, Object?> m) {
+    final thermal = _rtStr(m['thermalStatus']).trim();
     return RocinTimeProgressEvent(
-      operation: m['operation'] as String? ?? '',
-      done: (m['done'] as num?)?.toInt() ?? 0,
-      total: (m['total'] as num?)?.toInt() ?? 0,
-      percent: ((m['percent'] as num?)?.toInt() ?? 0).clamp(0, 100),
-      thermalStatus: m['thermalStatus'] as String? ?? 'normal',
-      thermalShouldThrottle: m['thermalShouldThrottle'] as bool? ?? false,
+      operation: _rtStr(m['operation']),
+      done: _rtNonNegInt(m['done']),
+      total: _rtNonNegInt(m['total']),
+      percent: _rtNonNegInt(m['percent']).clamp(0, 100),
+      thermalStatus: thermal.isEmpty ? 'normal' : thermal,
+      thermalShouldThrottle: _rtBool(m['thermalShouldThrottle']),
     );
   }
 }
@@ -410,7 +446,12 @@ bool verifyRecoveryQuizLocal(
   if (blockIndices.toSet().length != 3) {
     return false;
   }
-  final blocks = sheet.expand((line) => line.split('-')).toList(growable: false);
+  final blocks = <String>[];
+  for (final line in sheet) {
+    final parts = line.trim().split('-');
+    if (parts.length != 4) return false;
+    blocks.addAll(parts);
+  }
   if (blocks.length != 16) return false;
   for (var i = 0; i < 3; i++) {
     final idx = blockIndices[i];
@@ -430,17 +471,30 @@ bool verifyRecoveryQuizLocal(
 
 String formatBytesHuman(int bytes) {
   final safe = bytes < 0 ? 0 : bytes;
-  if (safe < 1024) return '$safe B';
-  if (safe < 1024 * 1024) return '${(safe / 1024).toStringAsFixed(1)} KiB';
-  if (safe < 1024 * 1024 * 1024) {
-    return '${(safe / (1024 * 1024)).toStringAsFixed(2)} MiB';
+  const kib = 1024;
+  const mib = 1024 * 1024;
+  const gib = 1024 * 1024 * 1024;
+  const tib = 1024 * 1024 * 1024 * 1024;
+  if (safe < kib) return '$safe B';
+  final kibVal = safe / kib;
+  if (safe < mib && double.parse(kibVal.toStringAsFixed(1)) < 1024.0) {
+    return '${kibVal.toStringAsFixed(1)} KiB';
   }
-  return '${(safe / (1024 * 1024 * 1024)).toStringAsFixed(2)} GiB';
+  final mibVal = safe / mib;
+  if (safe < gib && double.parse(mibVal.toStringAsFixed(2)) < 1024.0) {
+    return '${mibVal.toStringAsFixed(2)} MiB';
+  }
+  final gibVal = safe / gib;
+  if (safe < tib && double.parse(gibVal.toStringAsFixed(2)) < 1024.0) {
+    return '${gibVal.toStringAsFixed(2)} GiB';
+  }
+  return '${(safe / tib).toStringAsFixed(2)} TiB';
 }
 
 String formatUtcTimestamp(int unixSeconds) {
   if (unixSeconds <= 0 || unixSeconds > _kMaxValidUnixSeconds) return '—';
   final dt = DateTime.fromMillisecondsSinceEpoch(unixSeconds * 1000, isUtc: true);
   String p2(int n) => n.toString().padLeft(2, '0');
-  return '${dt.year}-${p2(dt.month)}-${p2(dt.day)} ${p2(dt.hour)}:${p2(dt.minute)}:${p2(dt.second)} UTC';
+  final year = dt.year.toString().padLeft(4, '0');
+  return '$year-${p2(dt.month)}-${p2(dt.day)} ${p2(dt.hour)}:${p2(dt.minute)}:${p2(dt.second)} UTC';
 }
