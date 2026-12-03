@@ -104,14 +104,26 @@ def min_load_align(data):
         phentsize, phnum = struct.unpack_from(e + "HH", data, 0x2A)
     if phentsize < min_phent or phnum == 0 or phoff >= len(data):
         return None
+    if phoff + phnum * phentsize > len(data):
+        return None
     aligns = []
     for i in range(phnum):
         off = phoff + i * phentsize
-        if off + min_phent > len(data) or off + phentsize > len(data):
-            return None
         if struct.unpack_from(e + "I", data, off)[0] == 1:  # PT_LOAD
-            aligns.append(struct.unpack_from(e + ("Q" if is64 else "I"), data, off + (0x30 if is64 else 0x1C))[0])
+            p_align = struct.unpack_from(e + ("Q" if is64 else "I"), data, off + (0x30 if is64 else 0x1C))[0]
+            if p_align == 0 or (p_align & (p_align - 1)) != 0:
+                return None
+            aligns.append(p_align)
     return min(aligns) if aligns else None
+
+MAX_SO_BYTES = 256 * 1024 * 1024  # 256 MiB per .so zip-bomb guard
+
+def read_bounded(zf_obj, info_obj):
+    with zf_obj.open(info_obj, "r") as stream:
+        data = stream.read(MAX_SO_BYTES + 1)
+    if len(data) > MAX_SO_BYTES:
+        raise ValueError(f"{info_obj.filename} exceeds {MAX_SO_BYTES} bytes")
+    return data
 
 try:
     zf = zipfile.ZipFile(path)
@@ -123,7 +135,13 @@ with zf, open(path, "rb") as raw:
     libs = [i for i in zf.infolist() if i.filename.endswith(".so") and "/lib/" in "/" + i.filename]
     checked = 0
     for info in libs:
-        data = zf.read(info)
+        try:
+            data = read_bounded(zf, info)
+        except (ValueError, zipfile.BadZipFile, OSError) as exc:
+            checked += 1
+            bad.append(info.filename)
+            rows.append((info.filename, "-", f"❌ ({exc})", "-"))
+            continue
         align = min_load_align(data)
         in_64_abi = is_64bit_abi_path(info.filename)
         if not elf_is_64(data):
@@ -135,7 +153,7 @@ with zf, open(path, "rb") as raw:
                 rows.append((info.filename, "-" if align is None else hex(align), "n/a (32-bit)", "-"))
             continue
         checked += 1
-        elf_ok = align is not None and align >= PAGE
+        elf_ok = align is not None and align >= PAGE and (align & (align - 1)) == 0
         zip_note = "-"
         zip_ok = True
         if is_apk and info.compress_type == zipfile.ZIP_STORED:
@@ -197,7 +215,8 @@ if [[ "${ARTIFACT,,}" == *.apk ]]; then
   APKSIGNER="$(find_apksigner || true)"
   if [[ -n "${APKSIGNER}" ]]; then
     if CERT_TEXT="$("${APKSIGNER}" verify --verbose --print-certs "${ARTIFACT}" 2>&1)"; then
-      echo "- ✅ apksigner verify: OK ($(printf '%s\n' "${CERT_TEXT}" | grep -E '^Verified using v[0-9]+ scheme.*: true' | sed -E 's/Verified using (v[0-9.]+) scheme.*/\1/' | paste -sd, -))"
+      SCHEMES="$(printf '%s\n' "${CERT_TEXT}" | grep -E '^Verified using v[0-9]+ scheme.*: true' | sed -E 's/Verified using (v[0-9.]+) scheme.*/\1/' | paste -sd, - || true)"
+      echo "- ✅ apksigner verify: OK (${SCHEMES:-verified})"
     else
       echo "- ❌ apksigner verify failed"
       printf '%s\n' "${CERT_TEXT}" | sed 's/^/    /' | head -20
@@ -238,7 +257,7 @@ if [[ -z "${SHA256_CERT}" && -z "${SHA1_CERT}" ]]; then
   echo "- ❌ no signing certificate found"
   FAILED=1
 fi
-if printf '%s\n' "${ALL_SUBJECTS}" | grep -qiF "CN=Android Debug" && [[ "${ALLOW_DEBUG}" != "true" ]]; then
+if printf '%s\n' "${ALL_SUBJECTS}" | grep -qiE 'CN[[:space:]]*=[[:space:]]*Android Debug' && [[ "${ALLOW_DEBUG}" != "true" ]]; then
   echo "- ❌ signed with the Android DEBUG certificate (never distribute this build)"
   FAILED=1
 fi
@@ -260,14 +279,15 @@ print(h.hexdigest())' "$1"
 
 SUM="$(compute_sha256 "${ARTIFACT}")"
 SHA_OUT="${ARTIFACT}.sha256"
-if [[ -L "${SHA_OUT}" ]]; then
+if [[ -L "${SHA_OUT}" || -L "$(dirname "${SHA_OUT}")" ]]; then
   echo "- ❌ refusing to overwrite symlink checksum file: ${SHA_OUT}"
   FAILED=1
 else
   TMP_SHA="$(mktemp "$(dirname "${SHA_OUT}")/.sha256.XXXXXX")"
-  trap 'rm -f "${TMP_SHA}"' EXIT
+  trap 'rc=$?; rm -f "${TMP_SHA:-}"; exit "${rc}"' EXIT
   printf '%s  %s\n' "${SUM}" "${NAME}" > "${TMP_SHA}"
   mv -f "${TMP_SHA}" "${SHA_OUT}"
+  TMP_SHA=""
   trap - EXIT
 fi
 echo "- SHA-256 (file): \`${SUM}\`"

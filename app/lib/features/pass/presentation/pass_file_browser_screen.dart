@@ -127,7 +127,11 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
           padding: const EdgeInsets.all(12),
           child: FilledButton(
             key: const ValueKey('pass_browser_confirm'),
-            onPressed: () => Navigator.of(context).pop(_selected.toList()),
+            onPressed: () {
+              if (ModalRoute.of(context)?.isCurrent ?? false) {
+                Navigator.of(context).pop(_selected.toList());
+              }
+            },
             child: Text('${_selected.length} 件を取り込む'),
           ),
         ),
@@ -138,7 +142,11 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
           padding: const EdgeInsets.all(12),
           child: FilledButton(
             key: const ValueKey('pass_browser_confirm'),
-            onPressed: () => Navigator.of(context).pop(listing.path),
+            onPressed: () {
+              if (ModalRoute.of(context)?.isCurrent ?? false) {
+                Navigator.of(context).pop(listing.path);
+              }
+            },
             child: const Text('このフォルダに保存'),
           ),
         ),
@@ -214,6 +222,10 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
       return ListView(
         padding: const EdgeInsets.all(12),
         children: [
+          if (_error != null) ...[
+            PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger),
+            const SizedBox(height: 8),
+          ],
           for (final v in vols)
             ListTile(
               leading: Icon(v.removable ? Icons.sd_storage_outlined : Icons.smartphone_outlined),
@@ -224,6 +236,7 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
         ],
       );
     }
+    final itemCount = 1 + (listing.entries.isEmpty ? 1 : listing.entries.length);
     return Column(
       children: [
         Container(
@@ -234,52 +247,58 @@ class _PassFileBrowserScreenState extends ConsumerState<PassFileBrowserScreen> {
         ),
         if (_error != null) Padding(padding: const EdgeInsets.all(8), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger)),
         Expanded(
-          child: ListView(
-            children: [
-              ListTile(
-                dense: true,
-                leading: const Icon(Icons.arrow_upward_rounded, size: 18),
-                title: Text(listing.parent.isEmpty ? 'ストレージ一覧' : '上のフォルダ'),
-                onTap: () {
-                  if (listing.parent.isEmpty) {
-                    _openSeq++;
-                    setState(() {
-                      _listing = null;
-                      _error = null;
-                    });
-                  } else {
-                    unawaited(_open(listing.parent));
-                  }
-                },
-              ),
-              for (final e in listing.entries)
-                ListTile(
+          child: ListView.builder(
+            itemCount: itemCount,
+            itemBuilder: (context, index) {
+              if (index == 0) {
+                return ListTile(
                   dense: true,
-                  leading: Icon(_iconFor(e.kind), size: 20),
-                  title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: e.isDir ? null : Text(formatBytes(e.size), style: const TextStyle(fontSize: 11)),
-                  trailing: widget.mode == PassBrowseMode.pickFiles && !e.isDir
-                      ? Checkbox(
-                          value: _selected.contains(e.path),
-                          onChanged: (v) => setState(() => v == true ? _selected.add(e.path) : _selected.remove(e.path)),
-                        )
-                      : null,
+                  leading: const Icon(Icons.arrow_upward_rounded, size: 18),
+                  title: Text(listing.parent.isEmpty ? 'ストレージ一覧' : '上のフォルダ'),
                   onTap: () {
-                    if (e.isDir) {
-                      unawaited(_open(e.path));
-                    } else if (widget.mode == PassBrowseMode.pickFile) {
-                      Navigator.of(context).pop(e.path);
-                    } else if (widget.mode == PassBrowseMode.pickFiles) {
-                      setState(() => _selected.contains(e.path) ? _selected.remove(e.path) : _selected.add(e.path));
+                    if (listing.parent.isEmpty) {
+                      _openSeq++;
+                      setState(() {
+                        _listing = null;
+                        _error = null;
+                      });
+                    } else {
+                      unawaited(_open(listing.parent));
                     }
                   },
-                ),
-              if (listing.entries.isEmpty)
-                const Padding(
+                );
+              }
+              if (listing.entries.isEmpty) {
+                return const Padding(
                   padding: EdgeInsets.all(24),
                   child: Text('表示できる項目がありません', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted)),
-                ),
-            ],
+                );
+              }
+              final e = listing.entries[index - 1];
+              return ListTile(
+                dense: true,
+                leading: Icon(_iconFor(e.kind), size: 20),
+                title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: e.isDir ? null : Text(formatBytes(e.size), style: const TextStyle(fontSize: 11)),
+                trailing: widget.mode == PassBrowseMode.pickFiles && !e.isDir
+                    ? Checkbox(
+                        value: _selected.contains(e.path),
+                        onChanged: (v) => setState(() => v == true ? _selected.add(e.path) : _selected.remove(e.path)),
+                      )
+                    : null,
+                onTap: () {
+                  if (e.isDir) {
+                    unawaited(_open(e.path));
+                  } else if (widget.mode == PassBrowseMode.pickFile) {
+                    if (ModalRoute.of(context)?.isCurrent ?? false) {
+                      Navigator.of(context).pop(e.path);
+                    }
+                  } else if (widget.mode == PassBrowseMode.pickFiles) {
+                    setState(() => _selected.contains(e.path) ? _selected.remove(e.path) : _selected.add(e.path));
+                  }
+                },
+              );
+            },
           ),
         ),
       ],

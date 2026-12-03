@@ -5,7 +5,7 @@
   "verifiedAt": "2026-11-30",
   "license": "MIT",
   "source": "plugins/android-play-forge",
-  "sourceSha256": "b4878f9cddb30c03ec00a5499a4cc5d97464a36e1a4d15ef394720a88c2f074a",
+  "sourceSha256": "5e728883edb79344facd09bacf1f5832ae1a1d8fd542321a3ab5f4591868b0ed",
   "packages": [
     {
       "id": "universal",
@@ -15,8 +15,8 @@
       "description": "3 つの AI すべてで使えるオールインワン。迷ったらこれ。Claude Code のプラグイン構成と .agents/skills の両方を同梱。",
       "installHint": "ZIP をそのまま AI のチャットに添付するか、START_HERE_JA.md の手順で各 AI にインストール",
       "recommended": true,
-      "sizeBytes": 533064,
-      "sha256": "fed1324d21bb4bab12d8dcf3a7043b0bf4eb3d98cd2c0d085d48aa1bb81d2596",
+      "sizeBytes": 533882,
+      "sha256": "c235d3ff9ec1c3b31372f19922a64a3b1950382c91c86b0922431cb9a255ef38",
       "fileCount": 189
     },
     {
@@ -27,8 +27,8 @@
       "description": ".agents/skills/android-play-forge と GEMINI.md・agents/・hooks/ を同梱。スキルフォルダへコピーして使う。",
       "installHint": ".agents/skills/android-play-forge を <ワークスペース>/.agents/skills/ または ~/.gemini/config/skills/ へコピー（agents/ と hooks/ も同梱）",
       "recommended": false,
-      "sizeBytes": 274198,
-      "sha256": "8b135795f03b4fee0b28edc885f83d92fd900061b35e390388309abfe25a9a64",
+      "sizeBytes": 274607,
+      "sha256": "ca01f3c79e0cef64790e3163cae3454a424e0a77cab4113998e08ae24459393d",
       "fileCount": 99
     },
     {
@@ -39,8 +39,8 @@
       "description": "Claude Code プラグイン（スキル・サブエージェント 3 体・編集/Bash 安全フック）。strict 検証合格構成。",
       "installHint": "claude plugin marketplace add <展開先> → claude plugin install android-play-forge@android-play-forge",
       "recommended": false,
-      "sizeBytes": 283024,
-      "sha256": "30ccf666908824a5fce22865a24b07ca3a782cde1bf458832b2157bd33a207d2",
+      "sizeBytes": 283433,
+      "sha256": "b637d699e1f22709d0db58f77b62c25116fecdb5ca94e453944f8c03ac4f3022",
       "fileCount": 100
     },
     {
@@ -51,8 +51,8 @@
       "description": ".agents/skills/android-play-forge（agents/openai.yaml で自動呼び出し有効）と AGENTS.md の構成。",
       "installHint": ".agents/skills/android-play-forge を ~/.agents/skills/ または <リポジトリ>/.agents/skills/ へコピー。呼び出しは $android-play-forge",
       "recommended": false,
-      "sizeBytes": 267211,
-      "sha256": "6d49316fff9316b28f8e1ca52a3d399cbc45a89b61f81057c057a218bdef52a8",
+      "sizeBytes": 267620,
+      "sha256": "8cb36848c29af6647202c55afd7c34e7205589458b7c28afff24106604d7e0b6",
       "fileCount": 94
     }
   ],

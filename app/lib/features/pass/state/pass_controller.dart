@@ -172,8 +172,8 @@ class PassController extends Notifier<PassState> {
 
   /// Opens PASS: window protection first (FLAG_SECURE etc.), then the gate.
   Future<void> enter() async {
-    _sessionActive = true;
-    final epoch = _opEpoch;
+    final epoch = ++_opEpoch;
+    _sessionActive = false;
     state = state.copyWith(phase: PassPhase.checking, clearMessage: true);
     try {
       await _channel.enterPass();
@@ -193,7 +193,9 @@ class PassController extends Notifier<PassState> {
       }
       return;
     }
-    if (ref.mounted && epoch == _opEpoch) await refresh();
+    if (!ref.mounted || epoch != _opEpoch) return;
+    _sessionActive = true;
+    await refresh();
   }
 
   Future<void> refresh() async {
@@ -300,13 +302,23 @@ class PassController extends Notifier<PassState> {
     try {
       freshStatus = await _channel.getStatus();
     } catch (_) {}
-    if (ref.mounted && epoch == _opEpoch) {
+    if (!ref.mounted || epoch != _opEpoch) return;
+    final canUnlock = freshStatus != null &&
+        freshStatus.nativeAvailable &&
+        freshStatus.vaultExists &&
+        !freshStatus.tamperHalted &&
+        freshStatus.lockoutRemainingMs == 0 &&
+        freshStatus.unlocked;
+    if (canUnlock) {
       state = state.copyWith(
         busy: false,
         phase: PassPhase.unlocked,
-        status: freshStatus ?? state.status,
+        status: freshStatus,
       );
+      return;
     }
+    state = state.copyWith(busy: false, status: freshStatus ?? state.status);
+    await refresh();
   }
 
   /// When set (back-press practice), Android back presses go here instead of the shell.
@@ -405,17 +417,30 @@ class PassController extends Notifier<PassState> {
 
   /// Manual / double-back lock while staying on the PASS screen.
   Future<void> lockNow(String reason) async {
+    _opEpoch++;
+    _cancelLockoutTicker();
     _wipeDart();
     backOverride = null;
-    try {
-      await _channel.lockNow(reason);
-    } catch (_) {
-      if (!ref.mounted) return;
-      _opEpoch++;
-      _cancelLockoutTicker();
+    if (ref.mounted) {
       final wasUnlocked = state.phase == PassPhase.unlocked;
       state = state.copyWith(
         phase: wasUnlocked ? PassPhase.locked : state.phase,
+        busy: false,
+        viaRecovery: false,
+        clearRecoveryCode: true,
+        clearNotice: true,
+      );
+    }
+    final genBefore = ref.mounted ? state.lockGeneration : -1;
+    try {
+      await _channel.lockNow(reason);
+    } catch (_) {
+      // Fall through so local lockGeneration still triggers shell exit.
+    }
+    if (!ref.mounted || !_sessionActive) return;
+    if (state.lockGeneration == genBefore) {
+      state = state.copyWith(
+        phase: state.phase == PassPhase.unlocked ? PassPhase.locked : state.phase,
         busy: false,
         lockGeneration: state.lockGeneration + 1,
         lastLockReason: reason,
@@ -429,19 +454,45 @@ class PassController extends Notifier<PassState> {
   /// Leaves PASS: native lock + window protection off, everything in Dart wiped.
   Future<void> leave(String reason, {bool keepSecure = false}) async {
     _sessionActive = false;
-    _opEpoch++;
+    final epoch = ++_opEpoch;
     _refreshSeq++;
     backOverride = null;
     _cancelLockoutTicker();
     _wipeDart();
+    if (ref.mounted) {
+      state = state.copyWith(
+        phase: PassPhase.checking,
+        busy: false,
+        viaRecovery: false,
+        clearRecoveryCode: true,
+        clearNotice: true,
+        clearMessage: true,
+      );
+    }
     try {
       await _channel.leavePass(reason: reason, keepSecure: keepSecure);
     } catch (_) {}
-    if (ref.mounted) state = PassState(lockGeneration: state.lockGeneration + 1, lastLockReason: reason);
+    if (ref.mounted && epoch == _opEpoch && !_sessionActive) {
+      state = PassState(lockGeneration: state.lockGeneration + 1, lastLockReason: reason);
+    }
   }
 
   /// App moved to the background: wipe Dart-side data at once (the native lock follows).
-  void onBackground() => _wipeDart();
+  void onBackground() {
+    _opEpoch++;
+    _cancelLockoutTicker();
+    backOverride = null;
+    _wipeDart();
+    if (!ref.mounted) return;
+    final wasUnlocked = state.phase == PassPhase.unlocked;
+    state = state.copyWith(
+      phase: wasUnlocked ? PassPhase.locked : state.phase,
+      busy: false,
+      viaRecovery: false,
+      clearRecoveryCode: true,
+      clearNotice: true,
+    );
+  }
 }
 
 final passControllerProvider = NotifierProvider<PassController, PassState>(PassController.new);

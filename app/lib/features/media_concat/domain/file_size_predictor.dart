@@ -318,7 +318,8 @@ class FileSizePredictor {
     final audioPacketsPerSec = audioCodec.packetsPerSec;
     final totalAudioPackets = (totalDurationSec * audioPacketsPerSec).ceil();
 
-    final scaledPayload = ((rawVideoBytes + rawAudioBytes) * overhead.muxFactor)
+    final calibratedVideoBytes = rawVideoBytes * safeCalFactor;
+    final scaledPayload = ((calibratedVideoBytes + rawAudioBytes) * overhead.muxFactor)
         .floor();
     final indexBytes =
         overhead.fixedHeaderBytes +
@@ -326,17 +327,12 @@ class FileSizePredictor {
         totalAudioPackets * overhead.bytesPerAudioPacketIndex +
         clipBoundaryBytes;
 
-    final uncalibratedTotal = math.max(1, scaledPayload + indexBytes);
-    final calibratedTotal = math.max(
-      1,
-      (uncalibratedTotal * safeCalFactor).round(),
-    );
-
-    final videoBytes = math.max(
-      0,
-      (rawVideoBytes * safeCalFactor).floor(),
-    );
+    final videoBytes = math.max(0, calibratedVideoBytes.floor());
     final audioBytes = math.max(0, rawAudioBytes.floor());
+    final calibratedTotal = math.max(
+      math.max(1, videoBytes + audioBytes),
+      scaledPayload + indexBytes,
+    );
     final overheadBytes = math.max(
       0,
       calibratedTotal - videoBytes - audioBytes,
