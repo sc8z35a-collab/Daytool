@@ -16,6 +16,10 @@ CPP_DIR="${ROOT}/cpp/sim_core"
 OUT="${ROOT}/app/android/app/src/main/jniLibs"
 ABIS="${SIM_CORE_ABIS:-arm64-v8a x86_64}"
 MIN_API="${SIM_CORE_MIN_API:-31}"
+if [[ ! "${MIN_API}" =~ ^[0-9]+$ ]]; then
+  echo "::error::SIM_CORE_MIN_API must be numeric (got '${MIN_API}')" >&2
+  exit 2
+fi
 
 MODE="build"
 case "${1:-}" in
@@ -62,9 +66,32 @@ find_ndk() {
   if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then echo "${ANDROID_NDK_LATEST_HOME}"; return; fi
   local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
   if [[ -n "${sdk}" && -d "${sdk}/ndk" ]]; then
-    ls -d "${sdk}"/ndk/* 2>/dev/null | sort -V | tail -1
-    return
+    local -a dirs=()
+    local d
+    shopt -s nullglob
+    for d in "${sdk}"/ndk/*; do
+      [[ -d "${d}" ]] && dirs+=("${d}")
+    done
+    shopt -u nullglob
+    if (( ${#dirs[@]} > 0 )); then
+      printf '%s\n' "${dirs[@]}" | sort -V | tail -n 1
+      return
+    fi
   fi
+  echo ""
+}
+
+find_ndk_bin() {
+  local tool="$1" p
+  shopt -s nullglob
+  for p in "${NDK}"/toolchains/llvm/prebuilt/*/bin/"${tool}"; do
+    if [[ -x "${p}" ]]; then
+      shopt -u nullglob
+      echo "${p}"
+      return
+    fi
+  done
+  shopt -u nullglob
   echo ""
 }
 
@@ -74,7 +101,7 @@ if [[ -z "${NDK}" ]]; then
   exit 1
 fi
 export ANDROID_NDK_HOME="${NDK}"
-OBJDUMP="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-objdump 2>/dev/null | head -1)"
+OBJDUMP="$(find_ndk_bin llvm-objdump)"
 if [[ -z "${OBJDUMP}" ]]; then
   echo "::error::llvm-objdump not found in ${NDK}" >&2
   exit 1
@@ -91,6 +118,7 @@ if [[ "${MODE}" == "build" ]]; then
   )
 
   echo "=== Building libsim_core.so (C++20 + Vulkan 1.3 + Oboe 1.11.2) ==="
+  STRIP_BIN="$(find_ndk_bin llvm-strip)"
   for abi in ${ABIS}; do
     BUILD_DIR="${CPP_DIR}/build-android-${abi}"
     cmake -S "${CPP_DIR}" -B "${BUILD_DIR}" \
@@ -103,11 +131,19 @@ if [[ "${MODE}" == "build" ]]; then
       -DSIM_USE_BOX2D_V3=ON
     cmake --build "${BUILD_DIR}"
     mkdir -p "${OUT}/${abi}"
-    cp -f "${BUILD_DIR}/libsim_core.so" "${OUT}/${abi}/libsim_core.so"
-    STRIP_BIN="$(ls -d "${NDK}"/toolchains/llvm/prebuilt/*/bin/llvm-strip 2>/dev/null | head -1 || true)"
-    if [[ -n "${STRIP_BIN}" ]]; then
-      "${STRIP_BIN}" --strip-unneeded "${OUT}/${abi}/libsim_core.so"
+    DST_SO="${OUT}/${abi}/libsim_core.so"
+    TMP_SO="$(mktemp "${DST_SO}.tmp.XXXXXX")"
+    if ! cp -f "${BUILD_DIR}/libsim_core.so" "${TMP_SO}"; then
+      rm -f "${TMP_SO}"
+      exit 1
     fi
+    if [[ -n "${STRIP_BIN}" ]]; then
+      if ! "${STRIP_BIN}" --strip-unneeded "${TMP_SO}"; then
+        rm -f "${TMP_SO}"
+        exit 1
+      fi
+    fi
+    mv -f "${TMP_SO}" "${DST_SO}"
   done
 fi
 
@@ -120,9 +156,12 @@ for abi in ${ABIS}; do
       status=1
       continue
     fi
-    bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+    bad="$("${OBJDUMP}" -p "${so}" | awk '
+      /LOAD/ { n++; a=$NF; sub(/2\*\*/, "", a); if (a !~ /^[0-9]+$/ || a+0 < 14) print $0 }
+      END { if (n == 0) print "NO_LOAD_SEGMENTS" }
+    ')"
     if [[ -n "${bad}" ]]; then
-      echo "::error::${abi}/${lib}: LOAD segment not 16 KB aligned:" >&2
+      echo "::error::${abi}/${lib}: LOAD segment missing or not 16 KB aligned:" >&2
       echo "${bad}" >&2
       status=1
     else

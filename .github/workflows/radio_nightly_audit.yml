@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: radio-nightly-audit-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   nightly_24h_audit:
     name: 24-Hour Symbolic + DSP + 24-bit FLAC Chapter Audit
@@ -26,7 +30,9 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install build & FLAC verification tools
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build flac libflac-dev
 
@@ -42,10 +48,21 @@ jobs:
 
       - name: Run 24-hour Standard & Ultra multi-station audits (ORT 1.32.0 + 40-inst .rdpk)
         shell: bash
+        env:
+          AUDIT_HOURS: ${{ github.event.inputs.hours || '24' }}
+          AUDIT_AUDIO_MINUTES: ${{ github.event.inputs.audio_minutes || '10' }}
         run: |
           set -euo pipefail
-          HOURS="${{ github.event.inputs.hours || '24' }}"
-          AUDIO_MIN="${{ github.event.inputs.audio_minutes || '10' }}"
+          HOURS="${AUDIT_HOURS}"
+          AUDIO_MIN="${AUDIT_AUDIO_MINUTES}"
+          if [[ ! "${HOURS}" =~ ^[0-9]+$ ]] || (( 10#${HOURS} < 1 || 10#${HOURS} > 168 )); then
+            echo "::error::Invalid hours input (must be integer 1..168)" >&2
+            exit 1
+          fi
+          if [[ ! "${AUDIO_MIN}" =~ ^[0-9]+$ ]] || (( 10#${AUDIO_MIN} < 1 || 10#${AUDIO_MIN} > 120 )); then
+            echo "::error::Invalid audio_minutes input (must be integer 1..120)" >&2
+            exit 1
+          fi
           mkdir -p "${RUNNER_TEMP}/radio_nightly"
 
           for tier in standard ultra; do

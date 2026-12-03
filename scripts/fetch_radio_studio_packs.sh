@@ -64,8 +64,9 @@ fi
 mkdir -p "${CACHE_DIR}" "${ASSETS_DIR}"
 ACTIVE_TMP_FILES=()
 cleanup_tmp() {
-  for f in "${ACTIVE_TMP_FILES[@]}"; do
-    rm -f "$f"
+  local f
+  for f in "${ACTIVE_TMP_FILES[@]:-}"; do
+    [[ -n "${f}" ]] && rm -f "${f}"
   done
 }
 trap cleanup_tmp EXIT
@@ -78,9 +79,14 @@ sha256_file() {
   fi
 }
 
-python3 - "${MANIFEST}" "${TIERS}" <<'PY' | while IFS=$'\t' read -r tier fname expected_sha expected_bytes url; do
+file_size_bytes() {
+  stat -c %s "$1" 2>/dev/null || stat -f %z "$1"
+}
+
+MANIFEST_ROWS="$(python3 -B - "${MANIFEST}" "${TIERS}" <<'PY'
 import json, re, sys
-manifest = json.loads(open(sys.argv[1], encoding="utf-8").read())
+with open(sys.argv[1], encoding="utf-8") as fh:
+    manifest = json.load(fh)
 if not isinstance(manifest, dict):
     raise SystemExit("Manifest root must be a JSON object")
 want = set(sys.argv[2].split())
@@ -110,40 +116,53 @@ missing = want - found
 if missing:
     raise SystemExit(f"Missing tiers in manifest: {sorted(missing)}")
 PY
+)"
+
+while IFS=$'\t' read -r tier fname expected_sha expected_bytes url; do
+  [[ -n "${tier}" ]] || continue
   dest="${ASSETS_DIR}/${fname}"
   cached="${CACHE_DIR}/${fname}"
 
-  if [[ -f "${dest}" ]] && [[ "$(sha256_file "${dest}")" == "${expected_sha}" ]]; then
+  if [[ -f "${dest}" && ! -L "${dest}" ]] && [[ "$(file_size_bytes "${dest}")" == "${expected_bytes}" ]] && [[ "$(sha256_file "${dest}")" == "${expected_sha}" ]]; then
     echo "ok ${tier}: ${fname} already verified in assets (${expected_bytes} bytes)"
     continue
   fi
 
-  if [[ -n "${LOCAL_DIR}" && -f "${LOCAL_DIR}/${fname}" ]]; then
+  if [[ -n "${LOCAL_DIR}" && -f "${LOCAL_DIR}/${fname}" && ! -L "${LOCAL_DIR}/${fname}" ]]; then
     local_sha="$(sha256_file "${LOCAL_DIR}/${fname}")"
-    if [[ "${local_sha}" == "${expected_sha}" ]]; then
-      cp -f "${LOCAL_DIR}/${fname}" "${cached}"
+    local_bytes="$(file_size_bytes "${LOCAL_DIR}/${fname}")"
+    if [[ "${local_sha}" == "${expected_sha}" && "${local_bytes}" == "${expected_bytes}" ]]; then
+      local_tmp="$(mktemp "${cached}.tmp.XXXXXX")"
+      ACTIVE_TMP_FILES+=("${local_tmp}")
+      cp -f "${LOCAL_DIR}/${fname}" "${local_tmp}"
+      mv -f "${local_tmp}" "${cached}"
     else
-      echo "warning: local ${LOCAL_DIR}/${fname} sha256 mismatch (${local_sha} != ${expected_sha}), falling back to download" >&2
+      echo "warning: local ${LOCAL_DIR}/${fname} mismatch (sha=${local_sha}, bytes=${local_bytes}), falling back to download" >&2
     fi
   fi
 
-  if [[ ! -f "${cached}" ]] || [[ "$(sha256_file "${cached}")" != "${expected_sha}" ]]; then
+  if [[ ! -f "${cached}" || -L "${cached}" ]] || [[ "$(file_size_bytes "${cached}")" != "${expected_bytes}" ]] || [[ "$(sha256_file "${cached}")" != "${expected_sha}" ]]; then
     echo "Downloading ${tier} pack (${fname}, $(( expected_bytes / 1048576 )) MiB) from ${url} ..."
-    tmp="${cached}.tmp.$$"
+    tmp="$(mktemp "${cached}.tmp.XXXXXX")"
     ACTIVE_TMP_FILES+=("${tmp}")
-    curl -fsSL --retry 3 --retry-delay 3 -o "${tmp}" "${url}"
+    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --retry 3 --retry-delay 3 -o "${tmp}" -- "${url}"
+    actual_bytes="$(file_size_bytes "${tmp}")"
     actual_sha="$(sha256_file "${tmp}")"
-    if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+    if [[ "${actual_bytes}" != "${expected_bytes}" || "${actual_sha}" != "${expected_sha}" ]]; then
       rm -f "${tmp}"
-      echo "::error::SHA-256 mismatch for ${fname}: expected ${expected_sha}, got ${actual_sha}" >&2
+      echo "::error::Integrity mismatch for ${fname}: expected (${expected_bytes}B, ${expected_sha}), got (${actual_bytes}B, ${actual_sha})" >&2
       exit 1
     fi
     mv -f "${tmp}" "${cached}"
   fi
 
-  dest_tmp="${dest}.tmp.$$"
+  if [[ -L "${dest}" ]]; then
+    echo "::error::Refusing to overwrite symlinked asset: ${dest}" >&2
+    exit 1
+  fi
+  dest_tmp="$(mktemp "${dest}.tmp.XXXXXX")"
   ACTIVE_TMP_FILES+=("${dest_tmp}")
   cp -f "${cached}" "${dest_tmp}"
   mv -f "${dest_tmp}" "${dest}"
   echo "verified ${tier}: ${dest} (${expected_bytes} bytes, sha256=${expected_sha:0:16}...)"
-done
+done <<< "${MANIFEST_ROWS}"

@@ -14,23 +14,31 @@ import type { Env } from '../env.js';
 const SIGN_IN_PREFIX = 'daytool-bind-v1';
 const REFRESH_PREFIX = 'daytool-refresh-v1';
 
-function assertNoProofControlChars(label: string, value: string): void {
-  if (/[\r\n\x00]/.test(value)) {
-    throw new Error(`Invalid ${label}: control characters are not allowed in proof messages`);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function assertValidProofDeviceId(deviceId: string): void {
+  if (!deviceId || deviceId.trim().length === 0 || /[\x00-\x1f\x7f]/.test(deviceId)) {
+    throw new Error('Invalid deviceId: must be non-empty without control characters');
+  }
+}
+
+function assertValidProofSha256Hex(label: string, value: string): void {
+  if (!SHA256_HEX_RE.test(value)) {
+    throw new Error(`Invalid ${label}: expected 64-character SHA-256 hex digest`);
   }
 }
 
 /** Proof of possession at sign-in, over the SHA-256 (hex) of the Google ID token. */
 export function signInProofMessage(deviceId: string, idTokenSha256Hex: string): string {
-  assertNoProofControlChars('deviceId', deviceId);
-  assertNoProofControlChars('idTokenSha256Hex', idTokenSha256Hex);
+  assertValidProofDeviceId(deviceId);
+  assertValidProofSha256Hex('idTokenSha256Hex', idTokenSha256Hex);
   return `${SIGN_IN_PREFIX}\n${deviceId}\n${idTokenSha256Hex}`;
 }
 
 /** Proof at refresh, over the SHA-256 (hex) of the presented refresh token. */
 export function refreshProofMessage(deviceId: string, refreshTokenSha256Hex: string): string {
-  assertNoProofControlChars('deviceId', deviceId);
-  assertNoProofControlChars('refreshTokenSha256Hex', refreshTokenSha256Hex);
+  assertValidProofDeviceId(deviceId);
+  assertValidProofSha256Hex('refreshTokenSha256Hex', refreshTokenSha256Hex);
   return `${REFRESH_PREFIX}\n${deviceId}\n${refreshTokenSha256Hex}`;
 }
 
@@ -59,10 +67,14 @@ export function resetDeviceKeysTableCacheForTesting(): void {
   readyDbs = new WeakSet<D1Database>();
 }
 
-function encodeBase64Url(bytes: Uint8Array): string {
+function encodeBase64(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]!);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(binary);
+}
+
+function encodeBase64Url(bytes: Uint8Array): string {
+  return encodeBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function decodeBase64(value: string, urlSafe: boolean): Uint8Array | null {
@@ -80,7 +92,7 @@ function decodeBase64(value: string, urlSafe: boolean): Uint8Array | null {
     const binary = atob(normalized);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    if (urlSafe && encodeBase64Url(bytes) !== value) {
+    if (urlSafe ? encodeBase64Url(bytes) !== value : encodeBase64(bytes) !== value) {
       return null;
     }
     return bytes;

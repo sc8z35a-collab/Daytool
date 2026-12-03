@@ -264,8 +264,7 @@ def preprocess_sfz(repo_dir: Path, sfz_rel: str, defines: Optional[Dict[str, str
     """Expands SFZ #include and #define directives safely from git HEAD."""
     if depth > 6:
         return ""
-    if defines is None:
-        defines = {}
+    local_defines = dict(defines) if defines is not None else {}
     sfz_dir = str(Path(sfz_rel).parent).replace("\\", "/")
     if sfz_dir == ".":
         sfz_dir = ""
@@ -278,20 +277,20 @@ def preprocess_sfz(repo_dir: Path, sfz_rel: str, defines: Optional[Dict[str, str
             continue
         m_def = re.match(r'^#define\s+(\$[A-Za-z0-9_]+)\s+(.+)$', no_comment)
         if m_def:
-            defines[m_def.group(1)] = m_def.group(2).strip()
+            local_defines[m_def.group(1)] = m_def.group(2).strip()
             continue
         m_inc = re.match(r'^#include\s+"([^"]+)"', no_comment)
         if m_inc:
             inc_rel = m_inc.group(1).replace("\\", "/")
             full_inc = _normalize_repo_relpath([sfz_dir, inc_rel])
-            if not full_inc:
+            if not full_inc or full_inc == sfz_rel:
                 continue
             try:
-                out_lines.append(preprocess_sfz(repo_dir, full_inc, defines, depth + 1))
+                out_lines.append(preprocess_sfz(repo_dir, full_inc, dict(local_defines), depth + 1))
             except subprocess.CalledProcessError:
                 pass
             continue
-        for k, v in sorted(defines.items(), key=lambda kv: len(kv[0]), reverse=True):
+        for k, v in sorted(local_defines.items(), key=lambda kv: len(kv[0]), reverse=True):
             if k in no_comment:
                 no_comment = no_comment.replace(k, v)
         out_lines.append(no_comment)
@@ -423,11 +422,15 @@ def parse_sfz_text(repo: str, sfz_rel: str, text: str) -> List[SourceRegion]:
     return regions
 
 
+GIT_SUBPROCESS_TIMEOUT_SEC = 300
+
+
 def git_read_text(repo_dir: Path, rel_path: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(repo_dir), "show", f"HEAD:{rel_path}"],
         text=True,
         errors="replace",
+        timeout=60,
     )
 
 
@@ -435,12 +438,16 @@ def git_list_audio(repo_dir: Path, prefix: str) -> List[str]:
     out = subprocess.check_output(
         ["git", "-C", str(repo_dir), "ls-tree", "-r", "--name-only", "HEAD", prefix],
         text=True,
+        timeout=60,
     ).splitlines()
     return [x for x in out if x.lower().endswith((".wav", ".flac"))]
 
 
 def ensure_sparse_repo(cache_root: Path, name: str) -> Path:
     info = PINNED_SOURCES[name]
+    commit = info["commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"Pinned commit for {name} is not a 40-char lowercase SHA: {commit!r}")
     dst = cache_root / name
     if not (dst / ".git").is_dir():
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -457,26 +464,38 @@ def ensure_sparse_repo(cache_root: Path, name: str) -> Path:
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SEC,
         )
-    head = subprocess.check_output(["git", "-C", str(dst), "rev-parse", "HEAD"], text=True).strip()
-    if head != info["commit"]:
+    head = subprocess.check_output(
+        ["git", "-C", str(dst), "rev-parse", "HEAD"],
+        text=True,
+        timeout=30,
+    ).strip()
+    if head != commit:
         # Fetch and pin exact commit while keeping the working tree sparse/blobless
         subprocess.check_call(
-            ["git", "-C", str(dst), "fetch", "--depth", "1", "--filter=blob:none", "origin", info["commit"]],
+            ["git", "-C", str(dst), "fetch", "--depth", "1", "--filter=blob:none", "origin", commit],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SEC,
         )
         subprocess.check_call(
-            ["git", "-C", str(dst), "update-ref", "--no-deref", "HEAD", info["commit"]],
+            ["git", "-C", str(dst), "update-ref", "--no-deref", "HEAD", commit],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=30,
         )
     return dst
 
 
 def checkout_selected_files(repo_dir: Path, rel_paths: Sequence[str]) -> None:
-    unique = sorted(set(rel_paths))
-    missing = [p for p in unique if not (repo_dir / p).is_file()]
+    safe_unique: List[str] = []
+    for raw in sorted(set(rel_paths)):
+        norm = _normalize_repo_relpath([raw])
+        if not norm or norm != raw or "\\" in raw or raw.startswith("/"):
+            raise ValueError(f"Refusing unsafe checkout path: {raw!r}")
+        safe_unique.append(norm)
+    missing = [p for p in safe_unique if not (repo_dir / p).is_file()]
     if not missing:
         return
     # Batch git checkout HEAD -- <files> in chunks to stay well under argv limits
@@ -487,6 +506,7 @@ def checkout_selected_files(repo_dir: Path, rel_paths: Sequence[str]) -> None:
             ["git", "-C", str(repo_dir), "checkout", "HEAD", "--", *chunk],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            timeout=GIT_SUBPROCESS_TIMEOUT_SEC,
         )
 
 
@@ -866,6 +886,33 @@ def encode_pcm_fast(frames_f32: np.ndarray, sample_format: int) -> bytes:
     raise ValueError(f"Unsupported sample_format: {sample_format}")
 
 
+def _atomic_write_chunks(path: Path, chunks: Sequence[bytes]) -> str:
+    import tempfile
+
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file_sha = hashlib.sha256()
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for chunk in chunks:
+                f.write(chunk)
+                file_sha.update(chunk)
+            f.flush()
+            os.fsync(f.fileno())
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return file_sha.hexdigest()
+
+
 def build_pack_tier(
     tier_name: str,
     out_path: Path,
@@ -877,6 +924,16 @@ def build_pack_tier(
     catalog: Dict[int, List[SourceRegion]],
     cache_root: Path,
 ) -> dict:
+    if bits not in (16, 24):
+        raise ValueError(f"Unsupported bit depth {bits!r}; expected 16 or 24")
+    if max_key_zones <= 0 or max_vel_layers <= 0:
+        raise ValueError(
+            f"max_key_zones ({max_key_zones}) and max_vel_layers ({max_vel_layers}) must be positive"
+        )
+    if not (math.isfinite(max_duration_sec) and max_duration_sec > 0.0):
+        raise ValueError(f"max_duration_sec must be finite and positive, got {max_duration_sec!r}")
+    if hot_head_ms < 0:
+        raise ValueError(f"hot_head_ms must be non-negative, got {hot_head_ms!r}")
     fmt = FMT_PCM24_STEREO if bits == 24 else FMT_PCM16_STEREO
     hot_head_frames_target = int((SAMPLE_RATE_HZ * hot_head_ms) / 1000)
 
@@ -1037,25 +1094,18 @@ def build_pack_tier(
         b"\x00" * 24,
     )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    file_sha = hashlib.sha256()
-    tmp_out = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
-    try:
-        with tmp_out.open("wb") as f:
-            for chunk in (
-                header,
-                inst_table,
-                reg_table,
-                b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table))),
-                hot_blob,
-                b"\x00" * (body_offset - (hot_offset + len(hot_blob))),
-                body_blob,
-            ):
-                f.write(chunk)
-                file_sha.update(chunk)
-        os.replace(tmp_out, out_path)
-    finally:
-        tmp_out.unlink(missing_ok=True)
+    file_sha_hex = _atomic_write_chunks(
+        out_path,
+        (
+            header,
+            inst_table,
+            reg_table,
+            b"\x00" * (hot_offset - (HEADER_STRUCT.size + len(inst_table) + len(reg_table))),
+            hot_blob,
+            b"\x00" * (body_offset - (hot_offset + len(hot_blob))),
+            body_blob,
+        ),
+    )
 
     return {
         "tier": tier_name,
@@ -1070,14 +1120,14 @@ def build_pack_tier(
         "body_offset": body_offset,
         "body_bytes": len(body_blob),
         "total_bytes": total_size,
-        "sha256": file_sha.hexdigest(),
+        "sha256": file_sha_hex,
         "provenance": provenance,
     }
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build real-recorded 40-instrument DAYTOOL Radio .rdpk packs")
-    parser.add_argument("--cache-dir", default="/home/antigravity/.cache/daytool_radio_samples")
+    parser.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "daytool_radio_samples"))
     parser.add_argument("--out-dir", required=True, help="Directory for generated studio .rdpk packs")
     parser.add_argument("--starter-out", default="", help="Optional path for compact bundled starter .rdpk")
     parser.add_argument("--tiers", nargs="+", choices=["starter", "standard", "ultra"], default=["starter", "standard", "ultra"])
@@ -1087,6 +1137,8 @@ def main() -> int:
         default="https://github.com/sc8z35a-collab/Daytool/releases/download/radio-packs-v1",
     )
     args = parser.parse_args()
+    release_base_url = args.release_base_url.rstrip("/")
+    release_tag = release_base_url.rsplit("/", 1)[-1] or "radio-packs-v1"
 
     cache_root = Path(args.cache_dir)
     out_dir = Path(args.out_dir)
@@ -1112,7 +1164,7 @@ def main() -> int:
             cache_root=cache_root,
         )
         meta["bundled"] = True
-        meta["url"] = f"{args.release_base_url}/{meta['file']}"
+        meta["url"] = f"{release_base_url}/{meta['file']}"
         packs_meta.append(meta)
         print(f"Built starter: {meta['file']} ({meta['total_bytes'] / (1024*1024):.2f} MB, {meta['regions']} regions)", flush=True)
 
@@ -1130,7 +1182,7 @@ def main() -> int:
             cache_root=cache_root,
         )
         meta["bundled"] = False
-        meta["url"] = f"{args.release_base_url}/{meta['file']}"
+        meta["url"] = f"{release_base_url}/{meta['file']}"
         packs_meta.append(meta)
         print(f"Built standard: {meta['file']} ({meta['total_bytes'] / (1024*1024):.2f} MB, {meta['regions']} regions)", flush=True)
 
@@ -1148,7 +1200,7 @@ def main() -> int:
             cache_root=cache_root,
         )
         meta["bundled"] = False
-        meta["url"] = f"{args.release_base_url}/{meta['file']}"
+        meta["url"] = f"{release_base_url}/{meta['file']}"
         packs_meta.append(meta)
         print(f"Built ultra: {meta['file']} ({meta['total_bytes'] / (1024*1024):.2f} MB, {meta['regions']} regions)", flush=True)
 
@@ -1157,7 +1209,7 @@ def main() -> int:
     onnx_dir = REPO_ROOT / "app" / "android" / "app" / "src" / "main" / "assets" / "radio"
     for tier, fname in [("standard", "radio_standard_int8.onnx"), ("ultra", "radio_ultra_int8.onnx")]:
         mp = onnx_dir / fname
-        if mp.is_file():
+        if not mp.is_symlink() and mp.is_file():
             models_meta.append(
                 {
                     "tier": tier,
@@ -1165,14 +1217,14 @@ def main() -> int:
                     "total_bytes": mp.stat().st_size,
                     "sha256": hashlib.sha256(mp.read_bytes()).hexdigest(),
                     "bundled": True,
-                    "url": f"{args.release_base_url}/{fname}",
+                    "url": f"{release_base_url}/{fname}",
                 }
             )
 
     manifest = {
         "schema_version": 1,
-        "release_tag": "radio-packs-v1",
-        "release_base_url": args.release_base_url,
+        "release_tag": release_tag,
+        "release_base_url": release_base_url,
         "packs": [
             {k: v for k, v in m.items() if k != "provenance"}
             for m in packs_meta
@@ -1193,13 +1245,9 @@ def main() -> int:
 
     if args.manifest_out:
         mp_out = Path(args.manifest_out)
-        mp_out.parent.mkdir(parents=True, exist_ok=True)
-        tmp_mp = mp_out.with_name(f".{mp_out.name}.{os.getpid()}.tmp")
-        try:
-            tmp_mp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp_mp, mp_out)
-        finally:
-            tmp_mp.unlink(missing_ok=True)
+        _atomic_write_chunks(
+            mp_out, [(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")]
+        )
 
     print(json.dumps(manifest, indent=2, ensure_ascii=False))
     return 0

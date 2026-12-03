@@ -48,12 +48,13 @@ jobs:
           SHORT_SHA="$(git rev-parse --short HEAD)"
           FULL_SHA="$(git rev-parse HEAD)"
           COMMIT_SUBJECT="$(git log -1 --pretty=%s)"
+          DELIM="EOF_$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')"
           echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
           echo "full_sha=${FULL_SHA}" >> "${GITHUB_OUTPUT}"
           {
-            echo "commit_subject<<EOF"
-            echo "${COMMIT_SUBJECT}"
-            echo "EOF"
+            printf 'commit_subject<<%s\n' "${DELIM}"
+            printf '%s\n' "${COMMIT_SUBJECT}"
+            printf '%s\n' "${DELIM}"
           } >> "${GITHUB_OUTPUT}"
           echo "Building commit ${SHORT_SHA} (${FULL_SHA}): ${COMMIT_SUBJECT}"
 
@@ -169,10 +170,16 @@ jobs:
           GENERATE_NEW_KEYSTORE: ${{ inputs.generate_new_keystore }}
         run: |
           set -euo pipefail
+          umask 077
 
           KEYSTORE_PATH="${RUNNER_TEMP}/daytool-release.keystore"
           KEY_ALIAS="${ANDROID_KEY_ALIAS:-daytool}"
           KEYSTORE_B64_OUT="${RUNNER_TEMP}/release_keystore_base64.txt"
+
+          if [[ ! "${KEY_ALIAS}" =~ ^[A-Za-z0-9._-]{1,128}$ || "${KEY_ALIAS}" == -* ]]; then
+            echo "::error::Invalid ANDROID_KEY_ALIAS (must match [A-Za-z0-9._-]{1,128} and not start with '-')." >&2
+            exit 1
+          fi
 
           if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" ]]; then
             echo "::error::GitHub Secret 'ANDROID_KEYSTORE_PASSWORD' が未設定です。リポジトリの Settings > Secrets and variables > Actions で設定してください。"
@@ -241,8 +248,17 @@ jobs:
           GOOGLE_PLAY_APP_SIGNING_SHA256: ${{ secrets.GOOGLE_PLAY_APP_SIGNING_SHA256 }}
           SHORT_SHA: ${{ steps.git_meta.outputs.short_sha }}
           COMMIT_SUBJECT: ${{ steps.git_meta.outputs.commit_subject }}
+          BUILD_FORMAT: ${{ inputs.build_format }}
         run: |
           set -euo pipefail
+
+          case "${BUILD_FORMAT}" in
+            apk|aab|both) ;;
+            *)
+              echo "::error::Invalid build_format input" >&2
+              exit 1
+              ;;
+          esac
 
           CERT_INFO="$(keytool -list -v \
             -keystore "${KEYSTORE_PATH}" \
@@ -272,7 +288,7 @@ jobs:
             echo "| :--- | :--- |"
             echo "| **ビルド対象コミット** | \`${SHORT_SHA}\` — ${SAFE_SUBJECT} |"
             echo "| **Application ID** | \`io.github.sc8z35a.daytool\` |"
-            echo "| **ビルド形式** | \`${{ inputs.build_format }}\` |"
+            echo "| **ビルド形式** | \`${BUILD_FORMAT}\` |"
             echo "| **キーストア取得元** | ${KEYSTORE_SOURCE} |"
             echo "| **Key Alias** | \`${KEY_ALIAS}\` |"
             echo "| **SHA-1** | \`${SHA1}\` |"
@@ -500,16 +516,39 @@ jobs:
               exit 1
             fi
             TMP_ML="$(mktemp -d)"
+            trap 'rm -rf "${TMP_ML:-}"' EXIT
             unzip -q -o "${f}" '*arm64-v8a/libmaplibre-native-c.so' -d "${TMP_ML}"
-            find "${TMP_ML}" -name 'libmaplibre-native-c.so' -exec sh -c '
-              bad="$(readelf -lW "$1" | awk "/LOAD/ {a=\$NF; if (a != \"0x4000\" && a != \"0x10000\" && a != \"0x20000\" && a != \"0x40000\" && a != \"0x100000\" && a != \"0x200000\") print a}")"
-              if [ -n "$bad" ]; then
-                echo "::error::$1 is NOT 16 KB aligned (LOAD align=$bad)" >&2
+            checked=0
+            while IFS= read -r -d '' so; do
+              checked=$((checked + 1))
+              readelf -lW "${so}" | awk '
+                /LOAD/ {
+                  loads++
+                  a = $NF
+                  if (a != "0x4000" && a != "0x8000" && a != "0x10000" && a != "0x20000" && a != "0x40000" && a != "0x80000" && a != "0x100000" && a != "0x200000") {
+                    print $0
+                    bad = 1
+                  }
+                }
+                END {
+                  if (loads == 0) {
+                    print "NO_LOAD_SEGMENTS"
+                    exit 2
+                  }
+                  if (bad) exit 1
+                }
+              ' || {
+                echo "::error::${so} failed 16 KB ELF LOAD alignment check" >&2
                 exit 1
-              fi
-              echo "OK 16 KB aligned: $1"
-            ' _ {} \;
+              }
+              echo "OK 16 KB aligned: ${so}"
+            done < <(find "${TMP_ML}" -type f -name 'libmaplibre-native-c.so' -print0)
+            if [[ "${checked}" -lt 1 ]]; then
+              echo "::error::No arm64-v8a/libmaplibre-native-c.so extracted from ${f}" >&2
+              exit 1
+            fi
             rm -rf "${TMP_ML}"
+            TMP_ML=""
           done
 
       # R8 mapping: needed to read obfuscated Kotlin stack traces of this exact build.
@@ -551,4 +590,9 @@ jobs:
         if: always()
         shell: bash
         run: |
-          rm -f "${RUNNER_TEMP}/daytool-release.keystore" "${RUNNER_TEMP}/release_keystore_base64.txt"
+          set -euo pipefail
+          for secret_file in "${RUNNER_TEMP}/daytool-release.keystore" "${RUNNER_TEMP}/release_keystore_base64.txt"; do
+            if [[ -f "${secret_file}" ]]; then
+              shred -u "${secret_file}" 2>/dev/null || rm -f "${secret_file}"
+            fi
+          done

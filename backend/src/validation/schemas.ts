@@ -212,8 +212,22 @@ function requireEnum<T extends string>(
 }
 
 const MAX_JSON_BODY_BYTES = 512 * 1024; // 512 KB DoS guard
+const BASE64_CERT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const TOOL_ID_RE = /^[A-Za-z0-9._-]+$/;
 
 export async function parseJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const contentType = request.headers.get('content-type');
+  if (contentType !== null) {
+    const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+    if (mediaType !== 'application/json') {
+      throw new HttpError(
+        415,
+        'UNSUPPORTED_MEDIA_TYPE',
+        'Content-Type must be application/json.',
+      );
+    }
+  }
+
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
     const trimmedLen = contentLength.trim();
@@ -251,6 +265,8 @@ export async function parseJsonBody(request: Request): Promise<Record<string, un
     } catch (err) {
       if (err instanceof HttpError) throw err;
       throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
+    } finally {
+      reader.releaseLock();
     }
     const merged = new Uint8Array(totalBytes);
     let offset = 0;
@@ -264,13 +280,19 @@ export async function parseJsonBody(request: Request): Promise<Record<string, un
       throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid UTF-8.');
     }
   } else {
+    let bytes: Uint8Array;
     try {
-      rawText = await request.text();
+      bytes = new Uint8Array(await request.arrayBuffer());
     } catch {
       throw new HttpError(400, 'INVALID_JSON', 'Unable to read request body.');
     }
-    if (new TextEncoder().encode(rawText).byteLength > MAX_JSON_BODY_BYTES) {
+    if (bytes.byteLength > MAX_JSON_BODY_BYTES) {
       throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body exceeds maximum allowed size.');
+    }
+    try {
+      rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+    } catch {
+      throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid UTF-8.');
     }
   }
 
@@ -315,7 +337,7 @@ export function validateGoogleAuthRequest(body: Record<string, unknown>): Google
         typeof item !== 'string' ||
         item.length === 0 ||
         item.length > 8192 ||
-        /[\s\x00-\x1f\x7f]/.test(item)
+        !BASE64_CERT_RE.test(item)
       ) {
         throw new HttpError(
           400,
@@ -326,11 +348,19 @@ export function validateGoogleAuthRequest(body: Record<string, unknown>): Google
       return item;
     });
   }
+  const attestationChallenge = optionalString(body, 'attestationChallenge', 512);
+  if (attestationChallenge !== undefined && /\s/.test(attestationChallenge)) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      "Field 'attestationChallenge' must not contain whitespace.",
+    );
+  }
   return {
     idToken: requireString(body, 'idToken', 8192),
     deviceId: requireString(body, 'deviceId', 128),
     allowUnbind,
-    attestationChallenge: optionalString(body, 'attestationChallenge', 512),
+    attestationChallenge,
     attestationChain,
     playIntegrityToken: optionalString(body, 'playIntegrityToken', 8192),
     ...deviceBindingFields(body),
@@ -357,6 +387,12 @@ const CONTAINERS = ['mp4', 'mov', 'webm', 'mkv'] as const;
 const VIDEO_CODECS = ['h264', 'hevc', 'vp9', 'av1', 'mpeg4', 'prores'] as const;
 const ENCODER_BACKENDS = ['hw_mediacodec', 'sw_ffmpeg'] as const;
 const LOG_STATUSES = ['success', 'cancelled', 'failed'] as const;
+const MAX_TOTAL_RAM_BYTES = 1_099_511_627_776; // 1 TiB
+const MAX_ITEM_COUNT = 1_000_000;
+const MAX_ELAPSED_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+const MAX_DURATION_MS = 365 * 24 * 60 * 60 * 1000; // 1 year
+const MAX_VIDEO_BITRATE_BPS = 2_000_000_000; // 2 Gbps
+const MAX_AUDIO_BITRATE_BPS = 100_000_000; // 100 Mbps
 
 export function validateSyncRequest(body: Record<string, unknown>): SyncRequestBody {
   const lastSyncedAt = requireInt(body, 'lastSyncedAt', 0);
@@ -368,13 +404,21 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
     }
     const dp = body.deviceProfile;
     const codecCapabilitiesJson = requireString(dp, 'codecCapabilitiesJson', 65536, true);
+    let parsedCapabilities: unknown;
     try {
-      JSON.parse(codecCapabilitiesJson);
+      parsedCapabilities = JSON.parse(codecCapabilitiesJson);
     } catch {
       throw new HttpError(
         400,
         'VALIDATION_ERROR',
         "Field 'codecCapabilitiesJson' must be valid JSON.",
+      );
+    }
+    if (!isObject(parsedCapabilities)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        "Field 'codecCapabilitiesJson' must decode to a JSON object.",
       );
     }
     deviceProfile = {
@@ -384,7 +428,7 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
       socModel: requireString(dp, 'socModel', 128),
       androidVersion: requireString(dp, 'androidVersion', 64),
       sdkInt: requireInt(dp, 'sdkInt', 1, 1000),
-      totalRamBytes: requireInt(dp, 'totalRamBytes', 0),
+      totalRamBytes: requireInt(dp, 'totalRamBytes', 0, MAX_TOTAL_RAM_BYTES),
       codecCapabilitiesJson,
       specHash: requireString(dp, 'specHash', 128),
       updatedAt: requireInt(dp, 'updatedAt', 0),
@@ -395,12 +439,22 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
   if (!Array.isArray(rawSettings) || rawSettings.length > 200) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'settings must be an array of at most 200 items.');
   }
+  const seenSettingKeys = new Set<string>();
   const settings: SyncSettingInput[] = rawSettings.map((item, idx) => {
     if (!isObject(item)) {
       throw new HttpError(400, 'VALIDATION_ERROR', `settings[${idx}] must be an object.`);
     }
+    const settingKey = requireString(item, 'settingKey', 128);
+    if (seenSettingKeys.has(settingKey)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Duplicate settingKey '${settingKey}' in settings batch.`,
+      );
+    }
+    seenSettingKeys.add(settingKey);
     return {
-      settingKey: requireString(item, 'settingKey', 128),
+      settingKey,
       settingValue: requireString(item, 'settingValue', 8192, true),
       updatedAt: requireInt(item, 'updatedAt', 0),
       deletedAt: optionalNullableInt(item, 'deletedAt', 0),
@@ -411,6 +465,7 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
   if (!Array.isArray(rawLogs) || rawLogs.length > 200) {
     throw new HttpError(400, 'VALIDATION_ERROR', 'exportLogs must be an array of at most 200 items.');
   }
+  const seenLogIds = new Set<string>();
   const exportLogs: SyncExportLogInput[] = rawLogs.map((item, idx) => {
     if (!isObject(item)) {
       throw new HttpError(400, 'VALIDATION_ERROR', `exportLogs[${idx}] must be an object.`);
@@ -419,18 +474,27 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
     if (item.toolId !== undefined && item.toolId !== null) {
       if (
         typeof item.toolId !== 'string' ||
-        item.toolId.trim().length === 0 ||
+        item.toolId.length === 0 ||
         item.toolId.length > 64 ||
-        CONTROL_CHAR_RE.test(item.toolId)
+        !TOOL_ID_RE.test(item.toolId)
       ) {
         throw new HttpError(
           400,
           'VALIDATION_ERROR',
-          `Field 'exportLogs[${idx}].toolId' must be a valid non-empty string (<= 64 chars).`,
+          `Field 'exportLogs[${idx}].toolId' must be a valid identifier (<= 64 chars).`,
         );
       }
       toolId = item.toolId;
     }
+    const id = requireString(item, 'id', 128);
+    if (seenLogIds.has(id)) {
+      throw new HttpError(
+        400,
+        'VALIDATION_ERROR',
+        `Duplicate id '${id}' in exportLogs batch.`,
+      );
+    }
+    seenLogIds.add(id);
     const startedAt = requireInt(item, 'startedAt', 0);
     const finishedAt = requireInt(item, 'finishedAt', 0);
     if (finishedAt < startedAt) {
@@ -441,14 +505,14 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
       );
     }
     return {
-      id: requireString(item, 'id', 128),
+      id,
       deviceId: requireString(item, 'deviceId', 128),
       toolId,
       startedAt,
       finishedAt,
-      elapsedMs: requireInt(item, 'elapsedMs', 0),
-      itemCount: requireInt(item, 'itemCount', 0),
-      totalDurationMs: requireInt(item, 'totalDurationMs', 0),
+      elapsedMs: requireInt(item, 'elapsedMs', 0, MAX_ELAPSED_MS),
+      itemCount: requireInt(item, 'itemCount', 0, MAX_ITEM_COUNT),
+      totalDurationMs: requireInt(item, 'totalDurationMs', 0, MAX_DURATION_MS),
       aspectRatioLabel: requireString(item, 'aspectRatioLabel', 64),
       width: requireInt(item, 'width', 1, 16384),
       height: requireInt(item, 'height', 1, 16384),
@@ -458,8 +522,8 @@ export function validateSyncRequest(body: Record<string, unknown>): SyncRequestB
       videoCodec: requireEnum(item, 'videoCodec', VIDEO_CODECS),
       encoderBackend: requireEnum(item, 'encoderBackend', ENCODER_BACKENDS),
       encoderName: requireString(item, 'encoderName', 128),
-      videoBitrateBps: requireInt(item, 'videoBitrateBps', 0),
-      audioBitrateBps: requireInt(item, 'audioBitrateBps', 0),
+      videoBitrateBps: requireInt(item, 'videoBitrateBps', 0, MAX_VIDEO_BITRATE_BPS),
+      audioBitrateBps: requireInt(item, 'audioBitrateBps', 0, MAX_AUDIO_BITRATE_BPS),
       predictedSizeBytes: requireInt(item, 'predictedSizeBytes', 0),
       actualSizeBytes: optionalNullableInt(item, 'actualSizeBytes', 0),
       status: requireEnum(item, 'status', LOG_STATUSES),

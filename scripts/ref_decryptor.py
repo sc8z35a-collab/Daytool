@@ -880,19 +880,49 @@ def parse_superblock_body(body: bytes) -> dict:
     }
 
 
+MAX_CAPSULE_READ_BYTES = 512 * 1024 * 1024  # 512 MiB reference safety cap
+
+
+def _read_zip_member_bounded(zf: zipfile.ZipFile, member_name: str, max_bytes: int) -> bytes:
+    info = zf.getinfo(member_name)
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == 0o120000:
+        raise ValueError(f"Refusing symlink ZIP entry: {member_name}")
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"ZIP entry {member_name!r} exceeds reference safety limit ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def extract_rtime_and_superblock(zip_path: str) -> Tuple[bytes, dict]:
     import zlib
 
-    with open(zip_path, "rb") as f:
-        raw_blob = f.read()
     rtime = None
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
-            rtime = zf.read("capsule.rtime")
-    except Exception:
+            rtime = _read_zip_member_bounded(zf, "capsule.rtime", MAX_CAPSULE_READ_BYTES)
+    except (zipfile.BadZipFile, KeyError, RuntimeError):
         rtime = None
 
-    blob = rtime if rtime is not None else raw_blob
+    if rtime is not None:
+        blob = rtime
+    else:
+        with open(zip_path, "rb") as f:
+            blob = f.read(MAX_CAPSULE_READ_BYTES + 1)
+        if len(blob) > MAX_CAPSULE_READ_BYTES:
+            raise ValueError(
+                f"Input capsule exceeds reference safety limit ({MAX_CAPSULE_READ_BYTES} bytes)"
+            )
     pos = 0
     while True:
         hit = blob.find(SUPERBLOCK_MAGIC, pos)
@@ -937,6 +967,34 @@ def extract_rtime_and_superblock(zip_path: str) -> Tuple[bytes, dict]:
             pos = hit + 1
 
 
+def _write_verified_file_atomic(out_dir_real: str, name: str, data: bytes) -> str:
+    import tempfile
+
+    out_p = os.path.join(out_dir_real, name)
+    parent_real = os.path.realpath(os.path.dirname(out_p))
+    if parent_real != out_dir_real:
+        raise ValueError(f"Refusing path escape outside output directory: {name}")
+    if os.path.islink(out_p):
+        raise ValueError(f"Refusing to overwrite symlink: {out_p}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=out_dir_real)
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.islink(out_p):
+            raise ValueError(f"Refusing to overwrite symlink: {out_p}")
+        os.replace(tmp_name, out_p)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return out_p
+
+
 def decrypt_capsule_file(
     zip_path: str,
     sig_hex: str,
@@ -945,12 +1003,19 @@ def decrypt_capsule_file(
     recovery_lines: Optional[list[str]],
     pk_g2_hex: str,
 ) -> list[str]:
+    pk_g2_bytes = bytes.fromhex(pk_g2_hex.strip())
+    sig_g1_bytes = bytes.fromhex(sig_hex.strip())
+    if len(pk_g2_bytes) != 96:
+        raise ValueError(f"Expected 96-byte compressed G2 public key, got {len(pk_g2_bytes)} bytes")
+    if len(sig_g1_bytes) != 48:
+        raise ValueError(f"Expected 48-byte compressed G1 signature, got {len(sig_g1_bytes)} bytes")
+
     rtime, sb = extract_rtime_and_superblock(zip_path)
     slot0 = sb["slots"][0]
     k_time = ibe_unseal(
-        bytes.fromhex(pk_g2_hex),
+        pk_g2_bytes,
         slot0["unlock_round"],
-        bytes.fromhex(sig_hex),
+        sig_g1_bytes,
         slot0["u"],
         slot0["v"],
         slot0["w"],
@@ -1038,7 +1103,7 @@ def decrypt_capsule_file(
                 padded_plain.extend(plain)
         global_chunk += n_chunks
 
-    # Decode inner TLV archive (SPEC_V1.md §5)
+    # Decode and verify ALL inner TLV archive entries before writing anything to disk (SPEC_V1.md §5)
     if len(padded_plain) < 20 or padded_plain[0:8] != ARCHIVE_MAGIC:
         raise ValueError("Invalid inner TLV magic")
     count = struct.unpack(">I", padded_plain[8:12])[0]
@@ -1047,9 +1112,8 @@ def decrypt_capsule_file(
         raise ValueError(f"Invalid inner TLV entry count: {count}")
     if raw_end < 20 or raw_end > len(padded_plain):
         raise ValueError("Inner archive raw_end out of bounds")
-    os.makedirs(out_dir, exist_ok=True)
     pos = 20
-    extracted = []
+    verified_entries: list[tuple[str, bytes]] = []
     seen_names: set[str] = set()
     for _ in range(count):
         if pos + 3 > raw_end:
@@ -1082,16 +1146,15 @@ def decrypt_capsule_file(
         pos += 32
         if not hmac.compare_digest(hashlib.sha256(data).digest(), want_sha):
             raise ValueError(f"SHA-256 mismatch for {name}")
-        out_p = os.path.join(out_dir, name)
-        if os.path.islink(out_p):
-            raise ValueError(f"Refusing to overwrite symlink: {out_p}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(out_p, flags, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        extracted.append(out_p)
+        verified_entries.append((name, data))
     if pos != raw_end:
         raise ValueError("Inner archive raw_end mismatch")
+
+    if os.path.islink(out_dir):
+        raise ValueError(f"Refusing symlinked output directory: {out_dir}")
+    os.makedirs(out_dir, exist_ok=True)
+    out_dir_real = os.path.realpath(out_dir)
+    extracted = [_write_verified_file_atomic(out_dir_real, name, data) for name, data in verified_entries]
     return extracted
 
 
@@ -1107,10 +1170,12 @@ def verify_kat_file(kat_path: str) -> None:
         bytes.fromhex(ibe["expected_v_hex"]),
         bytes.fromhex(ibe["expected_w_hex"]),
     )
-    assert rec == bytes.fromhex(ibe["k_time_hex"]), "Python IBE KAT mismatch!"
+    if not hmac.compare_digest(rec, bytes.fromhex(ibe["k_time_hex"])):
+        raise ValueError("Python IBE KAT mismatch!")
 
     rs = kat["recovery_sheet_crc16"]
-    assert parse_recovery_sheet(rs["lines"]) == bytes.fromhex(rs["secret_hex"])
+    if not hmac.compare_digest(parse_recovery_sheet(rs["lines"]), bytes.fromhex(rs["secret_hex"])):
+        raise ValueError("Python recovery sheet CRC-16 KAT mismatch!")
 
     kd = kat["argon2id_hkdf_dual_aead"]
     a2 = Argon2id(
@@ -1120,10 +1185,12 @@ def verify_kat_file(kat_path: str) -> None:
         lanes=kd["p_lanes"],
         memory_cost=kd["m_kib"],
     ).derive(kd["passphrase_utf8"].encode("utf-8"))
-    assert a2.hex() == kd["expected_argon2id_hex"]
+    if not hmac.compare_digest(a2.hex(), kd["expected_argon2id_hex"]):
+        raise ValueError("Python Argon2id KAT mismatch!")
     dk = hkdf_sha512(bytes.fromhex(kd["salt_hex"]), a2, kd["hkdf_info_utf8"].encode("utf-8"), 72)
     pt = dual_open(dk, 0, kd["aad_utf8"].encode("utf-8"), bytes.fromhex(kd["expected_dual_ct_hex"]))
-    assert pt == kd["plaintext_utf8"].encode("utf-8")
+    if not hmac.compare_digest(pt, kd["plaintext_utf8"].encode("utf-8")):
+        raise ValueError("Python Dual-AEAD KAT mismatch!")
     print("PYTHON_REF_KAT_ALL_PASSED")
 
 
@@ -1147,9 +1214,13 @@ def main() -> int:
         return 0
     rec_lines = None
     if args.recovery_file:
+        if os.path.islink(args.recovery_file):
+            raise ValueError(f"Refusing symlinked recovery file: {args.recovery_file}")
         with open(args.recovery_file, "r", encoding="utf-8") as f:
             rec_lines = [l.strip() for l in f if l.strip()]
-    pw = args.passphrase.encode("utf-8") if args.passphrase else None
+        if not rec_lines:
+            raise ValueError(f"Recovery sheet file is empty: {args.recovery_file}")
+    pw = args.passphrase.encode("utf-8") if args.passphrase is not None else None
     files = decrypt_capsule_file(args.in_zip, args.sig_hex, args.out_dir, pw, rec_lines, args.pk_hex)
     print(json.dumps({"status": "unlocked_by_python_ref", "files": files}))
     return 0

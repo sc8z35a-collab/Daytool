@@ -50,11 +50,23 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64(input: string): Uint8Array {
-  const normalized = input.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
-  const pad = normalized.length % 4;
-  if (pad === 1) throw new Error('Invalid base64 length');
-  const padded = pad === 0 ? normalized : normalized + '='.repeat(4 - pad);
-  const binary = atob(padded);
+  const stripped = input.replace(/\s+/g, '');
+  if (stripped.length === 0) throw new Error('Empty base64 input');
+  let normalized = stripped.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) {
+    throw new Error('Invalid base64 characters');
+  }
+  const hasExplicitPad = normalized.endsWith('=');
+  if (hasExplicitPad) {
+    if (normalized.length % 4 !== 0) {
+      throw new Error('Invalid base64 padding length');
+    }
+  } else {
+    const pad = normalized.length % 4;
+    if (pad === 1) throw new Error('Invalid base64 length');
+    if (pad !== 0) normalized += '='.repeat(4 - pad);
+  }
+  const binary = atob(normalized);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
@@ -64,7 +76,22 @@ function fromBase64UrlStrict(input: string): Uint8Array {
   if (!/^[A-Za-z0-9_-]+$/.test(input)) {
     throw new Error('Non-canonical base64url');
   }
-  return fromBase64(input);
+  const bytes = fromBase64(input);
+  if (toBase64Url(bytes) !== input) {
+    throw new Error('Non-canonical base64url encoding');
+  }
+  return bytes;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const aBytes = new TextEncoder().encode(a);
+  const bBytes = new TextEncoder().encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
 }
 
 async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
@@ -134,7 +161,9 @@ export async function verifyAndConsumeAttestationChallenge(
     if (macBytes.byteLength !== 32 || toBase64Url(macBytes) !== macB64) {
       throw new Error('Non-canonical challenge MAC');
     }
-    const decoded: unknown = JSON.parse(new TextDecoder().decode(fromBase64UrlStrict(payloadB64)));
+    const decoded: unknown = JSON.parse(
+      new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(fromBase64UrlStrict(payloadB64)),
+    );
     if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) {
       throw new Error('Non-object challenge payload');
     }
@@ -152,11 +181,12 @@ export async function verifyAndConsumeAttestationChallenge(
   if (
     !ok ||
     parsed.v !== 1 ||
-    parsed.d !== deviceId ||
+    typeof parsed.d !== 'string' ||
+    !constantTimeStringEqual(parsed.d, deviceId) ||
     typeof parsed.n !== 'string' ||
     parsed.n.length === 0 ||
     typeof parsed.exp !== 'number' ||
-    !Number.isFinite(parsed.exp)
+    !Number.isSafeInteger(parsed.exp)
   ) {
     throw new HttpError(401, 'ATTESTATION_CHALLENGE_INVALID', 'Challenge verification failed.');
   }
@@ -346,8 +376,12 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
   if (!root.constructed || root.tagNumber !== 16 || root.next !== der.length) {
     throw new Error('Not X509 SEQUENCE');
   }
-  const [tbs, sigAlg, sigVal] = children(der, root);
-  if (!tbs || !sigAlg || !sigVal) throw new Error('Incomplete X509');
+  const rootParts = children(der, root);
+  if (rootParts.length !== 3) throw new Error('Malformed X509 top-level SEQUENCE');
+  const [tbs, sigAlg, sigVal] = rootParts as [Tlv, Tlv, Tlv];
+  if (!tbs.constructed || tbs.tagNumber !== 16 || !sigAlg.constructed || sigAlg.tagNumber !== 16) {
+    throw new Error('Malformed X509 TBS or signatureAlgorithm');
+  }
   const tbsBytes = der.subarray(tbs.start, tbs.valueEnd);
   const sigAlgParts = children(der, sigAlg);
   if (sigAlgParts.length === 0) throw new Error('Missing sigAlg OID');
@@ -365,6 +399,12 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
   }
   if (idx + 6 > tbsChildren.length) throw new Error('Truncated TBSCertificate');
   const serialTlv = tbsChildren[idx++]!;
+  if (serialTlv.tagClass !== 0 || serialTlv.constructed || serialTlv.tagNumber !== 2) {
+    throw new Error('X509 serialNumber must be DER INTEGER');
+  }
+  if (serialTlv.valueEnd <= serialTlv.valueStart) {
+    throw new Error('Empty X509 serialNumber');
+  }
   const tbsSigAlgTlv = tbsChildren[idx++]!;
   const tbsSigAlgParts = children(der, tbsSigAlgTlv);
   if (tbsSigAlgParts.length === 0 || decodeOid(der, tbsSigAlgParts[0]!) !== sigAlgOid) {
@@ -385,7 +425,7 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
     .replace(/^0+/, '') || '0';
 
   const valParts = children(der, validityTlv);
-  if (valParts.length < 2) throw new Error('Incomplete validity');
+  if (valParts.length !== 2) throw new Error('Incomplete validity');
   const notBefore = parseAsn1Time(der, valParts[0]!);
   const notAfter = parseAsn1Time(der, valParts[1]!);
   if (notBefore > notAfter) {
@@ -413,17 +453,38 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
     const extWrap = tbsChildren[i]!;
     if (extWrap.tagClass === 2 && extWrap.tagNumber === 3) {
       const extSeq = readTlv(der, extWrap.valueStart, extWrap.valueEnd);
+      if (!extSeq.constructed || extSeq.tagNumber !== 16 || extSeq.next !== extWrap.valueEnd) {
+        throw new Error('Malformed X509 extensions SEQUENCE');
+      }
       for (const ext of children(der, extSeq)) {
+        if (!ext.constructed || ext.tagNumber !== 16) {
+          throw new Error('Malformed X509 extension element');
+        }
         const parts = children(der, ext);
-        if (parts.length < 2) throw new Error('Malformed X509 extension');
+        if (parts.length < 2 || parts.length > 3) throw new Error('Malformed X509 extension');
+        if (
+          parts.length === 3 &&
+          (parts[1]!.tagClass !== 0 ||
+            parts[1]!.constructed ||
+            parts[1]!.tagNumber !== 1 ||
+            parts[1]!.valueEnd - parts[1]!.valueStart !== 1)
+        ) {
+          throw new Error('Malformed X509 extension critical flag');
+        }
         const oid = decodeOid(der, parts[0]!);
         if (seenExtensionOids.has(oid)) {
           throw new Error('Duplicate X509 extension OID');
         }
         seenExtensionOids.add(oid);
         const valTlv = parts[parts.length - 1]!; // OCTET STRING
+        if (valTlv.tagClass !== 0 || valTlv.constructed || valTlv.tagNumber !== 4) {
+          throw new Error('X509 extension value must be OCTET STRING');
+        }
         if (oid === BASIC_CONSTRAINTS_OID) {
           const bcSeq = readTlv(der, valTlv.valueStart, valTlv.valueEnd);
+          if (!bcSeq.constructed || bcSeq.tagNumber !== 16 || bcSeq.next !== valTlv.valueEnd) {
+            throw new Error('Malformed BasicConstraints SEQUENCE');
+          }
           const bcParts = children(der, bcSeq);
           if (
             bcParts.length > 0 &&
@@ -443,12 +504,12 @@ function parseX509Certificate(der: Uint8Array): ParsedX509 {
           // Bit 5 (0-indexed MSB) is keyCertSign => byte 1, bit mask 0x04.
           // Reject absent/short BIT STRING or unused-bit count masking off bit 5.
           const kuLen = kuBits.valueEnd - kuBits.valueStart;
-          if (kuBits.tagNumber !== 3 || kuLen < 2) {
+          if (kuBits.tagNumber !== 3 || kuBits.next !== valTlv.valueEnd || kuLen < 2) {
             keyCertSignAllowed = false;
           } else {
             const unusedBits = der[kuBits.valueStart]!;
             const firstOctet = der[kuBits.valueStart + 1]!;
-            const bit5Present = kuLen > 2 || unusedBits <= 2;
+            const bit5Present = unusedBits <= 7 && (kuLen > 2 || unusedBits <= 2);
             keyCertSignAllowed = bit5Present && (firstOctet & 0x04) !== 0;
           }
         } else if (oid === KEY_ATTESTATION_OID) {
@@ -612,6 +673,15 @@ function parseKeyDescription(extBytes: Uint8Array): {
   const securityLevel = decodeSecurityLevel(readSmallInt(extBytes, fields[1]!));
   const keymasterSecurityLevel = decodeSecurityLevel(readSmallInt(extBytes, fields[3]!));
 
+  if (fields[4]!.tagClass !== 0 || fields[4]!.constructed || fields[4]!.tagNumber !== 4) {
+    throw new Error('KeyDescription attestationChallenge must be OCTET STRING');
+  }
+  if (!fields[6]!.constructed || fields[6]!.tagNumber !== 16) {
+    throw new Error('KeyDescription softwareEnforced must be SEQUENCE');
+  }
+  if (!fields[7]!.constructed || fields[7]!.tagNumber !== 16) {
+    throw new Error('KeyDescription hardwareEnforced must be SEQUENCE');
+  }
   const challenge = extBytes.subarray(fields[4]!.valueStart, fields[4]!.valueEnd);
 
   // Tag 709 in softwareEnforced
@@ -620,14 +690,22 @@ function parseKeyDescription(extBytes: Uint8Array): {
   for (const sw of children(extBytes, fields[6]!)) {
     if (sw.tagClass === 2 && sw.tagNumber === 709) {
       const octets = readTlv(extBytes, sw.valueStart, sw.valueEnd);
+      if (octets.tagClass !== 0 || octets.constructed || octets.tagNumber !== 4 || octets.next !== sw.valueEnd) {
+        throw new Error('Malformed Tag 709 attestationApplicationId OCTET STRING');
+      }
       const seq = readTlv(extBytes, octets.valueStart, octets.valueEnd);
+      if (!seq.constructed || seq.tagNumber !== 16 || seq.next !== octets.valueEnd) {
+        throw new Error('Malformed Tag 709 attestationApplicationId SEQUENCE');
+      }
       const parts = children(extBytes, seq);
       if (parts.length >= 2) {
         for (const pkgInfo of children(extBytes, parts[0]!)) {
           const pkgFields = children(extBytes, pkgInfo);
           if (pkgFields.length > 0 && pkgFields[0]!.tagNumber === 4) {
             applicationPackages.push(
-              new TextDecoder().decode(extBytes.subarray(pkgFields[0]!.valueStart, pkgFields[0]!.valueEnd)),
+              new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(
+                extBytes.subarray(pkgFields[0]!.valueStart, pkgFields[0]!.valueEnd),
+              ),
             );
           }
         }
@@ -649,6 +727,9 @@ function parseKeyDescription(extBytes: Uint8Array): {
   for (const hw of children(extBytes, fields[7]!)) {
     if (hw.tagClass === 2 && hw.tagNumber === 704) {
       const rotSeq = readTlv(extBytes, hw.valueStart, hw.valueEnd);
+      if (!rotSeq.constructed || rotSeq.tagNumber !== 16 || rotSeq.next !== hw.valueEnd) {
+        throw new Error('Malformed RootOfTrust SEQUENCE');
+      }
       const parts = children(extBytes, rotSeq);
       if (parts.length >= 3) {
         const lockTlv = parts[1]!;
@@ -682,7 +763,20 @@ function parseKeyDescription(extBytes: Uint8Array): {
   };
 }
 
+const REVOCATION_FETCH_TIMEOUT_MS = 10_000;
+const MAX_REVOCATION_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
+
 async function fetchRevokedSerials(fetcher: typeof fetch, url: string): Promise<Set<string>> {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'ATTESTATION_REVOCATION_URL is not a valid URL.');
+  }
+  if (parsedUrl.protocol !== 'https:') {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'ATTESTATION_REVOCATION_URL must use https.');
+  }
+
   const now = Date.now();
   const cached = cachedRevocations.get(url);
   if (cached && cached.expiresAtMs > now) {
@@ -690,7 +784,13 @@ async function fetchRevokedSerials(fetcher: typeof fetch, url: string): Promise<
   }
   let res: Response;
   try {
-    res = await fetcher(url, { headers: { accept: 'application/json' } });
+    const fetchInit: RequestInit = {
+      headers: { accept: 'application/json' },
+      ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? { signal: AbortSignal.timeout(REVOCATION_FETCH_TIMEOUT_MS) }
+        : {}),
+    };
+    res = await fetcher(url, fetchInit);
   } catch {
     throw new HttpError(502, 'ATTESTATION_REVOCATION_UNAVAILABLE', 'Unable to reach revocation status endpoint.');
   }
@@ -699,7 +799,42 @@ async function fetchRevokedSerials(fetcher: typeof fetch, url: string): Promise<
   }
   let json: { entries?: Record<string, unknown> };
   try {
-    const raw: unknown = await res.json();
+    let rawText: string;
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > MAX_REVOCATION_RESPONSE_BYTES) {
+              await reader.cancel();
+              throw new Error('Revocation response exceeds size limit');
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(totalBytes);
+      let off = 0;
+      for (const c of chunks) {
+        merged.set(c, off);
+        off += c.byteLength;
+      }
+      rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(merged);
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength > MAX_REVOCATION_RESPONSE_BYTES) {
+        throw new Error('Revocation response exceeds size limit');
+      }
+      rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf);
+    }
+    const raw: unknown = JSON.parse(rawText);
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
       throw new Error('Non-object revocation response');
     }

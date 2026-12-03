@@ -24,6 +24,7 @@ class RadioOnnxComposerTest(unittest.TestCase):
             subprocess.check_call(
                 [
                     sys.executable,
+                    "-B",
                     str(TRAINER),
                     "--out-dir",
                     str(out_dir),
@@ -31,7 +32,8 @@ class RadioOnnxComposerTest(unittest.TestCase):
                     "2500",
                     "--epochs",
                     "10",
-                ]
+                ],
+                timeout=180,
             )
             for fname in ("radio_standard_int8.onnx", "radio_ultra_int8.onnx"):
                 p = out_dir / fname

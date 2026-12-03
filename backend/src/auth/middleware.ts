@@ -65,7 +65,11 @@ export async function authenticateRequest(
   if (!authHeader) {
     throw new HttpError(401, 'MISSING_AUTHORIZATION', 'Authorization header is required.');
   }
-  const match = /^(Bearer|DPoP)\s+(.+)$/i.exec(authHeader.trim());
+  const trimmedAuth = authHeader.trim();
+  if (trimmedAuth.length > 8300) {
+    throw new HttpError(401, 'INVALID_AUTHORIZATION', 'Authorization header exceeds max length.');
+  }
+  const match = /^(Bearer|DPoP)\s+(\S+)$/i.exec(trimmedAuth);
   if (!match?.[1] || !match[2]) {
     throw new HttpError(401, 'INVALID_AUTHORIZATION', 'Expected Bearer or DPoP token.');
   }
@@ -78,7 +82,7 @@ export async function authenticateRequest(
   const session = await getDeviceSession(env, payload.sub, payload.deviceId);
   if (session !== null) {
     const tokenEpoch = payload.epoch ?? 1;
-    if (tokenEpoch < session.sessionEpoch) {
+    if (tokenEpoch !== session.sessionEpoch) {
       throw new HttpError(
         401,
         'ACCESS_TOKEN_REVOKED',
@@ -89,6 +93,13 @@ export async function authenticateRequest(
 
   // L17 RFC 9449 DPoP sender-constrained token enforcement
   const boundJkt = payload.cnf?.jkt;
+  if (boundJkt !== undefined && session?.jkt != null && boundJkt !== session.jkt) {
+    throw new HttpError(
+      401,
+      'DPOP_KEY_MISMATCH',
+      'Access token DPoP thumbprint does not match active device session.',
+    );
+  }
   const requiredJkt = boundJkt ?? session?.jkt ?? undefined;
   const dpopHeader = request.headers.get('dpop');
   let dpopVerified = false;

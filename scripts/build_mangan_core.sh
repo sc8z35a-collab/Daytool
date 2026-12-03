@@ -89,10 +89,13 @@ for abi in ${ABIS}; do
     status=1
     continue
   fi
-  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB).
-  bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB), and >= 1 LOAD segment must exist.
+  bad="$("${OBJDUMP}" -p "${so}" | awk '
+    /LOAD/ { n++; a=$NF; sub(/2\*\*/, "", a); if (a !~ /^[0-9]+$/ || a+0 < 14) print $0 }
+    END { if (n == 0) print "NO_LOAD_SEGMENTS" }
+  ')"
   if [[ -n "${bad}" ]]; then
-    echo "::error::${abi}: LOAD segment not 16 KB aligned:" >&2
+    echo "::error::${abi}: LOAD segment missing or not 16 KB aligned:" >&2
     echo "${bad}" >&2
     status=1
   else
