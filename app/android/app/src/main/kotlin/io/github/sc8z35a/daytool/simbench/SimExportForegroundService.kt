@@ -54,7 +54,9 @@ class SimExportForegroundService : Service() {
         }
     }
 
-    private val executor = Executors.newSingleThreadExecutor { r -> Thread(r, "simbench-cinema-export") }
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "simbench-cinema-export").apply { isDaemon = true }
+    }
     private val activeJobs = java.util.concurrent.ConcurrentHashMap<Int, AtomicBoolean>()
     private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
 
@@ -63,12 +65,23 @@ class SimExportForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         val notif = buildNotification("24 Hz Cinema Ultra オフスクリーン書き出し準備中...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
+        } catch (e: Exception) {
+            SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_START_ERR", e.javaClass.simpleName)
+            runCatching {
+                onExportEvent?.invoke(
+                    mapOf("type" to "export_failed", "error" to "FOREGROUND_START_NOT_ALLOWED"),
+                )
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
 
         val presetId = intent?.getStringExtra(EXTRA_PRESET_ID).orEmpty()
@@ -109,7 +122,7 @@ class SimExportForegroundService : Service() {
             }
         } finally {
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            stopSelf(startId)
+            stopSelf()
         }
     }
 
@@ -121,11 +134,12 @@ class SimExportForegroundService : Service() {
         startId: Int,
         jobCancelled: AtomicBoolean,
     ) {
+        var rgba: ByteArray? = null
+        var exportedBytes: ByteArray? = null
         try {
             emitProgress(presetId, 15, "24 Hz Cinema Ultra シーン昇格中")
             val width = 1280
             val height = 720
-            var exportedBytes: ByteArray? = null
             var mimeType = "image/png"
             var extension = "png"
 
@@ -137,7 +151,6 @@ class SimExportForegroundService : Service() {
                 extension = "csv"
                 emitProgress(presetId, 75, "物理テレメトリ CSV 生成完了")
             } else {
-                var rgba: ByteArray? = null
                 if (SimNativeBridge.isCoreAvailable) {
                     val handle = SimNativeBridge.nativeCreateEngine(
                         SimBenchGatePolicy.QualityTier.CINEMA_ULTRA_24.code,
@@ -163,22 +176,27 @@ class SimExportForegroundService : Service() {
                 }
                 if (jobCancelled.get()) return
                 emitProgress(presetId, 80, "メタデータ無し PNG エンコード中")
-                exportedBytes = if (rgba != null && SimNativeBridge.isCodecAvailable) {
-                    SimNativeBridge.nativeEncodePngRgba(width, height, rgba)
-                } else if (rgba != null) {
-                    encodeBitmapPngFallback(width, height, rgba)
+                val localRgba = rgba
+                exportedBytes = if (localRgba != null && SimNativeBridge.isCodecAvailable) {
+                    SimNativeBridge.safeEncodePngRgba(width, height, localRgba)
+                        ?: encodeBitmapPngFallback(width, height, localRgba)
+                } else if (localRgba != null) {
+                    encodeBitmapPngFallback(width, height, localRgba)
                 } else {
                     encodeSyntheticCinemaFallbackPng(width, height)
                 }
             }
 
-            if (exportedBytes == null || exportedBytes.isEmpty()) {
+            if (jobCancelled.get()) return
+            val finalBytes = exportedBytes
+            if (finalBytes.isEmpty()) {
                 throw IllegalStateException("ENCODE_FAILED")
             }
 
             val fileName = "DAYTOOL_SimBench_${presetId}_24Hz_${System.currentTimeMillis()}.$extension"
-            val savedPath = writeToMediaStoreOrAppExport(fileName, mimeType, exportedBytes)
-            SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_OK", "$format:${exportedBytes.size}B")
+            val savedPath = writeToMediaStoreOrAppExport(fileName, mimeType, finalBytes)
+            val byteSize = finalBytes.size
+            SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_OK", "$format:${byteSize}B")
             runCatching {
                 onExportEvent?.invoke(
                     mapOf(
@@ -186,12 +204,12 @@ class SimExportForegroundService : Service() {
                         "presetId" to presetId,
                         "format" to extension,
                         "fps" to fps,
-                        "bytes" to exportedBytes.size,
+                        "bytes" to byteSize,
                         "displayPath" to savedPath,
                     ),
                 )
             }
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
             SimBenchBrokerService.diagBuffer.record("DUAL_GEAR_EXPORT_ERR", t.javaClass.simpleName)
             runCatching {
                 onExportEvent?.invoke(
@@ -202,6 +220,8 @@ class SimExportForegroundService : Service() {
                 )
             }
         } finally {
+            rgba?.fill(0)
+            exportedBytes?.fill(0)
             activeJobs.remove(startId)
             if (activeCount.decrementAndGet() <= 0) {
                 runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
@@ -211,6 +231,7 @@ class SimExportForegroundService : Service() {
     }
 
     private fun buildTelemetryCsv(presetId: String, fps: Int, jobCancelled: AtomicBoolean): String {
+        val safeFps = fps.coerceIn(24, 120)
         val sb = StringBuilder()
         sb.appendLine("preset_id,frame_index,sim_time_s,quality_tier,target_fps,opto_thermal_mode")
         if (SimNativeBridge.isCoreAvailable) {
@@ -220,13 +241,13 @@ class SimExportForegroundService : Service() {
                     SimNativeBridge.nativeLoadPreset(h, presetId)
                     for (f in 1..60) {
                         if (jobCancelled.get()) break
-                        SimNativeBridge.nativeStep(h, 1.0f / fps.toFloat())
+                        SimNativeBridge.safeStep(h, 1.0f / safeFps.toFloat())
                         val t = SimNativeBridge.nativeGetTelemetry(h)
                         if (t != null && t.size >= 12) {
                             val simT = if (t[1].isFinite()) t[1] else 0.0
                             val maxT = if (t[11].isFinite()) t[11] else 0.0
                             sb.appendLine(
-                                "$presetId,$f,${"%.4f".format(java.util.Locale.US, simT)},cinema_ultra_24,$fps,${"%.2f".format(java.util.Locale.US, maxT)}",
+                                "$presetId,$f,${"%.4f".format(java.util.Locale.ROOT, simT)},cinema_ultra_24,$safeFps,${"%.2f".format(java.util.Locale.ROOT, maxT)}",
                             )
                         }
                     }
@@ -238,7 +259,7 @@ class SimExportForegroundService : Service() {
             for (f in 1..24) {
                 if (jobCancelled.get()) break
                 sb.appendLine(
-                    "$presetId,$f,${"%.4f".format(java.util.Locale.US, f.toDouble() / fps)},cinema_ultra_24,$fps,293.15",
+                    "$presetId,$f,${"%.4f".format(java.util.Locale.ROOT, f.toDouble() / safeFps)},cinema_ultra_24,$safeFps,293.15",
                 )
             }
         }
@@ -246,10 +267,16 @@ class SimExportForegroundService : Service() {
     }
 
     private fun encodeBitmapPngFallback(width: Int, height: Int, rgba: ByteArray): ByteArray {
-        val expected = width * height * 4
-        if (width <= 0 || height <= 0 || rgba.size < expected) {
+        val expectedLong = width.toLong() * height.toLong() * 4L
+        if (width !in 1..SimNativeBridge.MAX_RENDER_DIM ||
+            height !in 1..SimNativeBridge.MAX_RENDER_DIM ||
+            expectedLong <= 0L ||
+            expectedLong > SimNativeBridge.MAX_RENDER_BYTES ||
+            rgba.size.toLong() < expectedLong
+        ) {
             throw IllegalArgumentException("RGBA_BUFFER_TOO_SHORT")
         }
+        val expected = expectedLong.toInt()
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         return try {
             bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expected))
@@ -277,7 +304,15 @@ class SimExportForegroundService : Service() {
         }
     }
 
+    private fun isSymlink(file: File): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+        } else {
+            false
+        }
+
     private fun writeToMediaStoreOrAppExport(fileName: String, mimeType: String, bytes: ByteArray): String {
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifEmpty { "simbench_export.bin" }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = applicationContext.contentResolver
             val collection = if (mimeType.startsWith("image/")) {
@@ -291,7 +326,7 @@ class SimExportForegroundService : Service() {
                 "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL"
             }
             val cv = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relDir)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
@@ -308,26 +343,50 @@ class SimExportForegroundService : Service() {
                     cv.clear()
                     cv.put(MediaStore.MediaColumns.IS_PENDING, 0)
                     resolver.update(uri, cv, null, null)
-                    return "$relDir/$fileName"
-                } catch (t: Throwable) {
+                    return "$relDir/$safeName"
+                } catch (t: Exception) {
                     runCatching { resolver.delete(uri, null, null) }
                     throw t
                 }
             }
         }
         val dir = File(filesDir, "simbench/exports").apply { mkdirs() }
-        val tmp = File(dir, "$fileName.${System.nanoTime()}.tmp")
-        val target = File(dir, fileName)
+        val target = File(dir, safeName)
+        if (isSymlink(target)) {
+            throw SecurityException("EXPORT_TARGET_SYMLINK")
+        }
+        val tmp = File(dir, "$safeName.${System.nanoTime()}.tmp")
         try {
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(bytes)
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (!tmp.renameTo(target)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    )
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }
+                runCatching {
+                    java.nio.channels.FileChannel.open(
+                        dir.toPath(),
+                        java.nio.file.StandardOpenOption.READ,
+                    ).use { it.force(true) }
+                }
+            } else if (!tmp.renameTo(target)) {
                 throw IllegalStateException("EXPORT_ATOMIC_RENAME_FAILED")
             }
-            return "app_private/simbench/exports/$fileName"
+            return "app_private/simbench/exports/$safeName"
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }

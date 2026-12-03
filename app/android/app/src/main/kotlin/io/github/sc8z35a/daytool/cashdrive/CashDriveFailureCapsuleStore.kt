@@ -65,12 +65,17 @@ object CashDriveFailureCapsulePolicy {
             .mapNotNull(::sanitizeSample)
             .takeLast(MAX_RING_EVENTS)
 
-        val safeCapsuleId = CashDriveJson.escapeString(record.capsuleId.take(48))
+        val safeCapsuleId = CashDriveJson.escapeString(
+            record.capsuleId.filter { it.code >= 0x20 && it.code != 0x7F }.take(48),
+        )
         val safeEntryId = CashDriveJson.escapeString(record.entryId)
         val safeSeed = CashDriveJson.escapeString(
-            record.seedHex.filter { it in '0'..'9' || it in 'a'..'f' }.take(32),
+            record.seedHex.lowercase(java.util.Locale.ROOT).filter { it in '0'..'9' || it in 'a'..'f' }.take(32),
         )
-        val safeReason = CashDriveJson.escapeString(record.exitReason.take(64))
+        val safeReason = CashDriveJson.escapeString(
+            record.exitReason.filter { it.code >= 0x20 && it.code != 0x7F }.take(64),
+        )
+        val safeCreatedAtMs = record.createdAtMs.coerceAtLeast(0L)
         val safeFps = record.effectiveFps.coerceIn(0, 240)
 
         var sliceStart = 0
@@ -80,7 +85,7 @@ object CashDriveFailureCapsulePolicy {
             sb.append("{\"schema\":1")
             sb.append(",\"capsuleId\":").append(safeCapsuleId)
             sb.append(",\"entryId\":").append(safeEntryId)
-            sb.append(",\"createdAtMs\":").append(record.createdAtMs)
+            sb.append(",\"createdAtMs\":").append(safeCreatedAtMs)
             sb.append(",\"seedHex\":").append(safeSeed)
             sb.append(",\"exitReason\":").append(safeReason)
             sb.append(",\"effectiveFps\":").append(safeFps)
@@ -114,7 +119,8 @@ object CashDriveFailureCapsulePolicy {
 
     /** Returns IDs to evict to enforce the latest-5 LRU quota per entry. */
     fun selectEvictions(existingIdsOldestFirst: List<String>, maxCount: Int = MAX_CAPSULES_PER_ENTRY): List<String> {
-        val overflow = existingIdsOldestFirst.size - maxCount
+        val safeMax = maxCount.coerceAtLeast(0)
+        val overflow = existingIdsOldestFirst.size - safeMax
         return if (overflow > 0) existingIdsOldestFirst.take(overflow) else emptyList()
     }
 }

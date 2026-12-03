@@ -35,8 +35,8 @@ object SsManganIsolationVerifier {
                 ComponentName(pkg, SsManganActivity::class.java.name),
                 0,
             )
-            !info.exported && info.processName == "$pkg${DaytoolApplication.SS_MANGAN_PROCESS_SUFFIX}"
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && info.processName == "$pkg${DaytoolApplication.SS_MANGAN_PROCESS_SUFFIX}"
+        } catch (_: Exception) {
             false
         }
 
@@ -45,8 +45,8 @@ object SsManganIsolationVerifier {
                 ComponentName(pkg, SsManganBrokerService::class.java.name),
                 0,
             )
-            !info.exported && info.processName == pkg
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && info.processName == pkg
+        } catch (_: Exception) {
             false
         }
 
@@ -55,8 +55,8 @@ object SsManganIsolationVerifier {
                 ComponentName(pkg, SsManganQuarantineService::class.java.name),
                 0,
             )
-            !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
+        } catch (_: Exception) {
             false
         }
 

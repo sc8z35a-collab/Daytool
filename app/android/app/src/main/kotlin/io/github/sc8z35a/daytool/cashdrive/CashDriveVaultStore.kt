@@ -54,12 +54,59 @@ class CashDriveVaultStore(
 
     private val rng = SecureRandom()
 
-    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
-        val len = file.length()
-        if (len <= 0L || len > maxBytes.toLong()) {
-            throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+    private fun isSymlink(file: File): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+        } else {
+            runCatching {
+                val parent = file.parentFile ?: return@runCatching false
+                val canonParent = parent.canonicalFile
+                val expected = File(canonParent, file.name)
+                expected.canonicalPath != expected.absolutePath
+            }.getOrDefault(false)
         }
-        return file.readBytes()
+
+    private fun readBoundedFile(file: File, maxBytes: Int): ByteArray {
+        if (isSymlink(file)) {
+            throw SecurityException("Refusing to read symbolic link: ${file.name}")
+        }
+        val bos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0L
+        try {
+            java.io.FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes.toLong()) {
+                        throw SecurityException("Encrypted file size out of bounds: ${file.name}")
+                    }
+                    bos.write(buf, 0, n)
+                }
+            }
+        } finally {
+            buf.fill(0)
+        }
+        if (total <= 0L) {
+            throw SecurityException("Encrypted file empty: ${file.name}")
+        }
+        return bos.toByteArray()
+    }
+
+    private fun deleteRecursivelyNoFollow(target: File) {
+        if (!target.exists() && !isSymlink(target)) return
+        if (isSymlink(target)) {
+            runCatching { target.delete() }
+            return
+        }
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { child ->
+                deleteRecursivelyNoFollow(child)
+            }
+        }
+        runCatching { target.delete() }
     }
 
     private fun safeAddInt(a: Int, b: Int): Int {
@@ -92,13 +139,17 @@ class CashDriveVaultStore(
     fun sweepStagingCache(maxBytes: Long = CashDriveGatePolicy.MAX_STAGE_CACHE_BYTES) {
         synchronized(storeLock) {
             val dir = stagingCacheDir
-            val files = dir.walkTopDown().filter { it.isFile }.toList()
-            var total = files.sumOf { it.length() }
-            if (total <= maxBytes) return
+            val safeMax = maxBytes.coerceAtLeast(0L)
+            val files = dir.walkTopDown()
+                .onEnter { !isSymlink(it) }
+                .filter { it.isFile && !isSymlink(it) }
+                .toList()
+            var total = files.sumOf { it.length().coerceAtLeast(0L) }
+            if (total <= safeMax) return
             val oldestFirst = files.sortedBy { it.lastModified() }
             for (f in oldestFirst) {
-                if (total <= maxBytes) break
-                val sz = f.length()
+                if (total <= safeMax) break
+                val sz = f.length().coerceAtLeast(0L)
                 if (runCatching { f.delete() }.getOrDefault(false)) {
                     total -= sz
                 }
@@ -128,7 +179,7 @@ class CashDriveVaultStore(
 
         return try {
             generate(strongBox = true)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             generate(strongBox = false)
         }
     }
@@ -139,33 +190,50 @@ class CashDriveVaultStore(
             listOf(rootDir),
         )
         val wrapKey = getOrCreateWrapKey()
-        if (seedFile.isFile && seedFile.length() >= GCM_MIN_LEN) {
+        if (seedFile.exists() || isSymlink(seedFile)) {
+            if (!seedFile.isFile || isSymlink(seedFile)) {
+                throw SecurityException("Cash Drive master seed file is invalid or symlinked")
+            }
             val raw = readBoundedFile(seedFile, MAX_SEED_FILE_BYTES)
+            if (raw.size < GCM_MIN_LEN) {
+                raw.fill(0)
+                throw SecurityException("Cash Drive master seed file is truncated/corrupted")
+            }
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
-            val plain = cipher.doFinal(ct)
+            var plain: ByteArray? = null
             return try {
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, wrapKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+                plain = cipher.doFinal(ct)
                 PassNative.bytesToHex(plain)
             } finally {
-                plain.fill(0)
+                raw.fill(0)
+                iv.fill(0)
+                ct.fill(0)
+                plain?.fill(0)
             }
         }
         val seed = ByteArray(32)
         rng.nextBytes(seed)
+        var iv: ByteArray? = null
+        var ct: ByteArray? = null
+        var packed: ByteArray? = null
         return try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, wrapKey)
-            val iv = cipher.iv
-            val ct = cipher.doFinal(seed)
-            val packed = ByteArray(iv.size + ct.size)
+            iv = cipher.iv
+            ct = cipher.doFinal(seed)
+            packed = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, packed, 0, iv.size)
             System.arraycopy(ct, 0, packed, iv.size, ct.size)
             writeAtomic(seedFile, packed)
             PassNative.bytesToHex(seed)
         } finally {
             seed.fill(0)
+            iv?.fill(0)
+            ct?.fill(0)
+            packed?.fill(0)
         }
     }
 
@@ -184,27 +252,52 @@ class CashDriveVaultStore(
     private fun encryptBytes(key: SecretKey, aad: String, plaintext: ByteArray): ByteArray {
         val iv = ByteArray(GCM_IV_LEN)
         rng.nextBytes(iv)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
-        val ct = cipher.doFinal(plaintext)
-        val out = ByteArray(iv.size + ct.size)
-        System.arraycopy(iv, 0, out, 0, iv.size)
-        System.arraycopy(ct, 0, out, iv.size, ct.size)
-        return out
+        var ct: ByteArray? = null
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+            ct = cipher.doFinal(plaintext)
+            val out = ByteArray(iv.size + ct.size)
+            System.arraycopy(iv, 0, out, 0, iv.size)
+            System.arraycopy(ct, 0, out, iv.size, ct.size)
+            out
+        } finally {
+            iv.fill(0)
+            ct?.fill(0)
+        }
     }
 
     private fun decryptBytes(key: SecretKey, aad: String, blob: ByteArray): ByteArray {
         if (blob.size <= GCM_IV_LEN + 16) throw SecurityException("Encrypted store blob truncated")
         val iv = blob.copyOfRange(0, GCM_IV_LEN)
         val ct = blob.copyOfRange(GCM_IV_LEN, blob.size)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
-        cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
-        return cipher.doFinal(ct)
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.updateAAD(aad.toByteArray(Charsets.UTF_8))
+            cipher.doFinal(ct)
+        } finally {
+            iv.fill(0)
+            ct.fill(0)
+        }
+    }
+
+    private fun fsyncDirectory(dir: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                java.nio.channels.FileChannel.open(
+                    dir.toPath(),
+                    java.nio.file.StandardOpenOption.READ,
+                ).use { it.force(true) }
+            }
+        }
     }
 
     private fun writeAtomic(target: File, data: ByteArray) {
+        if (isSymlink(target)) {
+            throw SecurityException("Refusing atomic write to symbolic link: ${target.name}")
+        }
         val parent = target.parentFile ?: throw SecurityException("Missing parent dir")
         parent.mkdirs()
         val tmp = File(parent, "${target.name}.${System.nanoTime()}.tmp")
@@ -214,7 +307,30 @@ class CashDriveVaultStore(
                 fos.flush()
                 runCatching { fos.fd.sync() }
             }
-            if (tmp.renameTo(target)) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    )
+                    fsyncDirectory(parent)
+                    return
+                } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                    java.nio.file.Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    )
+                    fsyncDirectory(parent)
+                    return
+                }
+            }
+            if (tmp.renameTo(target)) {
+                fsyncDirectory(parent)
+                return
+            }
             val backup = File(parent, "${target.name}.${System.nanoTime()}.bak")
             val hadTarget = target.exists()
             if (hadTarget && !target.renameTo(backup)) {
@@ -225,6 +341,7 @@ class CashDriveVaultStore(
                 throw IllegalStateException("atomic replace failed for ${target.name}")
             }
             if (hadTarget) runCatching { backup.delete() }
+            fsyncDirectory(parent)
         } finally {
             if (tmp.exists()) runCatching { tmp.delete() }
         }
@@ -237,18 +354,27 @@ class CashDriveVaultStore(
             File(rootDir, REGISTRY_STATE_FILE),
             listOf(rootDir),
         )
-        if (!file.isFile) return JSONObject().put("schema", 1).put("entries", JSONObject())
+        if (!file.exists() && !isSymlink(file)) {
+            return JSONObject().put("schema", 1).put("entries", JSONObject())
+        }
+        if (!file.isFile || isSymlink(file)) {
+            throw SecurityException("Cash Drive registry state file is invalid or symlinked")
+        }
+        val key = deriveScopedAesKey("cash_drive:v1:registry_state")
+        val raw = readBoundedFile(file, MAX_REGISTRY_FILE_BYTES)
+        val plain = try {
+            decryptBytes(key, "cash_drive:registry_state:v1", raw)
+        } catch (e: Exception) {
+            throw SecurityException("Cash Drive registry state integrity check failed (Fail-Close)", e)
+        } finally {
+            raw.fill(0)
+        }
         return try {
-            val key = deriveScopedAesKey("cash_drive:v1:registry_state")
-            val plain = decryptBytes(key, "cash_drive:registry_state:v1", readBoundedFile(file, MAX_REGISTRY_FILE_BYTES))
-            try {
-                JSONObject(String(plain, Charsets.UTF_8))
-            } finally {
-                plain.fill(0)
-            }
-        } catch (_: Throwable) {
-            // Fail-safe reset of corrupted metadata without touching entry KV stores
-            JSONObject().put("schema", 1).put("entries", JSONObject())
+            JSONObject(String(plain, Charsets.UTF_8))
+        } catch (e: Exception) {
+            throw SecurityException("Cash Drive registry state JSON malformed (Fail-Close)", e)
+        } finally {
+            plain.fill(0)
         }
     }
 
@@ -259,11 +385,13 @@ class CashDriveVaultStore(
         )
         val key = deriveScopedAesKey("cash_drive:v1:registry_state")
         val plain = state.toString().toByteArray(Charsets.UTF_8)
+        var enc: ByteArray? = null
         try {
-            val enc = encryptBytes(key, "cash_drive:registry_state:v1", plain)
+            enc = encryptBytes(key, "cash_drive:registry_state:v1", plain)
             writeAtomic(file, enc)
         } finally {
             plain.fill(0)
+            enc?.fill(0)
         }
     }
 
@@ -391,7 +519,7 @@ class CashDriveVaultStore(
         entry.put("totalSurvivalMs", safeAddLong(entry.optLong("totalSurvivalMs", 0L), survivalMs.coerceAtLeast(0L)))
         entry.put("peakRssKb", maxOf(entry.optLong("peakRssKb", 0L), peakRssKb.coerceAtLeast(0L)))
         entry.put("thermalThrottleHits", safeAddInt(entry.optInt("thermalThrottleHits", 0), thermalHitsDelta.coerceAtLeast(0)))
-        entry.put("lastExitReason", reason.take(64))
+        entry.put("lastExitReason", reason.filter { it.code >= 0x20 && it.code != 0x7F }.take(64))
 
         var newlyQuarantined = false
         if (abnormal) {
@@ -436,10 +564,15 @@ class CashDriveVaultStore(
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val dir = entryDir(entryId)
         val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
-        if (!file.isFile) return linkedMapOf()
+        if (!file.exists() && !isSymlink(file)) return linkedMapOf()
         val root = loadRegistryStateLocked()
         val key = entryKeyLocked(root, entryId)
-        val plain = decryptBytes(key, "cash_drive:kv:$entryId:v1", readBoundedFile(file, MAX_KV_ENC_BYTES))
+        val raw = readBoundedFile(file, MAX_KV_ENC_BYTES)
+        val plain = try {
+            decryptBytes(key, "cash_drive:kv:$entryId:v1", raw)
+        } finally {
+            raw.fill(0)
+        }
         try {
             val obj = JSONObject(String(plain, Charsets.UTF_8))
             val out = linkedMapOf<String, String>()
@@ -462,6 +595,7 @@ class CashDriveVaultStore(
             obj.put(k, v)
         }
         val bytes = obj.toString().toByteArray(Charsets.UTF_8)
+        var enc: ByteArray? = null
         try {
             if (bytes.size.toLong() > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
                 throw SecurityException("Entry KV quota (16 MiB) exceeded")
@@ -471,18 +605,18 @@ class CashDriveVaultStore(
             val root = loadRegistryStateLocked()
             val key = entryKeyLocked(root, entryId)
             saveRegistryStateLocked(root)
-            val enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
+            enc = encryptBytes(key, "cash_drive:kv:$entryId:v1", bytes)
             writeAtomic(file, enc)
         } finally {
             bytes.fill(0)
+            enc?.fill(0)
         }
     }
 
-    /** Crypto-shreds an entry's save data + capsules by deleting files AND rotating its HKDF salt. */
+    /** Crypto-shreds an entry's save data + capsules by rotating its HKDF salt AND deleting files. */
     fun wipeEntryData(entryId: String) = synchronized(storeLock) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
-        val dir = entryDir(entryId)
-        dir.deleteRecursively()
+        // Rotate & commit salt first so any existing ciphertext is crypto-shredded immediately even on crash.
         val root = loadRegistryStateLocked()
         val entry = ensureEntryStateLocked(root, entryId)
         val freshSalt = ByteArray(16).also(rng::nextBytes)
@@ -493,6 +627,16 @@ class CashDriveVaultStore(
         }
         entry.put("salt", saltHex)
         saveRegistryStateLocked(root)
+
+        val entriesRoot = File(rootDir, "entries")
+        if (entriesRoot.isDirectory) {
+            val dir = runCatching {
+                MediaPathPolicy.requireContainedWithin(File(entriesRoot, entryId), listOf(entriesRoot))
+            }.getOrNull()
+            if (dir != null) {
+                deleteRecursivelyNoFollow(dir)
+            }
+        }
     }
 
     // --- Novel Idea #1: Encrypted Failure Capsules (64 KiB cap, 5 LRU per entry) ---
@@ -503,26 +647,32 @@ class CashDriveVaultStore(
     ): Boolean = synchronized(storeLock) {
         val bytes = CashDriveFailureCapsulePolicy.serializeCappedJson(record, failureCapsuleEnabled)
             ?: return false
-        val dir = entryDir(record.entryId)
-        val capDir = MediaPathPolicy.requireContainedWithin(File(dir, "capsules"), listOf(dir)).apply { mkdirs() }
-        val safeId = record.capsuleId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(40)
-            .ifEmpty { "cap_${record.createdAtMs}" }
-        val target = MediaPathPolicy.requireContainedWithin(File(capDir, "$safeId.enc"), listOf(capDir))
-        val root = loadRegistryStateLocked()
-        val key = entryKeyLocked(root, record.entryId)
-        saveRegistryStateLocked(root)
-        val enc = encryptBytes(key, "cash_drive:capsule:${record.entryId}:$safeId", bytes)
-        writeAtomic(target, enc)
+        var enc: ByteArray? = null
+        try {
+            val dir = entryDir(record.entryId)
+            val capDir = MediaPathPolicy.requireContainedWithin(File(dir, "capsules"), listOf(dir)).apply { mkdirs() }
+            val safeId = record.capsuleId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(40)
+                .ifEmpty { "cap_${record.createdAtMs.coerceAtLeast(0L)}" }
+            val target = MediaPathPolicy.requireContainedWithin(File(capDir, "$safeId.enc"), listOf(capDir))
+            val root = loadRegistryStateLocked()
+            val key = entryKeyLocked(root, record.entryId)
+            saveRegistryStateLocked(root)
+            enc = encryptBytes(key, "cash_drive:capsule:${record.entryId}:$safeId", bytes)
+            writeAtomic(target, enc)
 
-        // Enforce latest-5 LRU quota
-        val existing = capDir.listFiles { f -> f.isFile && f.name.endsWith(".enc") }
-            ?.sortedBy { it.lastModified() }
-            ?: emptyList()
-        val toDelete = CashDriveFailureCapsulePolicy.selectEvictions(existing.map { it.name })
-        for (name in toDelete) {
-            runCatching { File(capDir, name).delete() }
+            // Enforce latest-5 LRU quota
+            val existing = capDir.listFiles { f -> f.isFile && !isSymlink(f) && f.name.endsWith(".enc") }
+                ?.sortedBy { it.lastModified() }
+                ?: emptyList()
+            val toDelete = CashDriveFailureCapsulePolicy.selectEvictions(existing.map { it.name })
+            for (name in toDelete) {
+                runCatching { File(capDir, name).delete() }
+            }
+            true
+        } finally {
+            bytes.fill(0)
+            enc?.fill(0)
         }
-        true
     }
 
     fun listFailureCapsules(entryId: String): List<Map<String, Any>> = synchronized(storeLock) {
@@ -539,19 +689,20 @@ class CashDriveVaultStore(
         val capDir = runCatching {
             MediaPathPolicy.requireContainedWithin(File(dir, "capsules"), listOf(dir))
         }.getOrNull() ?: return emptyList()
-        if (!capDir.isDirectory) return emptyList()
+        if (!capDir.isDirectory || isSymlink(capDir)) return emptyList()
         val root = loadRegistryStateLocked()
         val key = entryKeyLocked(root, entryId)
-        return capDir.listFiles { f -> f.isFile && f.name.endsWith(".enc") }
+        return capDir.listFiles { f -> f.isFile && !isSymlink(f) && f.name.endsWith(".enc") }
             ?.sortedByDescending { it.lastModified() }
             ?.mapNotNull { file ->
                 val id = file.name.removeSuffix(".enc")
                 runCatching {
-                    val plain = decryptBytes(
-                        key,
-                        "cash_drive:capsule:$entryId:$id",
-                        readBoundedFile(file, MAX_CAPSULE_ENC_BYTES),
-                    )
+                    val raw = readBoundedFile(file, MAX_CAPSULE_ENC_BYTES)
+                    val plain = try {
+                        decryptBytes(key, "cash_drive:capsule:$entryId:$id", raw)
+                    } finally {
+                        raw.fill(0)
+                    }
                     try {
                         val obj = JSONObject(String(plain, Charsets.UTF_8))
                         mapOf(
@@ -578,7 +729,10 @@ class CashDriveVaultStore(
         val dir = runCatching {
             MediaPathPolicy.requireContainedWithin(File(entriesRoot, entryId), listOf(entriesRoot))
         }.getOrNull() ?: return 0L
-        if (!dir.exists()) return 0L
-        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        if (!dir.exists() || isSymlink(dir)) return 0L
+        return dir.walkTopDown()
+            .onEnter { !isSymlink(it) }
+            .filter { it.isFile && !isSymlink(it) }
+            .sumOf { it.length().coerceAtLeast(0L) }
     }
 }

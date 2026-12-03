@@ -130,7 +130,7 @@ object SsManganGatePolicy {
             reasons.add("64-bit ABI（arm64-v8a / x86_64）端末が必要です")
         }
 
-        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.US)
+        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.ROOT)
         val tierOk = normalizedTier == "tier_a" || normalizedTier == "tier_b" || normalizedTier == "tier_c"
         if (!tierOk) {
             reasons.add("Secua Z2 が異常（Tier-D）のため SS Mangan を遮断しました")
@@ -173,26 +173,58 @@ object SsManganGatePolicy {
     }
 
     internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
-        val h = rawHost.trim().trimStart('[').trimEnd(']').lowercase(java.util.Locale.US).trimEnd('.')
+        val strippedZone = rawHost.trim().trimStart('[').trimEnd(']').substringBefore('%')
+        val h = strippedZone.lowercase(java.util.Locale.ROOT).trimEnd('.')
         if (h.isEmpty()) return true
-        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
-            return true
-        }
-        if (h == "::1" || h == "::" || h == "0:0:0:0:0:0:0:1" || h == "0:0:0:0:0:0:0:0" ||
-            h.startsWith("fe80:") ||
-            ((h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) && h.contains(':')) ||
-            h.startsWith("::ffff:")
+        if (h == "localhost" ||
+            h.endsWith(".localhost") ||
+            h.endsWith(".local") ||
+            h.endsWith(".internal") ||
+            h.endsWith(".home.arpa")
         ) {
             return true
         }
-        // Reject integer-only IPv4 encodings (e.g. 2130706433 or 0x7f000001)
-        if (h.all { it.isDigit() } || (h.startsWith("0x") && h.length > 2 && h.substring(2).all { it in '0'..'9' || it in 'a'..'f' })) {
-            return true
+        if (h.contains(':')) {
+            // IPv6 literal checks: loopback, unspecified, link-local (fe80::/10), site-local, ULA, multicast,
+            // IPv4-mapped/compatible, NAT64 well-known prefix (64:ff9b::/96), discard, documentation.
+            if (h == "::1" || h == "::" || h.startsWith("::ffff:") || h.startsWith("0:0:0:0:")) {
+                return true
+            }
+            val firstGroup = h.substringBefore(':')
+            val firstVal = firstGroup.toIntOrNull(16)
+            if (firstVal != null) {
+                if ((firstVal and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
+                if ((firstVal and 0xFFC0) == 0xFEC0) return true // fec0::/10 site-local
+                if ((firstVal and 0xFE00) == 0xFC00) return true // fc00::/7 ULA
+                if ((firstVal and 0xFF00) == 0xFF00) return true // ff00::/8 multicast
+                if (firstVal == 0x0064 && h.startsWith("64:ff9b:")) return true // NAT64
+                if (firstVal == 0x0100 && h.startsWith("100::")) return true // discard-only
+                if (firstVal == 0x2001 && h.startsWith("2001:db8:")) return true // documentation
+            }
+            if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) {
+                return true
+            }
+            // Reject expanded all-zero / loopback forms like 0000:0000:...0001
+            val groups = h.split(':')
+            if (groups.all { it.isEmpty() || it.all { c -> c == '0' } || (it.trimStart('0') == "1" && it === groups.last()) }) {
+                return true
+            }
+            return false
         }
-        val ipv4 = h.split('.')
-        if (ipv4.size == 4 && ipv4.all { part -> part.isNotEmpty() && part.all { it.isDigit() } }) {
-            if (ipv4.any { it.length > 1 && it.startsWith('0') }) return true
-            val octets = ipv4.map { it.toIntOrNull() ?: return true }
+        // Reject integer-only or hex/octal shorthand IPv4 encodings (e.g. 2130706433, 0x7f000001, 127.1, 0177.0.0.1)
+        fun isNumericLabel(part: String): Boolean {
+            if (part.isEmpty()) return false
+            if (part.all { it.isDigit() }) return true
+            if (part.startsWith("0x") && part.length > 2 && part.substring(2).all { it in '0'..'9' || it in 'a'..'f' }) {
+                return true
+            }
+            return false
+        }
+        val labels = h.split('.')
+        if (labels.all(::isNumericLabel)) {
+            if (labels.size != 4) return true
+            if (labels.any { it.startsWith("0x") || (it.length > 1 && it.startsWith('0')) }) return true
+            val octets = labels.map { it.toIntOrNull() ?: return true }
             if (octets.any { it !in 0..255 }) return true
             val a = octets[0]
             val b = octets[1]
@@ -201,6 +233,7 @@ object SsManganGatePolicy {
             if (a == 172 && b in 16..31) return true
             if (a == 192 && b == 168) return true
             if (a == 100 && b in 64..127) return true
+            if (a == 198 && (b == 18 || b == 19)) return true // RFC 2544 benchmark
         }
         return false
     }
@@ -213,7 +246,7 @@ object SsManganGatePolicy {
         if (trimmed.length > 512 || trimmed.any { it.isWhitespace() || it == '\\' }) return false
         val uri = try {
             java.net.URI(trimmed)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return false
         }
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
@@ -221,7 +254,7 @@ object SsManganGatePolicy {
         if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return false
         val port = uri.port
         if (port != -1 && port !in 1..65535) return false
-        val host = uri.host?.lowercase() ?: return false
+        val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return false
         if (host.isEmpty() || !host.contains('.') || isPrivateOrLoopbackHost(host)) return false
         return true
     }
@@ -232,9 +265,18 @@ object SsManganGatePolicy {
         if (type != "http_proxy" && type != "socks5_proxy") return false
         if (host.any { it.code < 0x20 || it.code == 0x7F }) return false
         val cleanHost = host.trim()
-        if (cleanHost.isEmpty() || cleanHost.length > 253 || cleanHost.any { it.isWhitespace() || it == '\\' || it == '/' }) {
+        if (cleanHost.isEmpty() || cleanHost.length > 253) return false
+        if (cleanHost.any { it.isWhitespace() || it == '\\' || it == '/' || it == '@' || it == '?' || it == '#' }) {
             return false
         }
+        val validHostChars = if (cleanHost.startsWith("[") && cleanHost.endsWith("]")) {
+            val inner = cleanHost.substring(1, cleanHost.length - 1)
+            inner.isNotEmpty() && inner.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+        } else {
+            !cleanHost.contains(':') &&
+                cleanHost.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '.' || it == '-' }
+        }
+        if (!validHostChars) return false
         return port in 1..65535
     }
 
@@ -245,15 +287,15 @@ object SsManganGatePolicy {
         if (trimmed.isEmpty() || trimmed.length > 4096 || trimmed.any { it.isWhitespace() || it == '\\' }) return false
         val uri = try {
             java.net.URI(trimmed)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return false
         }
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
         if (!uri.rawUserInfo.isNullOrEmpty() || (uri.rawAuthority?.contains('@') == true)) return false
         val port = uri.port
         if (port != -1 && port !in 1..65535) return false
-        val host = uri.host?.lowercase() ?: return false
-        if (host.isEmpty() || !host.contains('.') || isPrivateOrLoopbackHost(host)) return false
+        val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return false
+        if (host.isEmpty() || (!host.contains('.') && !host.contains(':')) || isPrivateOrLoopbackHost(host)) return false
         return true
     }
 
@@ -289,8 +331,18 @@ object SsManganGatePolicy {
         val reasonCode: String,
     )
 
+    private fun safeIncRotation(current: Int): Int =
+        if (current < Int.MAX_VALUE) current.coerceAtLeast(0) + 1 else Int.MAX_VALUE
+
     fun onNavigateDomain(state: LeakageBudgetState, newRootDomain: String): LeakageTransition {
-        val clean = newRootDomain.trim().lowercase()
+        val clean = newRootDomain.trim().lowercase(java.util.Locale.ROOT)
+        if (clean.isEmpty()) {
+            return LeakageTransition(
+                nextState = state,
+                rotateAndBurnOldProfile = false,
+                reasonCode = "empty_root_domain",
+            )
+        }
         if (state.currentRootDomain.isEmpty() || state.currentRootDomain == clean) {
             return LeakageTransition(
                 nextState = state.copy(currentRootDomain = clean),
@@ -302,7 +354,7 @@ object SsManganGatePolicy {
         return LeakageTransition(
             nextState = LeakageBudgetState(
                 currentRootDomain = clean,
-                rotationsPerformed = state.rotationsPerformed + 1,
+                rotationsPerformed = safeIncRotation(state.rotationsPerformed),
             ),
             rotateAndBurnOldProfile = true,
             reasonCode = "cross_domain_auto_burn",
@@ -330,7 +382,7 @@ object SsManganGatePolicy {
             LeakageTransition(
                 nextState = LeakageBudgetState(
                     currentRootDomain = updated.currentRootDomain,
-                    rotationsPerformed = updated.rotationsPerformed + 1,
+                    rotationsPerformed = safeIncRotation(updated.rotationsPerformed),
                 ),
                 rotateAndBurnOldProfile = true,
                 reasonCode = "budget_exhausted_auto_burn",
@@ -377,7 +429,7 @@ object SsManganGatePolicy {
                 .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
                 .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                 .decode(java.nio.ByteBuffer.wrap(bytes))
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return QuarantineInspection(false, bytes.size, "", "INVALID_UTF8")
         }
         if (kind == "json") {
@@ -391,10 +443,12 @@ object SsManganGatePolicy {
     }
 
     private fun checkJsonDepthBounded(chars: CharSequence, maxDepth: Int): Boolean {
+        val stack = CharArray(maxDepth)
         var depth = 0
         var inString = false
         var escape = false
         var sawRoot = false
+        var rootClosed = false
         for (i in 0 until chars.length) {
             val c = chars[i]
             if (inString) {
@@ -404,35 +458,54 @@ object SsManganGatePolicy {
                     escape = true
                 } else if (c == '"') {
                     inString = false
+                } else if (c.code < 0x20) {
+                    return false
                 }
                 continue
             }
+            if (rootClosed) {
+                if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return false
+                continue
+            }
             when (c) {
-                '"' -> inString = true
+                ' ', '\t', '\r', '\n' -> {}
+                '"' -> {
+                    if (!sawRoot) return false
+                    inString = true
+                }
                 '{', '[' -> {
                     sawRoot = true
-                    depth++
-                    if (depth > maxDepth) return false
+                    if (depth >= maxDepth) return false
+                    stack[depth++] = if (c == '{') '}' else ']'
                 }
                 '}', ']' -> {
+                    if (depth <= 0 || stack[depth - 1] != c) return false
                     depth--
-                    if (depth < 0) return false
+                    if (depth == 0) rootClosed = true
+                }
+                else -> {
+                    if (!sawRoot) return false
                 }
             }
         }
-        return sawRoot && !inString && depth == 0
+        return sawRoot && rootClosed && !inString && depth == 0
     }
 
     fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256")
             .digest(bytes)
-            .joinToString("") { "%02x".format(java.util.Locale.US, it) }
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
 
     fun constantTimeSha256Equals(a: String, b: String): Boolean {
-        if (a.length != 64 || b.length != 64) return false
+        val la = a.lowercase(java.util.Locale.ROOT)
+        val lb = b.lowercase(java.util.Locale.ROOT)
+        if (la.length != 64 || lb.length != 64) return false
+        if (!la.all { it in '0'..'9' || it in 'a'..'f' } || !lb.all { it in '0'..'9' || it in 'a'..'f' }) {
+            return false
+        }
         return MessageDigest.isEqual(
-            a.lowercase().toByteArray(Charsets.US_ASCII),
-            b.lowercase().toByteArray(Charsets.US_ASCII),
+            la.toByteArray(Charsets.US_ASCII),
+            lb.toByteArray(Charsets.US_ASCII),
         )
     }
 
@@ -446,12 +519,14 @@ object SsManganGatePolicy {
         // Q7:A — Remove WebRTC & device enumeration surfaces before page scripts execute.
         appendLine("var kill=function(obj,prop){try{Object.defineProperty(obj,prop,{value:undefined,writable:false,configurable:false});}catch(_){}};")
         appendLine("['RTCPeerConnection','webkitRTCPeerConnection','mozRTCPeerConnection','RTCDataChannel','RTCSessionDescription','RTCIceCandidate'].forEach(function(k){kill(window,k);});")
-        appendLine("if(navigator){kill(navigator,'mediaDevices');kill(navigator,'getBattery');kill(navigator,'sendBeacon');}")
+        appendLine("if(navigator){kill(navigator,'mediaDevices');kill(navigator,'getBattery');kill(navigator,'sendBeacon');kill(navigator,'credentials');}")
         if (enableFingerprintObserver) {
             // Idea #2 — Numeric-only fingerprint API counter (1=Canvas, 2=WebGL, 3=Audio, 4=Fonts).
             appendLine("var emit=function(code){try{if(window.ssManganTelemetry&&typeof window.ssManganTelemetry.postMessage==='function'){window.ssManganTelemetry.postMessage(String(code));}}catch(_){}};")
             appendLine("try{var oCanvas=HTMLCanvasElement.prototype.toDataURL;HTMLCanvasElement.prototype.toDataURL=function(){emit(1);return oCanvas.apply(this,arguments);};}catch(_){}")
+            appendLine("try{var oBlob=HTMLCanvasElement.prototype.toBlob;if(typeof oBlob==='function'){HTMLCanvasElement.prototype.toBlob=function(){emit(1);return oBlob.apply(this,arguments);};}}catch(_){}")
             appendLine("try{if(window.WebGLRenderingContext){var oGl=WebGLRenderingContext.prototype.getParameter;WebGLRenderingContext.prototype.getParameter=function(p){if(p===37445||p===37446){emit(2);}return oGl.apply(this,arguments);};}}catch(_){}")
+            appendLine("try{if(window.WebGL2RenderingContext){var oGl2=WebGL2RenderingContext.prototype.getParameter;WebGL2RenderingContext.prototype.getParameter=function(p){if(p===37445||p===37446){emit(2);}return oGl2.apply(this,arguments);};}}catch(_){}")
             appendLine("try{if(window.AudioBuffer){var oAud=AudioBuffer.prototype.getChannelData;AudioBuffer.prototype.getChannelData=function(){emit(3);return oAud.apply(this,arguments);};}}catch(_){}")
         }
         appendLine("})();")

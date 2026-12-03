@@ -67,17 +67,20 @@ class CashDriveBrokerService : Service() {
         private val pendingNonces = ConcurrentHashMap<String, PendingSession>()
         private val activeSessions = ConcurrentHashMap<String, ActiveSession>()
         private val listeners = CopyOnWriteArraySet<() -> Unit>()
+        private val KV_KEY_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
 
         /** Issues a single-use 128-bit session nonce valid for 15 seconds. */
         fun issueLaunchNonce(entryId: String, failureCapsuleEnabled: Boolean): String {
             require(CashDriveGatePolicy.isValidEntryId(entryId))
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
             pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
-            if (pendingNonces.size >= MAX_PENDING_NONCES) {
-                pendingNonces.clear()
+            while (pendingNonces.size >= MAX_PENDING_NONCES) {
+                val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
+                    ?: break
+                pendingNonces.remove(oldestKey)
             }
             val bytes = ByteArray(16).also(rng::nextBytes)
-            val nonce = bytes.joinToString("") { "%02x".format(it) }
+            val nonce = bytes.joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
             bytes.fill(0)
             pendingNonces[nonce] = PendingSession(
                 entryId = entryId,
@@ -120,6 +123,7 @@ class CashDriveBrokerService : Service() {
     }
 
     private lateinit var workerThread: HandlerThread
+    private lateinit var workerHandler: Handler
     private lateinit var serviceMessenger: Messenger
     private lateinit var securityEngine: SecurityEngine
     private lateinit var vaultStore: CashDriveVaultStore
@@ -128,18 +132,20 @@ class CashDriveBrokerService : Service() {
         super.onCreate()
         securityEngine = SecurityEngine(applicationContext)
         vaultStore = CashDriveVaultStore(applicationContext, securityEngine)
-        workerThread = HandlerThread("cashdrive-broker").apply { start() }
-        serviceMessenger = Messenger(
-            object : Handler(workerThread.looper) {
-                override fun handleMessage(msg: Message) {
-                    handleBrokerMessage(msg)
-                }
-            },
-        )
+        workerThread = HandlerThread("cashdrive-broker").apply {
+            isDaemon = true
+            start()
+        }
+        workerHandler = object : Handler(workerThread.looper) {
+            override fun handleMessage(msg: Message) {
+                handleBrokerMessage(msg)
+            }
+        }
+        serviceMessenger = Messenger(workerHandler)
     }
 
     private fun handleBrokerMessage(msg: Message) {
-        if (msg.sendingUid != -1 && msg.sendingUid != android.os.Process.myUid()) return
+        if (msg.sendingUid != android.os.Process.myUid()) return
         val data = msg.peekData() ?: return
         val replyTo = msg.replyTo
         val nonce = data.getString(KEY_NONCE, "").orEmpty()
@@ -163,16 +169,27 @@ class CashDriveBrokerService : Service() {
                         replyTo.binder.linkToDeath(deathRecipient, 0)
                         true
                     }.getOrDefault(false)
+                    if (!linked) {
+                        sendReply(
+                            replyTo,
+                            MSG_HANDSHAKE,
+                            Bundle().apply {
+                                putBoolean(KEY_OK, false)
+                                putString(KEY_ERROR, "DEATH_LINK_FAILED")
+                            },
+                        )
+                        return
+                    }
                     val active = ActiveSession(
                         entryId = entryId,
                         failureCapsuleEnabled = pending.failureCapsuleEnabled,
                         clientMessenger = replyTo,
-                        deathRecipient = if (linked) deathRecipient else null,
+                        deathRecipient = deathRecipient,
                     )
                     activeSessions[nonce] = active
                     try {
                         vaultStore.recordLaunchStart(entryId, nowWall)
-                    } catch (t: Throwable) {
+                    } catch (_: Exception) {
                         activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
                         sendReply(
                             replyTo,
@@ -216,7 +233,7 @@ class CashDriveBrokerService : Service() {
                     return
                 }
                 val key = data.getString(KEY_KV_KEY, "").orEmpty()
-                if (key.isEmpty() || key.length > 64 || !Regex("^[A-Za-z0-9_.:-]{1,64}$").matches(key)) {
+                if (key.isEmpty() || key.length > 64 || !KV_KEY_REGEX.matches(key)) {
                     sendReply(replyTo, msg.what, Bundle().apply {
                         putBoolean(KEY_OK, false)
                         putString(KEY_ERROR, "INVALID_KEY")
@@ -232,7 +249,9 @@ class CashDriveBrokerService : Service() {
                         })
                         MSG_KV_PUT -> {
                             val value = data.getString(KEY_KV_VALUE, "").orEmpty()
-                            if (value.toByteArray(Charsets.UTF_8).size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES) {
+                            if (value.length > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES ||
+                                value.toByteArray(Charsets.UTF_8).size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES
+                            ) {
                                 sendReply(replyTo, msg.what, Bundle().apply {
                                     putBoolean(KEY_OK, false)
                                     putString(KEY_ERROR, "VALUE_TOO_LARGE")
@@ -249,10 +268,20 @@ class CashDriveBrokerService : Service() {
                             sendReply(replyTo, msg.what, Bundle().apply { putBoolean(KEY_OK, true) })
                         }
                     }
-                } catch (t: Throwable) {
+                } catch (_: SecurityException) {
                     sendReply(replyTo, msg.what, Bundle().apply {
                         putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, t.message ?: "KV_ERROR")
+                        putString(KEY_ERROR, "KV_QUOTA_OR_SECURITY_ERROR")
+                    })
+                } catch (_: IllegalArgumentException) {
+                    sendReply(replyTo, msg.what, Bundle().apply {
+                        putBoolean(KEY_OK, false)
+                        putString(KEY_ERROR, "KV_LIMIT_EXCEEDED")
+                    })
+                } catch (_: Exception) {
+                    sendReply(replyTo, msg.what, Bundle().apply {
+                        putBoolean(KEY_OK, false)
+                        putString(KEY_ERROR, "KV_ERROR")
                     })
                 }
             }
@@ -261,34 +290,39 @@ class CashDriveBrokerService : Service() {
                 val session = activeSessions[nonce] ?: return
                 if (!session.failureCapsuleEnabled) return
                 val rawJson = data.getString(KEY_CAPSULE_JSON, "").orEmpty()
-                if (rawJson.isEmpty() || rawJson.toByteArray(Charsets.UTF_8).size > CashDriveFailureCapsulePolicy.MAX_CAPSULE_BYTES) {
+                if (rawJson.isEmpty() ||
+                    rawJson.length > CashDriveFailureCapsulePolicy.MAX_CAPSULE_BYTES ||
+                    rawJson.toByteArray(Charsets.UTF_8).size > CashDriveFailureCapsulePolicy.MAX_CAPSULE_BYTES
+                ) {
                     return
                 }
                 runCatching {
-                    val obj = org.json.JSONObject(rawJson)
-                    val arr = obj.optJSONArray("events") ?: org.json.JSONArray()
+                    val obj = CashDriveJson.parseObject(rawJson)
+                    val arr = obj["events"] as? List<*> ?: emptyList<Any?>()
                     val samples = mutableListOf<CashDriveFailureCapsulePolicy.PointerTickSample>()
-                    val capCount = minOf(arr.length(), CashDriveFailureCapsulePolicy.MAX_RING_EVENTS)
+                    val capCount = minOf(arr.size, CashDriveFailureCapsulePolicy.MAX_RING_EVENTS)
                     for (i in 0 until capCount) {
-                        val e = arr.optJSONObject(i) ?: continue
+                        val e = arr[i] as? Map<*, *> ?: continue
                         samples.add(
                             CashDriveFailureCapsulePolicy.PointerTickSample(
-                                relMs = e.optLong("t", 0L),
-                                action = e.optString("a", ""),
-                                nx = e.optDouble("x", 0.0),
-                                ny = e.optDouble("y", 0.0),
-                                frameMs = e.optDouble("f", 16.67),
+                                relMs = (e["t"] as? Number)?.toLong() ?: 0L,
+                                action = (e["a"] as? String).orEmpty(),
+                                nx = (e["x"] as? Number)?.toDouble() ?: 0.0,
+                                ny = (e["y"] as? Number)?.toDouble() ?: 0.0,
+                                frameMs = (e["f"] as? Number)?.toDouble() ?: 16.67,
                             ),
                         )
                     }
                     vaultStore.saveFailureCapsule(
                         CashDriveFailureCapsulePolicy.CapsuleRecord(
-                            capsuleId = obj.optString("capsuleId", "cap_${System.currentTimeMillis()}"),
+                            capsuleId = (obj["capsuleId"] as? String)
+                                ?.ifBlank { null }
+                                ?: "cap_${System.currentTimeMillis()}",
                             entryId = session.entryId,
-                            createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
-                            seedHex = obj.optString("seedHex", ""),
-                            exitReason = obj.optString("exitReason", "abnormal"),
-                            effectiveFps = obj.optInt("effectiveFps", 60),
+                            createdAtMs = (obj["createdAtMs"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+                            seedHex = (obj["seedHex"] as? String).orEmpty(),
+                            exitReason = (obj["exitReason"] as? String)?.ifBlank { null } ?: "abnormal",
+                            effectiveFps = (obj["effectiveFps"] as? Number)?.toInt() ?: 60,
                             events = samples,
                         ),
                         failureCapsuleEnabled = true,
@@ -321,7 +355,7 @@ class CashDriveBrokerService : Service() {
                             eventCode = "CASH_DRIVE_AUTO_QUARANTINE",
                             severity = "warning",
                             layer = "L22",
-                            detail = "entry=${session.entryId};reason=$reason",
+                            detail = "entry=${session.entryId};reason=${reason.filter { it.code >= 0x20 && it.code != 0x7F }.take(64)}",
                         )
                     }
                 }
@@ -340,7 +374,16 @@ class CashDriveBrokerService : Service() {
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
     override fun onDestroy() {
-        workerThread.quitSafely()
+        for ((nonce, _) in activeSessions.entries.toList()) {
+            activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+        }
+        pendingNonces.clear()
+        if (::workerHandler.isInitialized) {
+            workerHandler.removeCallbacksAndMessages(null)
+        }
+        if (::workerThread.isInitialized) {
+            workerThread.quitSafely()
+        }
         super.onDestroy()
     }
 }

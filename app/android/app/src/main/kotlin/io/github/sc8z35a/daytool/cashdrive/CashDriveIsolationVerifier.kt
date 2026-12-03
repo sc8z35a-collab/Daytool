@@ -32,8 +32,8 @@ object CashDriveIsolationVerifier {
                 ComponentName(pkg, CashDriveRunnerActivity::class.java.name),
                 0,
             )
-            !info.exported && info.processName == "$pkg${DaytoolApplication.CASH_DRIVE_PROCESS_SUFFIX}"
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && info.processName == "$pkg${DaytoolApplication.CASH_DRIVE_PROCESS_SUFFIX}"
+        } catch (_: Exception) {
             false
         }
 
@@ -42,8 +42,8 @@ object CashDriveIsolationVerifier {
                 ComponentName(pkg, CashDriveBrokerService::class.java.name),
                 0,
             )
-            !info.exported && info.processName == pkg
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && info.processName == pkg
+        } catch (_: Exception) {
             false
         }
 
@@ -52,8 +52,8 @@ object CashDriveIsolationVerifier {
                 ComponentName(pkg, CashDriveQuarantineService::class.java.name),
                 0,
             )
-            !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
-        } catch (_: Throwable) {
+            info.isEnabled && !info.exported && (info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
+        } catch (_: Exception) {
             false
         }
 

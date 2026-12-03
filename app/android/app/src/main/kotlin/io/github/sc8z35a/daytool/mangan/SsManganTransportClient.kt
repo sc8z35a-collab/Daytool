@@ -34,7 +34,9 @@ class SsManganTransportClient(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5_000
         private const val READ_TIMEOUT_MS = 8_000
+        private const val TOTAL_READ_DEADLINE_MS = 20_000L
         private const val MAX_REDIRECTS = 3
+        private const val MAX_QUERY_CHARS = 512
         private const val ACCEPT_LANG_JP = "ja-JP,ja;q=0.9"
         private const val GENERIC_UA = "Mozilla/5.0 (Linux; Android 16; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
         private val SENSITIVE_HEADERS = setOf("x-subscription-token", "authorization", "cookie", "proxy-authorization")
@@ -43,13 +45,20 @@ class SsManganTransportClient(
             return try {
                 val a = java.net.URI(urlA)
                 val b = java.net.URI(urlB)
-                val portA = if (a.port != -1) a.port else if (a.scheme.equals("https", true)) 443 else 80
-                val portB = if (b.port != -1) b.port else if (b.scheme.equals("https", true)) 443 else 80
-                a.scheme.equals(b.scheme, ignoreCase = true) &&
-                    a.host != null &&
+                val schemeA = a.scheme?.lowercase(java.util.Locale.ROOT) ?: return false
+                val schemeB = b.scheme?.lowercase(java.util.Locale.ROOT) ?: return false
+                if (schemeA != schemeB) return false
+                val defaultPort = when (schemeA) {
+                    "https" -> 443
+                    "http" -> 80
+                    else -> return false
+                }
+                val portA = if (a.port != -1) a.port else defaultPort
+                val portB = if (b.port != -1) b.port else defaultPort
+                a.host != null &&
                     a.host.equals(b.host, ignoreCase = true) &&
                     portA == portB
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 false
             }
         }
@@ -60,7 +69,7 @@ class SsManganTransportClient(
             headers: Map<String, String>,
         ): Map<String, String> {
             if (sameOrigin(initialUrl, targetUrl)) return headers
-            return headers.filterKeys { it.lowercase() !in SENSITIVE_HEADERS }
+            return headers.filterKeys { it.lowercase(java.util.Locale.ROOT) !in SENSITIVE_HEADERS }
         }
 
         internal fun hasControlChars(s: String): Boolean = s.any { it.code < 0x20 || it.code == 0x7F }
@@ -110,7 +119,7 @@ class SsManganTransportClient(
      * into the Rust loopback proxy cache.
      */
     fun resolveHostViaDoh(host: String): List<String> {
-        val cleanHost = host.trim().lowercase()
+        val cleanHost = host.trim().lowercase(java.util.Locale.ROOT)
         if (cleanHost.isEmpty() || cleanHost.length > 253 || !cleanHost.contains('.') ||
             hasControlChars(cleanHost) || cleanHost.any { it.isWhitespace() } ||
             SsManganGatePolicy.isPrivateOrLoopbackHost(cleanHost)
@@ -140,12 +149,17 @@ class SsManganTransportClient(
                 return emptyList()
             }
             val respBytes = readBounded(conn.inputStream, 4096)
-            val ips = SsManganNativeBridge.parseDnsResponse(respBytes)
+            val ips = try {
+                SsManganNativeBridge.parseDnsResponse(respBytes)
+                    .filter { !SsManganGatePolicy.isPrivateOrLoopbackHost(it) }
+            } finally {
+                respBytes.fill(0)
+            }
             if (ips.isNotEmpty()) {
                 SsManganNativeBridge.putDohIps(cleanHost, ips)
             }
             ips
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             emptyList()
         } finally {
             conn.disconnect()
@@ -168,7 +182,9 @@ class SsManganTransportClient(
     fun executeJsonMetaSearch(query: String, category: String = "web"): MetaSearchOutput {
         val startedNs = System.nanoTime()
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) throw IllegalArgumentException("EMPTY_QUERY")
+        if (trimmed.isEmpty() || trimmed.length > MAX_QUERY_CHARS || hasControlChars(trimmed)) {
+            throw IllegalArgumentException("INVALID_OR_EMPTY_QUERY")
+        }
         val proxy = requireEgressOrThrow()
         val combined = JSONArray()
         val enginesUsed = mutableListOf<String>()
@@ -183,7 +199,7 @@ class SsManganTransportClient(
                 enginesUsed.add("brave_api")
             } catch (se: SecurityException) {
                 lastSecurityError = se
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
             }
         }
         if (config.hasCustomSearxng) {
@@ -195,7 +211,7 @@ class SsManganTransportClient(
                 enginesUsed.add("searxng")
             } catch (se: SecurityException) {
                 lastSecurityError = se
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
             }
         }
         if (enginesUsed.isEmpty()) {
@@ -235,33 +251,37 @@ class SsManganTransportClient(
                 "X-Subscription-Token" to apiKey,
             ),
         ).bytes
-        val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "json", bytes)
-        if (!verdict.allowed) {
-            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
-            throw SecurityException("QUARANTINE_REJECTED:${verdict.error}")
-        }
-        onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
+        try {
+            val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "json", bytes)
+            if (!verdict.allowed) {
+                onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
+                throw SecurityException("QUARANTINE_REJECTED:${verdict.error}")
+            }
+            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
 
-        val root = JSONObject(String(bytes, Charsets.UTF_8))
-        val items = when (category) {
-            "news", "images" -> root.optJSONArray("results") ?: JSONArray()
-            else -> root.optJSONObject("web")?.optJSONArray("results") ?: JSONArray()
+            val root = JSONObject(String(bytes, Charsets.UTF_8))
+            val items = when (category) {
+                "news", "images" -> root.optJSONArray("results") ?: JSONArray()
+                else -> root.optJSONObject("web")?.optJSONArray("results") ?: JSONArray()
+            }
+            val out = JSONArray()
+            for (i in 0 until minOf(items.length(), 100)) {
+                val it = items.optJSONObject(i) ?: continue
+                val u = it.optString("url", "")
+                if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(u)) continue
+                out.put(
+                    JSONObject()
+                        .put("title", it.optString("title", u).take(256))
+                        .put("url", u)
+                        .put("snippet", it.optString("description", "").take(512))
+                        .put("engine", "brave")
+                        .put("rank_index", i + 1),
+                )
+            }
+            return out
+        } finally {
+            bytes.fill(0)
         }
-        val out = JSONArray()
-        for (i in 0 until items.length()) {
-            val it = items.optJSONObject(i) ?: continue
-            val u = it.optString("url", "")
-            if (u.isEmpty()) continue
-            out.put(
-                JSONObject()
-                    .put("title", it.optString("title", u))
-                    .put("url", u)
-                    .put("snippet", it.optString("description", ""))
-                    .put("engine", "brave")
-                    .put("rank_index", i + 1),
-            )
-        }
-        return out
     }
 
     private fun fetchSearxngJsonApi(query: String, category: String, proxy: Proxy): JSONArray {
@@ -282,30 +302,34 @@ class SsManganTransportClient(
             maxBytes = SsManganGatePolicy.MAX_JSON_BYTES,
             extraHeaders = mapOf("Accept" to "application/json"),
         ).bytes
-        val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "json", bytes)
-        if (!verdict.allowed) {
-            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
-            throw SecurityException("QUARANTINE_REJECTED:${verdict.error}")
-        }
-        onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
+        try {
+            val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "json", bytes)
+            if (!verdict.allowed) {
+                onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
+                throw SecurityException("QUARANTINE_REJECTED:${verdict.error}")
+            }
+            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
 
-        val root = JSONObject(String(bytes, Charsets.UTF_8))
-        val items = root.optJSONArray("results") ?: JSONArray()
-        val out = JSONArray()
-        for (i in 0 until items.length()) {
-            val it = items.optJSONObject(i) ?: continue
-            val u = it.optString("url", "")
-            if (u.isEmpty()) continue
-            out.put(
-                JSONObject()
-                    .put("title", it.optString("title", u))
-                    .put("url", u)
-                    .put("snippet", it.optString("content", ""))
-                    .put("engine", it.optString("engine", "searxng"))
-                    .put("rank_index", i + 1),
-            )
+            val root = JSONObject(String(bytes, Charsets.UTF_8))
+            val items = root.optJSONArray("results") ?: JSONArray()
+            val out = JSONArray()
+            for (i in 0 until minOf(items.length(), 100)) {
+                val it = items.optJSONObject(i) ?: continue
+                val u = it.optString("url", "")
+                if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(u)) continue
+                out.put(
+                    JSONObject()
+                        .put("title", it.optString("title", u).take(256))
+                        .put("url", u)
+                        .put("snippet", it.optString("content", "").take(512))
+                        .put("engine", it.optString("engine", "searxng").take(64))
+                        .put("rank_index", i + 1),
+                )
+            }
+            return out
+        } finally {
+            bytes.fill(0)
         }
-        return out
     }
 
     /**
@@ -333,6 +357,9 @@ class SsManganTransportClient(
             throw SecurityException("AIRLOCK_URL_BLOCKED:$reason")
         }
         val normalizedUrl = check?.optString("normalized_url", targetUrl)?.ifEmpty { targetUrl } ?: targetUrl
+        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(normalizedUrl)) {
+            throw SecurityException("AIRLOCK_DISALLOWED_URL")
+        }
 
         val fetched = fetchHttpsBytesWithRedirectGuard(
             initialUrl = normalizedUrl,
@@ -341,21 +368,25 @@ class SsManganTransportClient(
             extraHeaders = mapOf("Accept" to "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"),
         )
         val rawHtml = fetched.bytes
-        val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "html", rawHtml)
-        if (!verdict.allowed) {
-            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
-            throw SecurityException("AIRLOCK_QUARANTINE_REJECTED:${verdict.error}")
-        }
-        onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
+        return try {
+            val verdict = SsManganQuarantineCoordinator.inspectBytesFailClosed(context, "html", rawHtml)
+            if (!verdict.allowed) {
+                onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_REJECTED, 0, 1)
+                throw SecurityException("AIRLOCK_QUARANTINE_REJECTED:${verdict.error}")
+            }
+            onDiag(SsManganGatePolicy.DiagEventCode.QUARANTINE_PASSED, 0, verdict.sizeBytes)
 
-        val doc = SsManganNativeBridge.sanitizeAirlock(fetched.finalUrl, rawHtml)
-            ?: throw IllegalStateException("AIRLOCK_SANITIZER_UNAVAILABLE")
-        val elapsed = ((System.nanoTime() - startedNs) / 1_000_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
-        onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_RENDERED, elapsed, rawHtml.size)
-        if (doc.optBoolean("likely_requires_webview_elevation", false)) {
-            onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_SPA_HINT, 0, 1)
+            val doc = SsManganNativeBridge.sanitizeAirlock(fetched.finalUrl, rawHtml)
+                ?: throw IllegalStateException("AIRLOCK_SANITIZER_UNAVAILABLE")
+            val elapsed = ((System.nanoTime() - startedNs) / 1_000_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+            onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_RENDERED, elapsed, rawHtml.size)
+            if (doc.optBoolean("likely_requires_webview_elevation", false)) {
+                onDiag(SsManganGatePolicy.DiagEventCode.AIRLOCK_SPA_HINT, 0, 1)
+            }
+            doc
+        } finally {
+            rawHtml.fill(0)
         }
-        return doc
     }
 
     private fun fetchHttpsBytesWithRedirectGuard(
@@ -366,6 +397,10 @@ class SsManganTransportClient(
     ): FetchedResponse {
         var current = initialUrl
         for (hop in 0..MAX_REDIRECTS) {
+            if (!probeEgress().allowed) {
+                onDiag(SsManganGatePolicy.DiagEventCode.EGRESS_BLOCKED_FAIL_CLOSED, 0, 1)
+                throw SecurityException("FAIL_CLOSED_NO_ANONYMOUS_EGRESS")
+            }
             if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(current)) {
                 throw SecurityException("DISALLOWED_URL_OR_REDIRECT_TARGET")
             }
@@ -393,12 +428,12 @@ class SsManganTransportClient(
                 val code = conn.responseCode
                 if (code in 301..308) {
                     val loc = conn.getHeaderField("Location").orEmpty()
-                    if (loc.isEmpty() || hop == MAX_REDIRECTS) {
+                    if (loc.isEmpty() || hasControlChars(loc) || hop == MAX_REDIRECTS) {
                         throw SecurityException("REDIRECT_BLOCKED_OR_LIMIT_EXCEEDED")
                     }
                     val nextUrl = try {
                         URL(URL(current), loc).toString()
-                    } catch (_: Throwable) {
+                    } catch (_: Exception) {
                         throw SecurityException("MALFORMED_REDIRECT_LOCATION")
                     }
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(nextUrl)) {
@@ -418,6 +453,10 @@ class SsManganTransportClient(
                     runCatching { conn.errorStream?.close() }
                     throw IllegalStateException("HTTP_STATUS_$code")
                 }
+                val contentLength = conn.contentLengthLong
+                if (contentLength > maxBytes.toLong()) {
+                    throw SecurityException("RESPONSE_EXCEEDS_MAX_BYTES")
+                }
                 return FetchedResponse(readBounded(conn.inputStream, maxBytes), current)
             } finally {
                 conn.disconnect()
@@ -430,16 +469,25 @@ class SsManganTransportClient(
         val bos = ByteArrayOutputStream()
         val buf = ByteArray(16_384)
         var total = 0L
-        stream.use { input ->
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                total += n
-                if (total > maxBytes.toLong()) {
-                    throw SecurityException("RESPONSE_EXCEEDS_MAX_BYTES")
+        val deadlineNs = System.nanoTime() + TOTAL_READ_DEADLINE_MS * 1_000_000L
+        try {
+            stream.use { input ->
+                while (true) {
+                    if (System.nanoTime() > deadlineNs) {
+                        throw SecurityException("RESPONSE_READ_DEADLINE_EXCEEDED")
+                    }
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes.toLong()) {
+                        throw SecurityException("RESPONSE_EXCEEDS_MAX_BYTES")
+                    }
+                    bos.write(buf, 0, n)
                 }
-                bos.write(buf, 0, n)
             }
+        } finally {
+            buf.fill(0)
         }
         return bos.toByteArray()
     }
@@ -452,7 +500,7 @@ class SsManganTransportClient(
                 val active = cm.activeNetwork ?: return false
                 val caps = cm.getNetworkCapabilities(active) ?: return false
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 false
             }
         }

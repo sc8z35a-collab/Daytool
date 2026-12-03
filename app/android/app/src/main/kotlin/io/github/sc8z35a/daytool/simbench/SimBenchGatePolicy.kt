@@ -176,7 +176,7 @@ object SimBenchGatePolicy {
         if (!is64Bit) {
             reasons += "REQUIRES_64BIT_ABI"
         }
-        val normalizedTier = trustTier.trim().lowercase(java.util.Locale.US)
+        val normalizedTier = trustTier.trim().lowercase(java.util.Locale.ROOT)
         if (normalizedTier == "tier_d") {
             reasons += "SECUA_Z2_TIER_D_LOCKDOWN"
         } else if (normalizedTier != "tier_a" && normalizedTier != "tier_b" && normalizedTier != "tier_c") {
@@ -194,10 +194,13 @@ object SimBenchGatePolicy {
     )
 
     fun evaluateMemoryBudget(usedBytes: Long): MemoryCheck {
-        val safeUsed = usedBytes.coerceAtLeast(0L)
+        // Negative byte counts indicate signed integer overflow or corrupted telemetry; fail closed.
+        if (usedBytes < 0L) {
+            return MemoryCheck(withinHardCap = false, softWarning = true)
+        }
         return MemoryCheck(
-            withinHardCap = safeUsed <= HARD_RAM_BYTES,
-            softWarning = safeUsed >= SOFT_RAM_BYTES,
+            withinHardCap = usedBytes <= HARD_RAM_BYTES,
+            softWarning = usedBytes >= SOFT_RAM_BYTES,
         )
     }
 
@@ -232,7 +235,7 @@ object SimBenchGatePolicy {
                 .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
                 .decode(java.nio.ByteBuffer.wrap(rawBytes))
                 .toString()
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return QuarantineInspection(false, sha, rawBytes.size, "INVALID_UTF8")
         }
         val trimmed = text.trim()
@@ -240,7 +243,9 @@ object SimBenchGatePolicy {
             return QuarantineInspection(false, sha, rawBytes.size, "ROOT_MUST_BE_JSON_OBJECT")
         }
 
+        val stack = CharArray(MAX_JSON_NESTING_DEPTH)
         var depth = 0
+        var rootClosed = false
         var inString = false
         var escaped = false
         val bareToken = StringBuilder()
@@ -258,6 +263,14 @@ object SimBenchGatePolicy {
                     escaped = true
                 } else if (ch == '"') {
                     inString = false
+                } else if (ch.code < 0x20) {
+                    return QuarantineInspection(false, sha, rawBytes.size, "UNESCAPED_CONTROL_CHAR")
+                }
+                continue
+            }
+            if (rootClosed) {
+                if (!ch.isWhitespace()) {
+                    return QuarantineInspection(false, sha, rawBytes.size, "TRAILING_JSON_CONTENT")
                 }
                 continue
             }
@@ -269,15 +282,19 @@ object SimBenchGatePolicy {
             when (ch) {
                 '"' -> inString = true
                 '{', '[' -> {
-                    depth += 1
-                    if (depth > MAX_JSON_NESTING_DEPTH) {
+                    if (depth >= MAX_JSON_NESTING_DEPTH) {
                         return QuarantineInspection(false, sha, rawBytes.size, "JSON_DEPTH_EXCEEDED_24")
                     }
+                    stack[depth] = if (ch == '{') '}' else ']'
+                    depth += 1
                 }
                 '}', ']' -> {
-                    depth -= 1
-                    if (depth < 0) {
+                    if (depth <= 0 || stack[depth - 1] != ch) {
                         return QuarantineInspection(false, sha, rawBytes.size, "UNBALANCED_JSON")
+                    }
+                    depth -= 1
+                    if (depth == 0) {
+                        rootClosed = true
                     }
                 }
             }
@@ -285,7 +302,7 @@ object SimBenchGatePolicy {
         if (isForbiddenBareToken()) {
             return QuarantineInspection(false, sha, rawBytes.size, "NON_FINITE_NUMBER_FORBIDDEN")
         }
-        if (depth != 0 || inString) {
+        if (depth != 0 || inString || !rootClosed) {
             return QuarantineInspection(false, sha, rawBytes.size, "TRUNCATED_JSON")
         }
         if (trimmed.contains("<script", ignoreCase = true)) {
@@ -301,21 +318,33 @@ object SimBenchGatePolicy {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
         val sb = StringBuilder(digest.size * 2)
         for (b in digest) {
-            sb.append(String.format(java.util.Locale.US, "%02x", b.toInt() and 0xFF))
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b.toInt() and 0xFF))
         }
         return sb.toString()
     }
 
+    private fun isLowerHexChar(ch: Char): Boolean =
+        (ch in '0'..'9') || (ch in 'a'..'f')
+
     fun constantTimeSha256Equals(a: String, b: String): Boolean {
-        val la = a.trim().lowercase()
-        val lb = b.trim().lowercase()
+        val la = a.trim().lowercase(java.util.Locale.ROOT)
+        val lb = b.trim().lowercase(java.util.Locale.ROOT)
         if (la.length != 64 || lb.length != 64) return false
         var diff = 0
+        var invalidHex = 0
         for (i in 0 until 64) {
-            diff = diff or (la[i].code xor lb[i].code)
+            val ca = la[i]
+            val cb = lb[i]
+            if (!isLowerHexChar(ca) || !isLowerHexChar(cb)) {
+                invalidHex = 1
+            }
+            diff = diff or (ca.code xor cb.code)
         }
-        return diff == 0
+        return diff == 0 && invalidHex == 0
     }
+
+    private val DIAG_CODE_SANITIZE_REGEX = Regex("[^A-Za-z0-9_:-]")
+    private val DIAG_DETAIL_SANITIZE_REGEX = Regex("[^A-Za-z0-9_.:,=/-]")
 
     data class DiagEntry(
         val timestampMs: Long,
@@ -336,8 +365,8 @@ object SimBenchGatePolicy {
 
         @Synchronized
         fun record(code: String, detail: String = "") {
-            val safeCode = code.replace(Regex("[^A-Za-z0-9_:-]"), "_").take(48)
-            val safeDetail = detail.replace(Regex("[^A-Za-z0-9_.:,=/-]"), "_").take(96)
+            val safeCode = code.replace(DIAG_CODE_SANITIZE_REGEX, "_").take(48)
+            val safeDetail = detail.replace(DIAG_DETAIL_SANITIZE_REGEX, "_").take(96)
             while (deque.size >= safeMaxEntries) {
                 deque.removeFirst()
             }

@@ -53,25 +53,34 @@ object SimBenchIsolationVerifier {
         val workerInfo = runCatching {
             pm.getActivityInfo(ComponentName(pkg, SimBenchActivity::class.java.name), 0)
         }.getOrNull()
-        val workerIsolated = workerInfo?.processName == "$pkg:sim_worker"
-        val workerNotExported = workerInfo != null && !workerInfo.exported
+        val workerIsolated = workerInfo != null &&
+            workerInfo.isEnabled &&
+            workerInfo.processName == "$pkg:sim_worker"
+        val workerNotExported = workerInfo != null && workerInfo.isEnabled && !workerInfo.exported
 
         val quarantineInfo = runCatching {
             pm.getServiceInfo(ComponentName(pkg, SimQuarantineService::class.java.name), 0)
         }.getOrNull()
         val quarantineIsolated = quarantineInfo != null &&
+            quarantineInfo.isEnabled &&
             !quarantineInfo.exported &&
             (quarantineInfo.flags and ServiceInfo.FLAG_ISOLATED_PROCESS) != 0
 
         val brokerInfo = runCatching {
             pm.getServiceInfo(ComponentName(pkg, SimBenchBrokerService::class.java.name), 0)
         }.getOrNull()
-        val brokerNotExported = brokerInfo != null && !brokerInfo.exported
+        val brokerNotExported = brokerInfo != null &&
+            brokerInfo.isEnabled &&
+            !brokerInfo.exported &&
+            brokerInfo.processName == pkg
 
         val exportInfo = runCatching {
             pm.getServiceInfo(ComponentName(pkg, SimExportForegroundService::class.java.name), 0)
         }.getOrNull()
-        val exportNotExported = exportInfo != null && !exportInfo.exported
+        val exportNotExported = exportInfo != null &&
+            exportInfo.isEnabled &&
+            !exportInfo.exported &&
+            exportInfo.processName == pkg
 
         val requestedPerms: Set<String>? = runCatching {
             val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
