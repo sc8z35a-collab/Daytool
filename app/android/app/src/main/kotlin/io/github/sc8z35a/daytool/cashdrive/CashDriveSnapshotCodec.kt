@@ -149,32 +149,42 @@ object CashDriveSnapshotCodec {
             MAX_DECOMPRESSED_BYTES.toLong(),
             maxOf(65536L, compressed.size.toLong() * MAX_COMPRESSION_RATIO.toLong()),
         )
-        val out = ByteArrayOutputStream()
+        val out = object : ByteArrayOutputStream() {
+            fun wipe() {
+                buf.fill(0)
+                count = 0
+            }
+        }
         val buf = ByteArray(8192)
         var total = 0L
-        try {
-            GZIPInputStream(ByteArrayInputStream(compressed)).use { gis ->
-                while (true) {
-                    val n = gis.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > maxAllowedOut) {
-                        throw SecurityException("SNAPSHOT_COMPRESSION_RATIO_EXCEEDED")
-                    }
-                    out.write(buf, 0, n)
-                }
-            }
-        } catch (se: SecurityException) {
-            throw se
-        } catch (_: Throwable) {
-            throw SecurityException("SNAPSHOT_DECOMPRESS_FAILED")
-        } finally {
-            buf.fill(0)
-        }
         val root = try {
-            CashDriveJson.parseObject(out.toString(Charsets.UTF_8.name()))
-        } catch (_: Throwable) {
-            throw SecurityException("SNAPSHOT_JSON_MALFORMED")
+            try {
+                GZIPInputStream(ByteArrayInputStream(compressed)).use { gis ->
+                    while (true) {
+                        val n = gis.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        total += n
+                        if (total > maxAllowedOut) {
+                            throw SecurityException("SNAPSHOT_COMPRESSION_RATIO_EXCEEDED")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            } catch (se: SecurityException) {
+                throw se
+            } catch (_: Exception) {
+                throw SecurityException("SNAPSHOT_DECOMPRESS_FAILED")
+            } finally {
+                buf.fill(0)
+            }
+            try {
+                CashDriveJson.parseObject(out.toString(Charsets.UTF_8.name()))
+            } catch (_: Exception) {
+                throw SecurityException("SNAPSHOT_JSON_MALFORMED")
+            }
+        } finally {
+            out.wipe()
         }
         val schema = (root["schema"] as? Number)?.toInt() ?: -1
         if (schema != 1) {
@@ -190,14 +200,23 @@ object CashDriveSnapshotCodec {
             throw SecurityException("SNAPSHOT_KEY_COUNT_EXCEEDED")
         }
         val result = linkedMapOf<String, String>()
+        var totalKvBytes = 0L
         for ((k, rawVal) in kvObj) {
             if (k.length > 64 || !KV_KEY_REGEX.matches(k)) {
                 throw SecurityException("SNAPSHOT_KEY_INVALID")
             }
             val strVal = rawVal as? String ?: throw SecurityException("SNAPSHOT_VALUE_NOT_STRING")
+            val valBytes = strVal.toByteArray(Charsets.UTF_8).size
+            if (valBytes > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES) {
+                throw SecurityException("SNAPSHOT_VALUE_TOO_LARGE")
+            }
+            totalKvBytes += k.length.toLong() + valBytes.toLong()
+            if (totalKvBytes > CashDriveGatePolicy.MAX_ENTRY_KV_BYTES) {
+                throw SecurityException("SNAPSHOT_KV_QUOTA_EXCEEDED")
+            }
             result[k] = strVal
         }
-        val expectedSha = (root["kvSha256"] as? String).orEmpty().lowercase()
+        val expectedSha = (root["kvSha256"] as? String).orEmpty().lowercase(java.util.Locale.ROOT)
         val actualSha = computeCanonicalKvSha256(result.toSortedMap())
         if (expectedSha.length != 64 || !MessageDigest.isEqual(
                 expectedSha.toByteArray(Charsets.US_ASCII),
@@ -219,12 +238,24 @@ object CashDriveSnapshotCodec {
             md.update(ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(vb.size).array())
             md.update(vb)
         }
-        return md.digest().joinToString("") { "%02x".format(it) }
+        return md.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+    }
+
+    private fun utf8CodePointCount(bytes: ByteArray): Int {
+        var count = 0
+        for (b in bytes) {
+            if ((b.toInt() and 0xC0) != 0x80) {
+                count++
+            }
+        }
+        return count
     }
 
     /** Seals `.cdsave` using the stateless Rust Argon2id + Dual-AEAD JNI entrypoint. */
     fun sealWithNativeCore(entryId: String, passphrase: ByteArray, kv: Map<String, String>): ByteArray {
-        require(passphrase.size >= MIN_PASSPHRASE_CHARS) { "パスフレーズは 8 文字以上必要です" }
+        require(passphrase.size >= MIN_PASSPHRASE_CHARS && utf8CodePointCount(passphrase) >= MIN_PASSPHRASE_CHARS) {
+            "パスフレーズは 8 文字以上必要です"
+        }
         check(PassNativeBridge.isAvailable) {
             "ネイティブ暗号コア (libpass_core.so) が利用できないため .cdsave 封印を中止しました (Fail-Close)"
         }

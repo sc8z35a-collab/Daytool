@@ -14,6 +14,7 @@ internal object CashDriveJson {
 
     private const val MAX_DEPTH = 8
     private const val MAX_CONTAINER_ELEMENTS = 4096
+    private const val MAX_JSON_CHARS = 64 * 1024 * 1024
 
     fun escapeString(s: String): String {
         val sb = StringBuilder(s.length + 2)
@@ -27,9 +28,11 @@ internal object CashDriveJson {
                 '\n' -> sb.append("\\n")
                 '\r' -> sb.append("\\r")
                 '\t' -> sb.append("\\t")
+                '\u2028' -> sb.append("\\u2028")
+                '\u2029' -> sb.append("\\u2029")
                 else -> {
                     if (ch.code < 0x20) {
-                        sb.append("\\u%04x".format(java.util.Locale.US, ch.code))
+                        sb.append("\\u%04x".format(java.util.Locale.ROOT, ch.code))
                     } else {
                         sb.append(ch)
                     }
@@ -42,6 +45,9 @@ internal object CashDriveJson {
 
     @Suppress("UNCHECKED_CAST")
     fun parseObject(raw: String): Map<String, Any?> {
+        if (raw.length > MAX_JSON_CHARS) {
+            throw IllegalArgumentException("JSON payload exceeds size limit")
+        }
         val p = Parser(raw)
         val v = p.parseValue(0)
         p.skipWs()
@@ -55,8 +61,11 @@ internal object CashDriveJson {
         fun isEof(): Boolean = pos >= s.length
 
         fun skipWs() {
-            while (pos < s.length && s[pos] in charArrayOf(' ', '\t', '\r', '\n')) {
-                pos++
+            while (pos < s.length) {
+                when (s[pos]) {
+                    ' ', '\t', '\r', '\n' -> pos++
+                    else -> break
+                }
             }
         }
 
@@ -97,6 +106,9 @@ internal object CashDriveJson {
                 skipWs()
                 if (isEof() || s[pos] != '"') throw IllegalArgumentException("Expected key string")
                 val key = parseStr()
+                if (map.containsKey(key)) {
+                    throw IllegalArgumentException("Duplicate JSON key")
+                }
                 skipWs()
                 if (isEof() || s[pos] != ':') throw IllegalArgumentException("Expected ':'")
                 pos++

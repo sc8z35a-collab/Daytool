@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -55,12 +56,19 @@ class SsManganState {
 }
 
 class SsManganController extends Notifier<SsManganState> {
+  static const int _maxUBlacklistBytes = 64 * 1024;
+  static const int _maxBraveApiKeyLength = 512;
+  static final RegExp _ctrlOrSpaceRe = RegExp(r'[\s\x00-\x1F\x7F]');
+
   StreamSubscription<Map<String, dynamic>>? _eventSub;
+  bool _initialized = false;
+  int _refreshSeq = 0;
+  bool _eventRefreshInFlight = false;
 
   @override
   SsManganState build() {
     ref.onDispose(() {
-      _eventSub?.cancel();
+      unawaited(_eventSub?.cancel());
       _eventSub = null;
     });
     Future.microtask(initialize);
@@ -79,13 +87,19 @@ class SsManganController extends Notifier<SsManganState> {
   }
 
   Future<void> initialize() async {
-    if (!ref.mounted) return;
+    if (!ref.mounted || _initialized) return;
+    _initialized = true;
     final channel = ref.read(ssManganChannelProvider);
     unawaited(_eventSub?.cancel());
     _eventSub = channel.stateEvents().listen(
       (_) {
-        if (!ref.mounted) return;
-        unawaited(refresh(silent: true));
+        if (!ref.mounted || _eventRefreshInFlight) return;
+        _eventRefreshInFlight = true;
+        unawaited(
+          refresh(silent: true).whenComplete(() {
+            _eventRefreshInFlight = false;
+          }),
+        );
       },
       onError: (_) {},
     );
@@ -100,6 +114,7 @@ class SsManganController extends Notifier<SsManganState> {
 
   Future<void> refresh({bool silent = false}) async {
     if (!ref.mounted) return;
+    final seq = ++_refreshSeq;
     final channel = ref.read(ssManganChannelProvider);
     final trustTier = _resolveTrustTier();
     if (!silent) {
@@ -107,25 +122,28 @@ class SsManganController extends Notifier<SsManganState> {
     }
     try {
       final env = await channel.probeEnvironment(trustTier: trustTier);
-      if (!ref.mounted) return;
-      final diags = await channel.getZeroPiiDiagnostics();
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
+      List<SsManganDiagEntry> diags = state.diagnostics;
+      try {
+        diags = await channel.getZeroPiiDiagnostics();
+      } catch (_) {}
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         env: env,
         diagnostics: diags,
       );
     } on PlatformException catch (e) {
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         errorMessage: e.message ?? 'SS Mangan の状態確認に失敗しました',
       );
-    } catch (e) {
-      if (!ref.mounted) return;
+    } catch (_) {
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
-        errorMessage: 'SS Mangan の状態確認に失敗しました: $e',
+        errorMessage: 'SS Mangan の状態確認に失敗しました',
       );
     }
   }
@@ -144,6 +162,22 @@ class SsManganController extends Notifier<SsManganState> {
     required String uBlacklistRules,
   }) async {
     if (!ref.mounted || state.busy) return false;
+    final trimmedKey = braveApiKey?.trim() ?? '';
+    if (trimmedKey.isNotEmpty &&
+        (trimmedKey.length > _maxBraveApiKeyLength || _ctrlOrSpaceRe.hasMatch(trimmedKey))) {
+      state = state.copyWith(
+        errorMessage: 'Brave Search API キーの形式が不正です（空白・制御文字を含まず 512 文字以内）',
+        clearStatus: true,
+      );
+      return false;
+    }
+    if (utf8.encode(uBlacklistRules).length > _maxUBlacklistBytes) {
+      state = state.copyWith(
+        errorMessage: 'uBlacklist ルールが上限（64 KiB）を超過しています',
+        clearStatus: true,
+      );
+      return false;
+    }
     if (!SsManganConfig.isValidCustomSearxngUrl(customSearxngUrl)) {
       state = state.copyWith(
         errorMessage: 'SearXNG URL はパブリック HTTPS URL のみ設定できます',
@@ -163,28 +197,38 @@ class SsManganController extends Notifier<SsManganState> {
       return false;
     }
 
+    final effectiveClearBraveKey = clearBraveApiKey && trimmedKey.isEmpty;
     final channel = ref.read(ssManganChannelProvider);
     final trustTier = _resolveTrustTier();
+    final seq = ++_refreshSeq;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await channel.saveConfig(
         webSearchPreset: webSearchPreset,
         dohResolver: dohResolver,
-        braveApiKey: braveApiKey,
-        clearBraveApiKey: clearBraveApiKey,
+        braveApiKey: trimmedKey.isEmpty ? null : trimmedKey,
+        clearBraveApiKey: effectiveClearBraveKey,
         customSearxngUrl: customSearxngUrl,
         externalProxyType: externalProxyType,
         externalProxyHost: externalProxyHost,
-        externalProxyPort: externalProxyPort,
+        externalProxyPort: externalProxyType == SsManganProxyType.none ? 0 : externalProxyPort,
         airlockDefaultEnabled: airlockDefaultEnabled,
         fingerprintObserverEnabled: fingerprintObserverEnabled,
         uBlacklistRules: uBlacklistRules,
       );
       if (!ref.mounted) return false;
-      final env = await channel.probeEnvironment(trustTier: trustTier);
-      if (!ref.mounted) return false;
-      final diags = await channel.getZeroPiiDiagnostics();
-      if (!ref.mounted) return false;
+      SsManganEnvironment? env = state.env;
+      List<SsManganDiagEntry> diags = state.diagnostics;
+      try {
+        final refreshedEnv = await channel.probeEnvironment(trustTier: trustTier);
+        if (!ref.mounted) return false;
+        final refreshedDiags = await channel.getZeroPiiDiagnostics();
+        if (!ref.mounted) return false;
+        if (seq == _refreshSeq) {
+          env = refreshedEnv;
+          diags = refreshedDiags;
+        }
+      } catch (_) {}
       state = state.copyWith(
         busy: false,
         env: env,
@@ -199,11 +243,11 @@ class SsManganController extends Notifier<SsManganState> {
         errorMessage: e.message ?? '設定の保存に失敗しました',
       );
       return false;
-    } catch (e) {
+    } catch (_) {
       if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
-        errorMessage: '設定の保存に失敗しました: $e',
+        errorMessage: '設定の保存に失敗しました',
       );
       return false;
     }
@@ -211,13 +255,23 @@ class SsManganController extends Notifier<SsManganState> {
 
   Future<void> launchSession() async {
     if (!ref.mounted || state.busy) return;
+    if (state.env?.launchAllowed != true) {
+      state = state.copyWith(
+        errorMessage: '匿名出口および安全要件を満たすまで隔離セッションを起動できません',
+        clearStatus: true,
+      );
+      return;
+    }
     final channel = ref.read(ssManganChannelProvider);
     final trustTier = _resolveTrustTier();
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await channel.launchSession(trustTier: trustTier);
       if (!ref.mounted) return;
-      final diags = await channel.getZeroPiiDiagnostics();
+      List<SsManganDiagEntry> diags = state.diagnostics;
+      try {
+        diags = await channel.getZeroPiiDiagnostics();
+      } catch (_) {}
       if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
@@ -230,45 +284,57 @@ class SsManganController extends Notifier<SsManganState> {
         busy: false,
         errorMessage: e.message ?? '隔離セッションの起動が中断されました',
       );
-    } catch (e) {
+    } catch (_) {
       if (!ref.mounted) return;
       state = state.copyWith(
         busy: false,
-        errorMessage: '隔離セッションの起動に失敗しました: $e',
+        errorMessage: '隔離セッションの起動に失敗しました',
       );
     }
   }
 
-  Future<void> wipeAllData() async {
-    if (!ref.mounted || state.busy) return;
+  Future<bool> wipeAllData() async {
+    if (!ref.mounted || state.busy) return false;
     final channel = ref.read(ssManganChannelProvider);
     final trustTier = _resolveTrustTier();
+    final seq = ++_refreshSeq;
     state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       await channel.wipeAllData();
-      if (!ref.mounted) return;
-      final env = await channel.probeEnvironment(trustTier: trustTier);
-      if (!ref.mounted) return;
-      final diags = await channel.getZeroPiiDiagnostics();
-      if (!ref.mounted) return;
+      if (!ref.mounted) return false;
+      SsManganEnvironment? env = state.env;
+      List<SsManganDiagEntry> diags = const [];
+      try {
+        final refreshedEnv = await channel.probeEnvironment(trustTier: trustTier);
+        if (!ref.mounted) return false;
+        final refreshedDiags = await channel.getZeroPiiDiagnostics();
+        if (!ref.mounted) return false;
+        if (seq == _refreshSeq) {
+          env = refreshedEnv;
+          diags = refreshedDiags;
+        }
+      } catch (_) {}
       state = state.copyWith(
         busy: false,
         env: env,
         diagnostics: diags,
         statusMessage: 'SS Mangan の設定鍵・BYOKキー・WebView 残留ディレクトリを完全消去しました',
       );
+      return true;
     } on PlatformException catch (e) {
-      if (!ref.mounted) return;
+      if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
         errorMessage: e.message ?? '完全消去に失敗しました',
       );
-    } catch (e) {
-      if (!ref.mounted) return;
+      return false;
+    } catch (_) {
+      if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
-        errorMessage: '完全消去に失敗しました: $e',
+        errorMessage: '完全消去に失敗しました',
       );
+      return false;
     }
   }
 

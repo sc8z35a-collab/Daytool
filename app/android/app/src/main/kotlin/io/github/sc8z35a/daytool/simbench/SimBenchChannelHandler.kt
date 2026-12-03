@@ -46,19 +46,28 @@ class SimBenchChannelHandler(
 
     private val context: Context = activity.applicationContext
     private val main = Handler(Looper.getMainLooper())
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "simbench-main-worker") }
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "simbench-main-worker").apply { isDaemon = true }
+    }
     private val vaultStore = SimBenchVaultStore(context)
+    private val methodChannel = MethodChannel(messenger, CH_METHODS)
+    private val eventChannel = EventChannel(messenger, CH_EVENTS)
+    private val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val securedByHandler = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
     private var eventSink: EventChannel.EventSink? = null
     @Volatile
     private var activeAuthCancel: CancellationSignal? = null
+    @Volatile
+    private var pendingAuthResult: MethodChannel.Result? = null
 
     private val stateListener: () -> Unit = {
         emit(mapOf("type" to "simbench_state_changed"))
     }
 
     init {
-        MethodChannel(messenger, CH_METHODS).setMethodCallHandler(this)
-        EventChannel(messenger, CH_EVENTS).setStreamHandler(object : EventChannel.StreamHandler {
+        methodChannel.setMethodCallHandler(this)
+        eventChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                 eventSink = events
             }
@@ -71,6 +80,7 @@ class SimBenchChannelHandler(
         SimExportForegroundService.onExportEvent = { payload -> emit(payload) }
         runCatching {
             worker.execute {
+                if (disposed.get()) return@execute
                 runCatching {
                     val swept = vaultStore.sweepOrphanTempFiles()
                     if (swept > 0) {
@@ -81,21 +91,68 @@ class SimBenchChannelHandler(
         }
     }
 
+    private fun singleShot(delegate: MethodChannel.Result): MethodChannel.Result {
+        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        return object : MethodChannel.Result {
+            override fun success(res: Any?) {
+                if (!replied.compareAndSet(false, true)) return
+                main.post { runCatching { delegate.success(res) } }
+            }
+
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                if (!replied.compareAndSet(false, true)) return
+                main.post { runCatching { delegate.error(errorCode, errorMessage, errorDetails) } }
+            }
+
+            override fun notImplemented() {
+                if (!replied.compareAndSet(false, true)) return
+                main.post { runCatching { delegate.notImplemented() } }
+            }
+        }
+    }
+
+    private fun resolveEffectiveTrustTier(requestedTier: String): String {
+        fun rank(tier: String): Int = when (tier.trim().lowercase(java.util.Locale.ROOT)) {
+            "tier_a" -> 0
+            "tier_b" -> 1
+            "tier_c" -> 2
+            "tier_d" -> 3
+            else -> 4
+        }
+        val nativeTier = runCatching {
+            (securityEngine.getSecurityPostureSummary()["trustTier"] as? String).orEmpty()
+        }.getOrDefault("tier_d")
+        return if (rank(nativeTier) >= rank(requestedTier)) nativeTier else requestedTier
+    }
+
     private fun emit(payload: Map<String, Any?>) {
-        main.post { runCatching { eventSink?.success(payload) } }
+        if (disposed.get()) return
+        main.post {
+            if (!disposed.get()) {
+                runCatching { eventSink?.success(payload) }
+            }
+        }
     }
 
     private fun runWorker(result: MethodChannel.Result, errorCode: String, block: () -> Unit) {
+        if (disposed.get()) {
+            result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+            return
+        }
         try {
             worker.execute {
+                if (disposed.get()) {
+                    result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+                    return@execute
+                }
                 try {
                     block()
-                } catch (t: Throwable) {
-                    main.post { result.error(errorCode, t.message, null) }
+                } catch (t: Exception) {
+                    result.error(errorCode, t.message, null)
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            main.post { result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null) }
+            result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
         }
     }
 
@@ -104,30 +161,49 @@ class SimBenchChannelHandler(
     }
 
     fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
         SimBenchBrokerService.unregisterStateChangeListener(stateListener)
         SimExportForegroundService.onExportEvent = null
+        methodChannel.setMethodCallHandler(null)
+        eventChannel.setStreamHandler(null)
         eventSink = null
+        if (securedByHandler.compareAndSet(true, false)) {
+            runCatching { SecurityEngine.setScreenProtection(activity, false) }
+        }
         activeAuthCancel?.let { runCatching { it.cancel() } }
         activeAuthCancel = null
+        val pending = pendingAuthResult
+        pendingAuthResult = null
+        pending?.error("AUTH_CANCELLED", "Activity disposed", null)
         worker.shutdownNow()
+        main.removeCallbacksAndMessages(null)
     }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+    override fun onMethodCall(call: MethodCall, rawResult: MethodChannel.Result) {
+        val result = singleShot(rawResult)
+        if (disposed.get()) {
+            result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+            return
+        }
         when (call.method) {
             "enterShell" -> {
                 lockPassVaultNow("enter_simbench")
-                SecurityEngine.setScreenProtection(activity, true)
+                if (securedByHandler.compareAndSet(false, true)) {
+                    SecurityEngine.setScreenProtection(activity, true)
+                }
                 result.success(true)
             }
             "leaveShell" -> {
-                SecurityEngine.setScreenProtection(activity, false)
+                if (securedByHandler.compareAndSet(true, false)) {
+                    SecurityEngine.setScreenProtection(activity, false)
+                }
                 result.success(true)
             }
             "probeEnvironment" -> {
                 val trustTier = call.argument<String>("trustTier") ?: "tier_c"
                 runWorker(result, "PROBE_FAILED") {
                     val env = buildEnvironmentMap(trustTier)
-                    main.post { result.success(env) }
+                    result.success(env)
                 }
             }
             "listPresets" -> {
@@ -139,10 +215,10 @@ class SimBenchChannelHandler(
                 val optoThermalArg = call.argument<Boolean>("optoThermalEnabled")
                 val modalAudioArg = call.argument<Boolean>("modalAudioEnabled")
                 val lockPhysicsArg = call.argument<Boolean>("lockAuthoredPhysics")
-                val slowMotionArg = call.argument<Double>("slowMotionScale")
+                val slowMotionArg = (call.argument<Any?>("slowMotionScale") as? Number)?.toDouble()
                 val lastPresetArg = call.argument<String>("lastPresetId")
                 val exportFormatArg = call.argument<String>("exportFormat")
-                val exportFpsArg = call.argument<Int>("exportFps")
+                val exportFpsArg = (call.argument<Any?>("exportFps") as? Number)?.toInt()
                 runWorker(result, "SAVE_CONFIG_FAILED") {
                     val cur = vaultStore.readConfig()
                     val safeSlowMotion = slowMotionArg
@@ -170,7 +246,7 @@ class SimBenchChannelHandler(
                     )
                     vaultStore.saveConfig(next)
                     SimBenchBrokerService.diagBuffer.record("CONFIG_SAVED", next.qualityTierId)
-                    main.post { result.success(next.toPublicMap()) }
+                    result.success(next.toPublicMap())
                 }
             }
             "launchSandbox" -> {
@@ -189,36 +265,66 @@ class SimBenchChannelHandler(
                 }
                 runWorker(result, "QUARANTINE_FAILED") {
                     val rawBytes = rawJson.toByteArray(Charsets.UTF_8)
-                    if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
-                        main.post { result.error("QUARANTINE_REJECTED", "BLUEPRINT_EXCEEDS_2MIB", null) }
+                    val sbirToLaunch: ByteArray?
+                    try {
+                        if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
+                            result.error("QUARANTINE_REJECTED", "BLUEPRINT_EXCEEDS_2MIB", null)
+                            return@runWorker
+                        }
+                        val verdict = SimQuarantineCoordinator.inspectBlueprintFailClosed(
+                            context = context,
+                            rawBytes = rawBytes,
+                        )
+                        if (!verdict.allowed) {
+                            SimBenchBrokerService.diagBuffer.record("QUARANTINE_DENY", verdict.error)
+                            result.error("QUARANTINE_REJECTED", verdict.error, null)
+                            return@runWorker
+                        }
+                        vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), verdict.sbirBytes ?: rawBytes)
+                        SimBenchBrokerService.diagBuffer.record(
+                            "QUARANTINE_OK",
+                            "signed=${verdict.signedVerified},bytes=${verdict.sizeBytes}",
+                        )
+                        sbirToLaunch = verdict.sbirBytes
+                    } finally {
+                        rawBytes.fill(0)
+                    }
+                    if (disposed.get()) {
+                        sbirToLaunch?.fill(0)
+                        result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
                         return@runWorker
                     }
-                    val verdict = SimQuarantineCoordinator.inspectBlueprintFailClosed(
-                        context = context,
-                        rawBytes = rawBytes,
-                    )
-                    if (!verdict.allowed) {
-                        SimBenchBrokerService.diagBuffer.record("QUARANTINE_DENY", verdict.error)
-                        main.post { result.error("QUARANTINE_REJECTED", verdict.error, null) }
-                        return@runWorker
-                    }
-                    vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), verdict.sbirBytes ?: rawBytes)
-                    SimBenchBrokerService.diagBuffer.record(
-                        "QUARANTINE_OK",
-                        "signed=${verdict.signedVerified},bytes=${verdict.sizeBytes}",
-                    )
                     main.post {
-                        handleLaunchSandbox(trustTier, "cpl_solar_steam_turbine", tierArg, verdict.sbirBytes, result)
+                        if (disposed.get()) {
+                            sbirToLaunch?.fill(0)
+                            result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+                        } else {
+                            handleLaunchSandbox(trustTier, "cpl_solar_steam_turbine", tierArg, sbirToLaunch, result)
+                        }
                     }
                 }
             }
             "startDualGearExport" -> {
+                val trustTier = call.argument<String>("trustTier") ?: "tier_c"
                 val presetArg = call.argument<String>("presetId")
                 val rawFormat = call.argument<String>("format") ?: "png"
                 val format = if (rawFormat in setOf("mp4", "webm", "apng", "png", "csv")) rawFormat else "png"
-                val fps = (call.argument<Int>("fps") ?: 24).coerceIn(24, 120)
+                val fps = ((call.argument<Any?>("fps") as? Number)?.toInt() ?: 24).coerceIn(24, 120)
                 val lockPhysics = call.argument<Boolean>("lockAuthoredPhysics") ?: false
                 runWorker(result, "EXPORT_START_FAILED") {
+                    val effectiveTier = resolveEffectiveTrustTier(trustTier)
+                    val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                    val gate = SimBenchGatePolicy.evaluateEnvironmentGate(
+                        sdkInt = Build.VERSION.SDK_INT,
+                        is64Bit = android.os.Process.is64Bit(),
+                        trustTier = effectiveTier,
+                        deviceSecure = km?.isDeviceSecure == true,
+                        debugBuild = BuildConfig.DEBUG,
+                    )
+                    if (!gate.allowed) {
+                        result.error("SIMBENCH_GATE_BLOCKED", gate.reasons.joinToString(","), null)
+                        return@runWorker
+                    }
                     val presetId = presetArg?.takeIf { SimBenchGatePolicy.isKnownPresetId(it) }
                         ?: vaultStore.readConfig().lastPresetId
                     val svcIntent = SimExportForegroundService.buildStartIntent(
@@ -234,9 +340,9 @@ class SimBenchChannelHandler(
                         context.startService(svcIntent)
                     }
                     if (started == null) {
-                        main.post { result.error("EXPORT_START_FAILED", "Export service could not be started", null) }
+                        result.error("EXPORT_START_FAILED", "Export service could not be started", null)
                     } else {
-                        main.post { result.success(true) }
+                        result.success(true)
                     }
                 }
             }
@@ -254,7 +360,7 @@ class SimBenchChannelHandler(
                         layer = "L22",
                         detail = "vault_pcache_keystore_shredded",
                     )
-                    main.post { result.success(true) }
+                    result.success(true)
                 }
             }
             else -> result.notImplemented()
@@ -264,13 +370,14 @@ class SimBenchChannelHandler(
     private fun buildEnvironmentMap(trustTier: String): Map<String, Any> {
         val posture = SimBenchIsolationVerifier.verify(context)
         val cfg = vaultStore.readConfig()
-        val is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
+        val is64Bit = android.os.Process.is64Bit()
+        val effectiveTier = resolveEffectiveTrustTier(trustTier)
         val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
         val deviceSecure = km?.isDeviceSecure == true
         val gate = SimBenchGatePolicy.evaluateEnvironmentGate(
             sdkInt = Build.VERSION.SDK_INT,
             is64Bit = is64Bit,
-            trustTier = trustTier,
+            trustTier = effectiveTier,
             deviceSecure = deviceSecure,
             debugBuild = BuildConfig.DEBUG,
         )
@@ -299,21 +406,21 @@ class SimBenchChannelHandler(
         runWorker(result, "LAUNCH_FAILED") {
             val posture = SimBenchIsolationVerifier.verify(context)
             val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val effectiveTier = resolveEffectiveTrustTier(trustTier)
             val gate = SimBenchGatePolicy.evaluateEnvironmentGate(
                 sdkInt = Build.VERSION.SDK_INT,
-                is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty(),
-                trustTier = trustTier,
+                is64Bit = android.os.Process.is64Bit(),
+                trustTier = effectiveTier,
                 deviceSecure = km?.isDeviceSecure == true,
                 debugBuild = BuildConfig.DEBUG,
             )
             if (!gate.allowed || !posture.allGreen) {
-                main.post {
-                    result.error(
-                        "SIMBENCH_GATE_BLOCKED",
-                        (gate.reasons + if (!posture.allGreen) listOf("ISOLATION_POSTURE_FAIL") else emptyList()).joinToString(","),
-                        null,
-                    )
-                }
+                sbirBytes?.fill(0)
+                result.error(
+                    "SIMBENCH_GATE_BLOCKED",
+                    (gate.reasons + if (!posture.allGreen) listOf("ISOLATION_POSTURE_FAIL") else emptyList()).joinToString(","),
+                    null,
+                )
                 return@runWorker
             }
 
@@ -337,23 +444,33 @@ class SimBenchChannelHandler(
         sbirBytes: ByteArray?,
         result: MethodChannel.Result,
     ) {
-        if (activity.isFinishing || activity.isDestroyed) {
+        if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
+            sbirBytes?.fill(0)
             result.error("LAUNCH_FAILED", "Activity is no longer active", null)
             return
         }
-        val replied = java.util.concurrent.atomic.AtomicBoolean(false)
         fun replySuccess() {
-            if (replied.compareAndSet(false, true)) result.success(true)
+            if (pendingAuthResult === result) pendingAuthResult = null
+            result.success(true)
         }
         fun replyError(code: String, msg: String?) {
-            if (replied.compareAndSet(false, true)) result.error(code, msg, null)
+            if (pendingAuthResult === result) pendingAuthResult = null
+            sbirBytes?.fill(0)
+            result.error(code, msg, null)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !BuildConfig.DEBUG) {
             try {
-                activeAuthCancel?.let { runCatching { it.cancel() } }
+                val prevCancel = activeAuthCancel
+                val prevResult = pendingAuthResult
+                activeAuthCancel = null
+                pendingAuthResult = null
+                prevCancel?.let { runCatching { it.cancel() } }
+                prevResult?.error("AUTH_CANCELLED", "新しい認証要求により置換されました", null)
+
                 val cancelSignal = CancellationSignal()
                 activeAuthCancel = cancelSignal
+                pendingAuthResult = result
                 val prompt = BiometricPrompt.Builder(activity)
                     .setTitle("SimBench v1.0 セッション認証")
                     .setSubtitle("隔離プロセス (:sim_worker) を起動します")
@@ -377,7 +494,7 @@ class SimBenchChannelHandler(
                         }
                     },
                 )
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 activeAuthCancel = null
                 replyError("BIOMETRIC_UNAVAILABLE", "生体認証または端末ロック認証を開始できませんでした")
             }
@@ -394,7 +511,8 @@ class SimBenchChannelHandler(
         onSuccess: () -> Unit,
         onError: (String, String?) -> Unit,
     ) {
-        if (activity.isFinishing || activity.isDestroyed) {
+        if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
+            sbirBytes?.fill(0)
             onError("LAUNCH_FAILED", "Activity is no longer active")
             return
         }
@@ -412,6 +530,7 @@ class SimBenchChannelHandler(
                 }
             }
             activity.startActivity(launch)
+            sbirBytes?.fill(0)
             runCatching {
                 securityEngine.appendSecuaAuditEvent(
                     eventCode = "SIMBENCH_LAUNCHED",
@@ -421,7 +540,8 @@ class SimBenchChannelHandler(
                 )
             }
             onSuccess()
-        } catch (t: Throwable) {
+        } catch (t: Exception) {
+            sbirBytes?.fill(0)
             onError("LAUNCH_FAILED", t.message)
         }
     }
