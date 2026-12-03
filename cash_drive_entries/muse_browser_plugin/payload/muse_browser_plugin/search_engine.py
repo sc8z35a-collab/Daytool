@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import html
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -28,12 +29,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import PluginConfig
 from .security import (
+    SafeRedirectHandler,
     detect_muse_environment,
     ensure_loopback_no_proxy,
     sanitize_untrusted_text,
@@ -57,6 +60,8 @@ _TRACKING_PARAMS = frozenset(
         "yclid",
     }
 )
+_XML_UNSAFE_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_SECRET_QUERY_RE = re.compile(r"(?i)([?&](?:key|api_key|apikey|token|secret)=)[^&\s]+")
 
 
 @dataclass
@@ -74,9 +79,19 @@ class SearchHit:
 def canonicalize_url(url: str) -> str:
     """Normalize URL and strip tracking query parameters for deduplication."""
     raw = url.strip()
-    parsed = urllib.parse.urlsplit(raw)
-    scheme = parsed.scheme.lower()
-    netloc = parsed.netloc.lower()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return raw
+    if host:
+        host_fmt = f"[{host}]" if ":" in host else host
+        is_default = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+        netloc = host_fmt if (port is None or is_default) else f"{host_fmt}:{port}"
+    else:
+        netloc = parsed.netloc.lower()
     path = parsed.path or "/"
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
@@ -94,15 +109,22 @@ def rrf_fuse(hits_by_engine: dict[str, list[SearchHit]], *, k: int = 60, limit: 
     """Reciprocal Rank Fusion (RRF) across heterogeneous search engines."""
     merged: dict[str, SearchHit] = {}
     for engine_name, hits in hits_by_engine.items():
+        seen_in_engine: set[str] = set()
         for idx, hit in enumerate(hits, start=1):
-            if not hit.url.startswith(("http://", "https://")):
+            raw_url = (hit.url or "").strip()
+            if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_url):
                 continue
-            key = canonicalize_url(hit.url)
+            if not raw_url.lower().startswith(("http://", "https://")):
+                continue
+            key = canonicalize_url(raw_url)
+            if key in seen_in_engine:
+                continue
+            seen_in_engine.add(key)
             contrib = 1.0 / (k + idx)
             if key not in merged:
                 merged[key] = SearchHit(
                     title=hit.title,
-                    url=hit.url,
+                    url=raw_url,
                     snippet=hit.snippet,
                     engine=engine_name,
                     rank=idx,
@@ -136,6 +158,32 @@ def _ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+def _decompress_search_bytes(raw: bytes, encoding: str, max_bytes: int) -> bytes:
+    enc = encoding.strip().lower()
+    if not enc or enc == "identity":
+        return raw[:max_bytes]
+    try:
+        if enc in ("gzip", "x-gzip"):
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            decomp = zlib.decompressobj(zlib.MAX_WBITS)
+        else:
+            return raw[:max_bytes]
+        out = decomp.decompress(raw, max_bytes)
+        if len(out) < max_bytes:
+            out += decomp.flush(max_bytes - len(out))
+        return out[:max_bytes]
+    except zlib.error:
+        if enc == "deflate":
+            try:
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                out = decomp.decompress(raw, max_bytes)
+                return out[:max_bytes]
+            except zlib.error:
+                return raw[:max_bytes]
+        return raw[:max_bytes]
+
+
 def _http_get_text(
     url: str,
     *,
@@ -150,11 +198,15 @@ def _http_get_text(
             "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
         ),
         "Accept": "application/json, text/html, application/xml;q=0.9, */*;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
     }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    handlers: list[Any] = [urllib.request.HTTPSHandler(context=_ssl_context())]
+    handlers: list[Any] = [
+        SafeRedirectHandler(max_redirects=5, allow_local_host=bypass_proxy),
+        urllib.request.HTTPSHandler(context=_ssl_context()),
+    ]
     if bypass_proxy:
         handlers.append(urllib.request.ProxyHandler({}))
     opener = urllib.request.build_opener(*handlers)
@@ -163,7 +215,9 @@ def _http_get_text(
         data = resp.read(max_bytes + 1)
         if len(data) > max_bytes:
             data = data[:max_bytes]
-        return status, data.decode("utf-8", errors="replace")
+        enc = resp.headers.get("Content-Encoding", "") if resp.headers else ""
+        decoded_bytes = _decompress_search_bytes(data, enc, max_bytes)
+        return status, decoded_bytes.decode("utf-8", errors="replace")
 
 
 # --- Tier 0: Local User-Space SearXNG Daemon Management (AGPL-3.0-or-later) ---
@@ -205,7 +259,7 @@ class SearxngManager:
 
     def status(self) -> dict[str, Any]:
         pid = self._read_pid()
-        running = bool(pid and _pid_alive(pid))
+        running = bool(pid and _pid_is_searxng(pid))
         healthy = self.is_healthy()
         return {
             "installed": self.is_installed(),
@@ -234,8 +288,12 @@ class SearxngManager:
         env["SEARXNG_PORT"] = str(self._cfg.searxng_port)
         env["SEARXNG_BIND_ADDRESS"] = "127.0.0.1"
         log_file = self._cfg.data_dir / "searxng.log"
+        if log_file.is_symlink() or self._pid_file.is_symlink():
+            return {"ok": False, "error": "SYMLINK_REFUSED", **self.status()}
         cwd = str(self._src_dir) if self._src_dir.is_dir() else str(self._cfg.home_dir)
-        with open(log_file, "ab") as lf:
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        log_fd = os.open(str(log_file), open_flags, 0o600)
+        with os.fdopen(log_fd, "ab") as lf:
             proc = subprocess.Popen(
                 [str(self._venv_python), "-m", "searx.webapp"],
                 cwd=cwd,
@@ -244,9 +302,18 @@ class SearxngManager:
                 stderr=lf,
                 start_new_session=True,
             )
-        self._pid_file.write_text(str(proc.pid), encoding="utf-8")
+        pid_fd = os.open(
+            str(self._pid_file),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(pid_fd, "w", encoding="utf-8") as pf:
+            pf.write(str(proc.pid))
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                return {"ok": False, "error": f"SEARXNG_EXITED_{exit_code}", **self.status()}
             if self.is_healthy(timeout=1.0):
                 return {"ok": True, "started": True, **self.status()}
             time.sleep(0.35)
@@ -254,13 +321,16 @@ class SearxngManager:
 
     def stop(self) -> dict[str, Any]:
         pid = self._read_pid()
-        if pid and _pid_alive(pid):
+        if pid and _pid_is_searxng(pid):
             try:
                 os.kill(pid, signal.SIGTERM)
-                time.sleep(0.3)
+                for _ in range(10):
+                    if not _pid_alive(pid):
+                        break
+                    time.sleep(0.1)
             except OSError:
                 pass
-        if self._pid_file.is_file():
+        if self._pid_file.is_file() and not self._pid_file.is_symlink():
             try:
                 self._pid_file.unlink()
             except OSError:
@@ -268,15 +338,18 @@ class SearxngManager:
         return {"ok": True, **self.status()}
 
     def _read_pid(self) -> int | None:
-        if not self._pid_file.is_file():
+        if not self._pid_file.is_file() or self._pid_file.is_symlink():
             return None
         try:
-            return int(self._pid_file.read_text(encoding="utf-8").strip())
+            pid = int(self._pid_file.read_text(encoding="utf-8").strip())
+            return pid if pid > 1 else None
         except (OSError, ValueError):
             return None
 
 
 def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
     try:
         os.kill(pid, 0)
         return True
@@ -284,7 +357,68 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _pid_is_searxng(pid: int) -> bool:
+    if not _pid_alive(pid):
+        return False
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    if cmdline_path.is_file():
+        try:
+            raw = cmdline_path.read_bytes().decode("utf-8", errors="ignore").lower()
+            return "searx" in raw
+        except OSError:
+            return False
+    return True
+
+
 # --- Individual Engine Query Adapters ---
+
+
+class _DuckDuckGoHTMLParser(HTMLParser):
+    """Linear-time, attribute-order-independent parser for DuckDuckGo HTML results."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[tuple[str, str, str]] = []
+        self._cur_href: str | None = None
+        self._cur_title: list[str] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attrs_map = {k.lower(): (v or "") for k, v in attrs}
+        classes = set(attrs_map.get("class", "").lower().split())
+        if t == "a" and "result__a" in classes:
+            if self._cur_href is not None:
+                self.results.append((self._cur_href, "".join(self._cur_title), "".join(self._cur_snippet)))
+            self._cur_href = attrs_map.get("href", "").strip()
+            self._cur_title = []
+            self._cur_snippet = []
+            self._in_title = True
+            self._in_snippet = False
+        elif "result__snippet" in classes and self._cur_href is not None:
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "a" and self._in_title:
+            self._in_title = False
+        elif self._in_snippet and t in ("a", "div", "span", "p"):
+            self._in_snippet = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+    def close(self) -> None:
+        super().close()
+        if self._cur_href is not None:
+            self.results.append((self._cur_href, "".join(self._cur_title), "".join(self._cur_snippet)))
+            self._cur_href = None
 
 
 def query_searxng(
@@ -313,7 +447,11 @@ def query_searxng(
     if status != 200:
         raise RuntimeError(f"SEARXNG_HTTP_{status}")
     payload = json.loads(body)
+    if not isinstance(payload, dict):
+        return []
     results = payload.get("results") or []
+    if not isinstance(results, list):
+        return []
     hits: list[SearchHit] = []
     for idx, item in enumerate(results, start=1):
         if not isinstance(item, dict):
@@ -339,15 +477,11 @@ def query_duckduckgo_html(
     status, body = fetcher(url, timeout=timeout)
     if status != 200:
         raise RuntimeError(f"DDG_HTTP_{status}")
+    parser = _DuckDuckGoHTMLParser()
+    parser.feed(body)
+    parser.close()
     hits: list[SearchHit] = []
-    # Parse DuckDuckGo HTML result blocks without external dependencies
-    blocks = re.findall(
-        r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>'
-        r'(?:.*?<a[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>)?',
-        body,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    for idx, (raw_href, raw_title, raw_snip) in enumerate(blocks[:20], start=1):
+    for idx, (raw_href, raw_title, raw_snip) in enumerate(parser.results[:20], start=1):
         href = html.unescape(raw_href)
         if "uddg=" in href:
             qs = urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
@@ -355,9 +489,9 @@ def query_duckduckgo_html(
                 href = qs["uddg"][0]
         if href.startswith("//"):
             href = "https:" + href
-        title = _strip_tags(raw_title)
-        snippet = _strip_tags(raw_snip)
-        if href.startswith(("http://", "https://")) and title:
+        title = _collapse_ws(raw_title)
+        snippet = _collapse_ws(raw_snip)
+        if href.lower().startswith(("http://", "https://")) and title:
             hits.append(SearchHit(title=title, url=href, snippet=snippet, engine="duckduckgo", rank=idx))
     return hits
 
@@ -385,9 +519,16 @@ def query_wikipedia(
     if status != 200:
         raise RuntimeError(f"WIKI_HTTP_{status}")
     data = json.loads(body)
-    items = (data.get("query") or {}).get("search") or []
+    if not isinstance(data, dict):
+        return []
+    qobj = data.get("query")
+    items = qobj.get("search") if isinstance(qobj, dict) else []
+    if not isinstance(items, list):
+        return []
     hits: list[SearchHit] = []
     for idx, it in enumerate(items, start=1):
+        if not isinstance(it, dict):
+            continue
         title = str(it.get("title", "")).strip()
         snippet = _strip_tags(str(it.get("snippet", "")))
         page_url = f"https://{wiki_lang}.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}"
@@ -417,8 +558,12 @@ def query_github_repos(
     if status != 200:
         raise RuntimeError(f"GITHUB_HTTP_{status}")
     data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return []
     hits: list[SearchHit] = []
-    for idx, it in enumerate((data.get("items") or [])[:8], start=1):
+    for idx, it in enumerate(data["items"][:8], start=1):
+        if not isinstance(it, dict):
+            continue
         link = str(it.get("html_url", "")).strip()
         name = str(it.get("full_name", "")).strip()
         desc = str(it.get("description") or "").strip()
@@ -448,8 +593,13 @@ def query_arxiv(
     status, body = fetcher(url, timeout=timeout)
     if status != 200:
         raise RuntimeError(f"ARXIV_HTTP_{status}")
+    if _XML_UNSAFE_DTD_RE.search(body):
+        raise ValueError("ARXIV_UNSAFE_XML_DTD_BLOCKED")
     ns = {"atom": "http://www.w3.org/2005/Atom"}
-    root = ET.fromstring(body)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"ARXIV_XML_PARSE_ERROR:{exc}") from exc
     hits: list[SearchHit] = []
     for idx, entry in enumerate(root.findall("atom:entry", ns)[:8], start=1):
         title = _collapse_ws(entry.findtext("atom:title", default="", namespaces=ns))
@@ -473,8 +623,12 @@ def query_hackernews(
     if status != 200:
         raise RuntimeError(f"HN_HTTP_{status}")
     data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
+        return []
     hits: list[SearchHit] = []
-    for idx, it in enumerate((data.get("hits") or [])[:8], start=1):
+    for idx, it in enumerate(data["hits"][:8], start=1):
+        if not isinstance(it, dict):
+            continue
         title = str(it.get("title") or it.get("story_title") or "").strip()
         oid = str(it.get("objectID") or "")
         link = str(it.get("url") or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")).strip()
@@ -511,9 +665,16 @@ def query_brave_byok(
     if status != 200:
         raise RuntimeError(f"BRAVE_HTTP_{status}")
     data = json.loads(body)
-    items = ((data.get("web") or {}).get("results")) or []
+    if not isinstance(data, dict):
+        return []
+    web_obj = data.get("web")
+    items = web_obj.get("results") if isinstance(web_obj, dict) else []
+    if not isinstance(items, list):
+        return []
     hits: list[SearchHit] = []
     for idx, it in enumerate(items, start=1):
+        if not isinstance(it, dict):
+            continue
         link = str(it.get("url", "")).strip()
         if link:
             hits.append(
@@ -544,8 +705,12 @@ def query_google_cse_byok(
     if status != 200:
         raise RuntimeError(f"GOOGLE_CSE_HTTP_{status}")
     data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return []
     hits: list[SearchHit] = []
-    for idx, it in enumerate(data.get("items") or [], start=1):
+    for idx, it in enumerate(data["items"], start=1):
+        if not isinstance(it, dict):
+            continue
         link = str(it.get("link", "")).strip()
         if link:
             hits.append(
@@ -574,9 +739,11 @@ def query_kagi_byok(
     if status != 200:
         raise RuntimeError(f"KAGI_HTTP_{status}")
     data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        return []
     hits: list[SearchHit] = []
-    for idx, it in enumerate(data.get("data") or [], start=1):
-        if it.get("t") != 0:
+    for idx, it in enumerate(data["data"], start=1):
+        if not isinstance(it, dict) or it.get("t") != 0:
             continue
         link = str(it.get("url", "")).strip()
         if link:
@@ -599,6 +766,15 @@ def _strip_tags(raw: str) -> str:
 
 def _collapse_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
+
+
+def _scrub_engine_error(raw_err: str, secrets_to_mask: tuple[str, ...]) -> str:
+    cleaned = _SECRET_QUERY_RE.sub(r"\1[REDACTED]", raw_err)
+    for sec in secrets_to_mask:
+        if sec:
+            cleaned = cleaned.replace(sec, "[REDACTED]")
+            cleaned = cleaned.replace(urllib.parse.quote_plus(sec), "[REDACTED]")
+    return cleaned[:180]
 
 
 # --- Unified Meta-Search Orchestrator ---
@@ -640,6 +816,7 @@ class MetaSearchOrchestrator:
         gcse_key = os.environ.get("MUSE_GOOGLE_CSE_KEY", "").strip()
         gcse_cx = os.environ.get("MUSE_GOOGLE_CSE_CX", "").strip()
         kagi_key = os.environ.get("MUSE_KAGI_API_KEY", "").strip()
+        secrets_mask = (brave_key, gcse_key, kagi_key)
 
         if mode in {"auto", "byok"}:
             if brave_key:
@@ -701,18 +878,23 @@ class MetaSearchOrchestrator:
         max_workers = min(4, max(1, len(jobs)))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-            fut_map = {pool.submit(fn): name for name, fn in jobs.items()}
+            fut_map: dict[concurrent.futures.Future[list[SearchHit]], tuple[str, float]] = {}
+            for name, fn in jobs.items():
+                fut_map[pool.submit(fn)] = (name, time.monotonic())
             for fut in concurrent.futures.as_completed(fut_map):
-                name = fut_map[fut]
-                et0 = time.monotonic()
+                name, et0 = fut_map[fut]
                 try:
                     res = fut.result()
                     hits_by_engine[name] = res
-                    engine_diagnostics[name] = {"ok": True, "count": len(res)}
+                    engine_diagnostics[name] = {
+                        "ok": True,
+                        "count": len(res),
+                        "elapsed_ms": int((time.monotonic() - et0) * 1000),
+                    }
                 except Exception as exc:  # noqa: BLE001
                     engine_diagnostics[name] = {
                         "ok": False,
-                        "error": str(exc)[:180],
+                        "error": _scrub_engine_error(str(exc), secrets_mask),
                         "elapsed_ms": int((time.monotonic() - et0) * 1000),
                     }
 

@@ -69,43 +69,47 @@ const HYBRID_SPEECH_B = Object.freeze({
  * @param {import("./prng.mjs").Xoshiro128StarStar} params.prng
  */
 export function resolvePhoneticDrift({ dx, dy, targetIntent, actualFlick, heat, combo, prng }) {
-  const absX = Math.abs(dx);
-  const absY = Math.abs(dy);
+  const safeDx = Number.isFinite(dx) ? Math.max(-1, Math.min(1, dx)) : 0;
+  const safeDy = Number.isFinite(dy) ? Math.max(-1, Math.min(1, dy)) : 0;
+  const safeHeat = Number.isFinite(heat) ? Math.max(0, Math.min(100, heat)) : 0;
+  const safeCombo = Number.isFinite(combo) ? Math.max(0, Math.floor(combo)) : 0;
+  const absX = Math.abs(safeDx);
+  const absY = Math.abs(safeDy);
   const radial = Math.hypot(absX, absY);
 
   // Special bonus triggers on high combos / exact timing
-  if (radial < 0.22 && combo > 0 && combo % 50 === 0) {
-    return makeCanonical("scribe_bot", "bonus", dx, dy, prng);
+  if (radial < 0.22 && safeCombo > 0 && safeCombo % 50 === 0) {
+    return makeCanonical("scribe_bot", "bonus", safeDx, safeDy, prng);
   }
-  if (radial < 0.22 && targetIntent === "gold" && heat >= 65 && combo >= 24 && combo % 24 === 0) {
-    return makeCanonical("carpet_delivery", "bonus", dx, dy, prng);
+  if (radial < 0.22 && targetIntent === "gold" && safeHeat >= 65 && safeCombo >= 24 && safeCombo % 24 === 0) {
+    return makeCanonical("carpet_delivery", "bonus", safeDx, safeDy, prng);
   }
 
   // Exact or near-exact canonical call
   if (targetIntent === "gold" && actualFlick !== "down" && absX < 0.38) {
-    return makeCanonical("harun", "canonical", dx, dy, prng);
+    return makeCanonical("harun", "canonical", safeDx, safeDy, prng);
   }
   if ((targetIntent === "cryo" || actualFlick === "down") && absX < 0.42) {
-    if (actualFlick === "up" && heat >= 50) {
-      return makeCanonical("fan_rasheed", "cryo_bonus", dx, dy, prng);
+    if (actualFlick === "up" && safeHeat >= 50) {
+      return makeCanonical("fan_rasheed", "cryo_bonus", safeDx, safeDy, prng);
     }
     if (actualFlick === "down") {
-      return makeCanonical("netsusama", "canonical_cryo", dx, dy, prng);
+      return makeCanonical("netsusama", "canonical_cryo", safeDx, safeDy, prng);
     }
   }
   if (targetIntent === "tsukkomi" && actualFlick === "up" && absX < 0.5) {
-    return makeCanonical("fan_rasheed", "tsukkomi_clear", dx, dy, prng);
+    return makeCanonical("fan_rasheed", "tsukkomi_clear", safeDx, safeDy, prng);
   }
 
   // Mid-band drift -> Novel Idea #2: Continuous Hybrid Fusion!
   if (radial >= 0.36 && radial <= 0.84) {
-    const primary = dx < -0.2 ? "harun_sleepy" : actualFlick === "down" ? "netsusama" : "harun";
+    const primary = safeDx < -0.2 ? "harun_sleepy" : actualFlick === "down" ? "netsusama" : "harun";
     let secondary;
-    if (dy < -0.25) {
-      secondary = heat >= 65 ? "netsusama" : "fan_rasheed";
-    } else if (dy > 0.25) {
-      secondary = heat >= 70 ? "hokkairo" : "napolitan";
-    } else if (dx > 0.35) {
+    if (safeDy < -0.25) {
+      secondary = safeHeat >= 65 ? "netsusama" : "fan_rasheed";
+    } else if (safeDy > 0.25) {
+      secondary = safeHeat >= 70 ? "hokkairo" : "napolitan";
+    } else if (safeDx > 0.35) {
       secondary = "tsubo_seed";
     } else {
       secondary = primary === "harun" ? "netsusama" : "harun";
@@ -140,26 +144,26 @@ export function resolvePhoneticDrift({ dx, dy, targetIntent, actualFlick, heat, 
       },
       voicePrimary: voiceA,
       voiceSecondary: voiceB,
-      pitchShift: 1.0 + Math.max(-0.18, Math.min(0.18, dy * 0.14 - dx * 0.08)),
+      pitchShift: 1.0 + Math.max(-0.18, Math.min(0.18, safeDy * 0.14 - safeDx * 0.08)),
       heatDelta: Math.round((cA.heatDelta + cB.heatDelta) * 0.5),
       scoreBonus: Math.round((cA.scoreBonus + cB.scoreBonus) * 0.65),
       element: cB.element === "cryo" || cA.element === "cryo" ? "cryo" : cA.element,
-      driftCoord: [Number(dx.toFixed(3)), Number(dy.toFixed(3))],
+      driftCoord: [Number(safeDx.toFixed(3)), Number(safeDy.toFixed(3))],
     };
   }
 
   // Extreme drift -> Comedic Mis-Summon
   let misId = "napolitan";
-  if (dx < -0.45) {
+  if (safeDx < -0.45) {
     misId = "harun_sleepy";
-  } else if (dx > 0.45) {
+  } else if (safeDx > 0.45) {
     misId = "tsubo_seed";
-  } else if (heat >= 60 && actualFlick !== "down") {
+  } else if (safeHeat >= 60 && actualFlick !== "down") {
     misId = "hokkairo";
   } else if (actualFlick === "down") {
     misId = "netsusama";
   }
-  return makeCanonical(misId, misId === "netsusama" ? "canonical_cryo" : "mis_summon", dx, dy, prng);
+  return makeCanonical(misId, misId === "netsusama" ? "canonical_cryo" : "mis_summon", safeDx, safeDy, prng);
 }
 
 function makeCanonical(charId, kind, dx, dy, prng) {
@@ -201,10 +205,18 @@ export function verifyAllHybridSocketBounds(voxelCatalog) {
   const chars = voxelCatalog?.characters || {};
   const ids = Object.keys(chars);
   for (const cid of ids) {
-    const parts = chars[cid].parts;
+    const parts = chars[cid]?.parts;
+    if (!parts || typeof parts !== "object") {
+      errors.push(`${cid}: missing parts map`);
+      continue;
+    }
     for (const [partKey, rule] of Object.entries(SOCKET_RULES)) {
-      const p = parts?.[partKey];
+      const p = parts[partKey];
       if (!p || p.vertexCount === 0) continue;
+      if (!Array.isArray(p.bbox) || p.bbox.length !== 6) {
+        errors.push(`${cid}.${rule.name} invalid bbox`);
+        continue;
+      }
       const [minX, minY, minZ, maxX, maxY, maxZ] = p.bbox;
       if (rule.minY !== undefined && minY < rule.minY) {
         errors.push(`${cid}.${rule.name} minY=${minY} < ${rule.minY}`);
@@ -229,22 +241,45 @@ export function verifyAllHybridSocketBounds(voxelCatalog) {
 
   // Pairwise body(0) vs head(1) vs accessory(2) vs prop(3) separation check across all pairs
   for (const a of ids) {
+    const partsA = chars[a]?.parts;
+    if (!partsA) continue;
+    const bBodyA = partsA["0"]?.bbox;
+    const bHeadA = partsA["1"]?.bbox;
     for (const b of ids) {
-      const bBody = chars[a].parts["0"].bbox;
-      const bHead = chars[b].parts["1"].bbox;
-      const bAcc = chars[b].parts["2"].bbox;
-      const bProp = chars[b].parts["3"].bbox;
-      if (bBody[4] > bHead[1]) {
-        errors.push(`Overlap body(${a}).maxY=${bBody[4]} > head(${b}).minY=${bHead[1]}`);
+      const partsB = chars[b]?.parts;
+      if (!partsB) continue;
+      const bHeadB = partsB["1"]?.bbox;
+      const bAccB = partsB["2"]?.bbox;
+      const bPropB = partsB["3"]?.bbox;
+      if (bBodyA && bHeadB && bBodyA[4] > bHeadB[1]) {
+        errors.push(`Overlap body(${a}).maxY=${bBodyA[4]} > head(${b}).minY=${bHeadB[1]}`);
       }
-      if (bHead[4] > bAcc[1]) {
-        errors.push(`Overlap head(${b}).maxY=${bHead[4]} > acc(${b}).minY=${bAcc[1]}`);
+      if (bHeadA && bAccB && bHeadA[4] > bAccB[1]) {
+        errors.push(`Overlap head(${a}).maxY=${bHeadA[4]} > acc(${b}).minY=${bAccB[1]}`);
       }
-      if (bProp[0] < bBody[3] && bProp[3] > bBody[0] && bProp[1] < bBody[4] && bProp[4] > bBody[1]) {
-        // Prop sits at x >= 7 while body maxAbsX <= 7 (x in [-6..7])
-        if (bProp[0] < bBody[3]) {
-          errors.push(`Overlap prop(${b}).minX=${bProp[0]} < body(${a}).maxX=${bBody[3]}`);
-        }
+      if (
+        bBodyA &&
+        bPropB &&
+        bPropB[0] < bBodyA[3] &&
+        bPropB[3] > bBodyA[0] &&
+        bPropB[1] < bBodyA[4] &&
+        bPropB[4] > bBodyA[1] &&
+        bPropB[2] < bBodyA[5] &&
+        bPropB[5] > bBodyA[2]
+      ) {
+        errors.push(`Overlap prop(${b}).minX=${bPropB[0]} < body(${a}).maxX=${bBodyA[3]}`);
+      }
+      if (
+        bHeadA &&
+        bPropB &&
+        bPropB[0] < bHeadA[3] &&
+        bPropB[3] > bHeadA[0] &&
+        bPropB[1] < bHeadA[4] &&
+        bPropB[4] > bHeadA[1] &&
+        bPropB[2] < bHeadA[5] &&
+        bPropB[5] > bHeadA[2]
+      ) {
+        errors.push(`Overlap prop(${b}).minX=${bPropB[0]} < head(${a}).maxX=${bHeadA[3]}`);
       }
     }
   }

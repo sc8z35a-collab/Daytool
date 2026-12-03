@@ -12,6 +12,12 @@ const STAGE_PACK_LOADERS = {
   endless: () => import("../../gen/audio_endless.mjs"),
 };
 
+function clampFiniteAudio(value, fallback, lo, hi) {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
 export class HarunAudioEngine {
   constructor() {
     this.ctx = null;
@@ -25,12 +31,14 @@ export class HarunAudioEngine {
     this.cryoFeedback = null;
     this.cryoWet = null;
     this.voiceAnalyser = null;
-    this.analyserBins = new Uint8Array(64);
+    this.analyserBins = new Uint8Array(128);
 
     this.coreBuffers = new Map();
     this.stageBuffers = new Map();
     this.loadedStagePack = null;
     this.coreTransport = "unloaded";
+    this._coreLoadPromise = null;
+    this._stageLoadToken = 0;
 
     this.bgmSource = null;
     this.bgmStartContextTime = 0;
@@ -45,7 +53,11 @@ export class HarunAudioEngine {
 
   ensureContext() {
     if (this.ctx) return this.ctx;
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const scope = typeof globalThis !== "undefined" ? globalThis : null;
+    const AudioCtx = scope && (scope.AudioContext || scope.webkitAudioContext);
+    if (typeof AudioCtx !== "function") {
+      return null;
+    }
     this.ctx = new AudioCtx({ latencyHint: "interactive" });
 
     this.masterGain = this.ctx.createGain();
@@ -77,6 +89,7 @@ export class HarunAudioEngine {
     this.voiceAnalyser = this.ctx.createAnalyser();
     this.voiceAnalyser.fftSize = 128;
     this.voiceAnalyser.smoothingTimeConstant = 0.55;
+    this.analyserBins = new Uint8Array(this.voiceAnalyser.fftSize);
 
     // Routing graph
     this.bgmGain.connect(this.masterGain);
@@ -102,7 +115,7 @@ export class HarunAudioEngine {
 
   _buildPalaceImpulse(ctx, seconds) {
     const sr = ctx.sampleRate;
-    const len = Math.floor(sr * seconds);
+    const len = Math.max(1, Math.floor(sr * seconds));
     const buf = ctx.createBuffer(2, len, sr);
     let rng = 0x51a9d411;
     const rand = () => {
@@ -121,17 +134,17 @@ export class HarunAudioEngine {
 
   async unlock() {
     const ctx = this.ensureContext();
-    if (ctx.state === "suspended") {
+    if (ctx && ctx.state === "suspended") {
       await ctx.resume();
     }
   }
 
-  applyVolumes({ master, bgm, voice, sfx }) {
+  applyVolumes({ master, bgm, voice, sfx } = {}) {
     this.volumes = {
-      master: master ?? this.volumes.master,
-      bgm: bgm ?? this.volumes.bgm,
-      voice: voice ?? this.volumes.voice,
-      sfx: sfx ?? this.volumes.sfx,
+      master: clampFiniteAudio(master ?? this.volumes.master, this.volumes.master, 0, 1.5),
+      bgm: clampFiniteAudio(bgm ?? this.volumes.bgm, this.volumes.bgm, 0, 1.5),
+      voice: clampFiniteAudio(voice ?? this.volumes.voice, this.volumes.voice, 0, 1.5),
+      sfx: clampFiniteAudio(sfx ?? this.volumes.sfx, this.volumes.sfx, 0, 1.5),
     };
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
@@ -142,15 +155,16 @@ export class HarunAudioEngine {
   }
 
   setCalibrationOffsetMs(offsetMs) {
-    this.userOffsetMs = Math.max(-250, Math.min(250, Number(offsetMs) || 0));
+    this.userOffsetMs = clampFiniteAudio(offsetMs, 0, -250, 250);
   }
 
   /** Modulates DSP timbre live from Novel Idea #1 palace avgTemperature in [-1, 1]. */
   updateTemperatureDsp(avgTemp) {
     if (!this.ctx) return;
+    const safeTemp = clampFiniteAudio(avgTemp, 0, -1, 1);
     const now = this.ctx.currentTime;
-    const cryo = Math.max(0, -avgTemp);
-    const heat = Math.max(0, avgTemp);
+    const cryo = Math.max(0, -safeTemp);
+    const heat = Math.max(0, safeTemp);
     this.voiceFilter.gain.setTargetAtTime(cryo * 6.5 - heat * 2.0, now, 0.08);
     this.reverbSend.gain.setTargetAtTime(0.18 + heat * 0.24, now, 0.08);
     this.cryoWet.gain.setTargetAtTime(cryo * 0.34, now, 0.08);
@@ -158,26 +172,36 @@ export class HarunAudioEngine {
 
   /** Loads core SFX + core Harun/Netsusama voices once (via PNG-RGB byte-pack or ESM fallback). */
   async loadCorePack(onProgress = null) {
-    this.ensureContext();
-    if (this.coreBuffers.size > 0) return { transport: this.coreTransport };
+    if (!this.ensureContext()) return { transport: "unavailable", clips: 0 };
+    if (this.coreBuffers.size > 0) return { transport: this.coreTransport, clips: this.coreBuffers.size };
+    if (this._coreLoadPromise) return this._coreLoadPromise;
 
-    const mod = await import("../../gen/audio_core.mjs");
-    const packed = await loadVerifiedBinaryPack({
-      pngUrl: mod.AUDIO_PACK_PNG,
-      fallbackBase64: mod.AUDIO_PACK_B64,
-      expectedCrc32: mod.AUDIO_PACK_CRC32,
-    });
-    this.coreTransport = packed.transport;
-    await this._decodePackIntoMap(packed.bytes, mod.AUDIO_PACK_INDEX, this.coreBuffers, onProgress);
-    this._recomputeMemoryEstimate();
-    return { transport: this.coreTransport, clips: this.coreBuffers.size };
+    this._coreLoadPromise = (async () => {
+      const mod = await import("../../gen/audio_core.mjs");
+      const packed = await loadVerifiedBinaryPack({
+        pngUrl: mod.AUDIO_PACK_PNG,
+        fallbackBase64: mod.AUDIO_PACK_B64,
+        expectedCrc32: mod.AUDIO_PACK_CRC32,
+      });
+      this.coreTransport = packed.transport;
+      await this._decodePackIntoMap(packed.bytes, mod.AUDIO_PACK_INDEX, this.coreBuffers, onProgress);
+      this._recomputeMemoryEstimate();
+      return { transport: this.coreTransport, clips: this.coreBuffers.size };
+    })();
+
+    try {
+      return await this._coreLoadPromise;
+    } finally {
+      this._coreLoadPromise = null;
+    }
   }
 
   /** Q35:A Stage-scoped on-demand audio pack decode with explicit LRU release of previous stage. */
   async loadStagePack(packName) {
-    this.ensureContext();
+    if (!this.ensureContext()) return;
     if (this.loadedStagePack === packName && this.stageBuffers.size > 0) return;
 
+    const token = ++this._stageLoadToken;
     // Explicitly release prior stage AudioBuffers to respect 256MB Android 17 Memory Limiter
     this.stopBgm();
     this.stageBuffers.clear();
@@ -186,31 +210,46 @@ export class HarunAudioEngine {
     const loader = STAGE_PACK_LOADERS[packName];
     if (!loader) return;
     const mod = await loader();
+    if (token !== this._stageLoadToken) return;
     const packed = await loadVerifiedBinaryPack({
       pngUrl: mod.AUDIO_PACK_PNG,
       fallbackBase64: mod.AUDIO_PACK_B64,
       expectedCrc32: mod.AUDIO_PACK_CRC32,
     });
-    await this._decodePackIntoMap(packed.bytes, mod.AUDIO_PACK_INDEX, this.stageBuffers);
+    if (token !== this._stageLoadToken) return;
+    const freshMap = new Map();
+    await this._decodePackIntoMap(packed.bytes, mod.AUDIO_PACK_INDEX, freshMap);
+    if (token !== this._stageLoadToken) return;
+    this.stageBuffers = freshMap;
     this.loadedStagePack = packName;
     this._recomputeMemoryEstimate();
   }
 
   async _decodePackIntoMap(blobBytes, indexObj, targetMap, onProgress = null) {
-    const keys = Object.keys(indexObj);
+    const keys = Object.keys(indexObj || {});
+    if (keys.length === 0) {
+      if (onProgress) onProgress(1);
+      return;
+    }
     let done = 0;
     const batchSize = 8;
     for (let i = 0; i < keys.length; i += batchSize) {
       const batch = keys.slice(i, i + batchSize);
       await Promise.all(
         batch.map(async (id) => {
-          const [offset, len] = indexObj[id];
-          const slice = blobBytes.slice(offset, offset + len).buffer;
-          try {
-            const audioBuf = await this.ctx.decodeAudioData(slice);
-            targetMap.set(id, audioBuf);
-          } catch {
-            // Skip undecodable clip gracefully rather than crashing renderer
+          const entry = indexObj[id];
+          if (Array.isArray(entry) && entry.length >= 2) {
+            const offset = entry[0] | 0;
+            const len = entry[1] | 0;
+            if (offset >= 0 && len > 0 && offset + len <= blobBytes.length) {
+              const slice = blobBytes.slice(offset, offset + len).buffer;
+              try {
+                const audioBuf = await this.ctx.decodeAudioData(slice);
+                targetMap.set(id, audioBuf);
+              } catch {
+                // Skip undecodable clip gracefully rather than crashing renderer
+              }
+            }
           }
           done++;
           if (onProgress) onProgress(done / keys.length);
@@ -241,18 +280,21 @@ export class HarunAudioEngine {
     const buf = this._getBuffer(bgmId);
     if (!buf) return false;
 
+    const safeOffset = Math.max(0, Number.isFinite(offsetSec) ? offsetSec : 0);
+    const dur = Math.max(0.1, Number.isFinite(buf.duration) ? buf.duration : 0.1);
+    const loopedOffset = ((safeOffset % dur) + dur) % dur;
+
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.loop = true;
     src.connect(this.bgmGain);
     const startAt = this.ctx.currentTime + 0.03;
-    const loopedOffset = offsetSec % Math.max(0.1, buf.duration);
     src.start(startAt, loopedOffset);
 
     this.bgmSource = src;
-    this.bgmStartContextTime = startAt - offsetSec;
-    this.bgmPausedOffset = offsetSec;
-    this.lastSongSec = offsetSec;
+    this.bgmStartContextTime = startAt - safeOffset;
+    this.bgmPausedOffset = safeOffset;
+    this.lastSongSec = safeOffset;
     this.bgmPlaying = true;
     return true;
   }
@@ -296,11 +338,12 @@ export class HarunAudioEngine {
   getSyncedSongSec() {
     if (!this.ctx || !this.bgmPlaying) return this.lastSongSec;
     let outputContextTime = this.ctx.currentTime;
-    const outLat = typeof this.ctx.outputLatency === "number" ? this.ctx.outputLatency : 0;
+    const rawOutLat = this.ctx.outputLatency;
+    const outLat = typeof rawOutLat === "number" && Number.isFinite(rawOutLat) && rawOutLat >= 0 ? rawOutLat : 0;
 
     if (typeof this.ctx.getOutputTimestamp === "function") {
       const ts = this.ctx.getOutputTimestamp();
-      if (ts && ts.contextTime > 0 && ts.performanceTime > 0) {
+      if (ts && Number.isFinite(ts.contextTime) && ts.contextTime > 0 && Number.isFinite(ts.performanceTime) && ts.performanceTime > 0) {
         const deltaPerfSec = Math.max(0, Math.min(0.05, (performance.now() - ts.performanceTime) / 1000));
         outputContextTime = ts.contextTime + deltaPerfSec;
       } else {
@@ -312,7 +355,7 @@ export class HarunAudioEngine {
 
     const rawSongSec = outputContextTime - this.bgmStartContextTime - this.userOffsetMs / 1000;
     // Monotonic guard prevents tiny hardware timestamp jitter from moving notes backward
-    if (rawSongSec > this.lastSongSec) {
+    if (Number.isFinite(rawSongSec) && rawSongSec > this.lastSongSec) {
       this.lastSongSec = rawSongSec;
     }
     return this.lastSongSec;
@@ -320,8 +363,8 @@ export class HarunAudioEngine {
 
   getReportedOutputLatencyMs() {
     if (!this.ctx) return 0;
-    const out = typeof this.ctx.outputLatency === "number" ? this.ctx.outputLatency : 0;
-    const base = typeof this.ctx.baseLatency === "number" ? this.ctx.baseLatency : 0;
+    const out = typeof this.ctx.outputLatency === "number" && Number.isFinite(this.ctx.outputLatency) ? this.ctx.outputLatency : 0;
+    const base = typeof this.ctx.baseLatency === "number" && Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
     return Math.round((out + base) * 1000);
   }
 
@@ -331,23 +374,39 @@ export class HarunAudioEngine {
     if (!buf) return;
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
-    src.playbackRate.value = playbackRate;
+    src.playbackRate.value = clampFiniteAudio(playbackRate, 1.0, 0.25, 4.0);
     const g = this.ctx.createGain();
-    g.gain.value = gainScale;
+    g.gain.value = clampFiniteAudio(gainScale, 1.0, 0, 2.0);
     src.connect(g);
     g.connect(this.sfxGain);
+    src.onended = () => {
+      try {
+        src.disconnect();
+        g.disconnect();
+      } catch {
+        // Ignore already disconnected
+      }
+    };
     src.start(0);
   }
 
   /** Plays a character voice (or crossfaded dual voice for Novel Idea #2 Phonetic Drift hybrids!). */
   playVoice(primaryId, secondaryId = null, pitchShift = 1.0) {
     if (!this.ctx || this.ctx.state !== "running") return;
+    const safePitch = clampFiniteAudio(pitchShift, 1.0, 0.5, 2.0);
     const buf1 = this._getBuffer(primaryId);
     if (buf1) {
       const src1 = this.ctx.createBufferSource();
       src1.buffer = buf1;
-      src1.playbackRate.value = pitchShift;
+      src1.playbackRate.value = safePitch;
       src1.connect(this.voiceGain);
+      src1.onended = () => {
+        try {
+          src1.disconnect();
+        } catch {
+          // Ignore
+        }
+      };
       src1.start(0);
     }
     if (secondaryId) {
@@ -355,11 +414,19 @@ export class HarunAudioEngine {
       if (buf2) {
         const src2 = this.ctx.createBufferSource();
         src2.buffer = buf2;
-        src2.playbackRate.value = Math.max(0.78, Math.min(1.28, pitchShift * 1.07));
+        src2.playbackRate.value = Math.max(0.78, Math.min(1.28, safePitch * 1.07));
         const g2 = this.ctx.createGain();
         g2.gain.value = 0.72;
         src2.connect(g2);
         g2.connect(this.voiceGain);
+        src2.onended = () => {
+          try {
+            src2.disconnect();
+            g2.disconnect();
+          } catch {
+            // Ignore
+          }
+        };
         src2.start(this.ctx.currentTime + 0.16);
       }
     }
@@ -367,7 +434,7 @@ export class HarunAudioEngine {
 
   /** Returns normalized [0..1] live voice envelope for 120Hz character jaw/mouth lip-sync (Q21:A). */
   sampleVoiceEnvelope() {
-    if (!this.voiceAnalyser) return 0;
+    if (!this.voiceAnalyser || !this.ctx || this.ctx.state !== "running") return 0;
     this.voiceAnalyser.getByteTimeDomainData(this.analyserBins);
     let sumSq = 0;
     for (let i = 0; i < this.analyserBins.length; i++) {
