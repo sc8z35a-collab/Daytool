@@ -59,6 +59,8 @@ def build_training_corpus(num_samples: int, seed: int) -> Tuple[np.ndarray, np.n
     """Synthesizes a deterministic, music-theory-grounded symbolic phrase dataset
     teaching genre-specific harmonic gravity, voice-leading smoothness, rhythmic
     syncopation, and section-aware dynamic arcs."""
+    if isinstance(num_samples, bool) or not isinstance(num_samples, int) or num_samples <= 0:
+        raise ValueError(f"num_samples must be a positive integer, got {num_samples!r}")
     rng = np.random.default_rng(seed)
     X = np.zeros((num_samples, 8), dtype=np.float32)
     Y_pitch = np.zeros((num_samples, 12), dtype=np.float32)
@@ -189,6 +191,12 @@ def train_mlp(
     seed: int,
 ) -> Dict[str, np.ndarray]:
     """Trains a 3-layer MLP (8 -> H -> H -> 20) with Adam optimizer in float32."""
+    if X.ndim != 2 or Y.ndim != 2 or len(X) == 0 or len(X) != len(Y):
+        raise ValueError(f"Invalid training shapes: X={X.shape}, Y={Y.shape}")
+    if hidden_dim <= 0 or epochs <= 0 or batch_size <= 0 or not (math.isfinite(lr) and lr > 0.0):
+        raise ValueError(
+            f"Invalid MLP hyperparameters: hidden_dim={hidden_dim}, epochs={epochs}, batch_size={batch_size}, lr={lr}"
+        )
     rng = np.random.default_rng(seed)
     in_dim = X.shape[1]
     out_dim = Y.shape[1]
@@ -244,11 +252,14 @@ def train_mlp(
             for k in params:
                 # L2 weight decay on weight matrices only
                 g = grads[k] + (1e-4 * params[k] if k.startswith("W") else 0.0)
-                m[k] = beta1 * m[k] + (1.0 - beta1) * g
-                v[k] = beta2 * v[k] + (1.0 - beta2) * (g * g)
+                m[k] = (beta1 * m[k] + (1.0 - beta1) * g).astype(np.float32)
+                v[k] = (beta2 * v[k] + (1.0 - beta2) * (g * g)).astype(np.float32)
                 m_hat = m[k] / (1.0 - beta1**step)
                 v_hat = v[k] / (1.0 - beta2**step)
                 params[k] -= (lr_now * m_hat / (np.sqrt(v_hat) + eps)).astype(np.float32)
+        for k, arr in params.items():
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Non-finite weights detected in {k} at epoch {epoch}")
 
     return params
 
@@ -260,6 +271,10 @@ def export_and_quantize(
 ) -> dict:
     """Exports the trained residual MLP to ONNX (opset 19) with 3 named output heads
     (`pitch_logits`, `duration_logits`, `velocity_logits`), then quantizes weights to INT8."""
+    import os
+
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked ONNX output: {out_path}")
     # Split W3/b3 into 3 clean dedicated output heads so C++ can query by name directly
     W3 = params["W3"]
     b3 = params["b3"]
@@ -314,21 +329,39 @@ def export_and_quantize(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         fp32_path = Path(td) / f"{tier_name}_fp32.onnx"
+        int8_stage = Path(td) / f"{tier_name}_int8.onnx"
         onnx.save(model_fp32, str(fp32_path))
         quantize_dynamic(
             model_input=str(fp32_path),
-            model_output=str(out_path),
+            model_output=str(int8_stage),
             weight_type=QuantType.QUInt8,
         )
+        q_model = onnx.load(str(int8_stage))
+        onnx.checker.check_model(q_model)
+        quant_bytes = int8_stage.read_bytes()
 
-    q_model = onnx.load(str(out_path))
-    onnx.checker.check_model(q_model)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(quant_bytes)
+            f.flush()
+            os.fsync(f.fileno())
+        if out_path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlinked ONNX output: {out_path}")
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
     ops = sorted({n.op_type for n in q_model.graph.node})
     return {
         "file": out_path.name,
         "tier": tier_name,
-        "bytes": out_path.stat().st_size,
-        "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
+        "bytes": len(quant_bytes),
+        "sha256": hashlib.sha256(quant_bytes).hexdigest(),
         "ops": ops,
     }
 

@@ -92,7 +92,8 @@ print(f"Status     : {info['status']} (tier={info['tier']})")
 print(f"Input      : {inp/1048576:.2f} MiB -> ZIP: {outp/1048576:.2f} MiB ({ratio:.3f}x <= 3.000x)")
 print(f"Wall Time  : {dt:.2f}s (includes Argon2id 512 MiB + 100% RS-FEC + full readback)")
 print(f"Peak RSS   : {peak_kb/1024:.1f} MiB (child maxrss; includes 512 MiB Argon2id burst)")
-assert ratio <= 3.0, f"Budget violated: {ratio:.3f}x"
+if ratio > 3.0:
+    raise SystemExit(f"Budget violated: {ratio:.3f}x")
 PY
     echo "Running streaming parallel bit-rot health check..."
     "${CLI}" health --in "${ZIP}"
@@ -103,7 +104,7 @@ PY
     cargo test --locked --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" \
       --release --features test-short-lock test_short_lock_domain_is_strictly_separated_from_production
     echo "Fetching live drand quicknet-t latest round to verify network reachability..."
-    LATEST_JSON="$(curl -fsSL https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/latest)"
+    LATEST_JSON="$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 30 https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/latest)"
     echo "Live quicknet beacon reachable: ${LATEST_JSON}"
     ;;
 

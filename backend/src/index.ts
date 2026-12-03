@@ -25,6 +25,34 @@ const SECURITY_HEADERS: Record<string, string> = {
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
 };
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+function sanitizeErrorForLog(err: unknown): { name: string; message: string } {
+  if (err instanceof Error) {
+    return {
+      name: err.name.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64),
+      message: err.message.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 256),
+    };
+  }
+  return { name: 'NonError', message: String(err).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 256) };
+}
+
+function appendVaryHeader(headers: Headers, token: string): void {
+  const existing = headers.get('vary');
+  if (!existing) {
+    headers.set('vary', token);
+    return;
+  }
+  const tokens = existing
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  if (!tokens.some((t) => t.toLowerCase() === token.toLowerCase())) {
+    tokens.push(token);
+  }
+  headers.set('vary', tokens.join(', '));
+}
+
 function parseAllowedOrigins(raw: string | undefined): Set<string> {
   if (!raw) return new Set();
   const allowed = new Set<string>();
@@ -33,10 +61,10 @@ function parseAllowedOrigins(raw: string | undefined): Set<string> {
     if (!trimmed || trimmed === '*') continue;
     try {
       const parsed = new URL(trimmed);
-      if (
-        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-        parsed.origin === trimmed
-      ) {
+      const schemeOk =
+        parsed.protocol === 'https:' ||
+        (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
+      if (schemeOk && parsed.origin === trimmed) {
         allowed.add(parsed.origin);
       }
     } catch {
@@ -51,7 +79,7 @@ function withSecurityAndCors(response: Response, request: Request, env: Env): Re
   const origin = request.headers.get('origin');
   const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
   if (allowedOrigins.size > 0) {
-    headers.set('vary', 'Origin');
+    appendVaryHeader(headers, 'Origin');
   }
   if (origin && allowedOrigins.has(origin)) {
     headers.set('access-control-allow-origin', origin);
@@ -83,14 +111,14 @@ async function enforceRateLimit(
   const rawIp = request.headers.get('cf-connecting-ip');
   const ip = rawIp?.trim();
   if (!ip || !limiter) return;
-  if (ip.length > 128 || /[\x00-\x1f\x7f]/.test(ip)) {
+  if (ip.length > 128 || /[\s\x00-\x1f\x7f]/.test(ip)) {
     throw new HttpError(400, 'INVALID_CLIENT_IP', 'Malformed client IP header.');
   }
   let allowed: boolean;
   try {
     allowed = (await limiter.limit({ key: `${route}:${ip}` })).success;
   } catch (err) {
-    console.error('Rate limiter unavailable (fail-close):', err);
+    console.error('Rate limiter unavailable (fail-close):', sanitizeErrorForLog(err));
     throw new HttpError(
       503,
       'RATE_LIMITER_UNAVAILABLE',
@@ -190,7 +218,7 @@ export async function routeRequest(
       );
     }
 
-    console.error('Unhandled error in DAYTOOL Workers:', err);
+    console.error('Unhandled error in DAYTOOL Workers:', sanitizeErrorForLog(err));
     return withSecurityAndCors(
       jsonResponse(
         {

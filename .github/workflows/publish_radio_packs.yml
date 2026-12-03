@@ -25,13 +25,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install native audio, FLAC & C++20 build tools
+        shell: bash
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq cmake ninja-build flac libflac-dev libsndfile1 ffmpeg sox
 
       - name: Install pinned Python audio/ML versions (deterministic .rdpk build)
+        shell: bash
         run: |
-          python3 -m pip install --quiet \
+          set -euo pipefail
+          python3 -m pip install --no-input --quiet \
             numpy==2.5.5 scipy==1.18.1 soundfile==0.14.0 onnx==1.23.2 onnxruntime==1.32.0
 
       - name: Fetch pinned SHA-256 verified ONNX Runtime 1.32.0 SDK & build headless auditor
@@ -46,11 +50,18 @@ jobs:
 
       - name: Build 40-instrument Starter (16-bit), Standard (16-bit) & Ultra (24-bit) studio .rdpk packs
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || 'radio-packs-v1' }}
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]{1,64}$ || "${TAG}" == "." || "${TAG}" == ".." || "${TAG}" == -* ]]; then
+            echo "::error::Invalid release_tag input" >&2
+            exit 1
+          fi
           OUT="${RUNNER_TEMP}/radio_release_packs"
           mkdir -p "${OUT}"
-          TAG="${{ github.event.inputs.release_tag || 'radio-packs-v1' }}"
           python3 tools/rdpk_builder/build_studio_packs.py \
             --cache-dir "${RUNNER_TEMP}/sample_cache" \
             --out-dir "${OUT}" \
@@ -69,16 +80,17 @@ jobs:
           OUT="${RUNNER_TEMP}/radio_release_packs"
           AUD="cpp/radio_core/build_rel/radio_headless_auditor"
 
+          rm -rf "${RUNNER_TEMP}/audit_std" "${RUNNER_TEMP}/audit_ultra"
           mkdir -p "${RUNNER_TEMP}/audit_std" "${RUNNER_TEMP}/audit_ultra"
-          ln "${OUT}/daytool_radio_standard_40inst_16bit.rdpk" "${RUNNER_TEMP}/audit_std/"
-          cp "${OUT}/radio_standard_int8.onnx" "${RUNNER_TEMP}/audit_std/"
+          ln -f "${OUT}/daytool_radio_standard_40inst_16bit.rdpk" "${RUNNER_TEMP}/audit_std/"
+          cp -f "${OUT}/radio_standard_int8.onnx" "${RUNNER_TEMP}/audit_std/"
           "${AUD}" --hours 1 --audio-minutes 1.5 --quality standard \
             --pack-dir "${RUNNER_TEMP}/audit_std" \
             --verify-flac "${RUNNER_TEMP}/std.flac" --verify-chapters
           flac -t "${RUNNER_TEMP}/std.flac"
 
-          ln "${OUT}/daytool_radio_ultra_40inst_24bit.rdpk" "${RUNNER_TEMP}/audit_ultra/"
-          cp "${OUT}/radio_ultra_int8.onnx" "${RUNNER_TEMP}/audit_ultra/"
+          ln -f "${OUT}/daytool_radio_ultra_40inst_24bit.rdpk" "${RUNNER_TEMP}/audit_ultra/"
+          cp -f "${OUT}/radio_ultra_int8.onnx" "${RUNNER_TEMP}/audit_ultra/"
           "${AUD}" --hours 1 --audio-minutes 1.5 --quality ultra \
             --pack-dir "${RUNNER_TEMP}/audit_ultra" \
             --verify-flac "${RUNNER_TEMP}/ultra.flac" --verify-chapters
@@ -89,10 +101,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.inputs.release_tag || 'radio-packs-v1' }}
         run: |
           set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]{1,64}$ || "${TAG}" == "." || "${TAG}" == ".." || "${TAG}" == -* ]]; then
+            echo "::error::Invalid release_tag input" >&2
+            exit 1
+          fi
           OUT="${RUNNER_TEMP}/radio_release_packs"
-          TAG="${{ github.event.inputs.release_tag || 'radio-packs-v1' }}"
           NOTES="${RUNNER_TEMP}/release_notes.md"
           cat <<'EOF' > "${NOTES}"
           ## DAYTOOL Radio Studio Instrument Packs (40 Real Studio Instruments + INT8 ONNX)

@@ -82,9 +82,21 @@ fi
 
 if [[ "${VERIFY_ONLY}" == "false" ]]; then
   if [[ -n "${PASS_CORE_DICT_DIR:-}" ]]; then
+    if [[ -L "${PASS_CORE_DICT_DIR}" || ! -d "${PASS_CORE_DICT_DIR}" ]]; then
+      echo "::error::PASS_CORE_DICT_DIR is missing or symlinked: ${PASS_CORE_DICT_DIR}" >&2
+      exit 1
+    fi
     for f in ja_romaji.txt weak_passwords.txt; do
-      if [[ -f "${PASS_CORE_DICT_DIR}/${f}" ]]; then
-        cp "${PASS_CORE_DICT_DIR}/${f}" "${CRATE}/dict/${f}"
+      src_dict="${PASS_CORE_DICT_DIR}/${f}"
+      dst_dict="${CRATE}/dict/${f}"
+      if [[ -L "${src_dict}" ]]; then
+        echo "::error::Refusing symlinked dictionary file: ${src_dict}" >&2
+        exit 1
+      fi
+      if [[ -f "${src_dict}" ]]; then
+        tmp_dict="$(mktemp "${dst_dict}.tmp.XXXXXX")"
+        cp -f "${src_dict}" "${tmp_dict}"
+        mv -f "${tmp_dict}" "${dst_dict}"
         echo "dictionary replaced: ${f}"
       fi
     done
@@ -102,10 +114,13 @@ for abi in ${ABIS}; do
     status=1
     continue
   fi
-  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB).
-  bad="$("${OBJDUMP}" -p "${so}" | awk '/LOAD/ { a=$NF; sub(/2\*\*/, "", a); if (a+0 < 14) print $0 }')"
+  # Every "LOAD off ... align 2**N" line must have N >= 14 (16 KB), and >= 1 LOAD segment must exist.
+  bad="$("${OBJDUMP}" -p "${so}" | awk '
+    /LOAD/ { n++; a=$NF; sub(/2\*\*/, "", a); if (a !~ /^[0-9]+$/ || a+0 < 14) print $0 }
+    END { if (n == 0) print "NO_LOAD_SEGMENTS" }
+  ')"
   if [[ -n "${bad}" ]]; then
-    echo "::error::${abi}: LOAD segment not 16 KB aligned:" >&2
+    echo "::error::${abi}: LOAD segment missing or not 16 KB aligned:" >&2
     echo "${bad}" >&2
     status=1
   else

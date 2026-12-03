@@ -28,6 +28,8 @@ case "${cmd}" in
     done
     if [[ -n "${APK_CANDIDATE}" ]]; then
       echo "=== 3. 16 KB ELF Page Alignment Check (${APK_CANDIDATE}) ==="
+      command -v unzip >/dev/null || { echo "FAIL: unzip not found on PATH" >&2; exit 1; }
+      command -v readelf >/dev/null || { echo "FAIL: readelf not found on PATH" >&2; exit 1; }
       TMP_SO="$(mktemp -d "${TMPDIR:-/tmp}/itizu_so_check_XXXXXX")"
       trap 'rm -rf "${TMP_SO}"' EXIT
       if ! unzip -q -o "${APK_CANDIDATE}" 'lib/arm64-v8a/*.so' -d "${TMP_SO}"; then
@@ -42,6 +44,7 @@ case "${cmd}" in
         CHECKED=$((CHECKED + 1))
         bad="$(readelf -lW "${so}" | awk '
           /LOAD/ {
+            seen++
             raw = $NF
             val = 0
             if (raw ~ /^0[xX][0-9a-fA-F]+$/) {
@@ -54,6 +57,7 @@ case "${cmd}" in
             }
             if (val < 16384 || (val % 16384) != 0) print raw
           }
+          END { if (seen == 0) print "NO_LOAD_SEGMENTS" }
         ')"
         if [[ -n "${bad}" ]]; then
           echo "FAIL 16KB align: $(basename "${so}") has LOAD align: ${bad}" >&2

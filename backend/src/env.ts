@@ -43,7 +43,7 @@ export class HttpError extends Error {
 
   constructor(status: number, code: string, message: string, headers?: Record<string, string>) {
     super(message);
-    this.status = status;
+    this.status = Number.isInteger(status) && status >= 400 && status <= 599 ? status : 500;
     this.code = code;
     this.headers = headers;
   }
@@ -54,10 +54,12 @@ export function jsonResponse(
   status = 200,
   extraHeaders?: Record<string, string>,
 ): Response {
+  const safeStatus = Number.isInteger(status) && status >= 200 && status <= 599 ? status : 500;
   return new Response(JSON.stringify(data), {
-    status,
+    status: safeStatus,
     headers: {
       'content-type': 'application/json; charset=utf-8',
+      'x-content-type-options': 'nosniff',
       'cache-control': 'no-store',
       ...extraHeaders,
     },

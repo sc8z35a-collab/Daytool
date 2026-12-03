@@ -111,6 +111,9 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        leading = raw[: len(raw) - len(raw.lstrip())]
+        if "\t" in leading:
+            raise ValueError(f"Tab indentation is not allowed in YAML: {raw!r}")
         indent = len(raw) - len(raw.lstrip(" "))
         while len(stack) > 1 and indent <= stack[-1][0]:
             stack.pop()
@@ -174,10 +177,13 @@ def _parse_scalar(val: str) -> Any:
         return False
     if val in ("null", "~", ""):
         return ""
-    if (val.startswith('"') and val.endswith('"')) or (
-        val.startswith("'") and val.endswith("'")
-    ):
-        return val[1:-1]
+    if val[0] in ('"', "'"):
+        if len(val) < 2 or val[-1] != val[0]:
+            raise ValueError(f"Unterminated quoted YAML scalar: {val!r}")
+        inner = val[1:-1]
+        if val[0] == '"':
+            return inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
     if val == "[]":
         return []
     if re.fullmatch(r"-?[0-9]+", val):
@@ -194,6 +200,8 @@ def _require_strict_int(raw: Any, label: str) -> int:
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     import tempfile
 
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
@@ -201,6 +209,8 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        if path.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink: {path}")
         os.replace(tmp_name, path)
     except Exception:
         try:
@@ -222,6 +232,8 @@ def validate_entry_spec(spec: dict[str, Any], folder_name: str) -> dict[str, Any
         raise ValueError(f"[{entry_id}] title must be 1..80 chars")
 
     version = str(spec.get("version", "0.1.0")).strip()
+    if not version or len(version) > 32 or not re.fullmatch(r"[0-9A-Za-z._+-]+", version):
+        raise ValueError(f"[{entry_id}] invalid version '{version}'")
     category = str(spec.get("category", "")).strip()
     if category not in ALLOWED_CATEGORIES:
         raise ValueError(f"[{entry_id}] invalid category '{category}'")
@@ -416,13 +428,19 @@ def build_all(src_dir: Path) -> tuple[bytes, str, dict[str, bytes]]:
     entries_manifest: list[dict[str, Any]] = []
     pak_map: dict[str, bytes] = {}
 
+    if src_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked Cash Drive source directory: {src_dir}")
     if src_dir.is_dir():
         for child in sorted(src_dir.iterdir(), key=lambda p: p.name):
-            if not child.is_dir() or child.name.startswith("_") or child.name.startswith("."):
+            if child.name.startswith("_") or child.name.startswith("."):
+                continue
+            if child.is_symlink():
+                raise ValueError(f"Refusing symlinked Cash Drive entry: {child}")
+            if not child.is_dir():
                 continue
             yaml_path = child / "entry.yaml"
-            if not yaml_path.is_file():
-                raise ValueError(f"Missing entry.yaml in {child}")
+            if yaml_path.is_symlink() or not yaml_path.is_file():
+                raise ValueError(f"Missing or symlinked entry.yaml in {child}")
             spec = parse_simple_yaml(yaml_path.read_text(encoding="utf-8"))
             meta = validate_entry_spec(spec, child.name)
             pak_bytes, pak_info = build_cdpak_bytes(child, meta)
@@ -464,30 +482,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.verify:
         errors: list[str] = []
-        if not OUT_MANIFEST_PATH.is_file():
-            errors.append(f"Missing {OUT_MANIFEST_PATH}")
+        if OUT_MANIFEST_PATH.is_symlink() or not OUT_MANIFEST_PATH.is_file():
+            errors.append(f"Missing or symlinked {OUT_MANIFEST_PATH}")
         elif OUT_MANIFEST_PATH.read_bytes() != manifest_bytes:
             errors.append(f"Stale manifest.json (expected SHA-256 {manifest_sha})")
 
-        if not OUT_PIN_DART_PATH.is_file():
-            errors.append(f"Missing {OUT_PIN_DART_PATH}")
+        if OUT_PIN_DART_PATH.is_symlink() or not OUT_PIN_DART_PATH.is_file():
+            errors.append(f"Missing or symlinked {OUT_PIN_DART_PATH}")
         elif OUT_PIN_DART_PATH.read_text(encoding="utf-8") != pin_dart:
             errors.append(f"Stale Dart root pin: {OUT_PIN_DART_PATH}")
 
         expected_paks = set(pak_map.keys())
-        existing_paks = (
-            {p.name for p in OUT_ENTRIES_DIR.glob("*.cdpak")}
-            if OUT_ENTRIES_DIR.is_dir()
-            else set()
-        )
+        if OUT_ENTRIES_DIR.is_symlink():
+            errors.append(f"Symlinked Cash Drive entries directory: {OUT_ENTRIES_DIR}")
+            existing_paks = set()
+        elif OUT_ENTRIES_DIR.is_dir():
+            existing_entries = [p for p in OUT_ENTRIES_DIR.iterdir()]
+            stray = [p.name for p in existing_entries if not p.name.endswith(".cdpak")]
+            if stray:
+                errors.append(f"Unexpected non-.cdpak files in {OUT_ENTRIES_DIR}: {sorted(stray)}")
+            existing_paks = {p.name for p in existing_entries if p.name.endswith(".cdpak")}
+        else:
+            existing_paks = set()
         if existing_paks != expected_paks:
             errors.append(
                 f"Unexpected .cdpak set: found={sorted(existing_paks)} expected={sorted(expected_paks)}"
             )
         for name, expected_bytes in sorted(pak_map.items()):
             p = OUT_ENTRIES_DIR / name
-            if not p.is_file() or p.read_bytes() != expected_bytes:
-                errors.append(f"Stale or corrupted .cdpak: {p}")
+            if p.is_symlink() or not p.is_file() or p.read_bytes() != expected_bytes:
+                errors.append(f"Stale, symlinked, or corrupted .cdpak: {p}")
 
         if errors:
             for err in errors:

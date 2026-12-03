@@ -53,7 +53,13 @@ function clampSyncTimestamp(clientUpdatedAt: number, serverTimeMs: number): numb
 
 function clampDeletedAt(clientDeletedAt: number | null, serverTimeMs: number): number | null {
   if (clientDeletedAt === null) return null;
-  return Math.min(clientDeletedAt, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS);
+  if (!Number.isFinite(clientDeletedAt)) return serverTimeMs;
+  return Math.max(0, Math.min(clientDeletedAt, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS));
+}
+
+function clampClientTimestampUpper(clientTs: number, serverTimeMs: number): number {
+  if (!Number.isFinite(clientTs)) return serverTimeMs;
+  return Math.max(0, Math.min(clientTs, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS));
 }
 
 export async function handleSync(request: Request, env: Env): Promise<Response> {
@@ -136,6 +142,12 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
 
   // 3. Idempotent upsert for export logs (owned strictly by authenticated user)
   for (const log of body.exportLogs) {
+    const effectiveStartedAt = clampClientTimestampUpper(log.startedAt, serverTimeMs);
+    const effectiveFinishedAt = Math.max(
+      effectiveStartedAt,
+      clampClientTimestampUpper(log.finishedAt, serverTimeMs),
+    );
+    const effectiveCreatedAt = clampClientTimestampUpper(log.createdAt, serverTimeMs);
     const effectiveUpdatedAt = clampSyncTimestamp(log.updatedAt, serverTimeMs);
     const effectiveDeletedAt = clampDeletedAt(log.deletedAt, serverTimeMs);
     statements.push(
@@ -170,8 +182,8 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         auth.userId,
         log.deviceId,
         log.toolId,
-        log.startedAt,
-        log.finishedAt,
+        effectiveStartedAt,
+        effectiveFinishedAt,
         log.elapsedMs,
         log.itemCount,
         log.totalDurationMs,
@@ -191,7 +203,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         log.status,
         log.errorMessage,
         log.outputDisplayName,
-        log.createdAt,
+        effectiveCreatedAt,
         effectiveUpdatedAt,
         effectiveDeletedAt,
       ),
@@ -228,7 +240,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
 
   const rawSettings = (settingsResult?.results ?? []) as unknown as SettingRow[];
   const hasMoreSettings = rawSettings.length > DELTA_PAGE_LIMIT;
-  const remoteSettings = rawSettings.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
+  let remoteSettings = rawSettings.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
     settingKey: r.setting_key,
     settingValue: r.setting_value,
     updatedAt: r.updated_at,
@@ -237,7 +249,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
 
   const rawLogs = (logsResult?.results ?? []) as unknown as ExportLogRow[];
   const hasMoreLogs = rawLogs.length > DELTA_PAGE_LIMIT;
-  const remoteLogs = rawLogs.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
+  let remoteLogs = rawLogs.slice(0, DELTA_PAGE_LIMIT).map((r) => ({
     id: r.id,
     deviceId: r.device_id,
     toolId: r.tool_id,
@@ -291,6 +303,10 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
   let hasMore = cutPoints.length > 0;
   if (hasMore) {
     const minCut = Math.min(...cutPoints);
+    // Keep cross-table results strictly within the page cut boundary so rows beyond minCut
+    // are not emitted ahead of the returned pagination cursor.
+    remoteSettings = remoteSettings.filter((s) => s.updatedAt <= minCut);
+    remoteLogs = remoteLogs.filter((l) => l.updatedAt <= minCut);
     if (minCut - 1 <= body.lastSyncedAt) {
       // Entire page shares timestamp `minCut`: drain remaining rows at `minCut` and advance cursor to `minCut`.
       const [extraSettingsRes, extraLogsRes, moreSettingsRes, moreLogsRes] = await env.DB.batch([
@@ -300,7 +316,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            WHERE user_id = ?1 AND updated_at = ?2
            ORDER BY setting_key ASC
            LIMIT ?3`,
-        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT + 1),
         env.DB.prepare(
           `SELECT id, device_id, tool_id, started_at, finished_at, elapsed_ms,
                   item_count, total_duration_ms, aspect_ratio_label, width, height, fps,
@@ -311,7 +327,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            WHERE user_id = ?1 AND updated_at = ?2
            ORDER BY id ASC
            LIMIT ?3`,
-        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT),
+        ).bind(auth.userId, minCut, SAME_TS_DRAIN_LIMIT + 1),
         env.DB.prepare(
           `SELECT 1 AS has_row FROM user_settings WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
         ).bind(auth.userId, minCut),
@@ -319,8 +335,17 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
           `SELECT 1 AS has_row FROM export_logs WHERE user_id = ?1 AND updated_at > ?2 LIMIT 1`,
         ).bind(auth.userId, minCut),
       ]);
+      const extraSettings = (extraSettingsRes?.results ?? []) as unknown as SettingRow[];
+      const extraLogs = (extraLogsRes?.results ?? []) as unknown as ExportLogRow[];
+      if (extraSettings.length > SAME_TS_DRAIN_LIMIT || extraLogs.length > SAME_TS_DRAIN_LIMIT) {
+        throw new HttpError(
+          500,
+          'SYNC_SAME_TIMESTAMP_OVERFLOW',
+          'Too many records share a single updatedAt millisecond; refusing to truncate sync page.',
+        );
+      }
       const seenKeys = new Set(remoteSettings.map((s) => s.settingKey));
-      for (const r of (extraSettingsRes?.results ?? []) as unknown as SettingRow[]) {
+      for (const r of extraSettings) {
         if (!seenKeys.has(r.setting_key)) {
           remoteSettings.push({
             settingKey: r.setting_key,
@@ -331,7 +356,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         }
       }
       const seenLogIds = new Set(remoteLogs.map((l) => l.id));
-      for (const r of (extraLogsRes?.results ?? []) as unknown as ExportLogRow[]) {
+      for (const r of extraLogs) {
         if (!seenLogIds.has(r.id)) {
           remoteLogs.push({
             id: r.id,

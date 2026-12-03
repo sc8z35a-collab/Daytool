@@ -22,7 +22,7 @@ DEFAULT_WASM="${ROOT}/rust/rocintime_core/target/wasm32-wasip2/release/rocintime
 ensure_cli() {
   if [[ ! -x "${CLI}" ]]; then
     echo "Building rocintime-cli (release)..."
-    cargo build --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" --bin rocintime-cli --release
+    cargo build --locked --manifest-path "${ROOT}/rust/rocintime_core/Cargo.toml" --bin rocintime-cli --release
   fi
 }
 
@@ -48,18 +48,22 @@ case "${cmd}" in
     ensure_cli
     SEED="${ABS_OUT}/rocintime_release.pqc.seed"
     PUB="${ABS_OUT}/rocintime_release_pub.json"
-    if [[ -e "${SEED}" || -L "${SEED}" ]]; then
-      echo "ERROR: ${SEED} already exists; refusing to overwrite existing root key." >&2
+    if [[ -e "${SEED}" || -L "${SEED}" || -e "${PUB}" || -L "${PUB}" ]]; then
+      echo "ERROR: ${SEED} or ${PUB} already exists; refusing to overwrite existing root key material." >&2
       exit 1
     fi
     "${CLI}" keygen-pqc --out-seed "${SEED}" --out-pub "${PUB}"
     echo ""
     echo "=== Release Build Public Key Pinning (Safe to configure in CI/Release env) ==="
     python3 - "${PUB}" <<'PY'
-import json, sys
-d = json.load(open(sys.argv[1]))
-print(f"export ROCINTIME_RELEASE_MLDSA65_PK_HEX={d['ROCINTIME_RELEASE_MLDSA65_PK_HEX']}")
-print(f"export ROCINTIME_RELEASE_SLH_DSA_PK_HEX={d['ROCINTIME_RELEASE_SLH_DSA_PK_HEX']}")
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+for k in ("ROCINTIME_RELEASE_MLDSA65_PK_HEX", "ROCINTIME_RELEASE_SLH_DSA_PK_HEX"):
+    val = d.get(k, "")
+    if not isinstance(val, str) or not re.fullmatch(r"[0-9a-fA-F]+", val):
+        raise SystemExit(f"Invalid hex public key for {k}")
+    print(f"export {k}={val}")
 PY
     ;;
   sign)
@@ -69,6 +73,10 @@ PY
     if [[ -z "${SEED}" || ! -f "${SEED}" || -L "${SEED}" ]]; then
       echo "Usage: $0 sign <seed_file> [wasm_path] [out_sig_json]" >&2
       exit 2
+    fi
+    if [[ -L "${OUT_SIG}" ]]; then
+      echo "ERROR: Refusing to overwrite symlinked signature output: ${OUT_SIG}" >&2
+      exit 1
     fi
     if [[ ! -f "${WASM}" ]]; then
       "${ROOT}/scripts/build_rocintime_core.sh" --wasm

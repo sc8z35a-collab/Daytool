@@ -106,7 +106,9 @@ function validateEcP256PublicJwk(raw: unknown): EcP256PublicJwk {
   }
   const jwk = raw as Record<string, unknown>;
   // RFC 9449 §4.2: private key parameter `d` MUST NOT be present in the DPoP header.
-  if ('d' in jwk) {
+  // Use `!== undefined` rather than `'d' in jwk` because workerd WebCrypto's exported
+  // JWK dictionary exposes own property `d: undefined` on public keys.
+  if (jwk.d !== undefined || jwk.priv !== undefined) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK must not contain private key material.');
   }
   if (
@@ -170,8 +172,13 @@ export async function spkiBase64ToJkt(spkiBase64: string): Promise<string | null
       ['verify'],
     );
     const exported = (await crypto.subtle.exportKey('jwk', key)) as JsonWebKey;
-    const jwk = validateEcP256PublicJwk(exported);
-    return computeEcJwkThumbprint(jwk);
+    const jwk = validateEcP256PublicJwk({
+      kty: exported.kty,
+      crv: exported.crv,
+      x: exported.x,
+      y: exported.y,
+    });
+    return await computeEcJwkThumbprint(jwk);
   } catch {
     return null;
   }
@@ -180,6 +187,9 @@ export async function spkiBase64ToJkt(spkiBase64: string): Promise<string | null
 /** Normalizes request URL per RFC 9449 §4.2 (scheme + authority + path, no query or fragment). */
 export function normalizeHtu(requestUrl: string): string {
   const u = new URL(requestUrl);
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('DPoP htu must use http or https scheme');
+  }
   return `${u.protocol}//${u.host}${u.pathname}`;
 }
 
@@ -205,6 +215,9 @@ export async function consumeSingleUseToken(
 ): Promise<boolean> {
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
     throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Single-use token TTL must be positive.');
+  }
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Single-use token timestamp must be finite.');
   }
   await ensureSecuaZ2Tables(env);
   const hash = await sha256Hex(`${namespace}:${rawToken}`);
@@ -341,7 +354,7 @@ export async function verifyDpopProof(
   }
 
   const nowSec = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(iat) || Math.abs(nowSec - iat) > DPOP_MAX_SKEW_SECONDS) {
+  if (!Number.isSafeInteger(iat) || iat <= 0 || Math.abs(nowSec - iat) > DPOP_MAX_SKEW_SECONDS) {
     throw new HttpError(401, 'DPOP_EXPIRED', 'DPoP proof iat is outside allowed clock skew.');
   }
 
@@ -392,8 +405,12 @@ export async function getDeviceSession(
       attestation_verified_at: number | null;
     }>();
   if (!row) return null;
+  const epoch = Number(row.session_epoch);
+  if (!Number.isSafeInteger(epoch) || epoch < 1) {
+    throw new HttpError(500, 'SESSION_STATE_CORRUPT', 'Stored device session epoch is invalid.');
+  }
   return {
-    sessionEpoch: row.session_epoch,
+    sessionEpoch: epoch,
     jkt: row.jkt,
     trustTier: row.trust_tier,
     attestationVerifiedAt: row.attestation_verified_at,

@@ -127,6 +127,13 @@ export async function handleGoogleAuth(
   }
 
   const deviceKeyJkt = deviceKey ? await spkiBase64ToJkt(deviceKey) : null;
+  if (deviceKey !== null && deviceKeyJkt === null) {
+    throw new HttpError(
+      401,
+      'DPOP_KEY_MISMATCH',
+      'Unable to derive JWK thumbprint for bound device key.',
+    );
+  }
   const dpopHeader = request.headers.get('dpop');
   let dpopJkt: string | undefined;
   if (dpopHeader) {
@@ -166,7 +173,7 @@ export async function handleGoogleAuth(
       chainBase64: body.attestationChain,
       expectedChallenge: body.attestationChallenge,
       expectedLeafSpkiBase64: deviceKey,
-      expectedPackageName: env.EXPECTED_ANDROID_PACKAGE,
+      expectedPackageName: env.EXPECTED_ANDROID_PACKAGE?.trim() || undefined,
       expectedSigningDigests: parseAllowedList(env.EXPECTED_SIGNING_SHA256),
       fetcher,
       revocationUrl: env.ATTESTATION_REVOCATION_URL,
@@ -181,7 +188,7 @@ export async function handleGoogleAuth(
   }
 
   if (body.playIntegrityToken && env.PLAY_INTEGRITY_ACCESS_TOKEN) {
-    const expectedPkg = env.EXPECTED_ANDROID_PACKAGE || 'io.github.sc8z35a.daytool';
+    const expectedPkg = env.EXPECTED_ANDROID_PACKAGE?.trim() || 'io.github.sc8z35a.daytool';
     if (body.attestationChallenge && !challengeConsumed) {
       await verifyAndConsumeAttestationChallenge(body.attestationChallenge, body.deviceId, env);
       challengeConsumed = true;
@@ -290,8 +297,10 @@ export async function handleGoogleAuth(
   const sessionRow = (sessionResult?.results?.[0] ?? undefined) as
     | { session_epoch?: number }
     | undefined;
-  const sessionEpoch =
-    typeof sessionRow?.session_epoch === 'number' ? sessionRow.session_epoch : 1;
+  const sessionEpoch = sessionRow?.session_epoch;
+  if (typeof sessionEpoch !== 'number' || !Number.isSafeInteger(sessionEpoch) || sessionEpoch < 1) {
+    throw new HttpError(500, 'SESSION_UPSERT_FAILED', 'Unable to establish device session epoch.');
+  }
 
   const { token: accessToken, expiresAtMs: accessExpiresAt } = await signAccessToken(
     {
@@ -340,7 +349,21 @@ export async function handleRefreshAuth(
     .bind(tokenHash)
     .first<RefreshTokenRow>();
 
-  if (!row || row.device_id !== body.deviceId) {
+  if (!row) {
+    throw new HttpError(401, 'REFRESH_TOKEN_INVALID', 'Refresh token is invalid.');
+  }
+  if (row.device_id !== body.deviceId) {
+    // Cross-device refresh token presentation indicates token theft; revoke active device sessions.
+    if (row.revoked_at === null && row.expires_at > nowMs) {
+      await env.DB.prepare(
+        `UPDATE refresh_tokens
+         SET revoked_at = ?1
+         WHERE user_id = ?2 AND device_id = ?3 AND revoked_at IS NULL`,
+      )
+        .bind(nowMs, row.user_id, row.device_id)
+        .run();
+      await bumpSessionEpoch(env, row.user_id, row.device_id, nowMs);
+    }
     throw new HttpError(401, 'REFRESH_TOKEN_INVALID', 'Refresh token is invalid.');
   }
   if (row.revoked_at !== null) {
@@ -396,6 +419,20 @@ export async function handleRefreshAuth(
   const existingSession = await getDeviceSession(env, row.user_id, body.deviceId);
   const effectiveSpki = boundKey ?? newDeviceKey;
   const spkiJkt = effectiveSpki ? await spkiBase64ToJkt(effectiveSpki) : null;
+  if (effectiveSpki !== null && spkiJkt === null) {
+    throw new HttpError(
+      401,
+      'DPOP_KEY_MISMATCH',
+      'Unable to derive JWK thumbprint for bound device key.',
+    );
+  }
+  if (spkiJkt !== null && existingSession?.jkt != null && spkiJkt !== existingSession.jkt) {
+    throw new HttpError(
+      401,
+      'DPOP_KEY_MISMATCH',
+      'Bound device key thumbprint conflicts with active DPoP session thumbprint.',
+    );
+  }
   const expectedJkt = spkiJkt ?? existingSession?.jkt ?? null;
   const dpopHeader = request.headers.get('dpop');
   let dpopJkt: string | undefined;

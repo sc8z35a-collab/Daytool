@@ -41,7 +41,9 @@ case "${cmd}" in
       exit 1
     fi
     python3 "${PACK_TOOL}" keygen --out-dir "${ABS_OUT}"
-    PUB_HEX="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["publicKeyHex"])' "${ABS_OUT}/itizu_pack_ed25519.pub.json")"
+    PUB_HEX="$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    print(json.load(fh)["publicKeyHex"])' "${ABS_OUT}/itizu_pack_ed25519.pub.json")"
     echo ""
     echo "=== GitHub Repository Variable / Release Build Pinning (Safe to publish) ==="
     echo "export ITIZU_PACK_ED25519_PUBKEY_HEX=${PUB_HEX}"
@@ -56,6 +58,14 @@ case "${cmd}" in
       echo "Usage: $0 build-pack <seed_file> <out_zip> [osm_pbf_or_geojson] [pmtiles_path]" >&2
       exit 2
     fi
+    if [[ -n "${OSM_INPUT}" && ( ! -f "${OSM_INPUT}" || -L "${OSM_INPUT}" ) ]]; then
+      echo "ERROR: OSM input missing or symlinked: ${OSM_INPUT}" >&2
+      exit 1
+    fi
+    if [[ -n "${PMTILES_INPUT}" && ( ! -f "${PMTILES_INPUT}" || -L "${PMTILES_INPUT}" ) ]]; then
+      echo "ERROR: PMTiles input missing or symlinked: ${PMTILES_INPUT}" >&2
+      exit 1
+    fi
     python3 "${ROOT}/scripts/country_itizu_spot_pin.py" --verify
     TMPDIR_P="$(mktemp -d "${TMPDIR:-/tmp}/itizu_pack_build_XXXXXX")"
     trap 'rm -rf "${TMPDIR_P}"' EXIT
@@ -68,7 +78,7 @@ case "${cmd}" in
       --out-bin "${STAGING}/aichi_horizon_v1.bin"
 
     # 2. Extract real Aichi bicycle graph from OSM PBF (via osmium) or GeoJSON, or emit stub if omitted
-    if [[ -n "${OSM_INPUT}" && -f "${OSM_INPUT}" ]]; then
+    if [[ -n "${OSM_INPUT}" ]]; then
       if [[ "${OSM_INPUT}" == *.osm.pbf ]]; then
         command -v osmium >/dev/null || { echo "ERROR: osmium-tool is required for .osm.pbf input" >&2; exit 1; }
         echo "Clipping ${OSM_INPUT} to Aichi BBOX (136.65,34.55,137.85,35.43)..."
@@ -88,7 +98,7 @@ case "${cmd}" in
     fi
 
     # 3. Optional PMTiles vector map archive (canonical name matches ItizuChannelHandler.kt)
-    if [[ -n "${PMTILES_INPUT}" && -f "${PMTILES_INPUT}" ]]; then
+    if [[ -n "${PMTILES_INPUT}" ]]; then
       cp "${PMTILES_INPUT}" "${STAGING}/aichi_vector.pmtiles"
     fi
 
@@ -104,7 +114,10 @@ import sys
 from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
-priv = Ed25519PrivateKey.from_private_bytes(Path(sys.argv[1]).read_bytes())
+seed = Path(sys.argv[1]).read_bytes()
+if len(seed) != 32:
+    raise SystemExit(f"Ed25519 seed must be 32 bytes, got {len(seed)}")
+priv = Ed25519PrivateKey.from_private_bytes(seed)
 pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
 print(pub.hex())
 PY
@@ -119,12 +132,16 @@ PY
       echo "Usage: $0 extract-pmtiles <out_aichi_vector.pmtiles> [maxzoom=14]" >&2
       exit 2
     fi
+    if [[ -L "${OUT_PMTILES}" ]]; then
+      echo "ERROR: Refusing to overwrite symlinked output path: ${OUT_PMTILES}" >&2
+      exit 1
+    fi
     if ! [[ "${MAX_ZOOM}" =~ ^[0-9]+$ ]] || (( MAX_ZOOM < 0 || MAX_ZOOM > 20 )); then
       echo "ERROR: maxzoom must be an integer in [0, 20], got '${MAX_ZOOM}'" >&2
       exit 2
     fi
     command -v pmtiles >/dev/null || { echo "ERROR: go-pmtiles ('pmtiles' CLI) is required on PATH" >&2; exit 1; }
-    LATEST_KEY="$(curl -fsSL "https://build-metadata.protomaps.dev/builds.json" | python3 -c '
+    LATEST_KEY="$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 30 --max-time 60 "https://build-metadata.protomaps.dev/builds.json" | python3 -c '
 import json, re, sys
 builds = json.load(sys.stdin)
 if not isinstance(builds, list) or not builds or not isinstance(builds[-1], dict):
@@ -136,9 +153,14 @@ print(key)
 ')"
     SRC_URL="https://build.protomaps.com/${LATEST_KEY}"
     echo "Extracting Aichi BBOX (136.65,34.55,137.85,35.43, z0..${MAX_ZOOM}) from ${SRC_URL}..."
-    pmtiles extract "${SRC_URL}" "${OUT_PMTILES}" \
+    mkdir -p "$(dirname "${OUT_PMTILES}")"
+    TMP_PMTILES="$(mktemp "${OUT_PMTILES}.tmp.XXXXXX")"
+    trap 'rm -f "${TMP_PMTILES}"' EXIT
+    pmtiles extract "${SRC_URL}" "${TMP_PMTILES}" \
       --bbox=136.65,34.55,137.85,35.43 \
       --maxzoom="${MAX_ZOOM}"
+    mv -f "${TMP_PMTILES}" "${OUT_PMTILES}"
+    trap - EXIT
     ls -lh "${OUT_PMTILES}"
     ;;
 

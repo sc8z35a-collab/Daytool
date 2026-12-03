@@ -20,22 +20,37 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: plugin-integrity-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   integrity:
     name: Validate plugin, packaged ZIPs and Worker template
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Plugin self-validation (manifests, SKILL.md, openai.yaml, hooks, links, secrets)
-        run: python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 plugins/android-play-forge/skills/android-play-forge/scripts/validate_plugin_integrity.py
 
       - name: Cross-language contract tests (Kotlin <-> Worker <-> CI <-> Hooks)
-        run: python3 plugins/android-play-forge/skills/android-play-forge/scripts/verify_forge_contracts.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 plugins/android-play-forge/skills/android-play-forge/scripts/verify_forge_contracts.py
 
       - name: Packaged assets match the source (reproducible ZIPs + manifest SHA-256)
-        run: python3 scripts/package_plugin.py --verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/package_plugin.py --verify
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -45,10 +60,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          WORK="${RUNNER_TEMP}/worker-template"
-          cp -r plugins/android-play-forge/skills/android-play-forge/templates/cloudflare-auth-worker "${WORK}"
+          WORK="$(mktemp -d "${RUNNER_TEMP}/worker-template.XXXXXX")"
+          trap 'rm -rf "${WORK}"' EXIT
+          cp -R plugins/android-play-forge/skills/android-play-forge/templates/cloudflare-auth-worker/. "${WORK}/"
           cd "${WORK}"
-          sed -i 's/"name": "{{WORKER_NAME}}"/"name": "forge-worker-template-ci"/' package.json
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            if (pkg.name !== "{{WORKER_NAME}}") {
+              throw new Error("Unexpected template package.json name: " + pkg.name);
+            }
+            pkg.name = "forge-worker-template-ci";
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n", "utf8");
+          '
           npm install --no-audit --no-fund
           npm run typecheck
           npm test
