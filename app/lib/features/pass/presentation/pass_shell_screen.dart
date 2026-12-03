@@ -93,10 +93,10 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
     if (mounted) {
       final shellRoute = ModalRoute.of(context);
       final nav = Navigator.of(context);
-      if (shellRoute != null) {
+      if (shellRoute != null && shellRoute.isActive) {
         nav.popUntil((r) => identical(r, shellRoute));
+        if (shellRoute.isCurrent && nav.canPop()) nav.pop();
       }
-      if (nav.canPop()) nav.pop();
     }
   }
 

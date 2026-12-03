@@ -37,14 +37,20 @@ class ExportProgressOverlay extends StatelessWidget {
   int get _bytePercent {
     if (totalEstimatedBytes > 0) {
       final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
-      return (ratio * 100).round().clamp(0, 100);
+      final raw = (ratio * 100).round().clamp(0, 100);
+      return _safeProgress < 1.0 && raw >= 100 ? 99 : raw;
     }
-    return (_safeProgress * 100).round().clamp(0, 100);
+    final raw = (_safeProgress * 100).round().clamp(0, 100);
+    return _safeProgress < 1.0 && raw >= 100 ? 99 : raw;
   }
 
   double get _barProgress {
     if (totalEstimatedBytes > 0 && processedBytes > 0) {
-      return (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
+      final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
+      if (_safeProgress > 0 && _safeProgress < 1.0 && ratio > _safeProgress) {
+        return _safeProgress;
+      }
+      return _safeProgress < 1.0 ? ratio.clamp(0.0, 0.995) : ratio;
     }
     return _safeProgress;
   }

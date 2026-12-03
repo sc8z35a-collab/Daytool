@@ -167,19 +167,41 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
     }
   }
 
+  void _clearRevealed() {
+    _revealSeq++;
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    if (_revealed != null || _revealedId != null) {
+      if (mounted) {
+        setState(() {
+          _revealedId = null;
+          _revealed = null;
+        });
+      } else {
+        _revealedId = null;
+        _revealed = null;
+      }
+    }
+  }
+
   Future<void> _edit([PassSecretSummary? existing]) async {
+    _clearRevealed();
     final saved = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       builder: (_) => PassSecretEditorSheet(existing: existing),
     );
-    if (saved == true && mounted) await _reload();
+    if (saved == true && mounted) {
+      _clearRevealed();
+      await _reload();
+    }
   }
 
   Future<void> _delete(PassSecretSummary s) async {
     final ok = await showPassConfirm(context, title: '「${s.title}」を削除しますか？', body: '削除すると元に戻せません。', confirm: '削除', danger: true);
     if (!ok || !mounted) return;
+    _clearRevealed();
     try {
       await ref.read(passChannelProvider).secretDelete(s.id);
       if (mounted) await _reload();
@@ -196,24 +218,28 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
   Future<void> _import() async {
     if (_importing) return;
     _importing = true;
+    final wipeSeq = _reloadSeq;
     Uint8List? bytes;
     try {
       final path = await Navigator.of(context).push<String>(
         DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'text', 'json'}, title: 'TXT / JSON を選択')),
       );
-      if (path == null || !mounted) return;
+      if (path == null || !mounted || wipeSeq != _reloadSeq) return;
       bytes = await ref.read(passChannelProvider).readImportFile(path);
+      if (!mounted || wipeSeq != _reloadSeq) return;
       final text = utf8.decode(bytes, allowMalformed: false);
       bytes.fillRange(0, bytes.length, 0);
       bytes = null;
       final preview = parsePassImport(path, text);
-      if (!mounted) return;
+      if (!mounted || wipeSeq != _reloadSeq) return;
       final done = await Navigator.of(context).push<bool>(
         DaytoolPageRoute(builder: (_) => PassImportPreviewScreen(preview: preview, fileName: _safeFileName(path))),
       );
-      if (done == true && mounted) await _reload();
+      if (done == true && mounted && wipeSeq == _reloadSeq) await _reload();
     } catch (e) {
-      if (mounted) showPassSnack(context, e is FormatException ? 'ファイルを読み取れません（${e.message}）' : passErrorMessage(e));
+      if (mounted && wipeSeq == _reloadSeq) {
+        showPassSnack(context, e is FormatException ? 'ファイルを読み取れません（${e.message}）' : passErrorMessage(e));
+      }
     } finally {
       bytes?.fillRange(0, bytes.length, 0);
       _importing = false;
@@ -299,10 +325,14 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
                                         if (s.username.isNotEmpty)
                                           Text(s.username, style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkSecondary)),
                                         const SizedBox(height: 4),
-                                        Text(
-                                          shown ?? '•' * s.valueLength.clamp(4, 16),
-                                          key: ValueKey('pass_secret_value_${s.id}'),
-                                          style: DaytoolTheme.monoNumeric.copyWith(fontSize: 13, letterSpacing: shown == null ? 2 : 0.3),
+                                        Semantics(
+                                          excludeSemantics: true,
+                                          label: shown == null ? '非表示の保護文字列' : '表示中の保護文字列',
+                                          child: Text(
+                                            shown ?? '•' * s.valueLength.clamp(4, 16),
+                                            key: ValueKey('pass_secret_value_${s.id}'),
+                                            style: DaytoolTheme.monoNumeric.copyWith(fontSize: 13, letterSpacing: shown == null ? 2 : 0.3),
+                                          ),
                                         ),
                                       ],
                                     ),
@@ -457,7 +487,9 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
       if (!mounted) return;
       _value.clear();
       _imeValue.clear();
-      Navigator.of(context).pop(true);
+      if (ModalRoute.of(context)?.isCurrent ?? false) {
+        Navigator.of(context).pop(true);
+      }
     } catch (e) {
       if (mounted) setState(() => _error = passErrorMessage(e));
     } finally {
@@ -547,6 +579,7 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
   bool _busy = false;
   bool _overflowSaved = false;
+  bool _wiped = false;
   String? _result;
   String? _error;
 
@@ -557,6 +590,7 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
   }
 
   void _wipe() {
+    _wiped = true;
     if (mounted) {
       setState(() {
         _result = null;
@@ -572,23 +606,25 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
   }
 
   Future<void> _importAccepted() async {
-    if (_busy) return;
+    if (_busy || _wiped) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
       final (imported, skipped) = await ref.read(passChannelProvider).secretsImport([for (final r in widget.preview.accepted) r.toInput()]);
-      if (mounted) setState(() => _result = '$imported 件を取り込みました${skipped > 0 ? '（$skipped 件はスキップ）' : ''}');
+      if (mounted && !_wiped) {
+        setState(() => _result = '$imported 件を取り込みました${skipped > 0 ? '（$skipped 件はスキップ）' : ''}');
+      }
     } catch (e) {
-      if (mounted) setState(() => _error = passErrorMessage(e));
+      if (mounted && !_wiped) setState(() => _error = passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _saveOverflow() async {
-    if (_busy || _overflowSaved) return;
+    if (_busy || _overflowSaved || _wiped) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -599,9 +635,9 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
       final stamp = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
       bytes = utf8.encode(widget.preview.tooLongAsText());
       await ref.read(passChannelProvider).mediaAddText('取り込み超過_$stamp.txt', bytes);
-      if (mounted) setState(() => _overflowSaved = true);
+      if (mounted && !_wiped) setState(() => _overflowSaved = true);
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && !_wiped) showPassSnack(context, passErrorMessage(e));
     } finally {
       bytes?.fillRange(0, bytes.length, 0);
       if (mounted) setState(() => _busy = false);
@@ -610,7 +646,13 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
 
   @override
   Widget build(BuildContext context) {
+    if (_wiped) {
+      return const PassScaffold(title: '取り込みの確認', body: SizedBox.shrink());
+    }
     final p = widget.preview;
+    final accepted = p.accepted;
+    final tooLong = p.tooLong;
+    final invalid = p.invalid;
     return PassScaffold(
       title: '取り込みの確認',
       body: Column(
@@ -623,7 +665,7 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
                 Text('${widget.fileName}（${p.format.toUpperCase()}）', style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary)),
                 const SizedBox(height: 6),
                 Text(
-                  '取り込める ${p.accepted.length} 件・100文字超過 ${p.tooLong.length} 件・取り込めない ${p.invalid.length} 件',
+                  '取り込める ${accepted.length} 件・100文字超過 ${tooLong.length} 件・取り込めない ${invalid.length} 件',
                   key: const ValueKey('pass_import_summary'),
                   style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
@@ -679,21 +721,28 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (p.tooLong.isNotEmpty)
+                  if (tooLong.isNotEmpty)
                     OutlinedButton.icon(
                       key: const ValueKey('pass_import_overflow_to_media'),
                       onPressed: _busy || _overflowSaved ? null : _saveOverflow,
                       icon: const Icon(Icons.note_add_outlined, size: 16),
-                      label: Text(_overflowSaved ? '超過行をメディア格納へ保存しました' : '超過 ${p.tooLong.length} 行をメディア格納へ保存（暗号化 .txt）'),
+                      label: Text(_overflowSaved ? '超過行をメディア格納へ保存しました' : '超過 ${tooLong.length} 行をメディア格納へ保存（暗号化 .txt）'),
                     ),
                   const SizedBox(height: 8),
                   FilledButton(
                     key: const ValueKey('pass_import_accept'),
-                    onPressed: _busy || p.accepted.isEmpty || _result != null ? null : _importAccepted,
-                    child: Text('${p.accepted.length} 件を取り込む'),
+                    onPressed: _busy || accepted.isEmpty || _result != null ? null : _importAccepted,
+                    child: Text('${accepted.length} 件を取り込む'),
                   ),
                   if (_result != null)
-                    TextButton(onPressed: () => Navigator.of(context).pop(true), child: const Text('一覧へ')),
+                    TextButton(
+                      onPressed: () {
+                        if (ModalRoute.of(context)?.isCurrent ?? false) {
+                          Navigator.of(context).pop(true);
+                        }
+                      },
+                      child: const Text('一覧へ'),
+                    ),
                 ],
               ),
             ),

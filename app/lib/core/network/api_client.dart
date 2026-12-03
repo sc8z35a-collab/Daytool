@@ -33,6 +33,7 @@ class ApiException implements Exception {
           code == 'REFRESH_TOKEN_REVOKED' ||
           code == 'REFRESH_TOKEN_INVALID' ||
           code == 'DEVICE_PROOF_INVALID' ||
+          code == 'DPOP_KEY_MISMATCH' ||
           code == 'USER_NOT_FOUND');
 
   bool get isAccessTokenExpired =>
@@ -180,6 +181,10 @@ class ApiClient {
   final http.Client _http;
   final Uuid _uuid = const Uuid();
 
+  /// Hard cap on decoded HTTP response body size to prevent OOM / gzip-bomb DoS.
+  static const int maxResponseBytes = 4 * 1024 * 1024;
+  static const Duration _requestTimeout = Duration(seconds: 20);
+
   /// Builds the HTTP client.
   ///
   /// Without pins the platform trust store is used as is (recommended for
@@ -203,29 +208,76 @@ class ApiClient {
             message: 'TLS ピニング有効時は HTTPS 接続のみ許可されます。',
           );
         }
-        final task = await SecureSocket.startConnect(
+        var cancelled = false;
+        ConnectionTask<SecureSocket>? activeTask;
+        void cancelConnection() {
+          cancelled = true;
+          activeTask?.cancel();
+        }
+
+        final startFuture = SecureSocket.startConnect(
           uri.host,
           uri.port,
           onBadCertificate: (_) => false,
-        ).timeout(const Duration(seconds: 15));
-        final verified = task.socket.timeout(
+        );
+        unawaited(
+          startFuture.then(
+            (lateTask) {
+              if (cancelled) {
+                lateTask.cancel();
+                unawaited(
+                  lateTask.socket.then(
+                    (s) => s.destroy(),
+                    onError: (_) {},
+                  ),
+                );
+              }
+            },
+            onError: (_) {},
+          ),
+        );
+
+        final task = await startFuture.timeout(
           const Duration(seconds: 15),
           onTimeout: () {
-            task.cancel();
-            throw TimeoutException('TLS handshake timed out');
+            cancelled = true;
+            throw TimeoutException('TLS connection setup timed out');
           },
-        ).then((socket) {
-          if (!TlsPinVerifier.matches(socket.peerCertificate, pins)) {
-            socket.destroy();
-            throw const ApiException(
-              statusCode: 0,
-              code: 'TLS_PIN_MISMATCH',
-              message: 'TLS 証明書ピン不一致のため通信を遮断しました（MITM 防御）。',
-            );
-          }
-          return socket;
-        });
-        return ConnectionTask.fromSocket(verified, task.cancel);
+        );
+        activeTask = task;
+
+        final verified = task.socket
+            .timeout(
+              const Duration(seconds: 15),
+              onTimeout: () {
+                cancelConnection();
+                throw TimeoutException('TLS handshake timed out');
+              },
+            )
+            .then((socket) {
+              if (cancelled) {
+                socket.destroy();
+                throw TimeoutException('TLS handshake cancelled');
+              }
+              if (!TlsPinVerifier.matches(socket.peerCertificate, pins)) {
+                socket.destroy();
+                throw const ApiException(
+                  statusCode: 0,
+                  code: 'TLS_PIN_MISMATCH',
+                  message: 'TLS 証明書ピン不一致のため通信を遮断しました（MITM 防御）。',
+                );
+              }
+              return socket;
+            });
+        unawaited(
+          task.socket.then(
+            (socket) {
+              if (cancelled) socket.destroy();
+            },
+            onError: (_) {},
+          ),
+        );
+        return ConnectionTask.fromSocket(verified, cancelConnection);
       };
     }
     return IOClient(inner);
@@ -339,15 +391,23 @@ class ApiClient {
     final binding = await _deviceBindingFields(
       DeviceBindingMessages.signIn(deviceId: deviceId, idToken: idToken),
     );
+    if (_isCloudBlockedBySecurity?.call() == true) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'SECURITY_POLICY_BLOCKED',
+        message: 'セキュリティ保護ポリシーによりクラウド通信を一時遮断しています。',
+      );
+    }
+    final includeChain = hasChain && binding != null;
     final data = await _postJson(
       '/v1/auth/google',
       body: {
         'idToken': idToken,
         'deviceId': deviceId,
         ...?binding,
-        if (attestationChallenge != null && (hasChain || hasIntegrity))
+        if (attestationChallenge != null && (includeChain || hasIntegrity))
           'attestationChallenge': attestationChallenge,
-        if (hasChain) 'attestationChain': attestationChain,
+        if (includeChain) 'attestationChain': attestationChain,
         if (hasIntegrity) 'playIntegrityToken': playIntegrityToken,
       },
     );
@@ -511,30 +571,88 @@ class ApiClient {
       }
     }
 
+    if (_isCloudBlockedBySecurity?.call() == true) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'SECURITY_POLICY_BLOCKED',
+        message: 'セキュリティ保護ポリシーによりクラウド通信を一時遮断しています。',
+      );
+    }
+
     final authHeader = accessToken == null
         ? null
         : (dpopProof != null && dpopProof.isNotEmpty
             ? 'DPoP $accessToken'
             : 'Bearer $accessToken');
 
-    http.Response response;
+    final deadline = Stopwatch()..start();
+    int statusCode;
+    Uint8List responseBytes;
     try {
       final integrity = _clientIntegrityHeader?.call();
-      response = await _http
-          .post(
-            targetUri,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'x-daytool-timestamp': DateTime.now().millisecondsSinceEpoch
-                  .toString(),
-              'x-daytool-nonce': _uuid.v4(),
-              'x-daytool-client-integrity': ?integrity,
-              if (dpopProof != null && dpopProof.isNotEmpty) 'dpop': dpopProof,
-              'authorization': ?authHeader,
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 20));
+      final request = http.Request('POST', targetUri)
+        ..followRedirects = false
+        ..maxRedirects = 0
+        ..headers.addAll({
+          'content-type': 'application/json; charset=utf-8',
+          'x-daytool-timestamp': DateTime.now().millisecondsSinceEpoch
+              .toString(),
+          'x-daytool-nonce': _uuid.v4(),
+          'x-daytool-client-integrity': ?integrity,
+          if (dpopProof != null && dpopProof.isNotEmpty) 'dpop': dpopProof,
+          'authorization': ?authHeader,
+        })
+        ..bodyBytes = utf8.encode(jsonEncode(body));
+      final streamed = await _http.send(request).timeout(_requestTimeout);
+      statusCode = streamed.statusCode;
+
+      void abortResponseStream() {
+        final sub = streamed.stream.listen((_) {}, onError: (_) {});
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+
+      if (streamed.isRedirect || (statusCode >= 300 && statusCode < 400)) {
+        abortResponseStream();
+        throw ApiException(
+          statusCode: statusCode,
+          code: 'REDIRECT_BLOCKED',
+          message: 'リダイレクト応答はセキュリティポリシーにより遮断されました。',
+        );
+      }
+
+      // The server limits sign-in attempts per IP (Secua Z1); Cloudflare itself can also
+      // answer 429 without a JSON body. Either way: a temporary, explained refusal.
+      if (statusCode == 429) {
+        abortResponseStream();
+        throw const ApiException(
+          statusCode: 429,
+          code: 'RATE_LIMITED',
+          message: '短時間にアクセスが集中したため、一時的に制限しています。1 分ほど待ってからもう一度お試しください。',
+        );
+      }
+
+      final declaredLen = streamed.contentLength;
+      if (declaredLen != null && declaredLen > maxResponseBytes) {
+        abortResponseStream();
+        throw ApiException(
+          statusCode: statusCode,
+          code: 'RESPONSE_TOO_LARGE',
+          message: 'サーバ応答サイズが上限を超えました。',
+        );
+      }
+
+      final remaining = _requestTimeout - deadline.elapsed;
+      if (remaining <= Duration.zero) {
+        abortResponseStream();
+        throw TimeoutException('HTTP response timed out');
+      }
+
+      responseBytes = await _readStreamBounded(
+        streamed.stream,
+        statusCode: statusCode,
+        maxBytes: maxResponseBytes,
+        timeout: remaining,
+      );
     } on ApiException {
       rethrow;
     } on SocketException catch (e) {
@@ -569,40 +687,30 @@ class ApiClient {
       );
     }
 
-    // The server limits sign-in attempts per IP (Secua Z1); Cloudflare itself can also
-    // answer 429 without a JSON body. Either way: a temporary, explained refusal.
-    if (response.statusCode == 429) {
-      throw const ApiException(
-        statusCode: 429,
-        code: 'RATE_LIMITED',
-        message: '短時間にアクセスが集中したため、一時的に制限しています。1 分ほど待ってからもう一度お試しください。',
-      );
-    }
-
-    if (response.statusCode == 204 && response.bodyBytes.isEmpty) {
+    if (statusCode == 204 && responseBytes.isEmpty) {
       return const <String, dynamic>{};
     }
 
     Map<String, dynamic> decoded;
     try {
       // Always decode as UTF-8 (http falls back to latin1 when charset is missing).
-      final parsed = jsonDecode(utf8.decode(response.bodyBytes));
+      final parsed = jsonDecode(utf8.decode(responseBytes));
       if (parsed is! Map<String, dynamic>) {
         throw const FormatException('Expected JSON object');
       }
       decoded = parsed;
     } catch (_) {
       throw ApiException(
-        statusCode: response.statusCode,
+        statusCode: statusCode,
         code: 'INVALID_RESPONSE',
-        message: 'サーバ応答の解析に失敗しました (HTTP ${response.statusCode})',
+        message: 'サーバ応答の解析に失敗しました (HTTP $statusCode)',
       );
     }
 
-    if (response.statusCode < 200 || response.statusCode >= 300) {
+    if (statusCode < 200 || statusCode >= 300) {
       final rawErr = decoded['error'];
-      String code = 'HTTP_${response.statusCode}';
-      String message = 'サーバエラー (${response.statusCode})';
+      String code = 'HTTP_$statusCode';
+      String message = 'サーバエラー ($statusCode)';
       if (rawErr is Map) {
         final rawCode = rawErr['code'];
         final rawMsg = rawErr['message'];
@@ -612,13 +720,73 @@ class ApiClient {
         message = rawErr;
       }
       throw ApiException(
-        statusCode: response.statusCode,
+        statusCode: statusCode,
         code: code,
         message: message,
       );
     }
 
     return decoded;
+  }
+
+  static Future<Uint8List> _readStreamBounded(
+    http.ByteStream stream, {
+    required int statusCode,
+    required int maxBytes,
+    required Duration timeout,
+  }) {
+    final completer = Completer<Uint8List>();
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+    StreamSubscription<List<int>>? sub;
+    Timer? timer;
+
+    void finishError(Object error, StackTrace st) {
+      if (completer.isCompleted) return;
+      timer?.cancel();
+      final activeSub = sub;
+      sub = null;
+      if (activeSub != null) {
+        unawaited(activeSub.cancel().catchError((_) {}));
+      }
+      completer.completeError(error, st);
+    }
+
+    timer = Timer(timeout, () {
+      finishError(
+        TimeoutException('HTTP response body timed out'),
+        StackTrace.current,
+      );
+    });
+
+    sub = stream.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        total += chunk.length;
+        if (total > maxBytes) {
+          finishError(
+            ApiException(
+              statusCode: statusCode,
+              code: 'RESPONSE_TOO_LARGE',
+              message: 'サーバ応答サイズが上限を超えました。',
+            ),
+            StackTrace.current,
+          );
+          return;
+        }
+        builder.add(chunk);
+      },
+      onError: finishError,
+      onDone: () {
+        if (completer.isCompleted) return;
+        timer?.cancel();
+        sub = null;
+        completer.complete(builder.takeBytes());
+      },
+      cancelOnError: true,
+    );
+
+    return completer.future;
   }
 
   void dispose() {

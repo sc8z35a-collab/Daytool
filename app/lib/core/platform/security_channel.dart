@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 import '../config/app_config.dart';
@@ -154,15 +156,42 @@ class SecurityAuditReport {
   factory SecurityAuditReport.fromMap(Map<Object?, Object?> raw) {
     final rawStepsObj = raw['steps'];
     final rawSteps = rawStepsObj is List<Object?> ? rawStepsObj : const <Object?>[];
+    final parsedSteps = rawSteps
+        .whereType<Map<Object?, Object?>>()
+        .map(SecurityCheckStep.fromMap)
+        .toList();
     final rawOverall = raw['overallStatus'];
-    final overall = SecurityThreatLevel.fromId(rawOverall is String ? rawOverall : null);
-    final defaultTier = overall == SecurityThreatLevel.critical ? 'tier_d' : 'tier_c';
+    var effectiveOverall =
+        SecurityThreatLevel.fromId(rawOverall is String ? rawOverall : null);
+    final defaultTier =
+        effectiveOverall == SecurityThreatLevel.critical ? 'tier_d' : 'tier_c';
+    var effectiveTrustTier =
+        SecurityCheckStep._safeString(raw['trustTier'], defaultTier);
+    final resolvedTier = SecurityTrustTier.fromId(effectiveTrustTier);
+
+    // Fail-closed consistency enforcement: a critical failed step or Tier-D trust
+    // tier must never be downgraded by a contradictory `overallStatus`.
+    final hasFailedCritical = parsedSteps.any(
+      (s) => !s.passed && s.severity == SecurityThreatLevel.critical,
+    );
+    final hasFailedWarning = parsedSteps.any(
+      (s) => !s.passed && s.severity == SecurityThreatLevel.warning,
+    );
+    if (resolvedTier == SecurityTrustTier.tierD || hasFailedCritical) {
+      effectiveOverall = SecurityThreatLevel.critical;
+    } else if (hasFailedWarning && effectiveOverall == SecurityThreatLevel.safe) {
+      effectiveOverall = SecurityThreatLevel.warning;
+    }
+    if (effectiveOverall == SecurityThreatLevel.critical) {
+      effectiveTrustTier = 'tier_d';
+    }
+
     final rawCleartext = raw['cleartextBlocked'];
     return SecurityAuditReport(
-      overallStatus: overall,
-      trustTier: SecurityCheckStep._safeString(raw['trustTier'], defaultTier),
+      overallStatus: effectiveOverall,
+      trustTier: effectiveTrustTier,
       isDebugBuild: raw['isDebugBuild'] == true,
-      totalChecks: SecurityCheckStep._safeInt(raw['totalChecks'], rawSteps.length),
+      totalChecks: SecurityCheckStep._safeInt(raw['totalChecks'], parsedSteps.length),
       passedChecks: SecurityCheckStep._safeInt(raw['passedChecks'], 0),
       elapsedMs: SecurityCheckStep._safeInt(raw['elapsedMs'], 0),
       checkedAtMs: SecurityCheckStep._safeInt(
@@ -178,10 +207,7 @@ class SecurityAuditReport {
           SecurityCheckStep._safeString(raw['keystoreHardwareLevel'], 'AndroidKeyStore'),
       cleartextBlocked: rawCleartext is bool ? rawCleartext : true,
       playIntegrityConfigured: raw['playIntegrityConfigured'] == true,
-      steps: rawSteps
-          .whereType<Map<Object?, Object?>>()
-          .map(SecurityCheckStep.fromMap)
-          .toList(),
+      steps: parsedSteps,
     );
   }
 }
@@ -294,11 +320,60 @@ class AuditSessionFacts {
   final bool deviceBound;
 }
 
+/// Cancellable scope token used by [SecurityController] so disposing the controller
+/// cancels any in-flight native audit timeout timers immediately without altering
+/// [SecurityChannel]'s public method signatures.
+class SecurityAuditCancelToken {
+  final Set<void Function()> _listeners = {};
+  bool _cancelled = false;
+
+  bool get isCancelled => _cancelled;
+
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+    } else {
+      _listeners.add(listener);
+    }
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final copy = _listeners.toList(growable: false);
+    _listeners.clear();
+    for (final cb in copy) {
+      cb();
+    }
+  }
+}
+
 class SecurityChannel {
-  const SecurityChannel();
+  const SecurityChannel({
+    this.silentAuditTimeout = const Duration(seconds: 15),
+    this.fullAuditTimeout,
+  });
+
+  final Duration silentAuditTimeout;
+  final Duration? fullAuditTimeout;
 
   static const _methodChannel = MethodChannel('io.github.sc8z35a.daytool/security');
   static const _eventChannel = EventChannel('io.github.sc8z35a.daytool/security_events');
+  static final Object _cancelTokenZoneKey = Object();
+
+  /// Runs [action] in a Zone bound to [token] so in-flight audit timeout timers
+  /// created by [runFullAudit] or [runQuickSilentAudit] are cancelled immediately
+  /// when [token] is cancelled.
+  static T runWithCancelToken<T>(
+    SecurityAuditCancelToken token,
+    T Function() action,
+  ) {
+    return runZoned(action, zoneValues: {_cancelTokenZoneKey: token});
+  }
 
   static final Stream<SecurityAuditProgressEvent> _progressStream =
       _eventChannel.receiveBroadcastStream().map((dynamic raw) {
@@ -308,44 +383,83 @@ class SecurityChannel {
 
   Stream<SecurityAuditProgressEvent> get progressEvents => _progressStream;
 
+  Future<SecurityAuditReport> _invokeAuditWithTimeout({
+    required String method,
+    required Map<String, Object?> arguments,
+    required Duration timeout,
+  }) {
+    final token = Zone.current[_cancelTokenZoneKey] as SecurityAuditCancelToken?;
+    if (token?.isCancelled ?? false) {
+      return Future.value(_fallbackFailClosedReport('ネイティブ監査が中断されました'));
+    }
+    final completer = Completer<SecurityAuditReport>();
+    Timer? timer;
+    late void Function() onCancel;
+
+    void finish(SecurityAuditReport report) {
+      timer?.cancel();
+      timer = null;
+      token?.removeListener(onCancel);
+      if (!completer.isCompleted) {
+        completer.complete(report);
+      }
+    }
+
+    onCancel = () => finish(_fallbackFailClosedReport('ネイティブ監査が中断されました'));
+    token?.addListener(onCancel);
+
+    timer = Timer(timeout, () {
+      finish(_fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（TimeoutException）'));
+    });
+
+    unawaited(
+      _methodChannel
+          .invokeMethod<Map<Object?, Object?>>(method, arguments)
+          .then<void>(
+            (raw) {
+              if (raw == null) {
+                finish(_fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました'));
+              } else {
+                finish(SecurityAuditReport.fromMap(raw));
+              }
+            },
+            onError: (Object e, StackTrace _) {
+              if (e is MissingPluginException) {
+                finish(_fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）'));
+              } else {
+                finish(_fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）'));
+              }
+            },
+          ),
+    );
+
+    return completer.future;
+  }
+
   Future<SecurityAuditReport> runFullAudit({
     int stepDelayMs = 45,
     AuditSessionFacts session = AuditSessionFacts.none,
-  }) async {
+  }) {
     final safeDelayMs = stepDelayMs.clamp(0, 5000);
-    try {
-      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
-        'runFullAudit',
-        {'stepDelayMs': safeDelayMs, ..._clientFacts(session)},
-      );
-      if (raw == null) {
-        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
-      }
-      return SecurityAuditReport.fromMap(raw);
-    } on MissingPluginException {
-      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
-    } catch (e) {
-      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
-    }
+    final effectiveTimeout = fullAuditTimeout ??
+        Duration(
+          milliseconds: (15000 + safeDelayMs * SecuaZ1.layerCount).clamp(15000, 30000),
+        );
+    return _invokeAuditWithTimeout(
+      method: 'runFullAudit',
+      arguments: {'stepDelayMs': safeDelayMs, ..._clientFacts(session)},
+      timeout: effectiveTimeout,
+    );
   }
 
   Future<SecurityAuditReport> runQuickSilentAudit({
     AuditSessionFacts session = AuditSessionFacts.none,
-  }) async {
-    try {
-      final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
-        'runQuickSilentAudit',
-        _clientFacts(session),
-      );
-      if (raw == null) {
-        return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
-      }
-      return SecurityAuditReport.fromMap(raw);
-    } on MissingPluginException {
-      return _fallbackFailClosedReport('ネイティブ監査チャネルが未登録です（改ざんまたはチャネル遮断の可能性）');
-    } catch (e) {
-      return _fallbackFailClosedReport('ネイティブ監査呼び出しに失敗しました（${e.runtimeType}）');
-    }
+  }) {
+    return _invokeAuditWithTimeout(
+      method: 'runQuickSilentAudit',
+      arguments: _clientFacts(session),
+      timeout: silentAuditTimeout,
+    );
   }
 
   Future<SecurityPostureSummary> getSecurityPosture() async {
@@ -396,22 +510,36 @@ class SecurityChannel {
     }
   }
 
-  /// Copies diagnostic text as sensitive (TEPPEKI L16); a plain copy when the native
-  /// copy is not available (tests, a missing clipboard service).
+  /// Copies diagnostic text as sensitive (TEPPEKI L16). Falls back to Flutter's
+  /// clipboard only when the native plugin is absent (host/widget tests); real
+  /// Android clipboard failures throw rather than downgrading to unprotected copy.
   Future<void> copyDiagnosticText(String text) async {
-    if (await copySensitiveText(text)) return;
     try {
+      final ok = await _methodChannel.invokeMethod<bool>(
+        'copySensitiveText',
+        {'text': text, 'label': 'DAYTOOL'},
+      );
+      if (ok == true) return;
+      throw PlatformException(
+        code: 'CLIPBOARD_FAILED',
+        message: '保護クリップボードへのコピーに失敗しました',
+      );
+    } on MissingPluginException {
       await Clipboard.setData(ClipboardData(text: text));
-    } catch (_) {}
+    }
   }
 
   Future<void> setScreenProtection(bool enabled) async {
-    try {
-      await _methodChannel.invokeMethod<bool>(
-        'setScreenProtection',
-        {'enabled': enabled},
+    final ok = await _methodChannel.invokeMethod<bool>(
+      'setScreenProtection',
+      {'enabled': enabled},
+    );
+    if (ok != true) {
+      throw PlatformException(
+        code: 'SCREEN_PROTECTION_FAILED',
+        message: '画面保護の設定に失敗しました',
       );
-    } catch (_) {}
+    }
   }
 
   Future<String?> computeIntegrityHmac(String payload) async {

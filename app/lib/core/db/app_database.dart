@@ -338,12 +338,10 @@ class AppDatabase extends _$AppDatabase {
       final owner = await getMeta('sync_owner_user_id');
       if (owner == userId) return false;
       if (owner != null) {
-        await (update(userSettingsTable)
-              ..where((t) => t.syncStatus.isNotValue(SyncFlag.synced)))
-            .write(const UserSettingsTableCompanion(syncStatus: Value(SyncFlag.synced)));
-        await (update(exportLogsTable)
-              ..where((t) => t.syncStatus.isNotValue(SyncFlag.synced)))
-            .write(const ExportLogsTableCompanion(syncStatus: Value(SyncFlag.synced)));
+        // Switching accounts: clear synced account-owned tables so previous account
+        // data never leaks to the new account or blocks its cloud pull via stale LWW timestamps.
+        await delete(userSettingsTable).go();
+        await delete(exportLogsTable).go();
       }
       await setMeta('last_synced_at', '0');
       await (delete(syncMetaTable)..where((t) => t.key.equals('last_device_spec_hash'))).go();
@@ -443,21 +441,36 @@ class AppDatabase extends _$AppDatabase {
   }
 
   /// Marks uploaded settings as synced only if they were not edited again while
-  /// the request was in flight (compare-and-set on `updatedAt`).
+  /// the request was in flight (compare-and-set on `updatedAt`), optionally aligning
+  /// fast-clock local `updatedAt` down to the server's clamped timestamp.
   Future<void> markSettingsSynced(
-    Map<String, int> uploadedUpdatedAtByKey,
-  ) async {
+    Map<String, int> uploadedUpdatedAtByKey, {
+    Map<String, int>? serverUpdatedAtByKey,
+    int? maxAllowedUpdatedAt,
+  }) async {
     if (uploadedUpdatedAtByKey.isEmpty) return;
     await transaction(() async {
       for (final entry in uploadedUpdatedAtByKey.entries) {
+        int? alignedUpdatedAt;
+        final serverTs = serverUpdatedAtByKey?[entry.key];
+        if (serverTs != null && serverTs >= 0 && serverTs < entry.value) {
+          alignedUpdatedAt = serverTs;
+        } else if (maxAllowedUpdatedAt != null &&
+            maxAllowedUpdatedAt >= 0 &&
+            entry.value > maxAllowedUpdatedAt) {
+          alignedUpdatedAt = maxAllowedUpdatedAt;
+        }
         await (update(userSettingsTable)..where(
               (t) =>
                   t.settingKey.equals(entry.key) &
                   t.updatedAt.equals(entry.value),
             ))
             .write(
-              const UserSettingsTableCompanion(
-                syncStatus: Value(SyncFlag.synced),
+              UserSettingsTableCompanion(
+                syncStatus: const Value(SyncFlag.synced),
+                updatedAt: alignedUpdatedAt != null
+                    ? Value(alignedUpdatedAt)
+                    : const Value.absent(),
               ),
             );
       }
@@ -518,17 +531,31 @@ class AppDatabase extends _$AppDatabase {
 
   /// Compare-and-set on `updatedAt`, see [markSettingsSynced].
   Future<void> markExportLogsSynced(
-    Map<String, int> uploadedUpdatedAtById,
-  ) async {
+    Map<String, int> uploadedUpdatedAtById, {
+    Map<String, int>? serverUpdatedAtById,
+    int? maxAllowedUpdatedAt,
+  }) async {
     if (uploadedUpdatedAtById.isEmpty) return;
     await transaction(() async {
       for (final entry in uploadedUpdatedAtById.entries) {
+        int? alignedUpdatedAt;
+        final serverTs = serverUpdatedAtById?[entry.key];
+        if (serverTs != null && serverTs >= 0 && serverTs < entry.value) {
+          alignedUpdatedAt = serverTs;
+        } else if (maxAllowedUpdatedAt != null &&
+            maxAllowedUpdatedAt >= 0 &&
+            entry.value > maxAllowedUpdatedAt) {
+          alignedUpdatedAt = maxAllowedUpdatedAt;
+        }
         await (update(exportLogsTable)..where(
               (t) => t.id.equals(entry.key) & t.updatedAt.equals(entry.value),
             ))
             .write(
-              const ExportLogsTableCompanion(
-                syncStatus: Value(SyncFlag.synced),
+              ExportLogsTableCompanion(
+                syncStatus: const Value(SyncFlag.synced),
+                updatedAt: alignedUpdatedAt != null
+                    ? Value(alignedUpdatedAt)
+                    : const Value.absent(),
               ),
             );
       }
@@ -716,19 +743,21 @@ class AppDatabase extends _$AppDatabase {
   Future<
     ({TimelineDraftsTableData? draft, List<TimelineDraftItemsTableData> items})
   >
-  loadTimelineDraft(String draftId) async {
-    final draft = await (select(
-      timelineDraftsTable,
-    )..where((t) => t.id.equals(draftId))).getSingleOrNull();
-    if (draft == null) {
-      return (draft: null, items: <TimelineDraftItemsTableData>[]);
-    }
-    final items =
-        await (select(timelineDraftItemsTable)
-              ..where((t) => t.draftId.equals(draftId))
-              ..orderBy([(t) => OrderingTerm.asc(t.position)]))
-            .get();
-    return (draft: draft, items: items);
+  loadTimelineDraft(String draftId) {
+    return transaction(() async {
+      final draft = await (select(
+        timelineDraftsTable,
+      )..where((t) => t.id.equals(draftId))).getSingleOrNull();
+      if (draft == null) {
+        return (draft: null, items: <TimelineDraftItemsTableData>[]);
+      }
+      final items =
+          await (select(timelineDraftItemsTable)
+                ..where((t) => t.draftId.equals(draftId))
+                ..orderBy([(t) => OrderingTerm.asc(t.position)]))
+              .get();
+      return (draft: draft, items: items);
+    });
   }
 
   Future<List<TimelineDraftsTableData>> listTimelineDrafts({int limit = 10}) {

@@ -161,21 +161,58 @@ class PassSecureTextField extends ConsumerStatefulWidget {
 }
 
 class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with WidgetsBindingObserver {
+  FocusNode? _ownedFocusNode;
+  DateTime _lastImeCheck = DateTime.fromMillisecondsSinceEpoch(0);
+
+  FocusNode get _focusNode => widget.focusNode ?? (_ownedFocusNode ??= FocusNode());
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _focusNode.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant PassSecureTextField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.focusNode != widget.focusNode) {
+      (oldWidget.focusNode ?? _ownedFocusNode)?.removeListener(_onFocusChanged);
+      if (widget.focusNode != null) {
+        _ownedFocusNode?.dispose();
+        _ownedFocusNode = null;
+      }
+      _focusNode.addListener(_onFocusChanged);
+    }
+  }
+
+  void _onFocusChanged() {
+    if (_focusNode.hasFocus && mounted) {
+      _recheckIme();
+    }
+  }
+
+  void _recheckIme({bool throttled = false}) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    if (throttled && now.difference(_lastImeCheck) < const Duration(milliseconds: 250)) {
+      return;
+    }
+    _lastImeCheck = now;
+    ref.invalidate(passActiveImeProvider);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
-      ref.invalidate(passActiveImeProvider);
+      _recheckIme();
     }
   }
 
   @override
   void dispose() {
+    (widget.focusNode ?? _ownedFocusNode)?.removeListener(_onFocusChanged);
+    _ownedFocusNode?.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -183,7 +220,7 @@ class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with 
   @override
   Widget build(BuildContext context) {
     final ime = ref.watch(passActiveImeProvider);
-    final status = ime.asData?.value;
+    final status = (!ime.hasError && ime.hasValue) ? ime.value : null;
     final blocked = status == null || !status.allowed;
     final showSwitch = status != null && !status.allowed;
     final channel = ref.read(passChannelProvider);
@@ -192,7 +229,7 @@ class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with 
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (widget.showImeHeader)
+        if (widget.showImeHeader || showSwitch)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
             child: Wrap(
@@ -236,7 +273,7 @@ class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with 
                       try {
                         await channel.showImePicker();
                       } catch (_) {}
-                      if (mounted) ref.invalidate(passActiveImeProvider);
+                      if (mounted) _recheckIme();
                     },
                     child: const Text('切り替える', style: TextStyle(fontSize: 11)),
                   ),
@@ -246,15 +283,18 @@ class _PassSecureTextFieldState extends ConsumerState<PassSecureTextField> with 
         TextField(
           key: widget.fieldKey,
           controller: widget.controller,
-          focusNode: widget.focusNode,
+          focusNode: _focusNode,
           readOnly: widget.readOnly || blocked,
           autofocus: widget.autofocus,
           minLines: widget.minLines,
           maxLines: widget.maxLines,
           maxLength: widget.maxLength,
-          onChanged: widget.onChanged,
+          onChanged: (v) {
+            _recheckIme(throttled: true);
+            widget.onChanged?.call(v);
+          },
           onSubmitted: widget.onSubmitted,
-          onTap: blocked ? () => ref.invalidate(passActiveImeProvider) : null,
+          onTap: _recheckIme,
           textInputAction: widget.textInputAction,
           // Hard rules for every PASS text field
           enableIMEPersonalizedLearning: false,

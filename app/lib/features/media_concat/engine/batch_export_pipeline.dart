@@ -99,28 +99,65 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
     return uri;
   }
 
+  /// Bounded rolling-tail log buffer (max 16 KiB) so repeating decoder errors cannot OOM
+  /// while preserving the trailing lines needed by `_compactError`.
+  static const int maxCapturedLogChars = 16384;
+
+  static String appendRollingLog(
+    List<String> chunks,
+    int currentChars,
+    String nextChunk, {
+    int maxChars = maxCapturedLogChars,
+  }) {
+    if (nextChunk.isEmpty || maxChars <= 0) return chunks.join();
+    final clipped = nextChunk.length > maxChars
+        ? nextChunk.substring(nextChunk.length - maxChars)
+        : nextChunk;
+    chunks.add(clipped);
+    var total = currentChars + clipped.length;
+    while (total > maxChars && chunks.length > 1) {
+      total -= chunks.removeAt(0).length;
+    }
+    if (total > maxChars && chunks.isNotEmpty) {
+      final only = chunks.first;
+      chunks[0] = only.substring(only.length - maxChars);
+    }
+    return chunks.join();
+  }
+
+  int _cancelGeneration = 0;
+
   @override
   Future<FfmpegRunResult> run({
     required List<String> arguments,
     void Function(int timeMs)? onTimeMs,
   }) async {
+    final startCancelGen = _cancelGeneration;
     final completer = Completer<FfmpegRunResult>();
-    final logs = StringBuffer();
+    final logChunks = <String>[];
+    var logChars = 0;
 
-    await FFmpegKit.executeWithArgumentsAsync(
+    final session = await FFmpegKit.executeWithArgumentsAsync(
       arguments,
-      (session) async {
+      (completedSession) async {
         try {
-          final rc = await session.getReturnCode();
+          final rc = await completedSession.getReturnCode();
           final success = ReturnCode.isSuccess(rc);
           final cancelled = ReturnCode.isCancel(rc);
-          final allLogs = await session.getAllLogsAsString() ?? logs.toString();
+          var outputLog = logChunks.join();
+          if (outputLog.isEmpty) {
+            final fallback =
+                await completedSession.getAllLogsAsString(5000) ?? '';
+            outputLog = fallback.length > maxCapturedLogChars
+                ? fallback.substring(fallback.length - maxCapturedLogChars)
+                : fallback;
+          }
           if (!completer.isCompleted) {
             completer.complete(
               FfmpegRunResult(
                 success: success,
                 cancelled: cancelled,
-                outputLog: allLogs,
+                outputLog: outputLog,
               ),
             );
           }
@@ -131,8 +168,20 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
         }
       },
       (log) {
-        if (logs.length < 16384) {
-          logs.write(log.getMessage());
+        final msg = log.getMessage();
+        if (msg.isEmpty) return;
+        final clipped = msg.length > maxCapturedLogChars
+            ? msg.substring(msg.length - maxCapturedLogChars)
+            : msg;
+        logChunks.add(clipped);
+        logChars += clipped.length;
+        while (logChars > maxCapturedLogChars && logChunks.length > 1) {
+          logChars -= logChunks.removeAt(0).length;
+        }
+        if (logChars > maxCapturedLogChars && logChunks.isNotEmpty) {
+          final only = logChunks.first;
+          logChunks[0] = only.substring(only.length - maxCapturedLogChars);
+          logChars = logChunks[0].length;
         }
       },
       (statistics) {
@@ -147,11 +196,25 @@ class RealFfmpegKitExecutor implements FfmpegExecutor {
       },
     );
 
+    // If cancelAll() raced right before executeWithArgumentsAsync registered the session,
+    // immediately cancel this newly created session so it never runs to completion.
+    if (_cancelGeneration != startCancelGen) {
+      try {
+        final sid = session.getSessionId();
+        if (sid != null) {
+          await FFmpegKit.cancel(sid);
+        } else {
+          await FFmpegKit.cancel();
+        }
+      } catch (_) {}
+    }
+
     return completer.future;
   }
 
   @override
   Future<void> cancelAll() async {
+    _cancelGeneration++;
     await FFmpegKit.cancel();
   }
 }
@@ -231,6 +294,7 @@ class BatchExportPipeline {
   final int? _overrideBatchSize;
 
   bool _cancelled = false;
+  bool _running = false;
 
   static const String _tempDirPrefix = 'daytool_export_';
 
@@ -299,6 +363,25 @@ class BatchExportPipeline {
     var planTotalNominalMs = 0;
     Directory? workDir;
 
+    if (_running) {
+      await logStage('failed', 'pipeline_already_running');
+      return ExportExecutionResult(
+        audioCodec: runAudioCodec,
+        audioBitrateBps: runAudioBps,
+        videoBitrateBps: runVideoBps,
+        status: 'failed',
+        encoder: activeEncoder,
+        predictedSizeBytes: 0,
+        actualSizeBytes: null,
+        dimensions: dimensions,
+        totalDurationMs: 0,
+        itemCount: clips.length,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        errorMessage: '書き出しが既に進行中です',
+      );
+    }
+    _running = true;
+
     try {
       if (clips.isEmpty) {
         await logStage('failed', 'empty_clips');
@@ -366,14 +449,51 @@ class BatchExportPipeline {
       runAudioBps = settings.effectiveAudioBitrateBps(dimensions);
       runVideoBps = settings.effectiveVideoBitrateBps(dimensions);
 
+      // Hybrid Auto Aspect Ratio resolution:
+      // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
+      // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
+      final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
+      final useDynamicAspect =
+          settings.aspectRatioPreset == AspectRatioPreset.auto &&
+          settings.autoDynamicAspectSwitch &&
+          settings.format.supportsDynamicAspectSwitch &&
+          mixedAspect;
+      final codecAlign = () {
+        final cap = deviceSpec?.capabilityFor(settings.format.videoCodec);
+        if (cap == null) return 2;
+        final wAlign = cap.widthAlignment >= 2 && cap.widthAlignment <= 16
+            ? cap.widthAlignment
+            : 2;
+        final hAlign = cap.heightAlignment >= 2 && cap.heightAlignment <= 16
+            ? cap.heightAlignment
+            : 2;
+        final chosen = wAlign >= hAlign ? wAlign : hAlign;
+        return chosen.isOdd ? chosen * 2 : chosen;
+      }();
+
+      // Under dynamic aspect switch, validate HW support against the worst-case per-clip
+      // dimensions so a panoramic clip does not crash MediaCodec mid-export and force a full restart.
+      var codecCheckDims = dimensions;
+      if (useDynamicAspect) {
+        var worstW = dimensions.width;
+        var worstH = dimensions.height;
+        for (final c in clips) {
+          final cd = settings.resolveClipDimensions(c, alignment: codecAlign);
+          if (cd.width > worstW) worstW = cd.width;
+          if (cd.height > worstH) worstH = cd.height;
+        }
+        codecCheckDims = OutputDimensions(worstW, worstH);
+      }
+
       activeEncoder = CodecSelector.select(
         format: settings.format,
-        dimensions: dimensions,
+        dimensions: codecCheckDims,
         fps: settings.fps,
-        videoBitrateBps: settings.effectiveVideoBitrateBps(dimensions),
+        videoBitrateBps: settings.effectiveVideoBitrateBps(codecCheckDims),
         deviceSpec: deviceSpec,
         availableFfmpegEncoders: caps.encoders.isEmpty ? null : caps.encoders,
         forceSoftware: !settings.preferHardwareEncoder,
+        resolutionId: settings.resolutionPreset.id,
       );
       await logStage(
         'encoder_selected',
@@ -398,27 +518,6 @@ class BatchExportPipeline {
           ? plan.totalExactDurationSec
           : 1.0;
 
-      // Hybrid Auto Aspect Ratio resolution:
-      // - Experimental Dynamic mode: each clip encodes in its own submitted aspect ratio + avc3/hev1
-      // - Compatible Auto mode: preserves every submitted clip's aspect ratio uncropped inside unified canvas
-      final mixedAspect = ExportSettings.hasMixedAspectRatios(clips);
-      final useDynamicAspect =
-          settings.aspectRatioPreset == AspectRatioPreset.auto &&
-          settings.autoDynamicAspectSwitch &&
-          settings.format.supportsDynamicAspectSwitch &&
-          mixedAspect;
-      final codecAlign = () {
-        final cap = deviceSpec?.capabilityFor(settings.format.videoCodec);
-        if (cap == null) return 2;
-        final wAlign = cap.widthAlignment >= 2 && cap.widthAlignment <= 16
-            ? cap.widthAlignment
-            : 2;
-        final hAlign = cap.heightAlignment >= 2 && cap.heightAlignment <= 16
-            ? cap.heightAlignment
-            : 2;
-        return wAlign >= hAlign ? wAlign : hAlign;
-      }();
-
       // Per-clip predicted byte budgets so byte progress stays smooth & proportional
       final clipPredictedBytes = List<int>.generate(plan.segments.length, (idx) {
         final seg = plan.segments[idx];
@@ -427,10 +526,16 @@ class BatchExportPipeline {
             .clamp(1, baselineTotalBytes);
       });
       // Reserve ~4% of total byte budget for Stage 2 final mux + audio encode & Stage 3 save
-      final muxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(
+      final baseMuxReserveBytes = (baselineTotalBytes * 0.04).round().clamp(
         1,
         baselineTotalBytes,
       );
+      int effectiveMuxReserve(int completedBytes) {
+        final dynamicReserve = (completedBytes * 0.04).round();
+        return dynamicReserve > baseMuxReserveBytes
+            ? dynamicReserve
+            : baseMuxReserveBytes;
+      }
 
       if (_cancelled) {
         await logStage('cancelled', 'before workdir_create');
@@ -503,7 +608,10 @@ class BatchExportPipeline {
         double maxClamp = 0.995,
       }) {
         final safeTotal = totalBytes > 0 ? totalBytes : 1;
-        final safeProcessed = processedBytes.clamp(0, safeTotal);
+        final maxProcessedForClamp = maxClamp < 1.0
+            ? (safeTotal * maxClamp).floor().clamp(0, safeTotal)
+            : safeTotal;
+        final safeProcessed = processedBytes.clamp(0, maxProcessedForClamp);
         final rawRatio = (safeProcessed / safeTotal).clamp(0.0, maxClamp);
         onProgress(
           ExportProgressSnapshot(
@@ -561,7 +669,7 @@ class BatchExportPipeline {
             : null;
 
         // Remaining expected bytes for clips after i
-        var remainingAfterThis = muxReserveBytes;
+        var remainingAfterThis = effectiveMuxReserve(completedEquivalentBytes);
         for (var j = i + 1; j < totalClips; j++) {
           remainingAfterThis += clipPredictedBytes[j];
         }
@@ -633,12 +741,15 @@ class BatchExportPipeline {
 
           emitChunkProgress(0);
 
+          var effectiveSegment = segment;
+
           Future<FfmpegRunResult> runChunk({
             required String pathToUse,
             required SelectedEncoder encoderToUse,
+            PlannedClipSegment? segmentToUse,
           }) {
             final args = FfmpegCommandBuilder.buildMicroChunkCommand(
-              segment: segment,
+              segment: segmentToUse ?? effectiveSegment,
               resolvedInputPath: pathToUse,
               outputPath: chunkPath,
               settings: settings,
@@ -665,6 +776,44 @@ class BatchExportPipeline {
               pathToUse: inputPath,
               encoderToUse: activeEncoder,
             );
+          }
+
+          // Fallback 0: Silent video whose metadata probe failed (left default hasAudio: true) -> retry with synthetic silence
+          if (!result.success &&
+              !result.cancelled &&
+              !_cancelled &&
+              clip.isVideo &&
+              effectiveSegment.clip.hasAudio &&
+              _isMissingAudioStreamError(result.outputLog)) {
+            await _safeDeleteFile(chunkPath);
+            await logStage(
+              'silent_audio_fallback',
+              'clip ${i + 1}/$totalClips: retrying with synthetic silence',
+            );
+            effectiveSegment = PlannedClipSegment(
+              index: segment.index,
+              clip: clip.copyWith(hasAudio: false),
+              nominalDurationMs: segment.nominalDurationMs,
+              startFrame: segment.startFrame,
+              endFrame: segment.endFrame,
+              allocatedFrames: segment.allocatedFrames,
+              exactDurationSec: segment.exactDurationSec,
+              exactAudioSamples: segment.exactAudioSamples,
+            );
+            if (_cancelled) {
+              result = const FfmpegRunResult(
+                success: false,
+                cancelled: true,
+                outputLog: '',
+              );
+            } else {
+              emitChunkProgress(0);
+              result = await runChunk(
+                pathToUse: inputPath,
+                encoderToUse: activeEncoder,
+                segmentToUse: effectiveSegment,
+              );
+            }
           }
 
           // Fallback 1: Image format unsupported by FFmpeg (e.g. exotic HEIC/RAW) -> Android ImageDecoder
@@ -833,9 +982,14 @@ class BatchExportPipeline {
         completedEquivalentBytes += actualClipEquivBytes;
         currentBatchChunks.add(chunkPath);
 
+        final postClipRemaining =
+            remainingAfterThis -
+            effectiveMuxReserve(completedEquivalentBytes - actualClipEquivBytes) +
+            effectiveMuxReserve(completedEquivalentBytes);
+
         emitByteProgress(
           processedBytes: completedEquivalentBytes,
-          totalBytes: completedEquivalentBytes + remainingAfterThis,
+          totalBytes: completedEquivalentBytes + postClipRemaining,
           phaseLabel: '処理中',
           detailLabel: clip.displayName,
           maxClamp: 0.94,
@@ -852,7 +1006,7 @@ class BatchExportPipeline {
           );
           emitByteProgress(
             processedBytes: completedEquivalentBytes,
-            totalBytes: completedEquivalentBytes + remainingAfterThis,
+            totalBytes: completedEquivalentBytes + postClipRemaining,
             phaseLabel: '処理中',
             detailLabel: '${currentBatchChunks.length}件を集約中',
             maxClamp: 0.94,
@@ -969,7 +1123,8 @@ class BatchExportPipeline {
         'inputs=${finalInputs.length}, out=$displayName, dynamic=$useDynamicAspect, '
             'audio=${runAudioCodec.id}@${runAudioBps}bps',
       );
-      final stage2Total = completedEquivalentBytes + muxReserveBytes;
+      final stage2MuxReserve = effectiveMuxReserve(completedEquivalentBytes);
+      final stage2Total = completedEquivalentBytes + stage2MuxReserve;
       emitByteProgress(
         processedBytes: completedEquivalentBytes,
         totalBytes: stage2Total,
@@ -988,7 +1143,7 @@ class BatchExportPipeline {
         ),
         onTimeMs: (ms) {
           final ratio = (ms / totalDurationMs).clamp(0.0, 1.0);
-          final muxDone = (muxReserveBytes * 0.85 * ratio).round();
+          final muxDone = (stage2MuxReserve * 0.85 * ratio).round();
           emitByteProgress(
             processedBytes: completedEquivalentBytes + muxDone,
             totalBytes: stage2Total,
@@ -1125,6 +1280,7 @@ class BatchExportPipeline {
     } finally {
       stopwatch.stop();
       _cancelled = false;
+      _running = false;
       // 100% guaranteed cleanup of all micro-chunks, batches, concat lists, predecoded PNGs, and temp output
       final dirToClean = workDir;
       if (dirToClean != null) {
@@ -1135,6 +1291,14 @@ class BatchExportPipeline {
         } catch (_) {}
       }
     }
+  }
+
+  static bool _isMissingAudioStreamError(String outputLog) {
+    final lower = outputLog.toLowerCase();
+    return lower.contains('matches no streams') ||
+        lower.contains("stream specifier ':a'") ||
+        lower.contains('stream specifier ":a"') ||
+        lower.contains('does not contain any stream');
   }
 
   static int _maxPredecodeDimension(OutputDimensions dims) {
