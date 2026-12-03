@@ -103,7 +103,7 @@ private:
     std::unique_ptr<RdpkBank> owned_active_bank_;
     mutable std::mutex bank_mutex_;
 
-    // Composer components (accessed strictly off-RT)
+    // Composer components (accessed strictly off-RT under composer_mutex_)
     DualEntropySource     rng_;
     OnnxMicroRunner       onnx_runner_;
     EnsemblePitController pit_controller_;
@@ -111,6 +111,7 @@ private:
     uint32_t              applied_station_seq_{0};
     std::thread           composer_thread_;
     std::mutex            lifecycle_mutex_;
+    std::mutex            composer_mutex_;
 
     // Wait-free SPSC rings connecting Composer -> RT Audio thread
     LockFreeSpscRing<NoteEvent, 4096>           note_ring_;
@@ -134,8 +135,11 @@ private:
     std::array<std::array<float, kRtSubBlock * 2U>, RadioSynthCore::kBusCount> rt_bus_bufs_{};
     std::array<float, kRtSubBlock * 2U> rt_reverb_buf_{};
 
-    // Telemetry mirror updated atomically from RT thread
+    // Telemetry mirror updated atomically from RT / off-RT threads (pollTelemetry is 100% lock-free)
     std::atomic<uint32_t> tel_active_voices_{0};
+    std::atomic<uint32_t> tel_anon_pool_kb_{0};
+    std::atomic<uint32_t> tel_mmap_active_kb_{0};
+    std::atomic<uint32_t> tel_pit_ready_count_{0};
     std::atomic<float>    tel_peak_dbfs_{-96.0f};
     std::atomic<float>    tel_lufs_{-24.0f};
     std::atomic<int16_t>  tel_bpm_x10_{800};

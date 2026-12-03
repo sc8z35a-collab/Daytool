@@ -12,12 +12,16 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.Process
 import android.provider.Settings
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Flutter MethodChannel (`io.github.sc8z35a.daytool/radio`) and EventChannel
@@ -36,11 +40,26 @@ class RadioChannelHandler(
         const val CH_EVENTS = "io.github.sc8z35a.daytool/radio_events"
     }
 
+    private class CancelableTask(
+        private val onCancel: () -> Unit,
+        private val action: () -> Unit,
+    ) : Runnable {
+        override fun run() = action()
+        fun cancel() = onCancel()
+    }
+
     private val context: Context = activity.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val ioExecutor = Executors.newSingleThreadExecutor { r -> Thread(r, "radio-ui-bridge") }
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "radio-ui-bridge").apply { isDaemon = true }
+    }
+    private val methodChannel = MethodChannel(messenger, CH_METHODS)
+    private val eventChannel = EventChannel(messenger, CH_EVENTS)
     private val aircheckStore = RadioAircheckStore(context)
+    private val disposed = AtomicBoolean(false)
+    private val serviceWaitLock = Object()
 
+    @Volatile
     private var eventSink: EventChannel.EventSink? = null
     @Volatile
     private var engineService: IRadioEngineService? = null
@@ -95,16 +114,31 @@ class RadioChannelHandler(
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val proxy = IRadioEngineService.Stub.asInterface(service)
+            if (proxy == null || disposed.get()) {
+                engineService = null
+                unbindSafely()
+                synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
+                return
+            }
             engineService = proxy
-            runCatching { proxy.registerCallback(engineCallback) }
-            emitEvent(
-                mapOf(
-                    "type" to "engine_connected",
-                    "nativeAvailable" to runCatching { proxy.isNativeAvailable() }.getOrDefault(false),
-                    "playing" to runCatching { proxy.isPlaying() }.getOrDefault(false),
-                    "recording" to runCatching { proxy.isRecording() }.getOrDefault(false),
-                ),
-            )
+            synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
+            runCatching {
+                ioExecutor.execute {
+                    if (disposed.get()) return@execute
+                    runCatching { proxy.registerCallback(engineCallback) }
+                    val nativeAvail = runCatching { proxy.isNativeAvailable() }.getOrDefault(false)
+                    val isPlaying = runCatching { proxy.isPlaying() }.getOrDefault(false)
+                    val isRecording = runCatching { proxy.isRecording() }.getOrDefault(false)
+                    emitEvent(
+                        mapOf(
+                            "type" to "engine_connected",
+                            "nativeAvailable" to nativeAvail,
+                            "playing" to isPlaying,
+                            "recording" to isRecording,
+                        ),
+                    )
+                }
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -128,9 +162,10 @@ class RadioChannelHandler(
     private val bindLock = Any()
 
     init {
-        MethodChannel(messenger, CH_METHODS).setMethodCallHandler(this)
-        EventChannel(messenger, CH_EVENTS).setStreamHandler(object : EventChannel.StreamHandler {
+        methodChannel.setMethodCallHandler(this)
+        eventChannel.setStreamHandler(object : EventChannel.StreamHandler {
             override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                if (disposed.get()) return
                 eventSink = events
                 bindEngineIfNeeded()
             }
@@ -141,15 +176,50 @@ class RadioChannelHandler(
         })
     }
 
+    private fun singleShot(raw: MethodChannel.Result): MethodChannel.Result {
+        val replied = AtomicBoolean(false)
+        return object : MethodChannel.Result {
+            override fun success(result: Any?) {
+                if (replied.compareAndSet(false, true)) {
+                    runCatching { raw.success(result) }
+                }
+            }
+            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                if (replied.compareAndSet(false, true)) {
+                    runCatching { raw.error(errorCode, errorMessage, errorDetails) }
+                }
+            }
+            override fun notImplemented() {
+                if (replied.compareAndSet(false, true)) {
+                    runCatching { raw.notImplemented() }
+                }
+            }
+        }
+    }
+
     fun dispose() {
+        if (!disposed.compareAndSet(false, true)) return
+        methodChannel.setMethodCallHandler(null)
+        eventChannel.setStreamHandler(null)
+        eventSink = null
         val svc = engineService
+        engineService = null
+        synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
         if (svc != null) {
-            runCatching { svc.unregisterCallback(engineCallback) }
+            // Unregister off main thread to avoid UI ANR if :radio_engine is busy
+            Thread({
+                runCatching { svc.unregisterCallback(engineCallback) }
+            }, "radio-unregister-cb").apply {
+                isDaemon = true
+                start()
+            }
         }
         unbindSafely()
-        engineService = null
-        eventSink = null
-        ioExecutor.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        val dropped = ioExecutor.shutdownNow()
+        for (task in dropped) {
+            if (task is CancelableTask) task.cancel()
+        }
     }
 
     private fun unbindSafely() {
@@ -163,7 +233,7 @@ class RadioChannelHandler(
 
     private fun bindEngineIfNeeded() {
         synchronized(bindLock) {
-            if (bound) return
+            if (bound || disposed.get()) return
             val intent = Intent(context, RadioMediaService::class.java).apply {
                 action = RadioMediaService.ACTION_BIND_RADIO_AIDL
             }
@@ -180,45 +250,85 @@ class RadioChannelHandler(
     }
 
     private fun emitEvent(payload: Map<String, Any?>) {
+        if (disposed.get()) return
         mainHandler.post {
-            runCatching { eventSink?.success(payload) }
+            if (!disposed.get()) {
+                runCatching { eventSink?.success(payload) }
+            }
         }
     }
 
     private fun runIo(result: MethodChannel.Result, block: () -> Any?) {
-        try {
-            ioExecutor.execute {
+        if (disposed.get()) {
+            mainHandler.post { result.error("DISPOSED", "Radio handler disposed", null) }
+            return
+        }
+        val task = CancelableTask(
+            onCancel = {
+                mainHandler.post { result.error("DISPOSED", "Radio handler disposed", null) }
+            },
+            action = {
+                if (disposed.get()) {
+                    mainHandler.post { result.error("DISPOSED", "Radio handler disposed", null) }
+                    return@CancelableTask
+                }
                 try {
                     val value = block()
                     mainHandler.post { result.success(value) }
-                } catch (t: Throwable) {
+                } catch (t: Exception) {
                     mainHandler.post { result.error("RADIO_ERROR", t.message ?: t.javaClass.simpleName, null) }
                 }
-            }
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
-            mainHandler.post { result.error("DISPOSED", "Radio handler disposed", null) }
+            },
+        )
+        try {
+            ioExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            task.cancel()
         }
     }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+    override fun onMethodCall(call: MethodCall, rawResult: MethodChannel.Result) {
+        val result = singleShot(rawResult)
+        if (disposed.get()) {
+            result.error("DISPOSED", "Radio handler disposed", null)
+            return
+        }
         when (call.method) {
             "checkEnvironment" -> {
                 bindEngineIfNeeded()
                 runIo(result) { buildEnvironmentReport() }
             }
             "startRadio" -> {
-                val stationId = call.argument<Int>("stationId") ?: 0
-                val qualityTier = call.argument<Int>("qualityTier") ?: RadioGatePolicy.QUALITY_STANDARD
+                val stationId = call.argument<Number>("stationId")?.toInt() ?: 0
+                val qualityTier = call.argument<Number>("qualityTier")?.toInt() ?: RadioGatePolicy.QUALITY_STANDARD
+                val is64Bit = is64BitProcess()
+                val preGate = RadioGatePolicy.evaluate(
+                    RadioGatePolicy.GateInput(
+                        apiLevel = Build.VERSION.SDK_INT,
+                        is64Bit = is64Bit,
+                        nativeAvailable = true,
+                        deviceTotalRamMb = queryDeviceTotalRamMb(),
+                    ),
+                )
+                if (!preGate.platformSupported) {
+                    result.success(-1)
+                    return
+                }
                 bindEngineIfNeeded()
                 runIo(result) {
-                    // Promote service with explicit startService from WIU UI action
-                    runCatching {
-                        val svcIntent = Intent(context, RadioMediaService::class.java)
+                    // Promote service with explicit startForegroundService from WIU UI action
+                    val svcIntent = Intent(context, RadioMediaService::class.java).apply {
+                        putExtra(RadioMediaService.EXTRA_START_FOREGROUND, true)
+                    }
+                    val fgsStarted = runCatching {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            context.startForegroundService(svcIntent)
+                            context.startForegroundService(svcIntent) != null
                         } else {
-                            context.startService(svcIntent)
+                            context.startService(svcIntent) != null
                         }
+                    }.getOrDefault(false)
+                    if (!fgsStarted) {
+                        return@runIo -97
                     }
                     val svc = waitForService()
                     if (svc != null) {
@@ -234,13 +344,13 @@ class RadioChannelHandler(
                 }
             }
             "selectStation" -> {
-                val stationId = call.argument<Int>("stationId") ?: 0
+                val stationId = call.argument<Number>("stationId")?.toInt() ?: 0
                 runIo(result) {
                     runCatching { engineService?.selectStation(stationId) ?: 0 }.getOrDefault(-1)
                 }
             }
             "setQualityTier" -> {
-                val tier = call.argument<Int>("qualityTier") ?: RadioGatePolicy.QUALITY_STANDARD
+                val tier = call.argument<Number>("qualityTier")?.toInt() ?: RadioGatePolicy.QUALITY_STANDARD
                 runIo(result) {
                     runCatching { engineService?.setQualityTier(tier) ?: 0 }.getOrDefault(-1)
                 }
@@ -290,14 +400,15 @@ class RadioChannelHandler(
                 val fileName = call.argument<String>("fileName") ?: ""
                 val sha256 = call.argument<String>("sha256") ?: ""
                 val estBytes = call.argument<Number>("estimatedBytes")?.toLong() ?: (350L * 1024L * 1024L)
-                val ok = RadioPackTransferService.enqueuePackDownload(
-                    context = context,
-                    url = url,
-                    fileName = fileName,
-                    expectedSha256 = sha256,
-                    estimatedBytes = estBytes,
-                )
-                result.success(ok)
+                runIo(result) {
+                    RadioPackTransferService.enqueuePackDownload(
+                        context = context,
+                        url = url,
+                        fileName = fileName,
+                        expectedSha256 = sha256,
+                        estimatedBytes = estBytes,
+                    )
+                }
             }
             "openBatterySettings" -> {
                 val opened = openBatteryOptimizationSettings()
@@ -307,27 +418,41 @@ class RadioChannelHandler(
         }
     }
 
-    private fun waitForService(): IRadioEngineService? {
-        val deadlineNs = System.nanoTime() + 2_500_000_000L
-        while (engineService == null && System.nanoTime() < deadlineNs) {
-            try {
-                Thread.sleep(40L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
+    private fun is64BitProcess(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Process.is64Bit()
+        } else {
+            Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
         }
-        return engineService
-    }
 
-    private fun buildEnvironmentReport(): Map<String, Any> {
-        val is64Bit = Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()
-        val totalRamMb = runCatching {
+    private fun queryDeviceTotalRamMb(): Int =
+        runCatching {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val mi = ActivityManager.MemoryInfo()
             am.getMemoryInfo(mi)
-            (mi.totalMem / (1024L * 1024L)).toInt()
-        }.getOrDefault(12288)
+            (mi.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(2048)
+        }.getOrDefault(2048)
+
+    private fun waitForService(): IRadioEngineService? {
+        val deadlineMs = System.currentTimeMillis() + 2_500L
+        synchronized(serviceWaitLock) {
+            while (engineService == null && !disposed.get()) {
+                val remaining = deadlineMs - System.currentTimeMillis()
+                if (remaining <= 0L) break
+                try {
+                    serviceWaitLock.wait(remaining)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+            }
+        }
+        return if (disposed.get()) null else engineService
+    }
+
+    private fun buildEnvironmentReport(): Map<String, Any> {
+        val is64Bit = is64BitProcess()
+        val totalRamMb = queryDeviceTotalRamMb()
 
         val svc = waitForService()
         val nativeAvail = runCatching { svc?.isNativeAvailable() ?: false }.getOrDefault(false)
@@ -346,7 +471,7 @@ class RadioChannelHandler(
         } else {
             true
         }
-        val mfr = (Build.MANUFACTURER ?: "").lowercase()
+        val mfr = (Build.MANUFACTURER ?: "").lowercase(Locale.ROOT)
         val isHyperOsOrXiaomi = mfr.contains("xiaomi") || mfr.contains("poco") || mfr.contains("redmi")
 
         val installedPacks = RadioPackTransferService.listAvailablePacks(context)
@@ -372,18 +497,24 @@ class RadioChannelHandler(
 
     private fun openBatteryOptimizationSettings(): Boolean {
         if (activity.isFinishing || activity.isDestroyed) return false
-        return runCatching {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            } else {
+        val candidates = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+            add(
                 Intent(
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:${context.packageName}"),
-                )
+                ),
+            )
+        }
+        for (intent in candidates) {
+            try {
+                activity.startActivity(intent)
+                return true
+            } catch (_: Exception) {
             }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            activity.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        }
+        return false
     }
 }

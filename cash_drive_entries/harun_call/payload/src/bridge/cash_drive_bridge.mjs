@@ -39,6 +39,20 @@ export const DEFAULT_REPLAYS = Object.freeze({
   items: [], // up to 4 compact <= 64 KiB Chaos Replays (total kept well under 240 KiB)
 });
 
+const MAX_RPC_QUEUE = 64;
+const HEX_SEED_RE = /^[0-9a-fA-F]{16,}$/;
+const TEXT_ENCODER = new TextEncoder();
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function clampFinite(v, fallback, lo, hi) {
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
 /** Low-level serialized JSON-RPC client for `window.cashDriveBridge` (with headless mock support). */
 export class CashDriveRpcClient {
   constructor(bridgeObj = null) {
@@ -48,11 +62,30 @@ export class CashDriveRpcClient {
     this.mockKv = new Map();
     this.seedHex = "486172756e43616c6c32303236563031";
     this.effectiveFps = 120;
+    this._boundMessageHandler = (ev) => this._onBridgeMessage(ev);
 
     if (this.bridge && typeof this.bridge.addEventListener === "function") {
-      this.bridge.addEventListener("message", (ev) => this._onBridgeMessage(ev));
+      this.bridge.addEventListener("message", this._boundMessageHandler);
     } else if (this.bridge && "onmessage" in this.bridge) {
-      this.bridge.onmessage = (ev) => this._onBridgeMessage(ev);
+      this.bridge.onmessage = this._boundMessageHandler;
+    }
+  }
+
+  dispose() {
+    if (this.inFlight) {
+      clearTimeout(this.inFlight.timer);
+      const pending = this.inFlight;
+      this.inFlight = null;
+      pending.resolve({ ok: false, error: "RPC_DISPOSED" });
+    }
+    while (this.queue.length > 0) {
+      const item = this.queue.shift();
+      item.resolve({ ok: false, error: "RPC_DISPOSED" });
+    }
+    if (this.bridge && typeof this.bridge.removeEventListener === "function") {
+      this.bridge.removeEventListener("message", this._boundMessageHandler);
+    } else if (this.bridge && "onmessage" in this.bridge && this.bridge.onmessage === this._boundMessageHandler) {
+      this.bridge.onmessage = null;
     }
   }
 
@@ -68,7 +101,8 @@ export class CashDriveRpcClient {
     let parsed = { ok: false, error: "INVALID_RESPONSE" };
     try {
       const raw = typeof ev === "string" ? ev : ev?.data;
-      parsed = JSON.parse(raw);
+      const decoded = typeof raw === "string" ? JSON.parse(raw) : raw;
+      parsed = isPlainObject(decoded) ? decoded : { ok: false, error: "INVALID_RESPONSE" };
     } catch {
       parsed = { ok: false, error: "JSON_PARSE_ERROR" };
     }
@@ -101,6 +135,9 @@ export class CashDriveRpcClient {
     if (!this.isNativeBridgeAvailable()) {
       return this._mockCall(payload);
     }
+    if (this.queue.length >= MAX_RPC_QUEUE) {
+      return { ok: false, error: "RPC_QUEUE_FULL" };
+    }
     return new Promise((resolve) => {
       this.queue.push({ payload, resolve, timer: null });
       this._pump();
@@ -121,7 +158,7 @@ export class CashDriveRpcClient {
     }
     if (m === "kv.put") {
       const val = String(payload.value ?? "");
-      if (val.length > 256 * 1024) {
+      if (TEXT_ENCODER.encode(val).length > 256 * 1024) {
         return Promise.resolve({ ok: false, error: "VALUE_TOO_LARGE" });
       }
       this.mockKv.set(payload.key, val);
@@ -137,10 +174,10 @@ export class CashDriveRpcClient {
   async heartbeat() {
     const res = await this.call({ method: "runtime.heartbeat" });
     if (res && res.ok) {
-      if (typeof res.seedHex === "string" && res.seedHex.length >= 16) {
+      if (typeof res.seedHex === "string" && HEX_SEED_RE.test(res.seedHex)) {
         this.seedHex = res.seedHex;
       }
-      if (typeof res.effectiveFps === "number" && res.effectiveFps >= 30) {
+      if (typeof res.effectiveFps === "number" && Number.isFinite(res.effectiveFps) && res.effectiveFps >= 30 && res.effectiveFps <= 240) {
         this.effectiveFps = res.effectiveFps;
       }
     }
@@ -156,10 +193,17 @@ export class CashDriveRpcClient {
 export class PartitionedSaveStore {
   constructor(rpcClient) {
     this.rpc = rpcClient;
+    this._writeLocks = new Map();
   }
 
   static wrapEnvelope(data) {
+    if (data === undefined) {
+      throw new TypeError("KV partition data cannot be undefined");
+    }
     const canonical = JSON.stringify(data);
+    if (typeof canonical !== "string") {
+      throw new TypeError("KV partition data is not JSON-serializable");
+    }
     const envelope = {
       schemaVersion: KV_SCHEMA_VERSION,
       checksum: fnv1a32(canonical),
@@ -173,10 +217,19 @@ export class PartitionedSaveStore {
     if (typeof raw !== "string" || raw.length === 0) return null;
     try {
       const env = JSON.parse(raw);
-      if (!env || typeof env !== "object" || env.schemaVersion !== KV_SCHEMA_VERSION) {
+      if (
+        !isPlainObject(env) ||
+        env.schemaVersion !== KV_SCHEMA_VERSION ||
+        env.data === undefined ||
+        typeof env.checksum !== "number" ||
+        !Number.isInteger(env.checksum)
+      ) {
         return null;
       }
       const canonical = JSON.stringify(env.data);
+      if (typeof canonical !== "string") {
+        return null;
+      }
       const actual = fnv1a32(canonical);
       if (actual !== env.checksum) {
         return null;
@@ -208,8 +261,21 @@ export class PartitionedSaveStore {
   }
 
   async writePartition(key, data) {
+    const prev = this._writeLocks.get(key) || Promise.resolve();
+    const next = prev.catch(() => {}).then(() => this._writePartitionSerialized(key, data));
+    this._writeLocks.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (this._writeLocks.get(key) === next) {
+        this._writeLocks.delete(key);
+      }
+    }
+  }
+
+  async _writePartitionSerialized(key, data) {
     const wrapped = PartitionedSaveStore.wrapEnvelope(data);
-    if (new TextEncoder().encode(wrapped).length > MAX_KV_VALUE_BYTES) {
+    if (TEXT_ENCODER.encode(wrapped).length > MAX_KV_VALUE_BYTES) {
       throw new Error(`KV partition '${key}' exceeded safe cap (${MAX_KV_VALUE_BYTES} B)`);
     }
 
@@ -243,15 +309,37 @@ export class PartitionedSaveStore {
       this.readPartition("bestiary.v1", DEFAULT_BESTIARY),
       this.readPartition("replays.v1", DEFAULT_REPLAYS),
     ]);
+    const rawSettings = isPlainObject(settings.data) ? settings.data : {};
+    const rawProgress = isPlainObject(progress.data) ? progress.data : {};
+    const rawBestiary = isPlainObject(bestiary.data) ? bestiary.data : {};
+    const rawReplays = isPlainObject(replays.data) ? replays.data : {};
+    const validQualityModes = new Set(["auto", "ultra", "balanced", "performance"]);
     return {
-      settings: { ...DEFAULT_SETTINGS, ...settings.data },
-      progress: { ...DEFAULT_PROGRESS, ...progress.data },
+      settings: {
+        audioOffsetMs: clampFinite(rawSettings.audioOffsetMs, DEFAULT_SETTINGS.audioOffsetMs, -250, 250),
+        masterVolume: clampFinite(rawSettings.masterVolume, DEFAULT_SETTINGS.masterVolume, 0, 1.5),
+        bgmVolume: clampFinite(rawSettings.bgmVolume, DEFAULT_SETTINGS.bgmVolume, 0, 1.5),
+        voiceVolume: clampFinite(rawSettings.voiceVolume, DEFAULT_SETTINGS.voiceVolume, 0, 1.5),
+        sfxVolume: clampFinite(rawSettings.sfxVolume, DEFAULT_SETTINGS.sfxVolume, 0, 1.5),
+        qualityMode: validQualityModes.has(rawSettings.qualityMode)
+          ? rawSettings.qualityMode
+          : DEFAULT_SETTINGS.qualityMode,
+        showDiagnostics: Boolean(rawSettings.showDiagnostics),
+        tutorialDone: Boolean(rawSettings.tutorialDone),
+      },
+      progress: {
+        stages: isPlainObject(rawProgress.stages) ? { ...rawProgress.stages } : {},
+        unlockedTitles: Array.isArray(rawProgress.unlockedTitles) ? rawProgress.unlockedTitles : [],
+      },
       bestiary: {
-        characters: { ...DEFAULT_BESTIARY.characters, ...(bestiary.data?.characters || {}) },
-        hybrids: Array.isArray(bestiary.data?.hybrids) ? bestiary.data.hybrids : [],
+        characters: {
+          ...DEFAULT_BESTIARY.characters,
+          ...(isPlainObject(rawBestiary.characters) ? rawBestiary.characters : {}),
+        },
+        hybrids: Array.isArray(rawBestiary.hybrids) ? rawBestiary.hybrids : [],
       },
       replays: {
-        items: Array.isArray(replays.data?.items) ? replays.data.items : [],
+        items: Array.isArray(rawReplays.items) ? rawReplays.items : [],
       },
       recoveredAny:
         settings.recoveredFromBackup ||

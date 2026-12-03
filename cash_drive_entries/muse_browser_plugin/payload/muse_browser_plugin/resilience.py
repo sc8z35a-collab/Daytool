@@ -5,12 +5,14 @@ Designed for Meta Muse Secure VM's 2 vCPU / 8 GiB RAM (no swap) envelope.
 
 from __future__ import annotations
 
+import contextlib
+import math
 import random
 import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, TypeVar
+from typing import Callable, Iterator, TypeVar
 
 from .security import read_meminfo_mb
 
@@ -51,11 +53,26 @@ class DomainCircuitBreaker:
         self._clock = clock or time.time
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+        conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None if immediate else "")
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
+            else:
+                with conn:
+                    yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -73,6 +90,8 @@ class DomainCircuitBreaker:
     def check(self, domain: str) -> None:
         now = self._clock()
         dom = domain.lower().strip()
+        if not dom:
+            return
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT failures, opened_until FROM circuit_breakers WHERE domain = ?",
@@ -84,6 +103,8 @@ class DomainCircuitBreaker:
     def record_success(self, domain: str) -> None:
         now = self._clock()
         dom = domain.lower().strip()
+        if not dom:
+            return
         with self._connect() as conn:
             conn.execute(
                 """
@@ -97,7 +118,9 @@ class DomainCircuitBreaker:
     def record_failure(self, domain: str) -> CircuitStatus:
         now = self._clock()
         dom = domain.lower().strip()
-        with self._connect() as conn:
+        if not dom:
+            return CircuitStatus(domain="", consecutive_failures=0, opened_until=0.0, is_open=False)
+        with self._connect(immediate=True) as conn:
             row = conn.execute(
                 "SELECT failures, opened_until FROM circuit_breakers WHERE domain = ?",
                 (dom,),
@@ -151,16 +174,19 @@ def retry_with_backoff(
 ) -> T:
     """Exponential backoff with full jitter for transient network/5xx errors."""
     sleep = sleeper or time.sleep
+    attempts = max(1, int(max_attempts))
+    safe_base = base_delay_sec if (math.isfinite(base_delay_sec) and base_delay_sec >= 0.0) else 0.5
+    safe_max = max_delay_sec if (math.isfinite(max_delay_sec) and max_delay_sec >= 0.0) else 4.0
     last_exc: Exception | None = None
-    for attempt in range(max(1, max_attempts)):
+    for attempt in range(attempts):
         try:
             return fn()
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            if attempt + 1 >= max_attempts or not is_retryable(exc):
+            if attempt + 1 >= attempts or not is_retryable(exc):
                 raise
-            cap = min(max_delay_sec, base_delay_sec * (2**attempt))
-            delay = cap * random.uniform(0.5, 1.0)
+            cap = min(safe_max, safe_base * (2 ** min(attempt, 30)))
+            delay = max(0.0, cap * random.uniform(0.5, 1.0))
             sleep(delay)
     assert last_exc is not None
     raise last_exc

@@ -22,7 +22,14 @@ while [[ $# -gt 0 ]]; do
     --no-external) NO_EXTERNAL=1; shift ;;
     --skip-searxng) SKIP_SEARXNG=1; shift ;;
     --skip-playwright) SKIP_PLAYWRIGHT=1; shift ;;
-    --install-dir) CUSTOM_INSTALL_DIR="${2:-}"; shift 2 ;;
+    --install-dir)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "[ERROR] --install-dir requires a non-empty path argument" >&2
+        exit 2
+      fi
+      CUSTOM_INSTALL_DIR="$2"
+      shift 2
+      ;;
     *) echo "[ERROR] Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -65,29 +72,35 @@ if [[ -d "/home/hatch" && -w "/home/hatch" && -z "${CUSTOM_INSTALL_DIR}" ]]; the
   BIN_DIR="/home/hatch/.local/bin"
 fi
 mkdir -p "${BIN_DIR}"
+INSTALL_DIR_Q="$(printf '%q' "${INSTALL_DIR}")"
 cat > "${BIN_DIR}/muse-browse" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export MUSE_BROWSER_PLUGIN_HOME="${INSTALL_DIR}"
+export MUSE_BROWSER_PLUGIN_HOME=${INSTALL_DIR_Q}
 export NO_PROXY="\${NO_PROXY:+\${NO_PROXY},}127.0.0.1,localhost,::1"
 export no_proxy="\${NO_PROXY}"
-export PYTHONPATH="${INSTALL_DIR}\${PYTHONPATH:+:\${PYTHONPATH}}"
+export PYTHONPATH="\${MUSE_BROWSER_PLUGIN_HOME}\${PYTHONPATH:+:\${PYTHONPATH}}"
 exec python3 -m muse_browser_plugin "\$@"
 EOF
 chmod 755 "${BIN_DIR}/muse-browse"
 
 echo "[3/6] Generating Muse Secure VM SearXNG settings..."
-SEARXNG_PORT="$(python3 -c '
-import json, pathlib
-p = pathlib.Path("'"${INSTALL_DIR}"'/config.json")
+SEARXNG_PORT="$(python3 - "${INSTALL_DIR}/config.json" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
 port = 18888
 if p.is_file():
     try:
-        port = int(json.loads(p.read_text()).get("searxng_port", 18888))
+        raw = json.loads(p.read_text(encoding="utf-8")).get("searxng_port", 18888)
+        if not isinstance(raw, bool):
+            val = int(raw)
+            if 1024 <= val <= 65535:
+                port = val
     except Exception:
         pass
 print(port)
-')"
+PY
+)"
 SEARXNG_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 SENTINEL_PROXY="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
 SENTINEL_CA="${SSL_CERT_FILE:-}"
@@ -97,19 +110,36 @@ fi
 
 python3 - "${INSTALL_DIR}/searxng_settings.yml.tmpl" "${INSTALL_DIR}/data/searxng_settings.yml" \
   "${SEARXNG_PORT}" "${SEARXNG_SECRET}" "${SENTINEL_PROXY}" "${SENTINEL_CA}" <<'PY'
-import pathlib, sys
+import json, os, pathlib, sys, tempfile
 tmpl_p, out_p, port, secret, proxy, ca = sys.argv[1:7]
+for val in (port, secret, proxy, ca):
+    if "\n" in val or "\r" in val or "\x00" in val:
+        raise SystemExit("Invalid control character in SearXNG configuration parameter")
 txt = pathlib.Path(tmpl_p).read_text(encoding="utf-8")
-txt = txt.replace("__SEARXNG_PORT__", port).replace("__SEARXNG_SECRET_KEY__", secret)
-ca_line = f'  verify: "{ca}"' if ca else "  # verify: default system CA"
+txt = txt.replace("__SEARXNG_PORT__", str(int(port))).replace("__SEARXNG_SECRET_KEY__", secret)
+ca_line = f"  verify: {json.dumps(ca)}" if ca else "  # verify: default system CA"
 if proxy:
-    proxy_block = f'  proxies:\n    all://:\n      - "{proxy}"\n  extra_proxy_timeout: 5'
+    proxy_block = f"  proxies:\n    all://:\n      - {json.dumps(proxy)}\n  extra_proxy_timeout: 5"
 else:
     proxy_block = "  # proxies: none"
 txt = txt.replace("__OUTGOING_TLS_VERIFY_LINE__", ca_line).replace("__OUTGOING_PROXIES_BLOCK__", proxy_block)
 out_path = pathlib.Path(out_p)
-out_path.write_text(txt, encoding="utf-8")
-out_path.chmod(0o600)
+if out_path.is_symlink():
+    raise SystemExit(f"Refusing symlinked output path: {out_path}")
+fd, tmp_name = tempfile.mkstemp(prefix=".searxng_settings.", suffix=".tmp", dir=str(out_path.parent))
+try:
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(txt)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_name, out_path)
+except Exception:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 PY
 
 if [[ "${NO_EXTERNAL}" -eq 0 && "${SKIP_SEARXNG}" -eq 0 ]]; then

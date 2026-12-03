@@ -86,16 +86,16 @@ class PluginConfig:
 
     def ensure_secure_dirs(self) -> None:
         self.home_dir.mkdir(parents=True, exist_ok=True)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.data_dir, 0o700)
-        except OSError:
-            pass
-        self.profile_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.profile_dir, 0o700)
-        except OSError:
-            pass
+        for target in (self.data_dir, self.profile_dir):
+            if target.is_symlink():
+                raise OSError(f"Refusing symlinked secure directory: {target}")
+            target.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if target.is_symlink():
+                raise OSError(f"Refusing symlinked secure directory: {target}")
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -112,35 +112,39 @@ class PluginConfig:
             except (OSError, ValueError):
                 raw = {}
 
-        search_mode = str(raw.get("search_mode", "auto")).strip().lower()
+        search_mode = str(raw.get("search_mode") or "auto").strip().lower()
         if search_mode not in VALID_SEARCH_MODES:
             search_mode = "auto"
 
-        browser_mode = str(raw.get("browser_mode", "auto")).strip().lower()
+        browser_mode = str(raw.get("browser_mode") or "auto").strip().lower()
         if browser_mode not in VALID_BROWSER_MODES:
             browser_mode = "auto"
 
-        default_budget = str(raw.get("default_budget", "standard")).strip().lower()
+        default_budget = str(raw.get("default_budget") or "standard").strip().lower()
         if default_budget not in BUDGET_PRESETS:
             default_budget = "standard"
 
-        max_tabs = _clamp_int(raw.get("max_concurrent_tabs", 2), 1, 3)
-        http_timeout = _clamp_int(raw.get("http_timeout_sec", 15), 3, 45)
-        browser_timeout = _clamp_int(raw.get("browser_timeout_sec", 30), 5, 60)
-        max_resp = _clamp_int(raw.get("max_response_bytes", 10 * 1024 * 1024), 65_536, 25 * 1024 * 1024)
-        max_cache_mb = _clamp_int(raw.get("max_cache_mb", 512), 16, 4096)
-        min_ram = _clamp_int(raw.get("min_available_ram_mb_for_browser", 1024), 256, 4096)
-        idle_sec = _clamp_int(raw.get("idle_shutdown_sec", 180), 30, 1800)
-        sx_port = _clamp_int(raw.get("searxng_port", 18888), 1024, 65535)
-        cb_thresh = _clamp_int(raw.get("circuit_breaker_threshold", 3), 2, 10)
-        cb_cool = _clamp_int(raw.get("circuit_breaker_cooldown_sec", 60), 10, 600)
-        max_redir = _clamp_int(raw.get("max_redirects", 5), 0, 10)
+        max_tabs = _clamp_int(raw.get("max_concurrent_tabs"), 2, 1, 3)
+        http_timeout = _clamp_int(raw.get("http_timeout_sec"), 15, 3, 45)
+        browser_timeout = _clamp_int(raw.get("browser_timeout_sec"), 30, 5, 60)
+        max_resp = _clamp_int(raw.get("max_response_bytes"), 10 * 1024 * 1024, 65_536, 25 * 1024 * 1024)
+        max_cache_mb = _clamp_int(raw.get("max_cache_mb"), 512, 16, 4096)
+        min_ram = _clamp_int(raw.get("min_available_ram_mb_for_browser"), 1024, 256, 4096)
+        idle_sec = _clamp_int(raw.get("idle_shutdown_sec"), 180, 30, 1800)
+        sx_port = _clamp_int(raw.get("searxng_port"), 18888, 1024, 65535)
+        cb_thresh = _clamp_int(raw.get("circuit_breaker_threshold"), 3, 2, 10)
+        cb_cool = _clamp_int(raw.get("circuit_breaker_cooldown_sec"), 60, 10, 600)
+        max_redir = _clamp_int(raw.get("max_redirects"), 5, 0, 10)
+
+        default_lang = _clean_header_token(raw.get("default_lang"), "ja-JP", max_len=32)
+        default_ua = cls.user_agent
+        user_agent = _clean_header_token(raw.get("user_agent"), default_ua, max_len=256)
 
         return cls(
             search_mode=search_mode,
             browser_mode=browser_mode,
             default_budget=default_budget,
-            default_lang=str(raw.get("default_lang", "ja-JP")).strip() or "ja-JP",
+            default_lang=default_lang,
             max_concurrent_tabs=max_tabs,
             http_timeout_sec=http_timeout,
             browser_timeout_sec=browser_timeout,
@@ -149,19 +153,43 @@ class PluginConfig:
             min_available_ram_mb_for_browser=min_ram,
             idle_shutdown_sec=idle_sec,
             searxng_port=sx_port,
-            searxng_auto_start=bool(raw.get("searxng_auto_start", True)),
-            persistent_profile=bool(raw.get("persistent_profile", True)),
-            redact_queries_in_logs=bool(raw.get("redact_queries_in_logs", False)),
-            block_trackers_and_media=bool(raw.get("block_trackers_and_media", True)),
+            searxng_auto_start=_parse_bool(raw.get("searxng_auto_start"), True),
+            persistent_profile=_parse_bool(raw.get("persistent_profile"), True),
+            redact_queries_in_logs=_parse_bool(raw.get("redact_queries_in_logs"), False),
+            block_trackers_and_media=_parse_bool(raw.get("block_trackers_and_media"), True),
             circuit_breaker_threshold=cb_thresh,
             circuit_breaker_cooldown_sec=cb_cool,
             max_redirects=max_redir,
+            user_agent=user_agent,
         )
 
 
-def _clamp_int(value: Any, lo: int, hi: int) -> int:
+def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
+    if value is None or isinstance(value, bool):
+        return max(lo, min(hi, default))
     try:
         n = int(value)
     except (TypeError, ValueError):
-        return lo
+        return max(lo, min(hi, default))
     return max(lo, min(hi, n))
+
+
+def _parse_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in {"true", "1", "yes", "on"}:
+            return True
+        if low in {"false", "0", "no", "off"}:
+            return False
+    return default
+
+
+def _clean_header_token(value: Any, default: str, *, max_len: int) -> str:
+    if not isinstance(value, str):
+        return default
+    cleaned = "".join(ch for ch in value.strip() if 0x20 <= ord(ch) <= 0x7E)
+    if not cleaned:
+        return default
+    return cleaned[:max_len]

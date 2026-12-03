@@ -60,20 +60,26 @@ public:
         return (h - t) & kMask;
     }
 
+    bool emptyApprox() const noexcept {
+        return sizeApprox() == 0U;
+    }
+
     std::size_t availableSpaceApprox() const noexcept {
-        return (kCapacity - 1) - sizeApprox();
+        const std::size_t sz = sizeApprox();
+        return (sz < (kCapacity - 1U)) ? ((kCapacity - 1U) - sz) : 0U;
     }
 
     // Must only be called when both producer and consumer are quiescent (e.g., during stopAndPurge).
     void resetAndZero() noexcept {
+        head_.store(0, std::memory_order_seq_cst);
+        tail_.store(0, std::memory_order_seq_cst);
         volatile unsigned char* p = reinterpret_cast<volatile unsigned char*>(storage_.data());
         const std::size_t bytes = sizeof(storage_);
         for (std::size_t i = 0; i < bytes; ++i) {
             p[i] = 0;
         }
+        std::atomic_signal_fence(std::memory_order_seq_cst);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        head_.store(0, std::memory_order_release);
-        tail_.store(0, std::memory_order_release);
     }
 
 private:

@@ -9,8 +9,14 @@ import io.github.sc8z35a.daytool.security.TeppekiCrypto
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
@@ -19,6 +25,7 @@ import java.security.SecureRandom
 import java.security.Signature
 import android.util.Base64
 import java.security.spec.ECGenParameterSpec
+import java.util.Locale
 import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
@@ -50,14 +57,16 @@ object ItizuCommitRevealEngine {
     private fun sha256(bytes: ByteArray): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(bytes)
 
-    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(Locale.ROOT, it) }
 
     fun leafHashHex(season: Int, index: Int, spotId: String, saltHex: String): String {
+        require(!spotId.contains('|') && !saltHex.contains('|')) { "Delimiter '|' not allowed in commitment fields" }
         val domain = "ITIZU-COMMIT-LEAF-V1|$season|$index|$spotId|$saltHex"
         return sha256(domain.toByteArray(Charsets.UTF_8)).toHex()
     }
 
     private fun nodeHashHex(leftHex: String, rightHex: String): String {
+        require(!leftHex.contains('|') && !rightHex.contains('|')) { "Delimiter '|' not allowed in Merkle node hash" }
         val domain = "ITIZU-COMMIT-NODE-V1|$leftHex|$rightHex"
         return sha256(domain.toByteArray(Charsets.UTF_8)).toHex()
     }
@@ -68,6 +77,7 @@ object ItizuCommitRevealEngine {
         rng: SecureRandom = SecureRandom(),
     ): SeasonScheduleCommitment {
         require(spotIds.isNotEmpty()) { "spotIds must not be empty" }
+        require(spotIds.none { it.contains('|') }) { "spotIds must not contain '|'" }
         val shuffled = spotIds.toMutableList()
         // Cryptographic Fisher-Yates shuffle
         for (i in shuffled.size - 1 downTo 1) {
@@ -78,8 +88,12 @@ object ItizuCommitRevealEngine {
         }
         val items = shuffled.mapIndexed { idx, sid ->
             val salt = ByteArray(32)
-            rng.nextBytes(salt)
-            SeasonCommitmentItem(index = idx, spotId = sid, saltHex = salt.toHex())
+            try {
+                rng.nextBytes(salt)
+                SeasonCommitmentItem(index = idx, spotId = sid, saltHex = salt.toHex())
+            } finally {
+                salt.fill(0)
+            }
         }
         val root = computeRoot(season, items)
         return SeasonScheduleCommitment(season = season, merkleRootHex = root, items = items)
@@ -108,6 +122,9 @@ object ItizuCommitRevealEngine {
         targetIndex: Int,
     ): List<MerkleProofStep> {
         require(targetIndex in items.indices)
+        for (i in items.indices) {
+            require(items[i].index == i) { "Commitment items must have sequential index matching position $i" }
+        }
         val proof = mutableListOf<MerkleProofStep>()
         var level = items.map { leafHashHex(season, it.index, it.spotId, it.saltHex) }
         var idx = targetIndex
@@ -142,17 +159,25 @@ object ItizuCommitRevealEngine {
         proof: List<MerkleProofStep>,
         expectedRootHex: String,
     ): Boolean {
+        if (index < 0 || proof.size > 31) return false
+        if (spotId.contains('|') || saltHex.contains('|')) return false
         var current = leafHashHex(season, index, spotId, saltHex)
+        var remIdx = index
         for (step in proof) {
+            if (step.siblingHashHex.contains('|')) return false
+            val expectedIsRightSibling = (remIdx and 1) == 0
+            if (step.isRightSibling != expectedIsRightSibling) return false
             current = if (step.isRightSibling) {
                 nodeHashHex(current, step.siblingHashHex)
             } else {
                 nodeHashHex(step.siblingHashHex, current)
             }
+            remIdx = remIdx ushr 1
         }
+        if (remIdx != 0) return false
         return MessageDigest.isEqual(
-            current.lowercase().toByteArray(Charsets.UTF_8),
-            expectedRootHex.lowercase().toByteArray(Charsets.UTF_8),
+            current.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8),
+            expectedRootHex.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8),
         )
     }
 }
@@ -166,12 +191,13 @@ object ItizuHashChainAndProof {
             "0000000000000000000000000000000000000000000000000000000000000000"
 
     fun computeEntrySha512(prevSha512: String, canonicalPayloadJson: String): String {
+        require(!prevSha512.contains('|')) { "prevSha512 must not contain delimiter '|'" }
         val md = MessageDigest.getInstance("SHA-512")
         md.update("ITIZU-ARRIVAL-CHAIN-V1|".toByteArray(Charsets.UTF_8))
-        md.update(prevSha512.lowercase().toByteArray(Charsets.UTF_8))
+        md.update(prevSha512.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8))
         md.update("|".toByteArray(Charsets.UTF_8))
         md.update(canonicalPayloadJson.toByteArray(Charsets.UTF_8))
-        return md.digest().joinToString("") { "%02x".format(it) }
+        return md.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 
     /**
@@ -266,11 +292,27 @@ data class ItizuReconcileResult(
 )
 
 object ItizuDualAnchorPolicy {
-    fun clockRolledBack(state: ItizuAnchorSnapshot, now: ClockReading): Boolean =
-        now.bootCount != null &&
-            state.lastBootCount >= 0 &&
-            now.bootCount == state.lastBootCount &&
-            now.elapsedMs + 1_000L < state.lastElapsedMs
+    fun clockRolledBack(state: ItizuAnchorSnapshot, now: ClockReading): Boolean {
+        val nowBoot = now.bootCount ?: return false
+        if (state.lastBootCount < 0) return false
+        if (nowBoot < state.lastBootCount) return true
+        return nowBoot == state.lastBootCount && now.elapsedMs + 1_000L < state.lastElapsedMs
+    }
+
+    private fun preservedBootCount(state: ItizuAnchorSnapshot, now: ClockReading): Int =
+        now.bootCount ?: state.lastBootCount
+
+    private fun coreStateDiverged(db: ItizuAnchorSnapshot, seal: ItizuAnchorSnapshot): Boolean =
+        db.isLocked != seal.isLocked ||
+            db.missionId != seal.missionId ||
+            db.spotId != seal.spotId ||
+            db.season != seal.season ||
+            db.seasonCommitRoot != seal.seasonCommitRoot ||
+            db.spotIndex != seal.spotIndex ||
+            db.chainHeadSeq != seal.chainHeadSeq ||
+            db.chainHeadSha512 != seal.chainHeadSha512 ||
+            db.targetLat.toBits() != seal.targetLat.toBits() ||
+            db.targetLon.toBits() != seal.targetLon.toBits()
 
     fun reconcile(
         dbStatus: ItizuAnchorReadStatus,
@@ -318,28 +360,39 @@ object ItizuDualAnchorPolicy {
             )
         }
 
-        // Single-side survival: recover from the verified intact anchor (never reset an active lock!)
+        // Single-side survival: recover DB from the verified intact hardware seal (never reset an active lock!)
         if (effectiveSealStatus == ItizuAnchorReadStatus.OK && sealState != null && effectiveDbStatus != ItizuAnchorReadStatus.OK) {
             if (sealState.tamperHalted || clockRolledBack(sealState, now)) {
                 return halt(sealState, now, "seal_clock_rollback_or_halted")
             }
             return ItizuReconcileResult(
                 action = ItizuReconcileAction.HEAL_DB_FROM_SEAL,
-                authoritative = sealState.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                authoritative = sealState.copy(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = preservedBootCount(sealState, now),
+                ),
                 auditCode = "ITIZU_ROLLBACK_BLOCKED",
                 detail = "db_missing_or_invalid_restored_from_hardware_seal",
             )
         }
 
+        // Hardware seal HMAC/format failure is active tampering -> fail-closed TAMPER_HALT.
+        // Only a genuinely MISSING seal may be rebuilt from DB.
         if (effectiveDbStatus == ItizuAnchorReadStatus.OK && dbState != null && effectiveSealStatus != ItizuAnchorReadStatus.OK) {
+            if (effectiveSealStatus == ItizuAnchorReadStatus.INVALID) {
+                return halt(dbState, now, "hardware_seal_invalid_tamper")
+            }
             if (dbState.tamperHalted || clockRolledBack(dbState, now)) {
                 return halt(dbState, now, "db_clock_rollback_or_halted")
             }
             return ItizuReconcileResult(
                 action = ItizuReconcileAction.HEAL_SEAL_FROM_DB,
-                authoritative = dbState.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                authoritative = dbState.copy(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = preservedBootCount(dbState, now),
+                ),
                 auditCode = "ITIZU_ANCHOR_HEALED",
-                detail = "seal_missing_or_invalid_rebuilt_from_verified_db",
+                detail = "seal_missing_rebuilt_from_verified_db",
             )
         }
 
@@ -356,26 +409,32 @@ object ItizuDualAnchorPolicy {
         return when {
             seal.stateSeq > db.stateSeq -> ItizuReconcileResult(
                 action = ItizuReconcileAction.HEAL_DB_FROM_SEAL,
-                authoritative = seal.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                authoritative = seal.copy(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = preservedBootCount(seal, now),
+                ),
                 auditCode = "ITIZU_ROLLBACK_BLOCKED",
                 detail = "stale_db_seq_${db.stateSeq}_behind_seal_${seal.stateSeq}",
             )
             db.stateSeq > seal.stateSeq -> ItizuReconcileResult(
                 action = ItizuReconcileAction.HEAL_SEAL_FROM_DB,
-                authoritative = db.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                authoritative = db.copy(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = preservedBootCount(db, now),
+                ),
                 auditCode = "ITIZU_ANCHOR_HEALED",
                 detail = "stale_seal_seq_${seal.stateSeq}_behind_db_${db.stateSeq}",
             )
-            // Equal stateSeq MUST agree on lock state, missionId, spotId, and chain head!
-            db.isLocked != seal.isLocked ||
-                db.missionId != seal.missionId ||
-                db.spotId != seal.spotId ||
-                db.chainHeadSha512 != seal.chainHeadSha512 -> {
+            // Equal stateSeq MUST agree on lock state, missionId, spotId, season/root, coords, and chain head!
+            coreStateDiverged(db, seal) -> {
                 halt(seal, now, "equal_seq_state_divergence")
             }
             else -> ItizuReconcileResult(
                 action = ItizuReconcileAction.CONSISTENT,
-                authoritative = seal.copy(lastElapsedMs = now.elapsedMs, lastBootCount = now.bootCount ?: -1),
+                authoritative = seal.copy(
+                    lastElapsedMs = now.elapsedMs,
+                    lastBootCount = preservedBootCount(seal, now),
+                ),
                 auditCode = null,
                 detail = "dual_anchor_verified",
             )
@@ -389,7 +448,7 @@ object ItizuDualAnchorPolicy {
                 tamperHalted = true,
                 tamperReason = reason,
                 lastElapsedMs = now.elapsedMs,
-                lastBootCount = now.bootCount ?: -1,
+                lastBootCount = preservedBootCount(base, now),
             ),
             auditCode = "ITIZU_TAMPER_HALT",
             detail = reason,
@@ -423,7 +482,7 @@ class ItizuKeystoreManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 return build(true)
-            } catch (_: Throwable) {}
+            } catch (_: Exception) {}
         }
         return build(false)
     }
@@ -468,7 +527,7 @@ class ItizuKeystoreManager {
         return try {
             computed = seal(data)
             MessageDigest.isEqual(computed, expectedMac)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             false
         } finally {
             computed?.fill(0)
@@ -499,14 +558,15 @@ class ItizuKeystoreManager {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 when (info.securityLevel) {
                     KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
-                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                    KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                    KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE -> "TEE ハードウェア保護"
                     else -> "ソフトウェア保護"
                 }
             } else {
                 @Suppress("DEPRECATION")
                 if (info.isInsideSecureHardware) "TEE ハードウェア保護" else "ソフトウェア保護"
             }
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             "AndroidKeyStore"
         }
     }
@@ -522,65 +582,125 @@ class ItizuAnchorFileStore(
 ) {
     companion object {
         private const val MAX_ANCHOR_BYTES = 1024 * 1024 // 1 MiB
+        private val storeLock = Any()
+
+        private fun readBounded(file: File, maxBytes: Int): ByteArray? {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(file.toPath())) {
+                return null
+            }
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    val n = fis.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes) {
+                        buf.fill(0)
+                        return null
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            buf.fill(0)
+            return out.toByteArray()
+        }
+
+        private fun fsyncDirectoryBestEffort(directory: File) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            runCatching {
+                FileChannel.open(directory.toPath(), StandardOpenOption.READ).use { ch ->
+                    ch.force(true)
+                }
+            }
+        }
     }
 
     private val sealFile get() = File(dir, "itizu_state.seal")
 
-    @Synchronized
-    fun read(): Pair<ItizuAnchorReadStatus, ItizuAnchorSnapshot?> {
+    fun read(): Pair<ItizuAnchorReadStatus, ItizuAnchorSnapshot?> = synchronized(storeLock) {
         val f = sealFile
         if (!f.exists()) return ItizuAnchorReadStatus.MISSING to null
+        var raw: ByteArray? = null
+        var body: ByteArray? = null
+        var mac: ByteArray? = null
         return try {
             val fileLen = f.length()
             if (fileLen < 38L || fileLen > MAX_ANCHOR_BYTES) return ItizuAnchorReadStatus.INVALID to null
-            val raw = f.readBytes()
+            raw = readBounded(f, MAX_ANCHOR_BYTES) ?: return ItizuAnchorReadStatus.INVALID to null
             if (raw.size < 4 + 2 + 32 || raw.size > MAX_ANCHOR_BYTES) return ItizuAnchorReadStatus.INVALID to null
             val len = ByteBuffer.wrap(raw, 0, 4).int
             if (len !in 2..(raw.size - 36)) return ItizuAnchorReadStatus.INVALID to null
-            val body = raw.copyOfRange(4, 4 + len)
-            val mac = raw.copyOfRange(4 + len, raw.size)
+            body = raw.copyOfRange(4, 4 + len)
+            mac = raw.copyOfRange(4 + len, raw.size)
             if (mac.size != 32 || !keys.verifySeal(body, mac)) {
                 ItizuAnchorReadStatus.INVALID to null
             } else {
                 ItizuAnchorReadStatus.OK to decode(JSONObject(String(body, Charsets.UTF_8)))
             }
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             ItizuAnchorReadStatus.INVALID to null
+        } finally {
+            raw?.fill(0)
+            body?.fill(0)
+            mac?.fill(0)
         }
     }
 
-    @Synchronized
-    fun write(snapshot: ItizuAnchorSnapshot): Pair<String, String> {
-        dir.mkdirs()
-        val body = encode(snapshot).toString().toByteArray(Charsets.UTF_8)
-        val mac = keys.seal(body)
-        val ecdsaSig = keys.signEcdsaP256Base64(body)
+    fun write(snapshot: ItizuAnchorSnapshot): Pair<String, String> = synchronized(storeLock) {
+        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+            throw IOException("Failed to create anchor directory")
+        }
+        val target = sealFile
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(target.toPath())) {
+            throw IOException("Refusing to write through symbolic link anchor")
+        }
+        var body: ByteArray? = null
+        var mac: ByteArray? = null
         val tmp = File(dir, "itizu_state.seal.${System.nanoTime()}.tmp")
         try {
+            body = encode(snapshot).toString().toByteArray(Charsets.UTF_8)
+            mac = keys.seal(body)
+            val ecdsaSig = keys.signEcdsaP256Base64(body)
             FileOutputStream(tmp).use { out ->
                 out.write(ByteBuffer.allocate(4).putInt(body.size).array())
                 out.write(body)
                 out.write(mac)
                 out.fd.sync()
             }
-            if (!tmp.renameTo(sealFile)) {
+            var moved = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                moved = runCatching {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE,
+                    )
+                    true
+                }.getOrDefault(false)
+            }
+            if (!moved && !tmp.renameTo(target)) {
                 val backup = File(dir, "itizu_state.seal.${System.nanoTime()}.bak")
-                val movedOld = sealFile.exists() && sealFile.renameTo(backup)
-                if (tmp.renameTo(sealFile)) {
+                val movedOld = target.exists() && target.renameTo(backup)
+                if (tmp.renameTo(target)) {
                     if (movedOld) backup.delete()
                 } else {
-                    if (movedOld) backup.renameTo(sealFile)
-                    throw java.io.IOException("Failed to atomically persist itizu_state.seal")
+                    if (movedOld) backup.renameTo(target)
+                    throw IOException("Failed to atomically persist itizu_state.seal")
                 }
             }
-            val macHex = mac.joinToString("") { "%02x".format(it) }
+            fsyncDirectoryBestEffort(dir)
+            val macHex = mac.joinToString("") { "%02x".format(Locale.ROOT, it) }
             return macHex to ecdsaSig
         } catch (t: Throwable) {
             runCatching { tmp.delete() }
             throw t
         } finally {
-            body.fill(0)
-            mac.fill(0)
+            body?.fill(0)
+            mac?.fill(0)
         }
     }
 

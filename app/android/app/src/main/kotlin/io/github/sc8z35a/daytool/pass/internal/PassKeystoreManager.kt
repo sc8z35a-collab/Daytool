@@ -128,17 +128,22 @@ class PassKeystoreManager {
 
     fun seal(data: ByteArray): ByteArray = hmac(STATE_SEAL_ALIAS, SEAL_LABEL, data)
 
-    fun verifySeal(data: ByteArray, mac: ByteArray): Boolean {
+    enum class SealVerifyResult { VALID, MISMATCH, KEYSTORE_UNAVAILABLE }
+
+    fun verifySealDetailed(data: ByteArray, mac: ByteArray): SealVerifyResult {
         var computed: ByteArray? = null
         return try {
             computed = seal(data)
-            MessageDigest.isEqual(computed, mac)
+            if (MessageDigest.isEqual(computed, mac)) SealVerifyResult.VALID else SealVerifyResult.MISMATCH
         } catch (_: Throwable) {
-            false
+            SealVerifyResult.KEYSTORE_UNAVAILABLE
         } finally {
             computed?.fill(0)
         }
     }
+
+    fun verifySeal(data: ByteArray, mac: ByteArray): Boolean =
+        verifySealDetailed(data, mac) == SealVerifyResult.VALID
 
     /** ECDSA P-256 over SHA-256(message) with the log key, raw r||s (64 bytes). */
     fun signLog(message: ByteArray): ByteArray = synchronized(keystoreLock) {
@@ -167,7 +172,9 @@ class PassKeystoreManager {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     when (info.securityLevel) {
                         KeyProperties.SECURITY_LEVEL_STRONGBOX -> ProtectionLevel(true, "StrongBox HSM")
-                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> ProtectionLevel(false, "TEE ハードウェア保護")
+                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                        KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE,
+                        -> ProtectionLevel(false, "TEE ハードウェア保護")
                         else -> ProtectionLevel(false, "ソフトウェア保護")
                     }
                 } else {

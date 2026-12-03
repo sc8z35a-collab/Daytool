@@ -3,21 +3,35 @@
 #include "../../include/radio_engine_c_api.h"
 
 #include <jni.h>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
 namespace {
 
+constexpr jsize kMaxPackRootUtfBytes = 4096;
+constexpr jsize kMaxStationLabelUtfBytes = 256;
+
 RadioEngineHandle* fromHandle(jlong ptr) noexcept {
-    if (ptr <= 0) return nullptr;
-    return reinterpret_cast<RadioEngineHandle*>(ptr);
+    // Support ARM64 TBI / MTE tagged pointers where bit 63 may be non-zero (negative signed jlong).
+    if (ptr == 0) return nullptr;
+    return reinterpret_cast<RadioEngineHandle*>(static_cast<uintptr_t>(ptr));
 }
 
 void clearJniException(JNIEnv* env) noexcept {
     if (env != nullptr && env->ExceptionCheck()) {
         env->ExceptionClear();
     }
+}
+
+jstring newSafeUtfString(JNIEnv* env, const char* utf) noexcept {
+    if (env == nullptr) return nullptr;
+    clearJniException(env);
+    jstring s = env->NewStringUTF(utf ? utf : "{}");
+    clearJniException(env);
+    return s;
 }
 
 double finiteOrDefault(float v, double fallback) noexcept {
@@ -39,10 +53,19 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeCreate(
     jint initial_quality,
     jboolean prefer_pcm_offload) {
     if (env == nullptr) return 0;
+    clearJniException(env);
     const char* root_utf = nullptr;
     if (j_pack_root_dir != nullptr) {
+        const jsize utf_len = env->GetStringUTFLength(j_pack_root_dir);
+        if (env->ExceptionCheck() || utf_len < 0 || utf_len > kMaxPackRootUtfBytes) {
+            clearJniException(env);
+            return 0;
+        }
         root_utf = env->GetStringUTFChars(j_pack_root_dir, nullptr);
-        if (root_utf == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck() || root_utf == nullptr) {
+            if (root_utf != nullptr) {
+                env->ReleaseStringUTFChars(j_pack_root_dir, root_utf);
+            }
             clearJniException(env);
             return 0;
         }
@@ -50,9 +73,15 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeCreate(
 
     RadioEngineConfig cfg{};
     cfg.pack_root_dir = root_utf;
-    cfg.sample_rate_hz = static_cast<uint32_t>(sample_rate_hz > 0 ? sample_rate_hz : 48000);
-    cfg.max_anon_mb = static_cast<uint32_t>(max_anon_mb > 0 ? max_anon_mb : 320);
-    cfg.max_mmap_ws_mb = static_cast<uint32_t>(max_mmap_ws_mb > 0 ? max_mmap_ws_mb : 2048);
+    cfg.sample_rate_hz = (sample_rate_hz > 0)
+        ? static_cast<uint32_t>(std::clamp<jint>(sample_rate_hz, 8000, 384000))
+        : 48000U;
+    cfg.max_anon_mb = (max_anon_mb > 0)
+        ? static_cast<uint32_t>(std::clamp<jint>(max_anon_mb, 64, 4096))
+        : 320U;
+    cfg.max_mmap_ws_mb = (max_mmap_ws_mb > 0)
+        ? static_cast<uint32_t>(std::clamp<jint>(max_mmap_ws_mb, 64, 16384))
+        : 2048U;
     cfg.initial_quality = (initial_quality == 1) ? RADIO_QUALITY_ULTRA : RADIO_QUALITY_STANDARD;
     cfg.deterministic_seed = 0; // Production is strictly CSPRNG ephemeral
     cfg.prefer_pcm_offload = prefer_pcm_offload ? 1U : 0U;
@@ -62,12 +91,13 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeCreate(
     if (j_pack_root_dir != nullptr && root_utf != nullptr) {
         env->ReleaseStringUTFChars(j_pack_root_dir, root_utf);
     }
-    return reinterpret_cast<jlong>(h);
+    return static_cast<jlong>(reinterpret_cast<uintptr_t>(h));
 }
 
 JNIEXPORT jint JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeSetQuality(
     JNIEnv*, jobject, jlong handle, jint tier) {
+    if (tier != 0 && tier != 1) return -1;
     return radio_engine_set_quality(
         fromHandle(handle),
         tier == 1 ? RADIO_QUALITY_ULTRA : RADIO_QUALITY_STANDARD);
@@ -96,10 +126,19 @@ JNIEXPORT jint JNICALL
 Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativeStartAircheckFd(
     JNIEnv* env, jobject, jlong handle, jint fd, jstring j_station_label) {
     if (env == nullptr || fd < 0) return -1;
+    clearJniException(env);
     const char* label = nullptr;
     if (j_station_label != nullptr) {
+        const jsize utf_len = env->GetStringUTFLength(j_station_label);
+        if (env->ExceptionCheck() || utf_len < 0 || utf_len > kMaxStationLabelUtfBytes) {
+            clearJniException(env);
+            return -1;
+        }
         label = env->GetStringUTFChars(j_station_label, nullptr);
-        if (label == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck() || label == nullptr) {
+            if (label != nullptr) {
+                env->ReleaseStringUTFChars(j_station_label, label);
+            }
             clearJniException(env);
             return -1;
         }
@@ -152,9 +191,7 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativePollTelemetryJs
     if (env == nullptr) return nullptr;
     RadioTelemetrySnapshot s{};
     if (radio_engine_poll_telemetry(fromHandle(handle), &s) != 0) {
-        jstring empty = env->NewStringUTF("{}");
-        clearJniException(env);
-        return empty;
+        return newSafeUtfString(env, "{}");
     }
     char inst_buf[96];
     std::size_t pos = 0;
@@ -212,13 +249,9 @@ Java_io_github_sc8z35a_daytool_radio_jni_RadioNativeBridge_nativePollTelemetryJs
         static_cast<unsigned>(s.current_form_section),
         inst_buf);
     if (n < 0 || static_cast<std::size_t>(n) >= sizeof(json)) {
-        jstring fallback = env->NewStringUTF("{}");
-        clearJniException(env);
-        return fallback;
+        return newSafeUtfString(env, "{}");
     }
-    jstring out = env->NewStringUTF(json);
-    clearJniException(env);
-    return out;
+    return newSafeUtfString(env, json);
 }
 
 JNIEXPORT void JNICALL

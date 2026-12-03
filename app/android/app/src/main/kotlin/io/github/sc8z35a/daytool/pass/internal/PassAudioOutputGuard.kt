@@ -41,18 +41,21 @@ class PassAudioOutputGuard(
     private val onLeakRisk: (reason: String) -> Unit,
     private val onOutputsChanged: (privateConnected: Boolean) -> Unit,
 ) {
-    private val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val handler = Handler(Looper.getMainLooper())
+    @Volatile
     private var started = false
     private var deviceCallbackRegistered = false
     private var receiverRegistered = false
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+            if (!started) return
             onOutputsChanged(privateOutputConnected())
         }
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+            if (!started) return
             val lostPrivate = removedDevices.any { it.isSink && it.type in AudioOutputPolicy.PRIVATE_TYPES }
             val stillPrivate = privateOutputConnected()
             onOutputsChanged(stillPrivate)
@@ -62,12 +65,13 @@ class PassAudioOutputGuard(
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (!started) return
             if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) onLeakRisk("becoming_noisy")
         }
     }
 
     fun outputTypes(): List<Int> = try {
-        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }
+        audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.map { it.type } ?: emptyList()
     } catch (_: Throwable) {
         emptyList()
     }
@@ -75,9 +79,10 @@ class PassAudioOutputGuard(
     fun privateOutputConnected(): Boolean = AudioOutputPolicy.hasPrivateOutput(outputTypes())
 
     fun outputNames(): List<String> = try {
-        audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            .filter { it.type in AudioOutputPolicy.PRIVATE_TYPES }
-            .map { it.productName?.toString().orEmpty().ifBlank { "イヤホン" } }
+        audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            ?.filter { it.type in AudioOutputPolicy.PRIVATE_TYPES }
+            ?.map { it.productName?.toString().orEmpty().ifBlank { "イヤホン" } }
+            ?: emptyList()
     } catch (_: Throwable) {
         emptyList()
     }
@@ -85,8 +90,10 @@ class PassAudioOutputGuard(
     @Synchronized
     fun start() {
         if (started) return
+        val am = audio ?: return
         try {
-            audio.registerAudioDeviceCallback(deviceCallback, handler)
+            started = true
+            am.registerAudioDeviceCallback(deviceCallback, handler)
             deviceCallbackRegistered = true
             val filter = IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -95,16 +102,16 @@ class PassAudioOutputGuard(
                 ContextCompat.registerReceiver(context, noisyReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             }
             receiverRegistered = true
-            started = true
         } catch (t: Throwable) {
+            started = false
+            handler.removeCallbacksAndMessages(null)
             if (deviceCallbackRegistered) {
                 try {
-                    audio.unregisterAudioDeviceCallback(deviceCallback)
+                    am.unregisterAudioDeviceCallback(deviceCallback)
                 } catch (_: Throwable) {}
                 deviceCallbackRegistered = false
             }
             receiverRegistered = false
-            started = false
             throw t
         }
     }
@@ -112,10 +119,11 @@ class PassAudioOutputGuard(
     @Synchronized
     fun stop() {
         started = false
+        handler.removeCallbacksAndMessages(null)
         if (deviceCallbackRegistered) {
             deviceCallbackRegistered = false
             try {
-                audio.unregisterAudioDeviceCallback(deviceCallback)
+                audio?.unregisterAudioDeviceCallback(deviceCallback)
             } catch (_: Throwable) {}
         }
         if (receiverRegistered) {

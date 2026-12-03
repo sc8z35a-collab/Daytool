@@ -4,33 +4,65 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace daytool::radio {
 
+namespace {
+
+constexpr std::size_t kMaxPathArgLen = 4096;
+constexpr std::size_t kMaxStationLabelLen = 256;
+
+uint64_t satAddU64(uint64_t a, uint64_t b) noexcept {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+bool isValidQualityTier(RadioQualityTier tier) noexcept {
+    return tier == RADIO_QUALITY_STANDARD || tier == RADIO_QUALITY_ULTRA;
+}
+
+bool isValidThermalTier(RadioThermalTier tier) noexcept {
+    return tier == RADIO_THERMAL_NORMAL ||
+           tier == RADIO_THERMAL_LIGHT ||
+           tier == RADIO_THERMAL_MODERATE ||
+           tier == RADIO_THERMAL_SEVERE;
+}
+
+std::string boundedCString(const char* s, std::size_t max_len) {
+    if (s == nullptr) return {};
+    const std::size_t len = ::strnlen(s, max_len);
+    return std::string(s, len);
+}
+
+} // namespace
+
 RadioOrchestrator::RadioOrchestrator(const RadioEngineConfig& cfg)
-    : pack_root_dir_(cfg.pack_root_dir ? cfg.pack_root_dir : ""),
+    : pack_root_dir_(boundedCString(cfg.pack_root_dir, kMaxPathArgLen)),
       sample_rate_hz_(cfg.sample_rate_hz == 0 ? 48000U : std::clamp(cfg.sample_rate_hz, 8000U, 384000U)),
-      max_anon_mb_(cfg.max_anon_mb == 0 ? 320U : cfg.max_anon_mb),
-      max_mmap_ws_mb_(cfg.max_mmap_ws_mb == 0 ? 2048U : cfg.max_mmap_ws_mb),
+      max_anon_mb_(cfg.max_anon_mb == 0 ? 320U : std::clamp(cfg.max_anon_mb, 64U, 4096U)),
+      max_mmap_ws_mb_(cfg.max_mmap_ws_mb == 0 ? 2048U : std::clamp(cfg.max_mmap_ws_mb, 64U, 16384U)),
       deterministic_seed_(cfg.deterministic_seed),
       prefer_pcm_offload_(cfg.prefer_pcm_offload != 0),
       headless_mode_(cfg.headless_mode != 0),
       rng_(cfg.deterministic_seed),
       synth_(sample_rate_hz_),
       mixer_(sample_rate_hz_) {
-    quality_tier_.store(static_cast<uint8_t>(cfg.initial_quality), std::memory_order_relaxed);
+    const RadioQualityTier safe_quality = isValidQualityTier(cfg.initial_quality)
+        ? cfg.initial_quality
+        : RADIO_QUALITY_STANDARD;
+    quality_tier_.store(static_cast<uint8_t>(safe_quality), std::memory_order_relaxed);
     for (auto& slot : tel_active_instruments_) {
         slot.store(0xFFU, std::memory_order_relaxed);
     }
 
-    const bool ultra = (cfg.initial_quality == RADIO_QUALITY_ULTRA);
+    const bool ultra = (safe_quality == RADIO_QUALITY_ULTRA);
     auto initial_bank = RdpkLoader::loadDirectoryOrBuiltin(
         pack_root_dir_, sample_rate_hz_, max_anon_mb_, ultra);
     publishBankOffRt(std::move(initial_bank));
     onnx_runner_.loadModelIfPresent(pack_root_dir_, ultra);
 
     applyEffectiveVoiceBudget();
-    mixer_.setQualityTier(cfg.initial_quality);
+    mixer_.setQualityTier(safe_quality);
     pit_controller_.reset(0U, 0ULL, rng_);
 }
 
@@ -38,19 +70,28 @@ RadioOrchestrator::~RadioOrchestrator() {
     stopAndPurge();
     std::lock_guard<std::mutex> lock(bank_mutex_);
     active_bank_.store(nullptr, std::memory_order_release);
+    tel_anon_pool_kb_.store(0U, std::memory_order_relaxed);
+    tel_mmap_active_kb_.store(0U, std::memory_order_relaxed);
+    tel_pit_ready_count_.store(0U, std::memory_order_relaxed);
     rt_active_bank_ = nullptr;
     retired_banks_.clear();
     owned_active_bank_.reset();
 }
 
 void RadioOrchestrator::publishBankOffRt(std::unique_ptr<RdpkBank> next_bank) {
+    if (!next_bank) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(bank_mutex_);
     const uint64_t current_epoch = rt_epoch_.load(std::memory_order_acquire);
     if (owned_active_bank_) {
         // Wait at least 4 epoch transitions (2 complete renderAudioRt calls: entry+exit each)
         // so any in-flight RT callback has switched to the new bank and cleared old voice pointers.
-        retired_banks_.push_back(RetiredBank{std::move(owned_active_bank_), current_epoch + 4ULL});
+        retired_banks_.push_back(RetiredBank{std::move(owned_active_bank_), satAddU64(current_epoch, 4ULL)});
     }
+    tel_anon_pool_kb_.store(next_bank->anonPoolKb(), std::memory_order_relaxed);
+    tel_mmap_active_kb_.store(next_bank->bodyMappedKb(), std::memory_order_relaxed);
+    tel_pit_ready_count_.store(next_bank->readyInstrumentCount(), std::memory_order_relaxed);
     owned_active_bank_ = std::move(next_bank);
     active_bank_.store(owned_active_bank_.get(), std::memory_order_release);
     retireOldBanksOffRt();
@@ -83,6 +124,9 @@ void RadioOrchestrator::applyEffectiveVoiceBudget() noexcept {
 }
 
 int32_t RadioOrchestrator::setQuality(RadioQualityTier tier) {
+    if (!isValidQualityTier(tier)) {
+        return -1;
+    }
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const auto prev = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
     quality_tier_.store(static_cast<uint8_t>(tier), std::memory_order_release);
@@ -120,26 +164,29 @@ int32_t RadioOrchestrator::start() {
         return 0;
     }
 
-    // Fresh irreversible session entropy unless explicit CI deterministic seed was configured.
-    rng_.resetForFreshSession(deterministic_seed_);
-    onnx_runner_.resetContext();
-    note_ring_.resetAndZero();
-    cue_ring_.resetAndZero();
-    chapter_queue_.resetAndZero();
-    has_pending_note_ = false;
-    has_pending_cue_ = false;
-    has_pending_chapter_ = false;
-    synth_.resetAllVoices();
-    rt_active_bank_ = nullptr;
-    mixer_.reset();
-    applyEffectiveVoiceBudget();
-    hold_gain_ = 1.0f;
-
-    rendered_frames_.store(0ULL, std::memory_order_release);
-    queued_score_until_frame_.store(0ULL, std::memory_order_release);
     const uint32_t st = station_id_.load(std::memory_order_acquire);
-    applied_station_seq_ = station_change_seq_.load(std::memory_order_acquire);
-    pit_controller_.reset(st, 0ULL, rng_);
+    {
+        std::lock_guard<std::mutex> clock(composer_mutex_);
+        // Fresh irreversible session entropy unless explicit CI deterministic seed was configured.
+        rng_.resetForFreshSession(deterministic_seed_);
+        onnx_runner_.resetContext();
+        note_ring_.resetAndZero();
+        cue_ring_.resetAndZero();
+        chapter_queue_.resetAndZero();
+        has_pending_note_ = false;
+        has_pending_cue_ = false;
+        has_pending_chapter_ = false;
+        synth_.resetAllVoices();
+        rt_active_bank_ = nullptr;
+        mixer_.reset();
+        applyEffectiveVoiceBudget();
+        hold_gain_ = 1.0f;
+
+        rendered_frames_.store(0ULL, std::memory_order_release);
+        queued_score_until_frame_.store(0ULL, std::memory_order_release);
+        applied_station_seq_ = station_change_seq_.load(std::memory_order_acquire);
+        pit_controller_.reset(st, 0ULL, rng_);
+    }
 
     {
         std::lock_guard<std::mutex> block(bank_mutex_);
@@ -155,7 +202,13 @@ int32_t RadioOrchestrator::start() {
     composer_stop_.store(false, std::memory_order_release);
 
     if (!headless_mode_) {
-        composer_thread_ = std::thread(&RadioOrchestrator::composerThreadMain, this);
+        try {
+            composer_thread_ = std::thread(&RadioOrchestrator::composerThreadMain, this);
+        } catch (...) {
+            composer_stop_.store(true, std::memory_order_release);
+            running_.store(false, std::memory_order_release);
+            return -1;
+        }
         const auto q = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
         if (!audio_output_.start(sample_rate_hz_,
                                  prefer_pcm_offload_,
@@ -186,21 +239,32 @@ int32_t RadioOrchestrator::stopAndPurge() {
         composer_thread_.join();
     }
 
-    // Irreversible ephemeral purge: wipe all rings, synth voices, DSP state, and entropy state.
-    note_ring_.resetAndZero();
-    cue_ring_.resetAndZero();
-    chapter_queue_.resetAndZero();
-    has_pending_note_ = false;
-    has_pending_cue_ = false;
-    has_pending_chapter_ = false;
-    synth_.resetAllVoices();
-    rt_active_bank_ = nullptr;
-    mixer_.reset();
-    rng_.wipeState();
-    onnx_runner_.resetContext();
-    queued_score_until_frame_.store(0ULL, std::memory_order_release);
-    tel_active_voices_.store(0U, std::memory_order_relaxed);
-    tel_peak_dbfs_.store(-96.0f, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> clock(composer_mutex_);
+        // Irreversible ephemeral purge: wipe all rings, synth voices, DSP state, and entropy state.
+        note_ring_.resetAndZero();
+        cue_ring_.resetAndZero();
+        chapter_queue_.resetAndZero();
+        has_pending_note_ = false;
+        has_pending_cue_ = false;
+        has_pending_chapter_ = false;
+        synth_.resetAllVoices();
+        rt_active_bank_ = nullptr;
+        mixer_.reset();
+        rng_.wipeState();
+        onnx_runner_.resetContext();
+        queued_score_until_frame_.store(0ULL, std::memory_order_release);
+        last_infer_ms_.store(0U, std::memory_order_relaxed);
+        tel_active_voices_.store(0U, std::memory_order_relaxed);
+        tel_peak_dbfs_.store(-96.0f, std::memory_order_relaxed);
+        tel_lufs_.store(-24.0f, std::memory_order_relaxed);
+        tel_bpm_x10_.store(800, std::memory_order_relaxed);
+        tel_key_pc_.store(9U, std::memory_order_relaxed);
+        tel_form_section_.store(0U, std::memory_order_relaxed);
+        for (auto& slot : tel_active_instruments_) {
+            slot.store(0xFFU, std::memory_order_relaxed);
+        }
+    }
 
     {
         std::lock_guard<std::mutex> block(bank_mutex_);
@@ -210,34 +274,45 @@ int32_t RadioOrchestrator::stopAndPurge() {
 }
 
 int32_t RadioOrchestrator::startAircheckFd(int32_t media_store_fd, const char* station_label) {
+    if (media_store_fd < 0) return -1;
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const uint64_t origin = rendered_frames_.load(std::memory_order_acquire);
-    const std::string label = (station_label && station_label[0] != '\0')
-        ? std::string(station_label)
+    const std::string raw_label = boundedCString(station_label, kMaxStationLabelLen);
+    const std::string label = !raw_label.empty()
+        ? raw_label
         : std::string(stationProfile(station_id_.load(std::memory_order_acquire)).name);
     if (!recorder_.startFromFd(media_store_fd, sample_rate_hz_, origin, label)) {
         return -1;
     }
     if (!headless_mode_ && running_.load(std::memory_order_acquire)) {
         const auto q = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
-        audio_output_.reconfigureForRecording(true, q);
+        if (!audio_output_.reconfigureForRecording(true, q)) {
+            (void)recorder_.stopAndFinalize();
+            return -1;
+        }
     }
     return 0;
 }
 
 int32_t RadioOrchestrator::startAircheckPath(const char* output_flac_path, const char* station_label) {
     if (output_flac_path == nullptr || output_flac_path[0] == '\0') return -1;
+    const std::size_t path_len = ::strnlen(output_flac_path, kMaxPathArgLen);
+    if (path_len == 0U || path_len >= kMaxPathArgLen) return -1;
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
     const uint64_t origin = rendered_frames_.load(std::memory_order_acquire);
-    const std::string label = (station_label && station_label[0] != '\0')
-        ? std::string(station_label)
+    const std::string raw_label = boundedCString(station_label, kMaxStationLabelLen);
+    const std::string label = !raw_label.empty()
+        ? raw_label
         : std::string(stationProfile(station_id_.load(std::memory_order_acquire)).name);
-    if (!recorder_.startFromPath(output_flac_path, sample_rate_hz_, origin, label)) {
+    if (!recorder_.startFromPath(std::string(output_flac_path, path_len), sample_rate_hz_, origin, label)) {
         return -1;
     }
     if (!headless_mode_ && running_.load(std::memory_order_acquire)) {
         const auto q = static_cast<RadioQualityTier>(quality_tier_.load(std::memory_order_acquire));
-        audio_output_.reconfigureForRecording(true, q);
+        if (!audio_output_.reconfigureForRecording(true, q)) {
+            (void)recorder_.stopAndFinalize();
+            return -1;
+        }
     }
     return 0;
 }
@@ -271,7 +346,8 @@ int32_t RadioOrchestrator::notifyPacksChanged() {
 }
 
 void RadioOrchestrator::setThermalTier(RadioThermalTier tier) noexcept {
-    thermal_tier_.store(static_cast<uint8_t>(tier), std::memory_order_release);
+    const RadioThermalTier safe = isValidThermalTier(tier) ? tier : RADIO_THERMAL_SEVERE;
+    thermal_tier_.store(static_cast<uint8_t>(safe), std::memory_order_release);
 }
 
 void RadioOrchestrator::setDucking(float gain_linear) noexcept {
@@ -284,13 +360,14 @@ void RadioOrchestrator::setTransientHold(bool hold_active) noexcept {
 }
 
 void RadioOrchestrator::pumpComposerOffRt(double min_lookahead_seconds) {
+    std::lock_guard<std::mutex> clock(composer_mutex_);
     const uint64_t now_frame = rendered_frames_.load(std::memory_order_acquire);
     const double clamped_lookahead = std::isfinite(min_lookahead_seconds)
         ? std::clamp(min_lookahead_seconds, 0.0, 300.0)
         : 8.0;
     const uint64_t ahead = static_cast<uint64_t>(
         std::llround(clamped_lookahead * static_cast<double>(sample_rate_hz_)));
-    const uint64_t target_frame = (now_frame > UINT64_MAX - ahead) ? UINT64_MAX : (now_frame + ahead);
+    const uint64_t target_frame = satAddU64(now_frame, ahead);
 
     const uint32_t seq = station_change_seq_.load(std::memory_order_acquire);
     if (seq != applied_station_seq_) {
@@ -359,7 +436,10 @@ void RadioOrchestrator::oboeRenderTrampoline(void* user_data,
 }
 
 void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t num_frames) noexcept {
-    if (interleaved_stereo_out == nullptr || num_frames == 0) return;
+    if (interleaved_stereo_out == nullptr || num_frames == 0U ||
+        static_cast<std::size_t>(num_frames) > (std::numeric_limits<std::size_t>::max() / (2U * sizeof(float)))) {
+        return;
+    }
 
     rt_epoch_.fetch_add(1ULL, std::memory_order_acq_rel);
     const RdpkBank* bank = active_bank_.load(std::memory_order_acquire);
@@ -386,13 +466,18 @@ void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t nu
     const bool hold_now = transient_hold_.load(std::memory_order_acquire);
     const float hold_target = hold_now ? 0.0f : 1.0f;
     const float hold_step = 1.0f / std::max(48.0f, 0.080f * static_cast<float>(sample_rate_hz_));
+    if (!std::isfinite(hold_gain_)) {
+        hold_gain_ = hold_target;
+    } else {
+        hold_gain_ = std::clamp(hold_gain_, 0.0f, 1.0f);
+    }
 
     uint32_t done = 0;
     uint64_t cur_frame = rendered_frames_.load(std::memory_order_relaxed);
 
     while (done < num_frames) {
         const uint32_t n = std::min<uint32_t>(kRtSubBlock, num_frames - done);
-        const uint64_t sub_end = cur_frame + n;
+        const uint64_t sub_end = satAddU64(cur_frame, n);
 
         // 1. Drain due BarMixCues (Idea #3)
         while (true) {
@@ -455,8 +540,9 @@ void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t nu
                 } else if (hold_gain_ > hold_target) {
                     hold_gain_ = std::max(hold_target, hold_gain_ - hold_step);
                 }
-                dst[i * 2U]      *= hold_gain_;
-                dst[i * 2U + 1U] *= hold_gain_;
+                const std::size_t idx = static_cast<std::size_t>(i) * 2U;
+                dst[idx]      *= hold_gain_;
+                dst[idx + 1U] *= hold_gain_;
             }
         }
 
@@ -464,7 +550,7 @@ void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t nu
         recorder_.pushAudioRt(dst, n);
 
         tel_active_voices_.store(active_voices, std::memory_order_relaxed);
-        cur_frame += n;
+        cur_frame = satAddU64(cur_frame, n);
         done += n;
     }
 
@@ -475,7 +561,10 @@ void RadioOrchestrator::renderAudioRt(float* interleaved_stereo_out, uint32_t nu
 }
 
 int32_t RadioOrchestrator::renderOfflineBlock(float* interleaved_stereo_out, uint32_t num_frames) {
-    if (interleaved_stereo_out == nullptr || num_frames == 0) return -1;
+    if (interleaved_stereo_out == nullptr || num_frames == 0U ||
+        static_cast<std::size_t>(num_frames) > (std::numeric_limits<std::size_t>::max() / (2U * sizeof(float)))) {
+        return -1;
+    }
     if (!running_.load(std::memory_order_acquire)) {
         if (start() != 0) return -1;
     }
@@ -483,7 +572,10 @@ int32_t RadioOrchestrator::renderOfflineBlock(float* interleaved_stereo_out, uin
     // to call renderOfflineBlock directly on pre-primed rings with 0 heap allocations.
     const uint64_t now_f = rendered_frames_.load(std::memory_order_acquire);
     const uint64_t until_f = queued_score_until_frame_.load(std::memory_order_acquire);
-    if (until_f < now_f + static_cast<uint64_t>(num_frames) + sample_rate_hz_ * 2ULL) {
+    const uint64_t threshold = satAddU64(
+        satAddU64(now_f, static_cast<uint64_t>(num_frames)),
+        static_cast<uint64_t>(sample_rate_hz_) * 2ULL);
+    if (until_f < threshold) {
         pumpComposerOffRt(10.0);
     }
     renderAudioRt(interleaved_stereo_out, num_frames);
@@ -506,14 +598,10 @@ int32_t RadioOrchestrator::pollTelemetry(RadioTelemetrySnapshot& out) const noex
     out.buffered_score_ms = static_cast<uint32_t>(std::min<uint64_t>(ms, UINT32_MAX));
     out.last_infer_ms = last_infer_ms_.load(std::memory_order_relaxed);
 
-    {
-        std::lock_guard<std::mutex> block(bank_mutex_);
-        if (owned_active_bank_) {
-            out.anon_pool_kb = owned_active_bank_->anonPoolKb();
-            out.mmap_active_kb = owned_active_bank_->bodyMappedKb();
-            out.pit_ready_instrument_count = owned_active_bank_->readyInstrumentCount();
-        }
-    }
+    // Strictly lock-free atomic reads (no mutex inside noexcept pollTelemetry).
+    out.anon_pool_kb = tel_anon_pool_kb_.load(std::memory_order_relaxed);
+    out.mmap_active_kb = tel_mmap_active_kb_.load(std::memory_order_relaxed);
+    out.pit_ready_instrument_count = tel_pit_ready_count_.load(std::memory_order_relaxed);
 
     out.recorded_seconds = recorder_.recordedSeconds();
     out.recorded_chapters = recorder_.recordedChapters();
@@ -567,39 +655,79 @@ RadioEngineHandle* radio_engine_create(const RadioEngineConfig* cfg) {
 }
 
 int32_t radio_engine_set_quality(RadioEngineHandle* h, RadioQualityTier tier) {
-    return h ? h->impl.setQuality(tier) : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.setQuality(tier);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_select_station(RadioEngineHandle* h, uint32_t station_id) {
-    return h ? h->impl.selectStation(station_id) : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.selectStation(station_id);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_start(RadioEngineHandle* h) {
-    return h ? h->impl.start() : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.start();
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_stop_and_purge(RadioEngineHandle* h) {
-    return h ? h->impl.stopAndPurge() : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.stopAndPurge();
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_start_aircheck_fd(RadioEngineHandle* h,
                                        int32_t media_store_fd,
                                        const char* station_label) {
-    return h ? h->impl.startAircheckFd(media_store_fd, station_label) : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.startAircheckFd(media_store_fd, station_label);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_start_aircheck_path(RadioEngineHandle* h,
                                          const char* output_flac_path,
                                          const char* station_label) {
-    return h ? h->impl.startAircheckPath(output_flac_path, station_label) : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.startAircheckPath(output_flac_path, station_label);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_stop_aircheck(RadioEngineHandle* h) {
-    return h ? h->impl.stopAircheck() : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.stopAircheck();
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t radio_engine_notify_packs_changed(RadioEngineHandle* h) {
-    return h ? h->impl.notifyPacksChanged() : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.notifyPacksChanged();
+    } catch (...) {
+        return -1;
+    }
 }
 
 void radio_engine_set_thermal_tier(RadioEngineHandle* h, RadioThermalTier tier) {
@@ -621,7 +749,12 @@ int32_t radio_engine_poll_telemetry(RadioEngineHandle* h, RadioTelemetrySnapshot
 int32_t radio_engine_render_offline_block(RadioEngineHandle* h,
                                           float* interleaved_stereo_out,
                                           uint32_t num_frames) {
-    return h ? h->impl.renderOfflineBlock(interleaved_stereo_out, num_frames) : -1;
+    if (h == nullptr) return -1;
+    try {
+        return h->impl.renderOfflineBlock(interleaved_stereo_out, num_frames);
+    } catch (...) {
+        return -1;
+    }
 }
 
 void radio_engine_destroy(RadioEngineHandle* h) {

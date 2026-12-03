@@ -1,14 +1,18 @@
 package io.github.sc8z35a.daytool.pass.internal
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.storage.StorageManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 import java.io.File
 import java.io.IOException
+import java.util.Locale
 
 /**
  * Path rules of the PASS file browser (pure, unit-tested): every path is resolved with
@@ -35,7 +39,7 @@ object PathPolicy {
     fun isForbidden(root: String, candidate: String): Boolean {
         val r = root.trimEnd('/')
         if (r.isEmpty()) return true
-        val rel = candidate.trimEnd('/').removePrefix(r).trimStart('/').lowercase()
+        val rel = candidate.trimEnd('/').removePrefix(r).trimStart('/').lowercase(Locale.ROOT)
         return rel == "android/data" || rel.startsWith("android/data/") ||
             rel == "android/obb" || rel.startsWith("android/obb/")
     }
@@ -62,7 +66,7 @@ object PathPolicy {
         "json" to "json", "bpass26" to "capsule",
     )
 
-    fun kindByExtension(name: String): String? = KIND_BY_EXT[name.substringAfterLast('.', "").lowercase()]
+    fun kindByExtension(name: String): String? = KIND_BY_EXT[name.substringAfterLast('.', "").lowercase(Locale.ROOT)]
 
     /** Checks the first bytes against the type the extension claims. */
     fun magicMatches(kind: String, head: ByteArray): Boolean = when (kind) {
@@ -90,7 +94,8 @@ class PassFileBrowser(private val context: Context) {
     fun hasAllFilesAccess(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         Environment.isExternalStorageManager()
     } else {
-        true // legacy storage permissions are requested by the activity
+        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
     }
 
     /** Settings screen where the user grants "All files access" (Android 11+). */
@@ -154,15 +159,19 @@ class PassFileBrowser(private val context: Context) {
                 val c = canonical(f) ?: return@mapNotNull null
                 // Symlinks that leave the allowed roots (or loop) are not shown.
                 PathPolicy.allowedRoot(roots, c) ?: return@mapNotNull null
-                if (f.isDirectory) {
-                    mapOf("name" to f.name, "path" to c, "dir" to true, "size" to 0L, "modifiedMs" to f.lastModified(), "kind" to "dir")
-                } else {
-                    val kind = PathPolicy.kindByExtension(f.name) ?: return@mapNotNull null
+                val target = File(c)
+                if (target.name.startsWith(".")) return@mapNotNull null
+                if (target.isDirectory) {
+                    mapOf("name" to f.name, "path" to c, "dir" to true, "size" to 0L, "modifiedMs" to target.lastModified(), "kind" to "dir")
+                } else if (target.isFile) {
+                    val kind = PathPolicy.kindByExtension(target.name) ?: return@mapNotNull null
                     if (kinds != null && kind !in kinds) return@mapNotNull null
-                    mapOf("name" to f.name, "path" to c, "dir" to false, "size" to f.length(), "modifiedMs" to f.lastModified(), "kind" to kind)
+                    mapOf("name" to f.name, "path" to c, "dir" to false, "size" to target.length(), "modifiedMs" to target.lastModified(), "kind" to kind)
+                } else {
+                    null
                 }
             }
-            .sortedWith(compareBy<Map<String, Any>>({ !(it["dir"] as Boolean) }, { (it["name"] as String).lowercase() }))
+            .sortedWith(compareBy<Map<String, Any>>({ !(it["dir"] as Boolean) }, { (it["name"] as String).lowercase(Locale.ROOT) }))
             .take(5000)
             .toList()
         val parent = dir.parentFile?.let { canonical(it) }?.takeIf { PathPolicy.allowedRoot(roots, it) != null }
@@ -176,12 +185,17 @@ class PassFileBrowser(private val context: Context) {
         val kind = PathPolicy.kindByExtension(f.name) ?: return mapOf("ok" to false, "reason" to "対応していない形式です")
         val head = ByteArray(32)
         var total = 0
-        f.inputStream().use { input ->
-            while (total < head.size) {
-                val n = input.read(head, total, head.size - total)
-                if (n <= 0) break
-                total += n
+        try {
+            f.inputStream().use { input ->
+                while (total < head.size) {
+                    val n = input.read(head, total, head.size - total)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                }
             }
+        } catch (_: Throwable) {
+            return mapOf("ok" to false, "kind" to kind, "size" to 0L, "reason" to "ファイルを読み取れませんでした")
         }
         val ok = total > 0 && PathPolicy.magicMatches(kind, head.copyOf(total))
         return mapOf("ok" to ok, "kind" to kind, "size" to f.length(), "reason" to if (ok) "" else "中身が拡張子と一致しません")

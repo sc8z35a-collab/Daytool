@@ -18,26 +18,39 @@ export const FIXED_DT = 1 / FIXED_HZ;
 export const THERMAL_GRID_SIZE = 24;
 export const MAX_REPLAY_BYTES = 64 * 1024;
 
+const REPLAY_TEXT_ENCODER = new TextEncoder();
+const MAX_ENDLESS_REPLAY_TICKS = FIXED_HZ * 600;
+
 /** Novel Idea #1: Stable 2D Heat/Cryo PDE Cellular Automaton mirror (average temp in [-1, 1]). */
 export class ThermalAutomaton2D {
   constructor(size = THERMAL_GRID_SIZE) {
-    this.size = size;
-    this.front = new Float32Array(size * size);
-    this.back = new Float32Array(size * size);
+    const safeSize = Number.isFinite(size) ? Math.max(2, Math.min(256, Math.floor(size))) : THERMAL_GRID_SIZE;
+    this.size = safeSize;
+    this.front = new Float32Array(safeSize * safeSize);
+    this.back = new Float32Array(safeSize * safeSize);
     this.avgTemperature = 0;
   }
 
   reset(initialTemp = 0.12) {
-    this.front.fill(initialTemp);
-    this.back.fill(initialTemp);
-    this.avgTemperature = initialTemp;
+    const t = Number.isFinite(initialTemp) ? Math.max(-1, Math.min(1, initialTemp)) : 0.12;
+    this.front.fill(t);
+    this.back.fill(t);
+    this.avgTemperature = t;
   }
 
   inject(gx, gy, radius, delta) {
+    if (!Number.isFinite(gx) || !Number.isFinite(gy) || !Number.isFinite(radius) || !Number.isFinite(delta)) {
+      return;
+    }
+    if (radius < 0) return;
     const n = this.size;
     const r2 = radius * radius;
-    for (let y = Math.max(0, gy - radius); y <= Math.min(n - 1, gy + radius); y++) {
-      for (let x = Math.max(0, gx - radius); x <= Math.min(n - 1, gx + radius); x++) {
+    const y0 = Math.max(0, Math.floor(gy - radius));
+    const y1 = Math.min(n - 1, Math.ceil(gy + radius));
+    const x0 = Math.max(0, Math.floor(gx - radius));
+    const x1 = Math.min(n - 1, Math.ceil(gx + radius));
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
         const d2 = (x - gx) * (x - gx) + (y - gy) * (y - gy);
         if (d2 <= r2) {
           const w = 1 - Math.sqrt(d2) / (radius + 0.001);
@@ -50,7 +63,8 @@ export class ThermalAutomaton2D {
 
   step(alpha = 0.18, decay = 0.996) {
     // Explicit 5-point stencil: strictly stable for alpha <= 0.25
-    const a = Math.min(0.24, Math.max(0.01, alpha));
+    const a = Number.isFinite(alpha) ? Math.min(0.24, Math.max(0.01, alpha)) : 0.18;
+    const d = Number.isFinite(decay) ? Math.min(1.0, Math.max(0.0, decay)) : 0.996;
     const n = this.size;
     const src = this.front;
     const dst = this.back;
@@ -63,7 +77,7 @@ export class ThermalAutomaton2D {
         const xp = x < n - 1 ? x + 1 : n - 1;
         const c = src[y * n + x];
         const lap = src[y * n + xm] + src[y * n + xp] + src[ym * n + x] + src[yp * n + x] - 4 * c;
-        const next = Math.max(-1, Math.min(1, (c + a * lap) * decay));
+        const next = Math.max(-1, Math.min(1, (c + a * lap) * d));
         dst[y * n + x] = next;
         sum += next;
       }
@@ -73,6 +87,12 @@ export class ThermalAutomaton2D {
     this.avgTemperature = sum / (n * n);
     return this.avgTemperature;
   }
+}
+
+function computeReplayChecksum(obj) {
+  return fnv1a32(
+    `${JSON.stringify(obj.events)}|${obj.seedHex}|${obj.stageId}|${obj.difficultyId}|${obj.score}|${obj.rank}|${obj.maxCombo}|${obj.durationTicks || 0}`,
+  );
 }
 
 /** Novel Idea #3: Compact deterministic input replay recorder (bounded strictly <= 64 KiB). */
@@ -90,34 +110,67 @@ export class ChaosReplayRecorder {
 
   record(tick, pad, flick) {
     if (this.events.length >= 4096) return;
+    const safeTick = Math.max(0, tick | 0);
+    const safePad = ((pad | 0) % 4 + 4) % 4;
     const fc = flick === "down" ? 1 : flick === "up" ? 2 : 0;
-    this.events.push([tick | 0, pad | 0, fc]);
+    this.events.push([safeTick, safePad, fc]);
   }
 
   serializeCapped(summary = {}) {
+    const clonedEvents = this.events.slice();
     const obj = {
       ...this.meta,
       score: summary.score || 0,
       rank: summary.rank || "C",
       maxCombo: summary.maxCombo || 0,
+      durationTicks: Number.isInteger(summary.durationTicks) && summary.durationTicks > 0 ? summary.durationTicks : 0,
       checksum: 0,
-      events: this.events,
+      events: clonedEvents,
     };
+    obj.checksum = computeReplayChecksum(obj);
     let json = JSON.stringify(obj);
-    while (json.length > MAX_REPLAY_BYTES - 128 && obj.events.length > 0) {
+    while (REPLAY_TEXT_ENCODER.encode(json).length > MAX_REPLAY_BYTES - 128 && obj.events.length > 0) {
       obj.events.pop();
+      obj.checksum = computeReplayChecksum(obj);
       json = JSON.stringify(obj);
     }
-    obj.checksum = fnv1a32(JSON.stringify(obj.events) + obj.seedHex + obj.stageId);
-    return JSON.stringify(obj);
+    return json;
   }
 
   static parseVerified(rawJson) {
+    if (typeof rawJson !== "string" || REPLAY_TEXT_ENCODER.encode(rawJson).length > MAX_REPLAY_BYTES) {
+      throw new Error("INVALID_REPLAY_SIZE");
+    }
     const obj = JSON.parse(rawJson);
-    if (!obj || obj.v !== 1 || !Array.isArray(obj.events)) {
+    if (
+      !obj ||
+      typeof obj !== "object" ||
+      obj.v !== 1 ||
+      typeof obj.stageId !== "string" ||
+      typeof obj.difficultyId !== "string" ||
+      typeof obj.seedHex !== "string" ||
+      !Array.isArray(obj.events) ||
+      obj.events.length > 4096
+    ) {
       throw new Error("INVALID_REPLAY_FORMAT");
     }
-    const expected = fnv1a32(JSON.stringify(obj.events) + obj.seedHex + obj.stageId);
+    for (const ev of obj.events) {
+      if (
+        !Array.isArray(ev) ||
+        ev.length !== 3 ||
+        !Number.isInteger(ev[0]) ||
+        ev[0] < 0 ||
+        !Number.isInteger(ev[1]) ||
+        ev[1] < 0 ||
+        ev[1] > 3 ||
+        !Number.isInteger(ev[2]) ||
+        ev[2] < 0 ||
+        ev[2] > 2
+      ) {
+        throw new Error("INVALID_REPLAY_EVENT");
+      }
+    }
+    const expected = computeReplayChecksum(obj);
     if (obj.checksum !== expected) {
       throw new Error("REPLAY_CHECKSUM_MISMATCH");
     }
@@ -146,6 +199,7 @@ export class HarunCallSimulation {
   reset() {
     this.prng.reseedHex(this.seedHex);
     this.thermal.reset(0.15);
+    this.recorder.events = [];
     this.tick = 0;
     this.songSec = 0;
     this.finished = false;
@@ -192,7 +246,9 @@ export class HarunCallSimulation {
   stepFixed(externalSongSec = null) {
     if (this.finished) return;
     this.tick += 1;
-    this.songSec = externalSongSec !== null ? externalSongSec : this.tick * FIXED_DT;
+    const validExternal =
+      typeof externalSongSec === "number" && Number.isFinite(externalSongSec) && externalSongSec >= 0;
+    this.songSec = validExternal ? externalSongSec : this.tick * FIXED_DT;
 
     if (this.feverTicks > 0) this.feverTicks -= 1;
     if (this.overheatLockTicks > 0) this.overheatLockTicks -= 1;
@@ -252,10 +308,12 @@ export class HarunCallSimulation {
   /** Handles player pad tap (0..3) + optional flick ('none'|'down'|'up'). */
   handleInput(pad, flick = "none", record = true) {
     if (this.finished) return null;
-    if (record) this.recorder.record(this.tick, pad, flick);
+    const safePad = ((pad | 0) % 4 + 4) % 4;
+    const safeFlick = flick === "down" || flick === "up" ? flick : "none";
+    if (record) this.recorder.record(this.tick, safePad, safeFlick);
 
     // Quick Tsukkomi recovery when a comedic mis-summon is lingering on stage
-    if (flick === "up" && this.misSummonActive) {
+    if (safeFlick === "up" && this.misSummonActive) {
       const targetId = this.misSummonActive.charId;
       this.misSummonActive = null;
       this.score += Math.round(350 * this.difficulty.scoreMult);
@@ -278,13 +336,13 @@ export class HarunCallSimulation {
       }
     }
 
-    this._emit("pad_tap", { pad, flick, syllable: bestNote?.syllable || ["あっ", "らー", "や", "な"][pad % 4] });
+    this._emit("pad_tap", { pad: safePad, flick: safeFlick, syllable: bestNote?.syllable || ["あっ", "らー", "や", "な"][safePad] });
 
     if (!bestNote) {
-      return { judgment: "empty", pad, flick };
+      return { judgment: "empty", pad: safePad, flick: safeFlick };
     }
 
-    const padMatched = bestNote.pad === pad || this.difficulty.flickAssist;
+    const padMatched = bestNote.pad === safePad || this.difficulty.flickAssist;
     const absDt = Math.abs(bestDelta);
     const dx = Math.max(-1, Math.min(1, bestDelta / goodSec));
 
@@ -310,12 +368,12 @@ export class HarunCallSimulation {
     const basePts = judgment === "perfect" ? 180 : 110;
     this.score += Math.round(basePts * heatMult * feverMult * this.difficulty.scoreMult);
 
-    this.phraseDriftAcc.sumDx += padMatched ? dx : dx + (pad > bestNote.pad ? 0.55 : -0.55);
+    this.phraseDriftAcc.sumDx += padMatched ? dx : dx + (safePad > bestNote.pad ? 0.55 : -0.55);
     this.phraseDriftAcc.count += 1;
 
     this._emit("note_judge", {
       noteId: bestNote.id,
-      pad,
+      pad: safePad,
       judgment,
       deltaMs: Math.round(bestDelta * 1000),
       combo: this.combo,
@@ -325,7 +383,8 @@ export class HarunCallSimulation {
     if (bestNote.isPhraseEnd) {
       const avgDx = this.phraseDriftAcc.count > 0 ? this.phraseDriftAcc.sumDx / this.phraseDriftAcc.count : dx;
       this.phraseDriftAcc = { sumDx: 0, count: 0 };
-      const effectiveFlick = this.difficulty.flickAssist && flick === "none" ? bestNote.requiredFlick : flick;
+      const assistedFlick = bestNote.assistFlick || bestNote.requiredFlick || "none";
+      const effectiveFlick = this.difficulty.flickAssist && safeFlick === "none" ? assistedFlick : safeFlick;
       let dy = 0;
       if (bestNote.requiredFlick === "down" && effectiveFlick !== "down") dy = 0.65;
       else if (bestNote.requiredFlick === "up" && effectiveFlick !== "up") dy = -0.65;
@@ -455,6 +514,7 @@ export class HarunCallSimulation {
         score: this.score,
         rank,
         maxCombo: this.maxCombo,
+        durationTicks: this.tick,
       }),
     };
   }
@@ -469,7 +529,15 @@ export function simulateChaosReplay(rawReplayJson) {
     seedHex: data.seedHex,
   });
   let evIdx = 0;
-  const maxTicks = Math.ceil((sim.chart.totalDurationSec + 1) * FIXED_HZ);
+  let maxTicks = Math.ceil((sim.chart.totalDurationSec + 1) * FIXED_HZ);
+  if (sim.stage.endless) {
+    if (Number.isInteger(data.durationTicks) && data.durationTicks > 0) {
+      maxTicks = Math.min(MAX_ENDLESS_REPLAY_TICKS, data.durationTicks);
+    } else {
+      const lastEvTick = data.events.reduce((mx, ev) => (ev[0] > mx ? ev[0] : mx), 0);
+      maxTicks = Math.min(MAX_ENDLESS_REPLAY_TICKS, Math.max(maxTicks, lastEvTick + FIXED_HZ * 2));
+    }
+  }
   for (let t = 1; t <= maxTicks && !sim.finished; t++) {
     sim.stepFixed(null);
     while (evIdx < data.events.length && data.events[evIdx][0] <= sim.tick) {

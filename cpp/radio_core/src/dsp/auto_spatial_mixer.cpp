@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace daytool::radio {
 
@@ -22,16 +23,27 @@ void AutoSpatialMixer::Biquad::setHighPass(float sr, float freq_hz, float q) noe
     const float safe_sr = (std::isfinite(sr) && sr >= 8000.0f) ? sr : 48000.0f;
     const float hi = std::max(20.0f, safe_sr * 0.45f);
     const float safe_f = std::isfinite(freq_hz) ? std::clamp(freq_hz, 20.0f, hi) : 100.0f;
+    const float safe_q = std::isfinite(q) ? std::clamp(q, 0.2f, 20.0f) : 0.707f;
     const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
-    const float alpha = s / (2.0f * std::max(0.2f, std::isfinite(q) ? q : 0.707f));
+    const float alpha = s / (2.0f * safe_q);
     const float a0 = 1.0f + alpha;
-    b0 = ((1.0f + c) * 0.5f) / a0;
-    b1 = (-(1.0f + c)) / a0;
-    b2 = ((1.0f + c) * 0.5f) / a0;
-    a1 = (-2.0f * c) / a0;
-    a2 = (1.0f - alpha) / a0;
+    if (!std::isfinite(a0) || std::fabs(a0) < 1e-12f) {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+        return;
+    }
+    const float nb0 = ((1.0f + c) * 0.5f) / a0;
+    const float nb1 = (-(1.0f + c)) / a0;
+    const float nb2 = ((1.0f + c) * 0.5f) / a0;
+    const float na1 = (-2.0f * c) / a0;
+    const float na2 = (1.0f - alpha) / a0;
+    if (std::isfinite(nb0) && std::isfinite(nb1) && std::isfinite(nb2) &&
+        std::isfinite(na1) && std::isfinite(na2)) {
+        b0 = nb0; b1 = nb1; b2 = nb2; a1 = na1; a2 = na2;
+    } else {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+    }
 }
 
 void AutoSpatialMixer::Biquad::setPeakingEq(float sr, float freq_hz, float q, float gain_db) noexcept {
@@ -40,16 +52,27 @@ void AutoSpatialMixer::Biquad::setPeakingEq(float sr, float freq_hz, float q, fl
     const float A = std::pow(10.0f, safe_gain / 40.0f);
     const float hi = std::max(40.0f, safe_sr * 0.45f);
     const float safe_f = std::isfinite(freq_hz) ? std::clamp(freq_hz, 40.0f, hi) : 1000.0f;
+    const float safe_q = std::isfinite(q) ? std::clamp(q, 0.2f, 20.0f) : 1.0f;
     const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
-    const float alpha = s / (2.0f * std::max(0.2f, std::isfinite(q) ? q : 1.0f));
-    const float a0 = 1.0f + alpha / A;
-    b0 = (1.0f + alpha * A) / a0;
-    b1 = (-2.0f * c) / a0;
-    b2 = (1.0f - alpha * A) / a0;
-    a1 = (-2.0f * c) / a0;
-    a2 = (1.0f - alpha / A) / a0;
+    const float alpha = s / (2.0f * safe_q);
+    const float a0 = (A > 1e-6f) ? (1.0f + alpha / A) : 0.0f;
+    if (!std::isfinite(a0) || std::fabs(a0) < 1e-12f) {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+        return;
+    }
+    const float nb0 = (1.0f + alpha * A) / a0;
+    const float nb1 = (-2.0f * c) / a0;
+    const float nb2 = (1.0f - alpha * A) / a0;
+    const float na1 = (-2.0f * c) / a0;
+    const float na2 = (1.0f - alpha / A) / a0;
+    if (std::isfinite(nb0) && std::isfinite(nb1) && std::isfinite(nb2) &&
+        std::isfinite(na1) && std::isfinite(na2)) {
+        b0 = nb0; b1 = nb1; b2 = nb2; a1 = na1; a2 = na2;
+    } else {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+    }
 }
 
 void AutoSpatialMixer::Biquad::setHighShelf(float sr, float freq_hz, float gain_db) noexcept {
@@ -61,14 +84,25 @@ void AutoSpatialMixer::Biquad::setHighShelf(float sr, float freq_hz, float gain_
     const float w0 = 2.0f * kPi * safe_f / safe_sr;
     const float c = std::cos(w0);
     const float s = std::sin(w0);
-    const float alpha = s * 0.5f * std::sqrt((A + 1.0f / A) * (1.0f / 0.707f - 1.0f) + 2.0f);
-    const float twoSqrtAAlpha = 2.0f * std::sqrt(A) * alpha;
+    const float radicand = std::max(0.0f, (A + 1.0f / std::max(A, 1e-6f)) * (1.0f / 0.707f - 1.0f) + 2.0f);
+    const float alpha = s * 0.5f * std::sqrt(radicand);
+    const float twoSqrtAAlpha = 2.0f * std::sqrt(std::max(0.0f, A)) * alpha;
     const float a0 = (A + 1.0f) - (A - 1.0f) * c + twoSqrtAAlpha;
-    b0 = (A * ((A + 1.0f) + (A - 1.0f) * c + twoSqrtAAlpha)) / a0;
-    b1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * c)) / a0;
-    b2 = (A * ((A + 1.0f) + (A - 1.0f) * c - twoSqrtAAlpha)) / a0;
-    a1 = (2.0f * ((A - 1.0f) - (A + 1.0f) * c)) / a0;
-    a2 = ((A + 1.0f) - (A - 1.0f) * c - twoSqrtAAlpha) / a0;
+    if (!std::isfinite(a0) || std::fabs(a0) < 1e-12f) {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+        return;
+    }
+    const float nb0 = (A * ((A + 1.0f) + (A - 1.0f) * c + twoSqrtAAlpha)) / a0;
+    const float nb1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * c)) / a0;
+    const float nb2 = (A * ((A + 1.0f) + (A - 1.0f) * c - twoSqrtAAlpha)) / a0;
+    const float na1 = (2.0f * ((A - 1.0f) - (A + 1.0f) * c)) / a0;
+    const float na2 = ((A + 1.0f) - (A - 1.0f) * c - twoSqrtAAlpha) / a0;
+    if (std::isfinite(nb0) && std::isfinite(nb1) && std::isfinite(nb2) &&
+        std::isfinite(na1) && std::isfinite(na2)) {
+        b0 = nb0; b1 = nb1; b2 = nb2; a1 = na1; a2 = na2;
+    } else {
+        b0 = 1.0f; b1 = 0.0f; b2 = 0.0f; a1 = 0.0f; a2 = 0.0f;
+    }
 }
 
 void AutoSpatialMixer::Biquad::processStereo(float& l, float& r) noexcept {
@@ -133,7 +167,7 @@ void AutoSpatialMixer::reset() noexcept {
     tank_lp1_ = 0.0f;
     tank_lp2_ = 0.0f;
 
-    ducking_current_ = ducking_target_;
+    ducking_current_ = std::isfinite(ducking_target_) ? std::clamp(ducking_target_, 0.0f, 1.0f) : 1.0f;
     lead_env_ = 0.0f;
     agc_gain_ = 1.15f;
     limiter_gain_ = 1.0f;
@@ -152,10 +186,10 @@ void AutoSpatialMixer::reset() noexcept {
 }
 
 void AutoSpatialMixer::applyBarMixCue(const BarMixCue& cue) noexcept {
-    const float room_norm = static_cast<float>(cue.reverb_room_u8) / 255.0f;
-    const float lead_norm = static_cast<float>(cue.lead_density_u8) / 255.0f;
-    reverb_decay_ = 0.48f + 0.24f * room_norm;
-    reverb_wet_ = 0.14f + 0.16f * room_norm;
+    const float room_norm = std::clamp(static_cast<float>(cue.reverb_room_u8) / 255.0f, 0.0f, 1.0f);
+    const float lead_norm = std::clamp(static_cast<float>(cue.lead_density_u8) / 255.0f, 0.0f, 1.0f);
+    reverb_decay_ = std::clamp(0.48f + 0.24f * room_norm, 0.0f, 0.92f);
+    reverb_wet_ = std::clamp(0.14f + 0.16f * room_norm, 0.0f, 0.75f);
 
     // Dynamically adjust harmony pocket depth based on lookahead lead activity (Idea #3)
     const float pocket_db = -1.5f - 3.0f * lead_norm;
@@ -164,11 +198,23 @@ void AutoSpatialMixer::applyBarMixCue(const BarMixCue& cue) noexcept {
 }
 
 void AutoSpatialMixer::setThermalTier(RadioThermalTier tier) noexcept {
-    thermal_tier_ = tier;
+    switch (tier) {
+        case RADIO_THERMAL_NORMAL:
+        case RADIO_THERMAL_LIGHT:
+        case RADIO_THERMAL_MODERATE:
+        case RADIO_THERMAL_SEVERE:
+            thermal_tier_ = tier;
+            break;
+        default:
+            thermal_tier_ = RADIO_THERMAL_SEVERE;
+            break;
+    }
 }
 
 void AutoSpatialMixer::setQualityTier(RadioQualityTier tier) noexcept {
-    quality_tier_ = tier;
+    quality_tier_ = (tier == RADIO_QUALITY_ULTRA)
+        ? RADIO_QUALITY_ULTRA
+        : RADIO_QUALITY_STANDARD;
 }
 
 void AutoSpatialMixer::setDuckingTarget(float gain_linear) noexcept {
@@ -203,7 +249,8 @@ void AutoSpatialMixer::processDattorroReverbSample(float in_l, float in_r, float
         x = allpass(ap4_, 277, 0.62f, x);
     }
 
-    const float decay = (thermal_tier_ == RADIO_THERMAL_NORMAL) ? reverb_decay_ : (reverb_decay_ * 0.75f);
+    const float base_decay = std::isfinite(reverb_decay_) ? std::clamp(reverb_decay_, 0.0f, 0.92f) : 0.62f;
+    const float decay = (thermal_tier_ == RADIO_THERMAL_NORMAL) ? base_decay : (base_decay * 0.75f);
     constexpr float damp = 0.34f;
 
     // Cross-coupled stereo figure-8 tank
@@ -214,24 +261,27 @@ void AutoSpatialMixer::processDattorroReverbSample(float in_l, float in_r, float
     tank_d1_.push(left_in);
     const float d1_out = tank_d1_.readTap(2656);
     tank_lp1_ = sanitize(d1_out * (1.0f - damp) + tank_lp1_ * damp);
-    tank_d2_.push(tank_lp1_ * decay);
+    tank_d2_.push(sanitize(tank_lp1_ * decay));
 
     const float right_in = sanitize(x + decay * fb_from_left);
     tank_d3_.push(right_in);
     const float d3_out = tank_d3_.readTap(2917);
     tank_lp2_ = sanitize(d3_out * (1.0f - damp) + tank_lp2_ * damp);
-    tank_d4_.push(tank_lp2_ * decay);
+    tank_d4_.push(sanitize(tank_lp2_ * decay));
 
     // Decorrelated multi-tap stereo output
-    out_l = 0.45f * tank_d1_.readTap(1891) + 0.35f * tank_d3_.readTap(2203) - 0.25f * tank_d4_.readTap(1307);
-    out_r = 0.45f * tank_d3_.readTap(1993) + 0.35f * tank_d1_.readTap(2411) - 0.25f * tank_d2_.readTap(1181);
+    out_l = sanitize(0.45f * tank_d1_.readTap(1891) + 0.35f * tank_d3_.readTap(2203) - 0.25f * tank_d4_.readTap(1307));
+    out_r = sanitize(0.45f * tank_d3_.readTap(1993) + 0.35f * tank_d1_.readTap(2411) - 0.25f * tank_d2_.readTap(1181));
 }
 
 void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kBusCount],
                                     const float* reverb_send_lr,
                                     uint32_t num_frames,
                                     float* interleaved_out) noexcept {
-    if (interleaved_out == nullptr || num_frames == 0) return;
+    if (interleaved_out == nullptr || num_frames == 0U ||
+        static_cast<std::size_t>(num_frames) > (std::numeric_limits<std::size_t>::max() / 2U)) {
+        return;
+    }
 
     float* lead_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Lead)] : nullptr;
     float* harm_bus = bus_interleaved_lr ? bus_interleaved_lr[static_cast<uint32_t>(TrackRole::Harmony)] : nullptr;
@@ -243,12 +293,19 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
     const uint32_t lufs_step_frames = std::max<uint32_t>(480U, sample_rate_hz_ / 10U); // 100 ms window
     const float lim_release = std::exp(-1.0f / (0.065f * sr));
     const float duck_smooth = 1.0f - std::exp(-1.0f / (0.025f * sr));
+    const float safe_wet = std::isfinite(reverb_wet_) ? std::clamp(reverb_wet_, 0.0f, 0.75f) : 0.24f;
+    if (!std::isfinite(agc_gain_)) agc_gain_ = 1.15f;
+    agc_gain_ = std::clamp(agc_gain_, 0.45f, 2.8f);
+    if (!std::isfinite(ducking_current_)) ducking_current_ = 1.0f;
+    ducking_current_ = std::clamp(ducking_current_, 0.0f, 1.0f);
+    if (!std::isfinite(limiter_gain_)) limiter_gain_ = 1.0f;
+    limiter_gain_ = std::clamp(limiter_gain_, 0.0f, 1.0f);
 
     float block_peak = 0.0f;
 
     for (uint32_t n = 0; n < num_frames; ++n) {
-        const uint32_t iL = n * 2U;
-        const uint32_t iR = iL + 1U;
+        const std::size_t iL = static_cast<std::size_t>(n) * 2U;
+        const std::size_t iR = iL + 1U;
 
         float ll = lead_bus ? sanitize(lead_bus[iL]) : 0.0f;
         float lr = lead_bus ? sanitize(lead_bus[iR]) : 0.0f;
@@ -277,8 +334,8 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
 
         // Real-time lead envelope ducks harmony/pad slightly (max -2.5 dB) so melody stays lucid
         const float lead_mag = std::max(std::fabs(ll), std::fabs(lr));
-        lead_env_ = sanitize((lead_mag > lead_env_) ? (0.985f * lead_env_ + 0.015f * lead_mag)
-                                                    : (0.9994f * lead_env_));
+        lead_env_ = std::max(0.0f, sanitize((lead_mag > lead_env_) ? (0.985f * lead_env_ + 0.015f * lead_mag)
+                                                                   : (0.9994f * lead_env_)));
         const float sc_duck = 1.0f / (1.0f + 1.25f * lead_env_);
 
         // Dattorro plate reverb
@@ -289,15 +346,16 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         }
 
         // Sum stereo mix
-        float mix_l = sanitize(ll + (hl + al) * sc_duck + bl * 0.96f + pl * 0.85f + rev_l * reverb_wet_);
-        float mix_r = sanitize(lr + (hr + ar) * sc_duck + br * 0.96f + pr * 0.85f + rev_r * reverb_wet_);
+        float mix_l = sanitize(ll + (hl + al) * sc_duck + bl * 0.96f + pl * 0.85f + rev_l * safe_wet);
+        float mix_r = sanitize(lr + (hr + ar) * sc_duck + br * 0.96f + pr * 0.85f + rev_r * safe_wet);
 
         // Slow broadcast AGC toward -16 LUFS
         mix_l *= agc_gain_;
         mix_r *= agc_gain_;
 
         // Smooth AudioFocus ducking gain
-        ducking_current_ += (ducking_target_ - ducking_current_) * duck_smooth;
+        const float target_duck = std::isfinite(ducking_target_) ? std::clamp(ducking_target_, 0.0f, 1.0f) : 1.0f;
+        ducking_current_ = std::clamp(ducking_current_ + (target_duck - ducking_current_) * duck_smooth, 0.0f, 1.0f);
         mix_l *= ducking_current_;
         mix_r *= ducking_current_;
 
@@ -317,13 +375,14 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
 
         const float tp_l = std::max({std::fabs(mix_l), std::fabs(mid_l), std::fabs(q1_l), std::fabs(q3_l)});
         const float tp_r = std::max({std::fabs(mix_r), std::fabs(mid_r), std::fabs(q1_r), std::fabs(q3_r)});
-        const float tp = std::max(tp_l, tp_r);
+        const float tp_raw = std::max(tp_l, tp_r);
+        const float tp = std::isfinite(tp_raw) ? tp_raw : kTruePeakCeiling;
 
         const float target_lim = (tp > kTruePeakCeiling) ? (kTruePeakCeiling / tp) : 1.0f;
         if (target_lim < limiter_gain_) {
-            limiter_gain_ = target_lim; // instant attack to protect -1.0 dBTP ceiling
+            limiter_gain_ = std::clamp(target_lim, 0.0f, 1.0f); // instant attack to protect -1.0 dBTP ceiling
         } else {
-            limiter_gain_ = target_lim + (limiter_gain_ - target_lim) * lim_release;
+            limiter_gain_ = std::clamp(target_lim + (limiter_gain_ - target_lim) * lim_release, 0.0f, 1.0f);
         }
 
         // Write into 128-frame lookahead buffer and read delayed frame
@@ -333,8 +392,8 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         la_r_[la_idx_] = mix_r;
         la_idx_ = (la_idx_ + 1U) % kLookaheadFrames;
 
-        float out_l = std::clamp(sanitize(delayed_l * limiter_gain_), -kTruePeakCeiling, kTruePeakCeiling);
-        float out_r = std::clamp(sanitize(delayed_r * limiter_gain_), -kTruePeakCeiling, kTruePeakCeiling);
+        const float out_l = std::clamp(sanitize(delayed_l * limiter_gain_), -kTruePeakCeiling, kTruePeakCeiling);
+        const float out_r = std::clamp(sanitize(delayed_r * limiter_gain_), -kTruePeakCeiling, kTruePeakCeiling);
 
         interleaved_out[iL] = out_l;
         interleaved_out[iR] = out_r;
@@ -346,11 +405,17 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
         float kr = out_r;
         k_shelf_.processStereo(kl, kr);
         k_hpf_.processStereo(kl, kr);
-        lufs_accum_sq_ += static_cast<double>(kl) * kl + static_cast<double>(kr) * kr;
+        const double sample_sq = static_cast<double>(kl) * kl + static_cast<double>(kr) * kr;
+        if (std::isfinite(sample_sq) && sample_sq >= 0.0) {
+            lufs_accum_sq_ += sample_sq;
+        }
         ++lufs_accum_frames_;
 
         if (lufs_accum_frames_ >= lufs_step_frames) {
-            const float mean_sq = static_cast<float>(lufs_accum_sq_ / static_cast<double>(lufs_accum_frames_));
+            const double raw_mean = std::isfinite(lufs_accum_sq_)
+                ? (lufs_accum_sq_ / static_cast<double>(lufs_accum_frames_))
+                : 0.0;
+            const float mean_sq = std::isfinite(raw_mean) ? static_cast<float>(raw_mean) : 0.0f;
             lufs_power_ring_[lufs_ring_idx_] = std::max(mean_sq, 1e-10f);
             lufs_ring_idx_ = (lufs_ring_idx_ + 1U) % kLufsWindows;
             lufs_accum_sq_ = 0.0;
@@ -359,18 +424,26 @@ void AutoSpatialMixer::processBlock(float* bus_interleaved_lr[RadioSynthCore::kB
             float avg_p = 0.0f;
             for (float p : lufs_power_ring_) avg_p += p;
             avg_p /= static_cast<float>(kLufsWindows);
-            short_term_lufs_ = -0.691f + 10.0f * std::log10(std::max(avg_p, 1e-10f));
+            const float computed_lufs = -0.691f + 10.0f * std::log10(std::max(avg_p, 1e-10f));
+            short_term_lufs_ = std::isfinite(computed_lufs)
+                ? std::clamp(computed_lufs, -96.0f, 0.0f)
+                : -24.0f;
 
             // Gentle broadcast loudness servo toward -16.0 LUFS (only when signal is non-silent)
             if (short_term_lufs_ > -42.0f) {
                 const float err_db = std::clamp(-16.0f - short_term_lufs_, -6.0f, 6.0f);
                 const float desired_mul = std::pow(10.0f, (err_db * 0.04f) / 20.0f);
-                agc_gain_ = std::clamp(agc_gain_ * desired_mul, 0.45f, 2.8f);
+                if (std::isfinite(desired_mul)) {
+                    agc_gain_ = std::clamp(agc_gain_ * desired_mul, 0.45f, 2.8f);
+                }
             }
         }
     }
 
-    last_peak_dbfs_ = (block_peak > 1e-6f) ? (20.0f * std::log10(block_peak)) : -96.0f;
+    const float computed_peak = (std::isfinite(block_peak) && block_peak > 1e-6f)
+        ? (20.0f * std::log10(block_peak))
+        : -96.0f;
+    last_peak_dbfs_ = std::isfinite(computed_peak) ? std::clamp(computed_peak, -96.0f, 0.0f) : -96.0f;
 }
 
 } // namespace daytool::radio

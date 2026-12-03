@@ -46,21 +46,25 @@ constexpr FormSection kFormCycle[6] = {
 } // namespace
 
 void MacroFormPlanner::fillScalePitchClasses(uint8_t tonic_pc, ScaleMode mode, uint8_t out_pcs[7]) noexcept {
+    if (out_pcs == nullptr) return;
+    const uint8_t root = static_cast<uint8_t>(tonic_pc % 12U);
     const uint8_t* iv = kMajorIntervals;
     switch (mode) {
         case ScaleMode::Major:  iv = kMajorIntervals; break;
         case ScaleMode::Minor:  iv = kMinorIntervals; break;
         case ScaleMode::Dorian: iv = kDorianIntervals; break;
         case ScaleMode::Lydian: iv = kLydianIntervals; break;
+        default:                iv = kMajorIntervals; break;
     }
     for (int i = 0; i < 7; ++i) {
-        out_pcs[i] = static_cast<uint8_t>((tonic_pc + iv[i]) % 12U);
+        out_pcs[i] = static_cast<uint8_t>((root + iv[i]) % 12U);
     }
 }
 
 ChordSpec MacroFormPlanner::buildChord(uint8_t tonic_pc, ScaleMode mode, uint8_t degree, bool jazz_extensions) noexcept {
+    const uint8_t root = static_cast<uint8_t>(tonic_pc % 12U);
     uint8_t scale[7];
-    fillScalePitchClasses(tonic_pc, mode, scale);
+    fillScalePitchClasses(root, mode, scale);
     const uint8_t d = static_cast<uint8_t>(degree % 7U);
     ChordSpec c{};
     c.degree = d;
@@ -72,7 +76,7 @@ ChordSpec MacroFormPlanner::buildChord(uint8_t tonic_pc, ScaleMode mode, uint8_t
 
     // Raise leading tone on dominant V in minor for strong cadential pull.
     if (mode == ScaleMode::Minor && d == 4U) {
-        c.tones[1] = static_cast<uint8_t>((tonic_pc + 11U) % 12U);
+        c.tones[1] = static_cast<uint8_t>((root + 11U) % 12U);
         c.tones[3] = static_cast<uint8_t>((c.root_pc + 10U) % 12U);
         c.quality = 3; // dom7
         return c;
@@ -103,8 +107,10 @@ void MacroFormPlanner::reset(uint32_t station_id, DualEntropySource& rng) noexce
 
     const StationProfile& st = stationProfile(station_id_);
     mode_ = st.preferred_mode;
-    tonic_pc_ = static_cast<uint8_t>(rng.nextRange(0, 11));
-    bpm_ = st.min_bpm + rng.nextUnitFloat() * (st.max_bpm - st.min_bpm);
+    tonic_pc_ = static_cast<uint8_t>(std::clamp(rng.nextRange(0, 11), 0, 11));
+    const float u = std::clamp(rng.nextUnitFloat(), 0.0f, 1.0f);
+    const float raw_bpm = st.min_bpm + u * std::max(0.0f, st.max_bpm - st.min_bpm);
+    bpm_ = std::isfinite(raw_bpm) ? std::clamp(raw_bpm, 40.0f, 240.0f) : 84.0f;
     target_bpm_ = bpm_;
     pickProgressionForSection(rng);
 }
@@ -117,9 +123,9 @@ void MacroFormPlanner::switchStation(uint32_t station_id, DualEntropySource& rng
 
 void MacroFormPlanner::pickProgressionForSection(DualEntropySource& rng) noexcept {
     const bool is_minor_like = (mode_ == ScaleMode::Minor || mode_ == ScaleMode::Dorian);
-    const int idx = rng.nextRange(0, 5);
+    const std::size_t idx = static_cast<std::size_t>(std::clamp(rng.nextRange(0, 5), 0, 5));
     progression_ = is_minor_like ? kMinorProgressions[idx] : kMajorProgressions[idx];
-    progression_len_ = 8;
+    progression_len_ = static_cast<uint32_t>(progression_.size());
 }
 
 void MacroFormPlanner::advanceSection(DualEntropySource& rng) noexcept {
@@ -136,10 +142,13 @@ void MacroFormPlanner::advanceSection(DualEntropySource& rng) noexcept {
         case FormSection::BridgeB:     section_length_ = 16; break;
         case FormSection::Development: section_length_ = 16; break;
         case FormSection::Coda:        section_length_ = 8;  break;
+        default:                       section_length_ = 8;  break;
     }
 
     const StationProfile& st = stationProfile(station_id_);
-    target_bpm_ = st.min_bpm + rng.nextUnitFloat() * (st.max_bpm - st.min_bpm);
+    const float u = std::clamp(rng.nextUnitFloat(), 0.0f, 1.0f);
+    const float raw_target = st.min_bpm + u * std::max(0.0f, st.max_bpm - st.min_bpm);
+    target_bpm_ = std::isfinite(raw_target) ? std::clamp(raw_target, 40.0f, 240.0f) : 84.0f;
     pickProgressionForSection(rng);
 }
 
@@ -147,6 +156,9 @@ BarPlan MacroFormPlanner::advanceBar(DualEntropySource& rng) noexcept {
     BarPlan plan{};
     bool modulated = false;
     bool section_changed = (bar_index_ == 0);
+    if (section_length_ == 0U) {
+        section_length_ = 8U;
+    }
 
     if (bar_index_ > 0 && bar_in_section_ >= section_length_) {
         advanceSection(rng);
@@ -154,8 +166,9 @@ BarPlan MacroFormPlanner::advanceBar(DualEntropySource& rng) noexcept {
 
         // Modulate key smoothly at BridgeB or fresh Intro movement boundaries.
         if (section_ == FormSection::BridgeB || section_ == FormSection::Intro) {
-            const int8_t offset = kModulationOffsets[rng.nextRange(0, 5)];
-            tonic_pc_ = static_cast<uint8_t>((tonic_pc_ + offset) % 12U);
+            const std::size_t off_idx = static_cast<std::size_t>(std::clamp(rng.nextRange(0, 5), 0, 5));
+            const int32_t offset = static_cast<int32_t>(kModulationOffsets[off_idx]);
+            tonic_pc_ = static_cast<uint8_t>((static_cast<int32_t>(tonic_pc_ % 12U) + (offset % 12) + 12) % 12);
             if (section_ == FormSection::BridgeB && (rng.nextU32() & 1U)) {
                 const ScaleMode prev_mode = mode_;
                 mode_ = (mode_ == ScaleMode::Minor) ? ScaleMode::Major
@@ -170,12 +183,14 @@ BarPlan MacroFormPlanner::advanceBar(DualEntropySource& rng) noexcept {
     }
 
     // Smooth BPM drift towards section target (never abrupt jump within phrase).
-    bpm_ += (target_bpm_ - bpm_) * 0.22f;
+    const float safe_target = std::isfinite(target_bpm_) ? std::clamp(target_bpm_, 40.0f, 240.0f) : 84.0f;
+    const float safe_bpm = std::isfinite(bpm_) ? std::clamp(bpm_, 40.0f, 240.0f) : safe_target;
+    bpm_ = std::clamp(safe_bpm + (safe_target - safe_bpm) * 0.22f, 40.0f, 240.0f);
 
     plan.bar_index = bar_index_;
     plan.station_id = station_id_;
     plan.bpm = bpm_;
-    plan.tonic_pc = tonic_pc_;
+    plan.tonic_pc = static_cast<uint8_t>(tonic_pc_ % 12U);
     plan.mode = mode_;
     plan.section = section_;
     plan.bar_in_section = bar_in_section_;
@@ -186,29 +201,37 @@ BarPlan MacroFormPlanner::advanceBar(DualEntropySource& rng) noexcept {
     plan.is_anchor_bar = ((bar_index_ % 16ULL) == 0ULL);
 
     // Musical energy arc across macro form.
-    const float phase = static_cast<float>(bar_in_section_) /
-                        static_cast<float>(std::max<uint32_t>(1U, section_length_));
+    const float phase = std::clamp(
+        static_cast<float>(bar_in_section_) /
+            static_cast<float>(std::max<uint32_t>(1U, section_length_)),
+        0.0f,
+        1.0f);
     switch (section_) {
         case FormSection::Intro:       plan.energy = 0.28f + 0.22f * phase; break;
         case FormSection::ThemeA:      plan.energy = 0.52f + 0.16f * std::sin(3.14159f * phase); break;
         case FormSection::BridgeB:     plan.energy = 0.62f + 0.18f * phase; break;
         case FormSection::Development: plan.energy = 0.72f + 0.20f * std::sin(3.14159f * phase); break;
         case FormSection::Coda:        plan.energy = 0.55f - 0.30f * phase; break;
+        default:                       plan.energy = 0.50f; break;
     }
-    plan.energy = std::clamp(plan.energy, 0.18f, 0.94f);
+    plan.energy = std::isfinite(plan.energy) ? std::clamp(plan.energy, 0.18f, 0.94f) : 0.50f;
 
-    fillScalePitchClasses(tonic_pc_, mode_, plan.scale_pcs);
-    uint8_t degree = progression_[bar_in_section_ % progression_len_];
+    fillScalePitchClasses(plan.tonic_pc, mode_, plan.scale_pcs);
+    const uint32_t prog_len = std::clamp<uint32_t>(
+        progression_len_, 1U, static_cast<uint32_t>(progression_.size()));
+    uint8_t degree = progression_[bar_in_section_ % prog_len];
     if (plan.is_cadence_bar && section_ != FormSection::Coda) {
         degree = 4U; // Dominant tension before section resolution
     } else if (plan.is_cadence_bar && section_ == FormSection::Coda) {
         degree = 0U; // Tonic resolution at Coda end
     }
     const bool jazz_ext = (station_id_ == 2 || station_id_ == 3);
-    plan.chord = buildChord(tonic_pc_, mode_, degree, jazz_ext);
+    plan.chord = buildChord(plan.tonic_pc, mode_, degree, jazz_ext);
 
     ++bar_in_section_;
-    ++bar_index_;
+    if (bar_index_ < UINT64_MAX) {
+        ++bar_index_;
+    }
     return plan;
 }
 

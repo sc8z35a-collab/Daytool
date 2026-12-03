@@ -2,6 +2,8 @@ package io.github.sc8z35a.daytool.pass.internal
 
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -22,6 +24,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import io.flutter.view.TextureRegistry
 import io.github.sc8z35a.daytool.pass.jni.PassNativeBridge
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Media3 data source that decrypts the requested range in the Rust core (256 KiB chunks,
@@ -35,20 +38,28 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
+        if (!PassNativeBridge.isAvailable) {
+            throw IOException("PASS native library unavailable")
+        }
         if (dataSpec.position < 0L) {
             throw androidx.media3.datasource.DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
         }
         if (dataSpec.length != C.LENGTH_UNSET.toLong() && dataSpec.length < 0L) {
             throw IOException("Invalid negative DataSpec length: ${dataSpec.length}")
         }
-        uri = dataSpec.uri
         transferInitializing(dataSpec)
-        val size = PassNativeBridge.nativeMediaStreamSize(handle)
+        val size = try {
+            PassNativeBridge.nativeMediaStreamSize(handle)
+        } catch (t: Throwable) {
+            throw IOException("PASS media stream unavailable", t)
+        }
         if (size < 0) throw IOException("PASS media stream closed (vault locked)")
-        position = dataSpec.position
-        if (position > size) {
+        val startPos = dataSpec.position
+        if (startPos > size) {
             throw androidx.media3.datasource.DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
         }
+        uri = dataSpec.uri
+        position = startPos
         bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
             minOf(dataSpec.length, size - position)
         } else {
@@ -61,15 +72,21 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (!opened) throw IOException("PASS media data source is not open")
+        if (!PassNativeBridge.isAvailable) throw IOException("PASS native library unavailable")
         if (offset < 0 || length < 0 || offset > buffer.size - length) {
             throw IndexOutOfBoundsException("Invalid read range: offset=$offset length=$length size=${buffer.size}")
         }
         if (length == 0) return 0
-        if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+        if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
         val toRead = minOf(length.toLong(), bytesRemaining).toInt()
-        val n = PassNativeBridge.nativeDecryptMediaRange(handle, position, buffer, offset, toRead)
+        val n = try {
+            PassNativeBridge.nativeDecryptMediaRange(handle, position, buffer, offset, toRead)
+        } catch (t: Throwable) {
+            throw IOException("PASS media read failed", t)
+        }
         if (n < 0) throw IOException("PASS media stream closed (vault locked)")
         if (n == 0) return C.RESULT_END_OF_INPUT
+        if (n > toRead) throw IOException("PASS media read returned $n > requested $toRead")
         position += n
         bytesRemaining -= n
         bytesTransferred(n)
@@ -109,17 +126,29 @@ class PassVideoPlayer(
         val surface: Surface,
         val streamHandle: Long,
         val closeStream: (Long) -> Unit,
+        val listener: Player.Listener,
+        val released: AtomicBoolean = AtomicBoolean(false),
     )
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val entriesLock = Any()
     private val entries = HashMap<Long, Entry>()
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
 
     fun open(streamHandle: Long, softwareOnly: Boolean, startMuted: Boolean, closeStream: (Long) -> Unit): Map<String, Any> {
         val selector = MediaCodecSelector { mime, secure, tunneling ->
             val all: List<MediaCodecInfo> = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
             if (softwareOnly) {
+                // Fail-closed: never fall back to vendor hardware decoders when softwareOnly is requested.
                 val aosp = all.filter { it.softwareOnly && !it.vendor }
-                aosp.ifEmpty { all }
+                aosp.ifEmpty { all.filter { it.softwareOnly } }
             } else {
                 all
             }
@@ -146,14 +175,21 @@ class PassVideoPlayer(
             val surf = Surface(tex.surfaceTexture())
             surface = surf
             val id = tex.id()
+            val released = AtomicBoolean(false)
             p.setVideoSurface(surf)
             p.volume = if (startMuted) 0f else 1f
             val source = ProgressiveMediaSource.Factory(DataSource.Factory { PassEncryptedMediaDataSource(streamHandle) })
                 .createMediaSource(MediaItem.fromUri(Uri.parse("passvault://media/$streamHandle")))
             p.setMediaSource(source)
-            p.addListener(object : Player.Listener {
+            val listener = object : Player.Listener {
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    tex.surfaceTexture().setDefaultBufferSize(videoSize.width.coerceAtLeast(1), videoSize.height.coerceAtLeast(1))
+                    if (released.get()) return
+                    if (videoSize.width <= 0 || videoSize.height <= 0) return
+                    try {
+                        tex.surfaceTexture().setDefaultBufferSize(videoSize.width, videoSize.height)
+                    } catch (_: Throwable) {
+                        return
+                    }
                     emit(
                         mapOf(
                             "type" to "videoSize",
@@ -166,6 +202,7 @@ class PassVideoPlayer(
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (released.get()) return
                     emit(
                         mapOf(
                             "type" to "videoState",
@@ -182,19 +219,25 @@ class PassVideoPlayer(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (released.get()) return
                     emit(mapOf("type" to "videoError", "textureId" to id, "message" to (error.errorCodeName)))
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (released.get()) return
                     emit(mapOf("type" to "videoPlaying", "textureId" to id, "playing" to isPlaying))
                 }
-            })
+            }
+            p.addListener(listener)
             p.prepare()
             synchronized(entriesLock) {
-                entries[id] = Entry(p, tex, surf, streamHandle, closeStream)
+                entries[id] = Entry(p, tex, surf, streamHandle, closeStream, listener, released)
             }
             return mapOf("textureId" to id, "muted" to startMuted)
         } catch (t: Throwable) {
+            try {
+                player?.clearVideoSurface()
+            } catch (_: Throwable) {}
             try {
                 player?.release()
             } catch (_: Throwable) {}
@@ -238,9 +281,16 @@ class PassVideoPlayer(
     /** Audio leak risk (headset removed / becoming noisy): pause and mute everything. */
     fun pauseAndMuteAll() {
         val snapshot = synchronized(entriesLock) { entries.values.toList() }
-        for (e in snapshot) {
-            e.player.pause()
-            e.player.volume = 0f
+        runOnMain {
+            for (e in snapshot) {
+                if (e.released.get()) continue
+                try {
+                    e.player.pause()
+                } catch (_: Throwable) {}
+                try {
+                    e.player.volume = 0f
+                } catch (_: Throwable) {}
+            }
         }
     }
 
@@ -249,7 +299,7 @@ class PassVideoPlayer(
         release(e)
     }
 
-    /** Synchronous release used by the instant lock. */
+    /** Synchronous stream close + main-looper ExoPlayer/Surface/Texture release used by instant lock. */
     fun disposeAll() {
         val all = synchronized(entriesLock) {
             entries.values.toList().also { entries.clear() }
@@ -260,20 +310,31 @@ class PassVideoPlayer(
     fun isOpen(): Boolean = synchronized(entriesLock) { entries.isNotEmpty() }
 
     private fun release(e: Entry) {
-        try {
-            e.player.stop()
-        } catch (_: Throwable) {}
-        try {
-            e.player.release()
-        } catch (_: Throwable) {}
-        try {
-            e.surface.release()
-        } catch (_: Throwable) {}
-        try {
-            e.texture.release()
-        } catch (_: Throwable) {}
+        if (!e.released.compareAndSet(false, true)) return
+        // Immediately revoke native decrypted stream handle even from background threads.
         try {
             e.closeStream(e.streamHandle)
         } catch (_: Throwable) {}
+        // ExoPlayer, Surface, and Flutter SurfaceTextureEntry must be torn down on the main looper.
+        runOnMain {
+            try {
+                e.player.removeListener(e.listener)
+            } catch (_: Throwable) {}
+            try {
+                e.player.stop()
+            } catch (_: Throwable) {}
+            try {
+                e.player.clearVideoSurface()
+            } catch (_: Throwable) {}
+            try {
+                e.player.release()
+            } catch (_: Throwable) {}
+            try {
+                e.surface.release()
+            } catch (_: Throwable) {}
+            try {
+                e.texture.release()
+            } catch (_: Throwable) {}
+        }
     }
 }

@@ -19,13 +19,19 @@ object RocinTimeNativeBridge {
     var loadError: String? = null
         private set
 
+    @Volatile
+    var isLoaded: Boolean = false
+        private set
+
     /** True when `librocintime_core.so` loaded cleanly (fail-closed otherwise). */
     val isAvailable: Boolean by lazy {
         try {
             System.loadLibrary("rocintime_core")
+            isLoaded = true
             true
         } catch (t: Throwable) {
             loadError = t.message ?: t.javaClass.simpleName
+            isLoaded = false
             false
         }
     }
@@ -85,17 +91,29 @@ object RocinTimeNative {
             payload.fill(0)
         }
         if (status == 0) {
-            return JSONObject(text)
+            return try {
+                JSONObject(text)
+            } catch (_: Throwable) {
+                // Never embed raw native payload in exception messages (may contain recoverySheet secrets).
+                throw RocinTimeNativeException("native_malformed", "malformed native response")
+            }
         }
         val err = try {
             JSONObject(text)
         } catch (_: Throwable) {
             JSONObject()
         }
-        throw RocinTimeNativeException(
-            err.optString("code", "native_error"),
-            err.optString("message", "native execution failed"),
-        )
+        val errCode = if (!err.isNull("code")) {
+            err.optString("code", "").trim().takeIf { it.isNotEmpty() } ?: "native_error"
+        } else {
+            "native_error"
+        }
+        val errMsg = if (!err.isNull("message")) {
+            err.optString("message", "").trim().takeIf { it.isNotEmpty() } ?: "native execution failed"
+        } else {
+            "native execution failed"
+        }
+        throw RocinTimeNativeException(errCode, errMsg)
     }
 
     fun verifyQuorumRound(observations: List<Pair<Long, String>>): JSONObject {

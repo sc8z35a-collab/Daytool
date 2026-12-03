@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -15,6 +16,10 @@ MANIFEST_PATH = PAYLOAD_DIR / "MANIFEST.sha256"
 
 
 def compute_manifest_text(payload_dir: Path) -> str:
+    if payload_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked payload root: {payload_dir}")
+    if not payload_dir.is_dir():
+        raise ValueError(f"Missing payload directory: {payload_dir}")
     entries: list[str] = []
     for root, dirs, files in os.walk(payload_dir, followlinks=False):
         root_path = Path(root)
@@ -31,6 +36,8 @@ def compute_manifest_text(payload_dir: Path) -> str:
             rel = full.relative_to(payload_dir).as_posix()
             digest = hashlib.sha256(full.read_bytes()).hexdigest()
             entries.append(f"{digest}  {rel}")
+    if not entries:
+        raise ValueError(f"No payload files found under {payload_dir}")
     entries.sort(key=lambda line: line.split("  ", 1)[1])
     return "\n".join(entries) + "\n"
 
@@ -42,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
 
     expected = compute_manifest_text(PAYLOAD_DIR)
     if args.verify:
-        if not MANIFEST_PATH.is_file():
+        if not MANIFEST_PATH.is_file() or MANIFEST_PATH.is_symlink():
             print(f"[ERROR] Missing {MANIFEST_PATH}", file=sys.stderr)
             return 1
         actual = MANIFEST_PATH.read_text(encoding="utf-8")
@@ -52,12 +59,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] MUSE Browser plugin MANIFEST.sha256 verified ({len(expected.splitlines())} files)")
         return 0
 
-    tmp_path = MANIFEST_PATH.with_name(f".{MANIFEST_PATH.name}.{os.getpid()}.tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{MANIFEST_PATH.name}.", suffix=".tmp", dir=str(MANIFEST_PATH.parent))
     try:
-        tmp_path.write_text(expected, encoding="utf-8")
-        os.replace(tmp_path, MANIFEST_PATH)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(expected)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, MANIFEST_PATH)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     print(f"[OK] Wrote {MANIFEST_PATH} ({len(expected.splitlines())} files)")
     return 0
 
