@@ -190,53 +190,66 @@ impl LocalThreatHashStore {
 
     /// Checks both the exact normalized URL and every parent suffix of `host` offline.
     pub fn check(&self, host: &str, normalized_url: Option<&str>) -> ThreatCheckVerdict {
+        let mut url_host_fallback = String::new();
         if let Some(url) = normalized_url {
             let canon_url = canonicalize_url(url);
-            if !canon_url.is_empty()
-                && self
+            if !canon_url.is_empty() {
+                if self
                     .url_prefixes
                     .contains(&hash_prefix(canon_url.as_bytes()))
-            {
-                return ThreatCheckVerdict {
-                    blocked: true,
-                    match_kind: "url_hash",
-                };
+                {
+                    return ThreatCheckVerdict {
+                        blocked: true,
+                        match_kind: "url_hash",
+                    };
+                }
+                if let Ok(parsed) = url::Url::parse(&canon_url) {
+                    if let Some(h) = parsed.host_str() {
+                        url_host_fallback = canonicalize_host(h);
+                    }
+                }
             }
         }
 
         let canon_host = canonicalize_host(host);
-        if canon_host.is_empty() {
+        if self.check_canonical_host(&canon_host) {
             return ThreatCheckVerdict {
-                blocked: false,
-                match_kind: "none",
+                blocked: true,
+                match_kind: "host_hash",
+            };
+        }
+        if !url_host_fallback.is_empty()
+            && url_host_fallback != canon_host
+            && self.check_canonical_host(&url_host_fallback)
+        {
+            return ThreatCheckVerdict {
+                blocked: true,
+                match_kind: "host_hash",
             };
         }
 
+        ThreatCheckVerdict {
+            blocked: false,
+            match_kind: "none",
+        }
+    }
+
+    fn check_canonical_host(&self, canon_host: &str) -> bool {
+        if canon_host.is_empty() {
+            return false;
+        }
         // For IP literals, check exact IP only (never walk dot-separated IPv4 octets as domains).
         if canon_host.parse::<IpAddr>().is_ok() {
-            if self
+            return self
                 .host_prefixes
-                .contains(&hash_prefix(canon_host.as_bytes()))
-            {
-                return ThreatCheckVerdict {
-                    blocked: true,
-                    match_kind: "host_hash",
-                };
-            }
-            return ThreatCheckVerdict {
-                blocked: false,
-                match_kind: "none",
-            };
+                .contains(&hash_prefix(canon_host.as_bytes()));
         }
 
         // Check exact host and parent domains (e.g. sub.evil.example -> evil.example)
-        let mut cursor: &str = &canon_host;
+        let mut cursor: &str = canon_host;
         loop {
             if self.host_prefixes.contains(&hash_prefix(cursor.as_bytes())) {
-                return ThreatCheckVerdict {
-                    blocked: true,
-                    match_kind: "host_hash",
-                };
+                return true;
             }
             match cursor.find('.') {
                 Some(idx) if idx + 1 < cursor.len() => {
@@ -248,44 +261,69 @@ impl LocalThreatHashStore {
                 _ => break,
             }
         }
-
-        ThreatCheckVerdict {
-            blocked: false,
-            match_kind: "none",
-        }
+        false
     }
 }
 
 fn canonicalize_host(host: &str) -> String {
-    let trimmed = host.trim();
+    if host
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return String::new();
+    }
+    let trimmed = host.trim_matches(' ');
     if trimmed.is_empty()
-        || trimmed.ends_with("..")
+        || trimmed.len() > 254
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
         || trimmed
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return String::new();
     }
-    let unbracketed = if trimmed.starts_with('[') && trimmed.ends_with(']') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    };
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return ip.to_string();
+    if trimmed.starts_with('[') || trimmed.ends_with(']') {
+        if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+            return String::new();
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() else {
+            return String::new();
+        };
+        return match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        };
     }
-    unbracketed
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => v6.to_string(),
+            },
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+    }
+    let clean = trimmed
         .strip_suffix('.')
-        .unwrap_or(unbracketed)
-        .to_ascii_lowercase()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 253 {
+        return String::new();
+    }
+    clean
 }
 
 fn canonicalize_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > crate::url_policy::MAX_URL_LEN
-        || trimmed.chars().any(|c| c.is_control())
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
+        return String::new();
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.len() > crate::url_policy::MAX_URL_LEN {
         return String::new();
     }
     if let Ok(mut parsed) = url::Url::parse(trimmed) {
@@ -293,9 +331,15 @@ fn canonicalize_url(raw: &str) -> String {
             return String::new();
         }
         parsed.set_fragment(None);
-        if (parsed.scheme() == "https" && parsed.port() == Some(443))
-            || (parsed.scheme() == "http" && parsed.port() == Some(80))
-        {
+        if parsed.scheme() == "http" {
+            if parsed.port() == Some(80) {
+                let _ = parsed.set_port(None);
+            }
+            if parsed.set_scheme("https").is_err() {
+                return String::new();
+            }
+        }
+        if parsed.port() == Some(443) {
             let _ = parsed.set_port(None);
         }
         if let Some(url::Host::Domain(d)) = parsed.host() {
@@ -303,7 +347,7 @@ fn canonicalize_url(raw: &str) -> String {
                 return String::new();
             }
             let clean = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
-            if clean.is_empty() {
+            if clean.is_empty() || clean.len() > 253 {
                 return String::new();
             }
             if clean != d {

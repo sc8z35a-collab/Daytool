@@ -7,8 +7,9 @@
 
 use hkdf::Hkdf;
 use ml_dsa::{KeyExport as _, Keypair as _, MlDsa65, Signature, SigningKey, VerifyingKey};
-use ml_kem::{Decapsulate, Encapsulate, FromSeed, Kem, MlKem1024};
+use ml_kem::{Decapsulate, FromSeed, Kem, MlKem1024};
 use sha2::{Digest, Sha512};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -24,6 +25,11 @@ pub const MLDSA65_SIG_LEN: usize = 3309;
 pub const MLDSA_MAX_CONTEXT_LEN: usize = 255;
 
 const HYBRID_LABEL: &[u8] = b"BPASS26/hybrid-kem/ML-KEM-1024+X25519/v1";
+
+fn ct_is_all_zero(bytes: &[u8]) -> bool {
+    let acc = bytes.iter().fold(0u8, |a, &b| a | b);
+    bool::from(acc.ct_eq(&0u8))
+}
 
 /// Secret half of a hybrid key pair: the 64-byte ML-KEM seed (d || z) and an X25519 scalar.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -55,9 +61,11 @@ pub struct HybridCiphertext {
 
 impl HybridSecret {
     pub fn generate() -> Result<Self> {
+        let mlkem_seed = Zeroizing::new(random_array::<MLKEM_SEED_LEN>()?);
+        let x25519_sk = Zeroizing::new(random_array::<X25519_LEN>()?);
         Ok(HybridSecret {
-            mlkem_seed: random_array()?,
-            x25519_sk: random_array()?,
+            mlkem_seed: *mlkem_seed,
+            x25519_sk: *x25519_sk,
         })
     }
 
@@ -82,9 +90,8 @@ impl HybridSecret {
     }
 
     pub fn public(&self) -> HybridPublic {
-        let mut seed = ml_kem::Seed::from(self.mlkem_seed);
+        let seed = Zeroizing::new(ml_kem::Seed::from(self.mlkem_seed));
         let (_dk, ek) = MlKem1024::from_seed(&seed);
-        seed.as_mut_slice().zeroize();
         let x = StaticSecret::from(self.x25519_sk);
         HybridPublic {
             mlkem_ek: ek_bytes(&ek),
@@ -105,7 +112,9 @@ fn combine(
     ct: &HybridCiphertext,
     pk: &HybridPublic,
     context: &[u8],
-) -> SecureBuf {
+) -> Result<SecureBuf> {
+    let ctx_len = u32::try_from(context.len())
+        .map_err(|_| PassError::InvalidInput("hybrid kem context exceeds u32::MAX".into()))?;
     let mut ikm = SecureBuf::zeroed(ss_mlkem.len() + ss_x25519.len());
     ikm.as_mut_slice()[..ss_mlkem.len()].copy_from_slice(ss_mlkem);
     ikm.as_mut_slice()[ss_mlkem.len()..].copy_from_slice(ss_x25519);
@@ -115,44 +124,44 @@ fn combine(
     transcript.update(ct.x25519_eph_pk);
     transcript.update(&pk.mlkem_ek);
     transcript.update(pk.x25519_pk);
-    transcript.update((context.len() as u32).to_be_bytes());
+    transcript.update(ctx_len.to_be_bytes());
     transcript.update(context);
     let info = transcript.finalize();
     let hk = Hkdf::<Sha512>::new(Some(HYBRID_LABEL), ikm.as_slice());
     let mut out = SecureBuf::zeroed(64);
     hk.expand(&info, out.as_mut_slice()).expect("64 <= 255*64");
-    out
+    Ok(out)
 }
 
 /// Encapsulates a fresh 64-byte hybrid shared secret to `pk`.
 pub fn encapsulate(pk: &HybridPublic, context: &[u8]) -> Result<(HybridCiphertext, SecureBuf)> {
     use ml_kem::TryKeyInit;
+    if pk.mlkem_ek.len() != MLKEM1024_EK_LEN {
+        return Err(PassError::Format("ml-kem encapsulation key length".into()));
+    }
+    if ct_is_all_zero(&pk.x25519_pk) {
+        return Err(PassError::InvalidInput("x25519 zero public key".into()));
+    }
+    let _ = u32::try_from(context.len())
+        .map_err(|_| PassError::InvalidInput("hybrid kem context exceeds u32::MAX".into()))?;
     let ek = <MlKem1024 as Kem>::EncapsulationKey::new_from_slice(&pk.mlkem_ek)
         .map_err(|_| PassError::Format("ml-kem encapsulation key".into()))?;
-    let (ct, mut ss_mlkem) = ek.encapsulate();
-    let mut eph_bytes: [u8; 32] = match random_array() {
-        Ok(b) => b,
-        Err(e) => {
-            ss_mlkem.as_mut_slice().zeroize();
-            return Err(e);
-        }
-    };
-    let eph = StaticSecret::from(eph_bytes);
-    eph_bytes.zeroize();
+    let kem_rand = Zeroizing::new(random_array::<32>()?);
+    let (ct, ss_mlkem_raw) = ek.encapsulate_deterministic(&(*kem_rand).into());
+    let ss_mlkem = Zeroizing::new(ss_mlkem_raw);
+    let eph_bytes = Zeroizing::new(random_array::<32>()?);
+    let eph = StaticSecret::from(*eph_bytes);
     let eph_pub = XPublic::from(&eph).to_bytes();
     let shared = eph.diffie_hellman(&XPublic::from(pk.x25519_pk));
     if !shared.was_contributory() {
-        ss_mlkem.as_mut_slice().zeroize();
         return Err(PassError::Crypto("x25519 non-contributory"));
     }
     let hct = HybridCiphertext {
         mlkem_ct: ct.to_vec(),
         x25519_eph_pk: eph_pub,
     };
-    let mut ss_x = shared.to_bytes();
-    let out = combine(&ss_mlkem, &ss_x, &hct, pk, context);
-    ss_x.zeroize();
-    ss_mlkem.as_mut_slice().zeroize();
+    let ss_x = Zeroizing::new(shared.to_bytes());
+    let out = combine(ss_mlkem.as_slice(), ss_x.as_slice(), &hct, pk, context)?;
     Ok((hct, out))
 }
 
@@ -163,27 +172,25 @@ pub fn decapsulate(sk: &HybridSecret, ct: &HybridCiphertext, context: &[u8]) -> 
     if ct.mlkem_ct.len() != MLKEM1024_CT_LEN {
         return Err(PassError::Format("ml-kem ciphertext length".into()));
     }
-    let mut seed = ml_kem::Seed::from(sk.mlkem_seed);
+    let _ = u32::try_from(context.len())
+        .map_err(|_| PassError::InvalidInput("hybrid kem context exceeds u32::MAX".into()))?;
+    let seed = Zeroizing::new(ml_kem::Seed::from(sk.mlkem_seed));
     let (dk, ek) = MlKem1024::from_seed(&seed);
-    seed.as_mut_slice().zeroize();
-    let mut ss_mlkem = dk
-        .decapsulate_slice(&ct.mlkem_ct)
-        .map_err(|_| PassError::Format("ml-kem ciphertext".into()))?;
+    let ss_mlkem = Zeroizing::new(
+        dk.decapsulate_slice(&ct.mlkem_ct)
+            .map_err(|_| PassError::Format("ml-kem ciphertext".into()))?,
+    );
     let x = StaticSecret::from(sk.x25519_sk);
     let shared = x.diffie_hellman(&XPublic::from(ct.x25519_eph_pk));
     if !shared.was_contributory() {
-        ss_mlkem.as_mut_slice().zeroize();
         return Err(PassError::Tampered("x25519 non-contributory".into()));
     }
     let pk = HybridPublic {
         mlkem_ek: ek_bytes(&ek),
         x25519_pk: XPublic::from(&x).to_bytes(),
     };
-    let mut ss_x = shared.to_bytes();
-    let out = combine(&ss_mlkem, &ss_x, ct, &pk, context);
-    ss_x.zeroize();
-    ss_mlkem.as_mut_slice().zeroize();
-    Ok(out)
+    let ss_x = Zeroizing::new(shared.to_bytes());
+    combine(ss_mlkem.as_slice(), ss_x.as_slice(), ct, &pk, context)
 }
 
 /// ML-DSA-65 key pair derived deterministically from a 32-byte seed ξ (FIPS 204 Alg. 6).
@@ -223,7 +230,7 @@ impl MlDsaKeypair {
                 "ml-dsa context exceeds 255 bytes".into(),
             ));
         }
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        let mut rng = getrandom::SysRng;
         let sig = self
             .sk
             .expanded_key()

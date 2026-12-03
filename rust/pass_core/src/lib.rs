@@ -166,4 +166,42 @@ mod cycle2_regressions {
         let hits = anti_tamper::parse_mountinfo_anomalies(mi);
         assert!(!hits.is_empty());
     }
+
+    #[test]
+    fn fix1200_agent_a_cycle04_pass_core_regressions() {
+        // [A-349] integrity_kdf rejects control characters & whitespace in boot_state
+        let bad_ctx = integrity_kdf::PersistentIntegrityContext {
+            signing_pin_hex: "aa".repeat(32),
+            device_locked: true,
+            boot_state: "VERIFIED\nFAKE".into(),
+        };
+        assert!(integrity_kdf::derive_persistent_key(&[0x11u8; 32], &bad_ctx, "dom").is_err());
+
+        // [A-358] password_judge rejects excessive blocklist entries cleanly
+        let too_many: Vec<String> = (0..4_100).map(|_| "aa".repeat(32)).collect();
+        assert!(password_judge::BlockList::from_hex(&"22".repeat(32), &too_many).is_err());
+
+        // [A-364] audit_log rejects non-regular file (directory) fail-closed
+        let dir_path = std::env::temp_dir();
+        assert!(audit_log::load_entries(&dir_path).is_err());
+        assert!(audit_log::append_entry(
+            &dir_path,
+            &[0x33u8; 32],
+            1,
+            1,
+            "EVT",
+            "ok",
+            "L1",
+            "ok",
+            "",
+        )
+        .is_err());
+
+        // [A-347] container rejects truncated / non-magic stream cleanly
+        assert!(crypto::container::ContainerReader::open(
+            Cursor::new(b"BADMAGIC".to_vec()),
+            &[0x44u8; 32]
+        )
+        .is_err());
+    }
 }

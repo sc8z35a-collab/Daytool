@@ -106,15 +106,30 @@ impl LockDuration {
                 "current round must be >= 1".into(),
             ));
         }
+        let delta = self.delta_rounds();
+        if delta == 0 {
+            return Err(RocinError::InvalidInput(
+                "lock duration delta_rounds must be >= 1".into(),
+            ));
+        }
         let unlock = current_round
-            .checked_add(self.delta_rounds())
+            .checked_add(delta)
             .ok_or_else(|| RocinError::InvalidInput("unlock round overflow".into()))?;
-        unlock
-            .saturating_sub(1)
-            .checked_mul(DRAND_PERIOD_SEC)
-            .and_then(|s| DRAND_GENESIS_TIME.checked_add(s))
+        checked_quicknet_round_to_unix(unlock)
             .ok_or_else(|| RocinError::InvalidInput("unlock timestamp overflow".into()))?;
         Ok(unlock)
+    }
+}
+
+/// Checked conversion of a `drand quicknet` round number (`>= 1`) to its canonical Unix timestamp
+/// (UTC seconds). Returns `None` on `round == 0` or `u64` overflow.
+pub const fn checked_quicknet_round_to_unix(round: u64) -> Option<u64> {
+    if round == 0 {
+        return None;
+    }
+    match (round - 1).checked_mul(DRAND_PERIOD_SEC) {
+        Some(offset) => DRAND_GENESIS_TIME.checked_add(offset),
+        None => None,
     }
 }
 
@@ -219,6 +234,21 @@ impl GeometryTier {
 
     pub const fn max_k_per_stripe(self) -> usize {
         64
+    }
+
+    /// Physical RS(16,16) Superblock body capacity in bytes (`16 * ((sb_len - 192) / 32)`).
+    pub const fn max_superblock_body_capacity(self) -> usize {
+        16 * ((self.superblock_len() - 192) / 32)
+    }
+
+    /// Maximum number of Super-Stripes whose 32-byte Merkle roots can physically fit inside
+    /// a tier's RS(16,16) Superblock body alongside fixed metadata, IBE slot, and 2FA slots.
+    pub const fn max_super_stripes(self) -> u64 {
+        match self {
+            Self::Micro => 48,
+            Self::Standard => 240,
+            Self::LargeVideo => 1008,
+        }
     }
 }
 
@@ -374,8 +404,7 @@ impl CapsuleGeometry {
 
     /// Reconstructs and validates geometry from stored header parameters.
     pub fn from_exact_params(tier: GeometryTier, padded_plain_len: u64) -> Result<Self> {
-        /// Matches `Superblock::deserialize_body` upper bound on `super_stripe_roots`.
-        const MAX_SUPER_STRIPES: u64 = 10_000;
+        let max_super_stripes = tier.max_super_stripes();
         let chunk_plain_len = tier.chunk_plain_len();
         let interleave_stripes = tier.interleave_stripes();
         let unit = (chunk_plain_len as u64)
@@ -393,9 +422,10 @@ impl CapsuleGeometry {
             .checked_mul(max_k_per_stripe as u64)
             .ok_or_else(|| RocinError::Format("max_chunks_per_super overflow".into()))?;
         let super_stripe_count = total_data_chunks.div_ceil(max_chunks_per_super);
-        if super_stripe_count == 0 || super_stripe_count > MAX_SUPER_STRIPES {
+        if super_stripe_count == 0 || super_stripe_count > max_super_stripes {
             return Err(RocinError::Format(format!(
-                "super_stripe_count {super_stripe_count} exceeds max {MAX_SUPER_STRIPES}"
+                "super_stripe_count {super_stripe_count} exceeds tier {} max {max_super_stripes}",
+                tier.name()
             )));
         }
         Ok(Self {

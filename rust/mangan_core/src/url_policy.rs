@@ -82,15 +82,31 @@ pub fn normalize_and_validate_url(
     raw: &str,
     allow_http_upgrade: bool,
 ) -> Result<SanitizedUrlVerdict> {
-    let trimmed = raw.trim();
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(ManganError::InvalidInput("url_contains_control_chars"));
+    }
+    let trimmed = raw.trim_matches(' ');
     if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
         return Err(ManganError::InvalidInput("url_empty_or_too_long"));
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(ManganError::InvalidInput("url_contains_control_chars"));
-    }
     if trimmed.contains('\\') {
         return Err(ManganError::InvalidInput("url_contains_backslash"));
+    }
+
+    // Require explicit `https://` or `http://` prefix and forbid triple-slash authority bypasses
+    // (`https:///@example.com`) as well as schemeless-slash forms (`https:example.com`).
+    let after_scheme = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err(ManganError::BlockedPolicy("disallowed_url_scheme"));
+    };
+    if after_scheme.starts_with('/') {
+        return Err(ManganError::InvalidInput("url_malformed_authority"));
     }
 
     let mut parsed =
@@ -114,10 +130,6 @@ pub fn normalize_and_validate_url(
 
     // Reject any userinfo including empty userinfo (`https://@example.com`), which `url` parses
     // with empty username and `password() == None` while still containing `@` in the authority.
-    let after_scheme = trimmed
-        .find("://")
-        .map(|i| &trimmed[i + 3..])
-        .unwrap_or(trimmed);
     let authority_raw = after_scheme
         .split(['/', '?', '#'])
         .next()
@@ -216,8 +228,14 @@ pub fn normalize_and_validate_url(
 /// non-canonical IP literals (octal/hex/short-form IPv4), bracketed forbidden IPv6, and
 /// invalid/control/whitespace characters.
 pub fn validate_public_hostname(host: &str) -> Result<()> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() || trimmed.len() > 253 {
+    if host
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(ManganError::InvalidInput("hostname_contains_invalid_chars"));
+    }
+    let trimmed = host.trim_matches(' ');
+    if trimmed.is_empty() || trimmed.len() > 254 {
         return Err(ManganError::InvalidInput("invalid_hostname_length"));
     }
     if trimmed
@@ -333,7 +351,7 @@ pub fn validate_resolved_ip(ip: IpAddr) -> Result<()> {
 }
 
 /// Returns `true` for any non-globally-routable IPv4 or IPv6 address (RFC1918, loopback,
-/// CGNAT 100.64.0.0/10, link-local, multicast, broadcast, documentation, ULA, IPv4-mapped private).
+/// CGNAT 100.64.0.0/10, link-local, multicast, broadcast, documentation, ULA, IPv4-mapped).
 pub fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_forbidden_ipv4(v4),
@@ -362,34 +380,35 @@ fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
 }
 
 fn is_forbidden_ipv6(v6: Ipv6Addr) -> bool {
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return is_forbidden_ipv4(mapped);
-    }
     let segs = v6.segments();
     // Allowlist IANA Global Unicast (2000::/3). Everything outside 2000::/3 (loopback ::1,
-    // unspecified ::, IPv4-compat ::/96, IPv4-translated ::ffff:0:0/96, NAT64 64:ff9b::/96,
+    // unspecified ::, IPv4-compat ::/96, IPv4-mapped ::ffff:0:0/96 per RFC 6890, NAT64 64:ff9b::/96,
     // discard 100::/64, ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast
     // ff00::/8, and all IANA-reserved space) is rejected by default.
     if (segs[0] & 0xe000) != 0x2000 {
         return true;
     }
     let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000; // 2001::/32 Teredo tunneling
+    let is_ietf_anycast = segs[0] == 0x2001 && segs[1] == 0x0001; // 2001:1::/32 IETF protocol anycast (RFC 7723)
     let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000; // 2001:2::/48
     let is_amt = segs[0] == 0x2001 && segs[1] == 0x0003; // 2001:3::/32 AMT (RFC 7450)
     let is_as112_v6 = segs[0] == 0x2001 && segs[1] == 0x0004 && segs[2] == 0x0112; // 2001:4:112::/48 AS112-v6
     let is_eid = segs[0] == 0x2001 && segs[1] == 0x0005; // 2001:5::/32 EID Space
     let is_orchid =
         segs[0] == 0x2001 && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020); // 2001:10::/28 & 2001:20::/28
+    let is_drone_rid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0030; // 2001:30::/28 Drone Remote ID (RFC 9374)
     let is_documentation = (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32
         || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0x0000); // 3fff::/20 (RFC 9637)
     let is_6to4 = segs[0] == 0x2002; // 2002::/16 deprecated 6to4 relay
 
     is_teredo
+        || is_ietf_anycast
         || is_benchmarking
         || is_amt
         || is_as112_v6
         || is_eid
         || is_orchid
+        || is_drone_rid
         || is_documentation
         || is_6to4
 }
@@ -409,17 +428,50 @@ pub fn approximate_registrable_domain(host: &str) -> String {
     if clean.starts_with('[') || clean.parse::<IpAddr>().is_ok() {
         return clean;
     }
-    let parts: Vec<&str> = clean.split('.').collect();
+    let parts: Vec<&str> = clean.split('.').filter(|p| !p.is_empty()).collect();
     if parts.len() <= 2 {
-        return clean;
+        return parts.join(".");
     }
-    // Common Japanese and international two-level public suffixes.
+    // Common Japanese, international, and multi-tenant hosting public suffixes.
     let last2 = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
     const MULTI_PART_SUFFIXES: &[&str] = &[
-        "co.jp", "ne.jp", "or.jp", "org.jp", "go.jp", "ac.jp", "ed.jp", "gr.jp", "lg.jp", "co.uk",
-        "org.uk", "gov.uk", "ac.uk", "net.uk", "me.uk", "com.au", "net.au", "org.au", "co.nz",
-        "com.br", "com.cn", "co.kr", "com.tw", "com.hk", "com.sg", "co.in", "co.za", "com.mx",
-        "com.id", "com.tr", "com.ar",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "go.jp",
+        "ac.jp",
+        "ad.jp",
+        "ed.jp",
+        "gr.jp",
+        "lg.jp",
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "net.uk",
+        "me.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "co.nz",
+        "com.br",
+        "com.cn",
+        "co.kr",
+        "com.tw",
+        "com.hk",
+        "com.sg",
+        "co.in",
+        "co.za",
+        "com.mx",
+        "com.id",
+        "com.tr",
+        "com.ar",
+        "github.io",
+        "pages.dev",
+        "appspot.com",
+        "blogspot.com",
+        "herokuapp.com",
+        "workers.dev",
     ];
     if MULTI_PART_SUFFIXES.contains(&last2.as_str()) && parts.len() >= 3 {
         format!(

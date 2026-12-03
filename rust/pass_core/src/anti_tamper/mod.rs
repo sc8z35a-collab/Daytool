@@ -89,7 +89,14 @@ unsafe fn sys3(n: libc::c_long, a0: usize, a1: usize, a2: usize) -> isize {
     any(target_arch = "aarch64", target_arch = "x86_64")
 )))]
 unsafe fn sys3(n: libc::c_long, a0: usize, a1: usize, a2: usize) -> isize {
-    libc::syscall(n, a0, a1, a2) as isize
+    let r = libc::syscall(n, a0, a1, a2) as isize;
+    if r == -1 {
+        -(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO) as isize)
+    } else {
+        r
+    }
 }
 
 pub const DIRECT_SYSCALLS: bool = cfg!(all(
@@ -123,11 +130,12 @@ fn raw_close(fd: i32) {
     }
 }
 
-/// Reads a (small, /proc) file with raw syscalls.
+/// Reads a (small, /proc) file with raw syscalls; fails closed (`None`) on any read error.
 pub fn raw_read_file(path: &str, limit: usize) -> Option<Vec<u8>> {
     let fd = raw_open(path, libc::O_RDONLY | libc::O_CLOEXEC)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut failed = false;
     while out.len() < limit {
         let want = (limit - out.len()).min(buf.len());
         // SAFETY: buf is valid for writes of `want` bytes.
@@ -135,13 +143,26 @@ pub fn raw_read_file(path: &str, limit: usize) -> Option<Vec<u8>> {
         if n == -(libc::EINTR as isize) {
             continue;
         }
-        if n <= 0 {
+        if n < 0 {
+            failed = true;
             break;
         }
-        out.extend_from_slice(&buf[..n as usize]);
+        if n == 0 {
+            break;
+        }
+        let n_usize = n as usize;
+        if out.try_reserve(n_usize).is_err() {
+            failed = true;
+            break;
+        }
+        out.extend_from_slice(&buf[..n_usize]);
     }
     raw_close(fd);
-    Some(out)
+    if failed {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 /// Directory entry names with raw `getdents64`.
@@ -277,7 +298,7 @@ fn unescape_mountinfo(field: &str) -> String {
         .replace("\\134", "\\")
 }
 
-/// Pure parser for `/proc/self/mountinfo` detecting overlayfs / root-module bind mounts.
+/// Pure parser for `/proc/self/mountinfo` detecting overlayfs / tmpfs / root-module bind mounts.
 pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
     const SYSTEM_TARGETS: &[&str] = &["/system", "/vendor", "/product", "/apex", "/odm"];
     const SUSPICIOUS_TOKENS: &[&str] = &[
@@ -301,22 +322,28 @@ pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
         if left_fields.len() < 5 || right_fields.len() < 2 {
             continue;
         }
+        let mount_root = unescape_mountinfo(left_fields[3]);
         let mount_point = unescape_mountinfo(left_fields[4]);
+        let mount_opts = unescape_mountinfo(left_fields.get(5).copied().unwrap_or(""));
         let fs_type = right_fields[0];
         let mount_source = unescape_mountinfo(right_fields[1]);
         let super_opts = unescape_mountinfo(right_fields.get(2).copied().unwrap_or(""));
 
+        let is_system_target = SYSTEM_TARGETS
+            .iter()
+            .any(|p| mount_point == *p || mount_point.starts_with(&format!("{p}/")));
+
         let mut marker: Option<String> = None;
         if let Some(tok) = SUSPICIOUS_TOKENS.iter().find(|t| {
-            mount_source.contains(**t) || super_opts.contains(**t) || mount_point.contains(**t)
+            mount_root.contains(**t)
+                || mount_point.contains(**t)
+                || mount_opts.contains(**t)
+                || mount_source.contains(**t)
+                || super_opts.contains(**t)
         }) {
             marker = Some(format!("mount:{tok}@{mount_point}"));
-        } else if fs_type == "overlay"
-            && SYSTEM_TARGETS
-                .iter()
-                .any(|p| mount_point == *p || mount_point.starts_with(&format!("{p}/")))
-        {
-            marker = Some(format!("overlay:{mount_point}"));
+        } else if (fs_type == "overlay" || fs_type == "tmpfs") && is_system_target {
+            marker = Some(format!("{fs_type}:{mount_point}"));
         }
         if let Some(m) = marker {
             if !hits.iter().any(|h| h == &m) {
@@ -352,7 +379,8 @@ fn is_benign_art_jit_mapping(lower_path: &str) -> bool {
         && !lower_path.contains("frida")
 }
 
-/// Pure parser for `/proc/self/maps` detecting anonymous `rwxp`/`rwxs` shellcode mappings and executable `memfd:` regions.
+/// Pure parser for `/proc/self/maps` detecting writable+executable (`w+x`) shellcode mappings,
+/// executable `memfd:` regions, and executable payloads mapped from `/data/local/tmp/`.
 pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
     let mut hits = Vec::new();
     for line in text.lines() {
@@ -372,26 +400,25 @@ pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
             }
             continue;
         }
-        if perms == "rwxp" || perms == "rwxs" {
-            let is_benign_jit = is_benign_art_jit_mapping(&lower_path);
-            if !is_benign_jit
-                && (lower_path.is_empty()
-                    || lower_path.starts_with("[anon")
-                    || lower_path.contains("frida")
-                    || lower_path.contains("/data/local/tmp/"))
-            {
-                let tag = if lower_path.is_empty() {
-                    if perms == "rwxp" {
-                        "anon_rwxp".to_string()
-                    } else {
-                        format!("anon_{perms}")
-                    }
+        if perms.contains('x') && lower_path.contains("/data/local/tmp/") {
+            let tag = format!("exec_tmp:{perms}:{lower_path}");
+            if !hits.iter().any(|h| h == &tag) {
+                hits.push(tag);
+            }
+            continue;
+        }
+        if perms.contains('w') && perms.contains('x') && !is_benign_art_jit_mapping(&lower_path) {
+            let tag = if lower_path.is_empty() {
+                if perms == "rwxp" {
+                    "anon_rwxp".to_string()
                 } else {
-                    format!("{perms}:{lower_path}")
-                };
-                if !hits.iter().any(|h| h == &tag) {
-                    hits.push(tag);
+                    format!("anon_{perms}")
                 }
+            } else {
+                format!("{perms}:{lower_path}")
+            };
+            if !hits.iter().any(|h| h == &tag) {
+                hits.push(tag);
             }
         }
     }
@@ -447,12 +474,18 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     const MAX_CD_ENTRIES: usize = 65_535;
     let mut f = File::open(apk)?;
     let len = f.seek(SeekFrom::End(0))?;
+    if len < 22 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "APK too small for EOCD",
+        ));
+    }
     let tail_len = len.min(65_557);
     f.seek(SeekFrom::Start(len - tail_len))?;
     let mut tail = vec![0u8; tail_len as usize];
     f.read_exact(&mut tail)?;
     let mut eocd_opt = None;
-    for pos in (0..=tail.len().saturating_sub(22)).rev() {
+    for pos in (0..=tail.len() - 22).rev() {
         if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
             let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
             if pos + 22 + comment_len == tail.len() {
@@ -463,6 +496,7 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     }
     let eocd = eocd_opt
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "no valid EOCD"))?;
+    let eocd_abs_off = (len - tail_len) + eocd as u64;
     let e = &tail[eocd..];
     let disk = u16::from_le_bytes([e[4], e[5]]);
     let cd_disk = u16::from_le_bytes([e[6], e[7]]);
@@ -482,16 +516,30 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
     }
     let cd_size = cd_size_raw as u64;
     let cd_off = cd_off_raw as u64;
-    if cd_size > MAX_CENTRAL_DIR_BYTES || cd_off.checked_add(cd_size).is_none_or(|end| end > len) {
+    if cd_size > MAX_CENTRAL_DIR_BYTES
+        || cd_off
+            .checked_add(cd_size)
+            .is_none_or(|end| end > eocd_abs_off)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "central directory out of range",
         ));
     }
     f.seek(SeekFrom::Start(cd_off))?;
-    let mut cd = vec![0u8; cd_size as usize];
+    let cd_size_usize = usize::try_from(cd_size).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "central directory too large",
+        )
+    })?;
+    let mut cd = Vec::new();
+    cd.try_reserve_exact(cd_size_usize)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "cd alloc failed"))?;
+    cd.resize(cd_size_usize, 0u8);
     f.read_exact(&mut cd)?;
-    let mut entries: Vec<(String, u64, u64)> = Vec::new();
+    // (name, local_offset, comp_size, comp_method, crc32)
+    let mut entries: Vec<(String, u64, u64, u16, u32)> = Vec::new();
     let mut seen_names = std::collections::HashSet::<String>::new();
     let mut dex_files = 0usize;
     let mut native_libs = 0usize;
@@ -511,6 +559,8 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
                 "malformed central directory entry",
             ));
         }
+        let method = u16::from_le_bytes([cd[p + 10], cd[p + 11]]);
+        let crc32 = u32::from_le_bytes([cd[p + 16], cd[p + 17], cd[p + 18], cd[p + 19]]);
         let csize_raw = u32::from_le_bytes([cd[p + 20], cd[p + 21], cd[p + 22], cd[p + 23]]);
         let nlen = u16::from_le_bytes([cd[p + 28], cd[p + 29]]) as usize;
         let xlen = u16::from_le_bytes([cd[p + 30], cd[p + 31]]) as usize;
@@ -555,15 +605,16 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
             } else if is_so {
                 native_libs += 1;
             }
-            entries.push((name, loff, csize));
+            entries.push((name, loff, csize, method, crc32));
         }
         p = entry_end;
     }
-    entries.sort();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut fp = Sha256::new();
     fp.update(b"BPASS26/apk-fingerprint/v2");
     let mut manifest_sha256: Option<String> = None;
-    for (name, loff, csize) in &entries {
+    let mut max_entry_end = 0u64;
+    for (name, loff, csize, cd_method, cd_crc32) in &entries {
         let mut lh = [0u8; 30];
         f.seek(SeekFrom::Start(*loff))?;
         f.read_exact(&mut lh)?;
@@ -571,6 +622,22 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "bad local header",
+            ));
+        }
+        let lh_flags = u16::from_le_bytes([lh[6], lh[7]]);
+        let lh_method = u16::from_le_bytes([lh[8], lh[9]]);
+        let lh_crc32 = u32::from_le_bytes([lh[14], lh[15], lh[16], lh[17]]);
+        let lh_csize = u32::from_le_bytes([lh[18], lh[19], lh[20], lh[21]]) as u64;
+        if lh_method != *cd_method {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local header compression method mismatch",
+            ));
+        }
+        if (lh_flags & 0x0008) == 0 && (lh_csize != *csize || lh_crc32 != *cd_crc32) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local header metadata mismatch",
             ));
         }
         let nlen = u16::from_le_bytes([lh[26], lh[27]]) as usize;
@@ -596,12 +663,16 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "local header overflow")
             })?;
-        if data_off.checked_add(*csize).is_none_or(|end| end > cd_off) {
+        let data_end = data_off.checked_add(*csize).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "local entry overflow")
+        })?;
+        if data_end > cd_off {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "local entry out of range",
             ));
         }
+        max_entry_end = max_entry_end.max(data_end);
         f.seek(SeekFrom::Start(data_off))?;
         let mut h = Sha256::new();
         let mut left = *csize;
@@ -636,6 +707,12 @@ pub fn apk_fingerprint_detailed(apk: &Path) -> std::io::Result<ApkFingerprint> {
                 ));
             }
             let start = cd_off - total;
+            if start < max_entry_end {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "APK signing block overlaps entry data",
+                ));
+            }
             f.seek(SeekFrom::Start(start))?;
             let mut lead_size_bytes = [0u8; 8];
             f.read_exact(&mut lead_size_bytes)?;
@@ -699,7 +776,23 @@ pub fn run(apk: Option<&Path>, harden: bool) -> AntiTamperReport {
         Some(mi) => r.mount_hits = parse_mountinfo_anomalies(&String::from_utf8_lossy(&mi)),
         None => r.errors.push("mountinfo unreadable".into()),
     }
-    r.suspicious_threads = scan_threads();
+    let tids = raw_list_dir("/proc/self/task");
+    if tids.is_empty() {
+        r.errors.push("task unreadable".into());
+    } else {
+        for tid in tids {
+            if let Some(comm) = raw_read_file(&format!("/proc/self/task/{tid}/comm"), 256) {
+                let name = String::from_utf8_lossy(&comm).trim().to_string();
+                let lower = name.to_lowercase();
+                if lower.contains("gum-js-loop")
+                    || lower.contains("frida")
+                    || lower.contains("linjector")
+                {
+                    r.suspicious_threads.push(name);
+                }
+            }
+        }
+    }
     if harden {
         r.dumpable_disabled = set_non_dumpable();
     }

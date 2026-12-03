@@ -27,11 +27,14 @@ pub const MAX_PIPELINE_CACHE_BYTES: usize = 32 * 1024 * 1024; // 32 MiB cap
 
 type HmacSha256 = Hmac<Sha256>;
 
+const MAX_WAL_TOTAL_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024;
+
 fn validate_master_ikm(master_ikm: &[u8]) -> Result<()> {
     if master_ikm.len() < 32 {
         return Err(SimCodecError::Crypto("master_ikm must be >= 32 bytes"));
     }
-    if master_ikm.iter().all(|&b| b == 0) {
+    let acc = master_ikm.iter().fold(0u8, |a, &b| a | b);
+    if bool::from(subtle::ConstantTimeEq::ct_eq(&acc, &0u8)) {
         return Err(SimCodecError::Crypto("master_ikm must not be all-zero"));
     }
     Ok(())
@@ -72,11 +75,15 @@ pub fn seal_project_vault(
     aad.push(VAULT_VERSION);
     aad.extend_from_slice(project_id.as_bytes());
 
-    let mut body = Zeroizing::new(Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD));
+    let mut body = Zeroizing::new(Vec::new());
+    body.try_reserve_exact(plaintext.len() + DUAL_OVERHEAD)
+        .map_err(|_| SimCodecError::QuotaExceeded("vault seal allocation failed".into()))?;
     body.extend_from_slice(plaintext);
     key.seal_in_place(0, &aad, &mut body)?;
 
-    let mut out = Vec::with_capacity(6 + 32 + body.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(6 + 32 + body.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("vault output allocation failed".into()))?;
     out.extend_from_slice(VAULT_MAGIC);
     out.push(VAULT_VERSION);
     out.extend_from_slice(&salt);
@@ -108,9 +115,14 @@ pub fn open_project_vault(master_ikm: &[u8], project_id: &str, sealed: &[u8]) ->
     aad.push(VAULT_VERSION);
     aad.extend_from_slice(project_id.as_bytes());
 
-    let mut body = Zeroizing::new(sealed[38..].to_vec());
+    let mut body = Zeroizing::new(Vec::new());
+    body.try_reserve_exact(sealed.len() - 38)
+        .map_err(|_| SimCodecError::QuotaExceeded("vault open allocation failed".into()))?;
+    body.extend_from_slice(&sealed[38..]);
     key.open_in_place(0, &aad, &mut body)?;
-    Ok(SecureBuf::from_slice(&body))
+    let mut out = SecureBuf::try_zeroed(body.len())?;
+    out.as_mut_slice().copy_from_slice(&body);
+    Ok(out)
 }
 
 /// Creates a new `SBWL1` WAL file header with a fresh 32-byte random salt.
@@ -145,7 +157,7 @@ pub fn append_wal_record(
 ) -> Result<[u8; 32]> {
     validate_project_id(project_id)?;
     validate_master_ikm(master_ikm)?;
-    if seq == u64::MAX {
+    if seq >= MAX_WAL_RECORDS as u64 {
         return Err(SimCodecError::QuotaExceeded(
             "WAL sequence exhausted (nonce reuse prevented)".into(),
         ));
@@ -158,6 +170,11 @@ pub fn append_wal_record(
             "invalid SBWL1 WAL header".into(),
         ));
     }
+    if (seq == 0) != (wal_bytes.len() == WAL_HEADER_LEN) {
+        return Err(SimCodecError::InvalidInput(
+            "WAL sequence does not match stream state (nonce reuse prevented)".into(),
+        ));
+    }
     if command_payload.len() > MAX_WAL_COMMAND_BYTES {
         return Err(SimCodecError::QuotaExceeded("WAL command > 2 MiB".into()));
     }
@@ -166,11 +183,20 @@ pub fn append_wal_record(
     let key = DualKey::derive(master_ikm, salt, WAL_INFO);
     let aad = build_wal_aad(project_id, seq, prev_hash);
 
-    let mut ct = Zeroizing::new(Vec::with_capacity(command_payload.len() + DUAL_OVERHEAD));
+    let mut ct = Zeroizing::new(Vec::new());
+    ct.try_reserve_exact(command_payload.len() + DUAL_OVERHEAD)
+        .map_err(|_| SimCodecError::QuotaExceeded("WAL record allocation failed".into()))?;
     ct.extend_from_slice(command_payload);
     key.seal_in_place(seq, &aad, &mut ct)?;
     let ct_len_u32 = u32::try_from(ct.len())
         .map_err(|_| SimCodecError::QuotaExceeded("WAL record length overflow".into()))?;
+    let frame_bytes = 12usize
+        .checked_add(ct.len())
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| SimCodecError::QuotaExceeded("WAL frame size overflow".into()))?;
+    wal_bytes
+        .try_reserve(frame_bytes)
+        .map_err(|_| SimCodecError::QuotaExceeded("WAL append buffer allocation failed".into()))?;
 
     let start = wal_bytes.len();
     wal_bytes.extend_from_slice(&seq.to_le_bytes());
@@ -187,12 +213,31 @@ pub fn append_wal_record(
     Ok(next_hash)
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct WalReplayResult {
     pub commands: Vec<Vec<u8>>,
     pub last_hash: [u8; 32],
     pub valid_byte_len: usize,
     pub truncated_tail_recovered: bool,
+}
+
+impl std::fmt::Debug for WalReplayResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalReplayResult")
+            .field("command_count", &self.commands.len())
+            .field("commands", &"<redacted>")
+            .field("valid_byte_len", &self.valid_byte_len)
+            .field("truncated_tail_recovered", &self.truncated_tail_recovered)
+            .finish()
+    }
+}
+
+impl Drop for WalReplayResult {
+    fn drop(&mut self) {
+        for cmd in &mut self.commands {
+            cmd.zeroize();
+        }
+    }
 }
 
 /// Replays all intact `SBWL1` records in strict sequence + hash-chain order.
@@ -221,7 +266,8 @@ pub fn replay_wal(
     let mut cur = WAL_HEADER_LEN;
     let mut expected_seq = 0u64;
     let mut prev_hash = [0u8; 32];
-    let mut commands = Vec::new();
+    let mut commands: Vec<Zeroizing<Vec<u8>>> = Vec::new();
+    let mut total_plain_bytes: usize = 0;
     let mut truncated_tail_recovered = false;
 
     while cur < wal_bytes.len() {
@@ -232,6 +278,23 @@ pub fn replay_wal(
         }
         let remaining = wal_bytes.len() - cur;
         if remaining < 12 + DUAL_OVERHEAD + 4 {
+            if remaining >= 8 {
+                let seq = u64::from_le_bytes(wal_bytes[cur..cur + 8].try_into().unwrap());
+                if seq != expected_seq {
+                    return Err(SimCodecError::Tampered(format!(
+                        "SBWL1 sequence break in short tail: expected {expected_seq}, got {seq}"
+                    )));
+                }
+            }
+            if remaining >= 12 {
+                let ct_len =
+                    u32::from_le_bytes(wal_bytes[cur + 8..cur + 12].try_into().unwrap()) as usize;
+                if ct_len < DUAL_OVERHEAD || ct_len > max_ct_len {
+                    return Err(SimCodecError::Tampered(format!(
+                        "invalid SBWL1 ciphertext length {ct_len} in short tail at seq {expected_seq}"
+                    )));
+                }
+            }
             truncated_tail_recovered = true;
             break;
         }
@@ -242,16 +305,16 @@ pub fn replay_wal(
                 "invalid SBWL1 ciphertext length {ct_len} at seq {expected_seq}"
             )));
         }
+        if seq != expected_seq {
+            return Err(SimCodecError::Tampered(format!(
+                "SBWL1 sequence break: expected {expected_seq}, got {seq}"
+            )));
+        }
         let frame_total = 12usize
             .checked_add(ct_len)
             .and_then(|v| v.checked_add(4))
             .ok_or_else(|| SimCodecError::Tampered("SBWL1 frame size overflow".into()))?;
         if remaining < frame_total {
-            if seq != expected_seq {
-                return Err(SimCodecError::Tampered(format!(
-                    "SBWL1 sequence break in truncated tail: expected {expected_seq}, got {seq}"
-                )));
-            }
             // Crash-truncated tail record
             truncated_tail_recovered = true;
             break;
@@ -272,19 +335,23 @@ pub fn replay_wal(
             )));
         }
 
-        if seq != expected_seq {
-            return Err(SimCodecError::Tampered(format!(
-                "SBWL1 sequence break: expected {expected_seq}, got {seq}"
-            )));
+        let plain_len = ct_len - DUAL_OVERHEAD;
+        total_plain_bytes = total_plain_bytes
+            .checked_add(plain_len)
+            .ok_or_else(|| SimCodecError::QuotaExceeded("SBWL1 aggregate size overflow".into()))?;
+        if total_plain_bytes > MAX_WAL_TOTAL_PLAINTEXT_BYTES {
+            return Err(SimCodecError::QuotaExceeded(
+                "SBWL1 aggregate plaintext exceeds 64 MiB limit".into(),
+            ));
         }
 
         let ct_slice = &wal_bytes[cur + 12..crc_offset];
         let aad = build_wal_aad(project_id, seq, &prev_hash);
-        let mut pt = ct_slice.to_vec();
-        if let Err(e) = key.open_in_place(seq, &aad, &mut pt) {
-            pt.zeroize();
-            return Err(e.into());
-        }
+        let mut pt = Zeroizing::new(Vec::new());
+        pt.try_reserve_exact(ct_slice.len())
+            .map_err(|_| SimCodecError::QuotaExceeded("SBWL1 command allocation failed".into()))?;
+        pt.extend_from_slice(ct_slice);
+        key.open_in_place(seq, &aad, &mut pt)?;
 
         let mut hasher = Sha256::new();
         hasher.update(prev_hash);
@@ -299,8 +366,16 @@ pub fn replay_wal(
         cur += frame_total;
     }
 
+    let mut plain_commands = Vec::new();
+    plain_commands
+        .try_reserve_exact(commands.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("SBWL1 result allocation failed".into()))?;
+    for mut cmd in commands {
+        plain_commands.push(std::mem::take(&mut *cmd));
+    }
+
     Ok(WalReplayResult {
-        commands,
+        commands: plain_commands,
         last_hash: prev_hash,
         valid_byte_len: cur,
         truncated_tail_recovered,
@@ -308,11 +383,11 @@ pub fn replay_wal(
 }
 
 /// Derives a dedicated HMAC-SHA256 key for `VkPipelineCache` integrity verification.
-fn derive_pcache_hmac_key(master_ikm: &[u8]) -> Result<[u8; 32]> {
+fn derive_pcache_hmac_key(master_ikm: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
     validate_master_ikm(master_ikm)?;
     let hk = Hkdf::<Sha512>::new(Some(PCACHE_MAGIC), master_ikm);
-    let mut k = [0u8; 32];
-    hk.expand(PCACHE_INFO, &mut k)
+    let mut k = Zeroizing::new([0u8; 32]);
+    hk.expand(PCACHE_INFO, &mut *k)
         .map_err(|_| SimCodecError::Crypto("HKDF expand failed"))?;
     Ok(k)
 }
@@ -337,13 +412,15 @@ pub fn seal_pipeline_cache(
             "VkPipelineCache exceeds 32 MiB cap".into(),
         ));
     }
-    let mut key = derive_pcache_hmac_key(master_ikm)?;
+    let key = derive_pcache_hmac_key(master_ikm)?;
     let mut mac =
-        HmacSha256::new_from_slice(&key).map_err(|_| SimCodecError::Crypto("hmac init failed"))?;
+        HmacSha256::new_from_slice(&*key).map_err(|_| SimCodecError::Crypto("hmac init failed"))?;
     let raw_len_u32 = u32::try_from(raw_cache.len())
         .map_err(|_| SimCodecError::QuotaExceeded("VkPipelineCache length overflow".into()))?;
 
-    let mut out = Vec::with_capacity(5 + 1 + 16 + 12 + 4 + raw_cache.len() + 32);
+    let mut out = Vec::new();
+    out.try_reserve_exact(5 + 1 + 16 + 12 + 4 + raw_cache.len() + 32)
+        .map_err(|_| SimCodecError::QuotaExceeded("VkPipelineCache allocation failed".into()))?;
     out.extend_from_slice(PCACHE_MAGIC);
     out.push(1u8);
     out.extend_from_slice(pipeline_cache_uuid);
@@ -356,7 +433,6 @@ pub fn seal_pipeline_cache(
     mac.update(&out);
     let tag = mac.finalize().into_bytes();
     out.extend_from_slice(&tag);
-    key.zeroize();
     Ok(out)
 }
 
@@ -384,12 +460,11 @@ pub fn verify_pipeline_cache(
     }
 
     let payload_end = sealed.len() - 32;
-    let mut key = derive_pcache_hmac_key(master_ikm)?;
+    let key = derive_pcache_hmac_key(master_ikm)?;
     let mut mac =
-        HmacSha256::new_from_slice(&key).map_err(|_| SimCodecError::Crypto("hmac init failed"))?;
+        HmacSha256::new_from_slice(&*key).map_err(|_| SimCodecError::Crypto("hmac init failed"))?;
     mac.update(&sealed[..payload_end]);
     let expected_tag = mac.finalize().into_bytes();
-    key.zeroize();
 
     if !ct_eq(&expected_tag, &sealed[payload_end..]) {
         return Err(SimCodecError::Tampered(
@@ -422,5 +497,10 @@ pub fn verify_pipeline_cache(
         ));
     }
 
-    Ok(sealed[HDR_LEN..payload_end].to_vec())
+    let mut out = Vec::new();
+    out.try_reserve_exact(raw_len).map_err(|_| {
+        SimCodecError::QuotaExceeded("VkPipelineCache output allocation failed".into())
+    })?;
+    out.extend_from_slice(&sealed[HDR_LEN..payload_end]);
+    Ok(out)
 }

@@ -4,9 +4,10 @@
 
 use std::io::Cursor;
 
-use daytool_crypto_common::secure::{random_array, SecureBuf};
+use daytool_crypto_common::secure::{ct_eq, random_array, SecureBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
+use zeroize::Zeroize;
 
 use crate::archive::{
     decode_archive, encode_archive_unpadded, pad_archive_csprng, sanitize_item, ArchiveInputItem,
@@ -23,17 +24,46 @@ use crate::kdf::{
     unwrap_k_user_with_passphrase, unwrap_k_user_with_recovery, Argon2Config,
 };
 use crate::params::{
-    quicknet_round_to_unix, CapsuleGeometry, LockDuration, ProtectionMode, DRAND_CHAIN_HASH_HEX,
-    DRAND_DEFAULT_RELAYS, DRAND_NETWORK_ID, DRAND_PUBLIC_KEY_G2, DRAND_SCHEME_ID, FORMAT_VERSION,
-    MAX_MEDIA_SIZE_MULTIPLIER, MAX_TEXT_SIZE_MULTIPLIER,
+    checked_quicknet_round_to_unix, CapsuleGeometry, LockDuration, ProtectionMode,
+    DRAND_CHAIN_HASH, DRAND_CHAIN_HASH_HEX, DRAND_DEFAULT_RELAYS, DRAND_NETWORK_ID,
+    DRAND_PUBLIC_KEY_G2, DRAND_SCHEME_ID, FORMAT_VERSION,
 };
 use crate::signing::{
-    DualPqKeypair, DualPqPublicKey, DualPqSignature, CTX_MANIFEST_V1, CTX_WASM_V1,
+    DualPqKeypair, DualPqPublicKey, DualPqSignature, CTX_MANIFEST_V1, CTX_WASM_V1, MLDSA65_PK_LEN,
+    MLDSA65_SIG_LEN, SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN,
 };
 use crate::tlock_ibe::{
     seal_k_time_with_pk, unseal_quicknet_k_time, BlsfulBackend, PairingBackend,
 };
 use crate::zip64::{Zip64Reader, Zip64Writer};
+
+const MAX_SEAL_ITEMS: usize = 1024;
+const MAX_OPTIONAL_WASM_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CAPSULE_COPIES: usize = 32;
+const MAX_MEDIA_BUDGET_MUL: u128 = 3;
+const MAX_TEXT_BUDGET_MUL: u128 = 30;
+
+struct ZeroizingInputItems(Vec<ArchiveInputItem>);
+
+impl Drop for ZeroizingInputItems {
+    fn drop(&mut self) {
+        for it in &mut self.0 {
+            it.data.zeroize();
+        }
+    }
+}
+
+struct ZeroizingOptSheet(Option<[String; 4]>);
+
+impl Drop for ZeroizingOptSheet {
+    fn drop(&mut self) {
+        if let Some(ref mut lines) = self.0 {
+            for l in lines.iter_mut() {
+                l.zeroize();
+            }
+        }
+    }
+}
 
 /// Embedded single-source formal specification (`SPEC_V1.md`, Idea 6).
 pub const EMBEDDED_SPEC_V1_MD: &str = include_str!("../../../docs/rocintime/SPEC_V1.md");
@@ -194,26 +224,39 @@ pub fn seal_capsule_zip(
     raw_items: &[ArchiveInputItem],
     opts: SealOptions<'_>,
 ) -> Result<SealedCapsuleOutput> {
-    if raw_items.is_empty() {
-        return Err(RocinError::InvalidInput("no input items provided".into()));
+    if raw_items.is_empty() || raw_items.len() > MAX_SEAL_ITEMS {
+        return Err(RocinError::InvalidInput(
+            "input items count out of bounds (1..=1024)".into(),
+        ));
+    }
+    if let Some(wasm) = opts.optional_wasm {
+        if wasm.len() > MAX_OPTIONAL_WASM_BYTES {
+            return Err(RocinError::InvalidInput(
+                "optional_wasm exceeds 32 MiB limit".into(),
+            ));
+        }
     }
 
-    let items: Vec<ArchiveInputItem> = if opts.sanitize_media {
-        raw_items
-            .iter()
-            .map(sanitize_item)
-            .collect::<Result<Vec<_>>>()?
+    let items = ZeroizingInputItems(if opts.sanitize_media {
+        let mut out = Vec::with_capacity(raw_items.len());
+        for it in raw_items {
+            out.push(sanitize_item(it)?);
+        }
+        out
     } else {
         raw_items.to_vec()
-    };
+    });
 
-    let orig_content_bytes: u64 = items.iter().try_fold(0u64, |acc, i| {
+    let orig_content_bytes: u64 = items.0.iter().try_fold(0u64, |acc, i| {
         acc.checked_add(i.data.len() as u64)
             .ok_or_else(|| RocinError::Format("total input size overflow".into()))
     })?;
-    let is_text_only = items.iter().all(|i| i.entry_type == EntryType::TextUtf8);
+    let is_text_only = items.0.iter().all(|i| i.entry_type == EntryType::TextUtf8);
 
-    let mut archive_bytes = zeroize::Zeroizing::new(encode_archive_unpadded(&items)?);
+    let mut archive_bytes = zeroize::Zeroizing::new(encode_archive_unpadded(&items.0)?);
+    // Immediately wipe/drop plaintext input copies once encoded into the archive buffer.
+    drop(items);
+
     let geom = CapsuleGeometry::plan(
         archive_bytes.len() as u64,
         orig_content_bytes.max(1),
@@ -226,14 +269,15 @@ pub fn seal_capsule_zip(
     let unlock_round = opts
         .lock_duration
         .compute_unlock_round(opts.current_round)?;
-    let unlock_utc_sec = quicknet_round_to_unix(unlock_round);
+    let unlock_utc_sec = checked_quicknet_round_to_unix(unlock_round)
+        .ok_or_else(|| RocinError::InvalidInput("unlock timestamp overflow".into()))?;
     let capsule_id: [u8; 16] = random_array()?;
     let capsule_salt: [u8; 32] = random_array()?;
 
     let beacon_pk = opts.beacon_pk_g2_override.unwrap_or(DRAND_PUBLIC_KEY_G2);
     let (k_time, timelock_ct) = seal_k_time_with_pk(&beacon_pk, unlock_round)?;
 
-    let (protection_mode, k_user_opt, user_slots, recovery_sheet) = match opts.secret {
+    let (protection_mode, k_user_opt, user_slots, mut recovery_sheet_guard) = match opts.secret {
         SealSecret::TwoFactorPassphrase { passphrase, argon2 } => {
             let (k_user, rc_secret, slots) =
                 create_zero_oracle_slots(passphrase, k_time.as_slice(), &capsule_salt, argon2)?;
@@ -244,7 +288,7 @@ pub fn seal_capsule_zip(
                 ProtectionMode::TwoFactorAnd,
                 Some(k_user),
                 Some(slots),
-                Some(sheet),
+                ZeroizingOptSheet(Some(sheet)),
             )
         }
         SealSecret::TimelockOnly {
@@ -255,7 +299,12 @@ pub fn seal_capsule_zip(
                     "TimelockOnly mode requires explicit non-PQ/public-unlock consent".into(),
                 ));
             }
-            (ProtectionMode::TimelockOnly, None, None, None)
+            (
+                ProtectionMode::TimelockOnly,
+                None,
+                None,
+                ZeroizingOptSheet(None),
+            )
         }
     };
 
@@ -353,7 +402,15 @@ pub fn seal_capsule_zip(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| RocinError::Format(format!("manifest json error: {e}")))?;
 
-    let mut zip_bytes = Vec::with_capacity(rtime_bytes.len() + 64 * 1024);
+    let zip_cap = rtime_bytes
+        .len()
+        .checked_add(opts.optional_wasm.map_or(0, <[u8]>::len))
+        .and_then(|n| n.checked_add(64 * 1024))
+        .ok_or_else(|| RocinError::Format("ZIP buffer size overflow".into()))?;
+    let mut zip_bytes = Vec::new();
+    zip_bytes
+        .try_reserve_exact(zip_cap)
+        .map_err(|_| RocinError::Format("ZIP buffer allocation failed".into()))?;
     {
         let mut zw = Zip64Writer::new(Cursor::new(&mut zip_bytes));
         zw.write_bytes_entry("manifest.json", &manifest_bytes)?;
@@ -367,23 +424,23 @@ pub fn seal_capsule_zip(
         let _ = zw.finish()?;
     }
 
-    // Budget enforcement check (realistic thresholds: >= 60 KiB media <= 3.0x, >= 10 KiB text <= 30.0x).
+    // Budget enforcement check using exact u128 arithmetic (>= 60 KiB media <= 3x, >= 10 KiB text <= 30x).
     if opts.enforce_size_budget && opts.optional_wasm.is_none() {
         let actual = zip_bytes.len() as u64;
         if !is_text_only && orig_content_bytes >= 60 * 1024 {
-            let limit = (orig_content_bytes as f64 * MAX_MEDIA_SIZE_MULTIPLIER) as u64;
-            if actual > limit {
+            let limit_u128 = (orig_content_bytes as u128).saturating_mul(MAX_MEDIA_BUDGET_MUL);
+            if (actual as u128) > limit_u128 {
                 return Err(RocinError::BudgetExceeded {
                     actual_bytes: actual,
-                    limit_bytes: limit,
+                    limit_bytes: limit_u128.min(u64::MAX as u128) as u64,
                 });
             }
         } else if is_text_only && orig_content_bytes >= 10 * 1024 {
-            let limit = (orig_content_bytes as f64 * MAX_TEXT_SIZE_MULTIPLIER) as u64;
-            if actual > limit {
+            let limit_u128 = (orig_content_bytes as u128).saturating_mul(MAX_TEXT_BUDGET_MUL);
+            if (actual as u128) > limit_u128 {
                 return Err(RocinError::BudgetExceeded {
                     actual_bytes: actual,
-                    limit_bytes: limit,
+                    limit_bytes: limit_u128.min(u64::MAX as u128) as u64,
                 });
             }
         }
@@ -401,7 +458,7 @@ pub fn seal_capsule_zip(
     Ok(SealedCapsuleOutput {
         zip_bytes,
         manifest,
-        recovery_sheet,
+        recovery_sheet: recovery_sheet_guard.0.take(),
         readback_health,
     })
 }
@@ -413,17 +470,27 @@ fn checked_zip_entry_slice(zip_bytes: &[u8], data_offset: u64, size: u64) -> Opt
     zip_bytes.get(start..end)
 }
 
+fn ct_eq_hex_digest(actual: &[u8], expected_hex: &str) -> bool {
+    if expected_hex.len() != actual.len() * 2 {
+        return false;
+    }
+    let actual_hex = hex_encode(actual);
+    ct_eq(actual_hex.as_bytes(), expected_hex.as_bytes())
+}
+
 /// Mandatory full readback verification of an exported ZIP64 capsule.
 ///
-/// Verifies ZIP64 structure, CRC-32 of every entry, `manifest.json` consistency & optional
-/// Dual PQC signatures (manifest + WASM), `capsule.rtime` SHA-512, all 3 Superblock copies,
+/// Verifies ZIP64 structure, strict entry allowlist, CRC-32 of every entry, `manifest.json`
+/// consistency & optional Dual PQC signatures (manifest + WASM), `SPEC_V1.md`/`KAT_VECTORS.json`
+/// SHA-256 digests, `README_2036.txt` presence, `capsule.rtime` SHA-512, all 3 Superblock copies,
 /// and all Super-Stripe shard hashes!
 pub fn verify_capsule_zip_readback(
     zip_bytes: &[u8],
     trusted_pqc_pk: Option<&DualPqPublicKey>,
 ) -> Result<ContainerHealthReport> {
     let mut zr = Zip64Reader::open(Cursor::new(zip_bytes))?;
-    for entry in zr.entries().to_vec() {
+    let entry_list = zr.entries().to_vec();
+    for entry in &entry_list {
         if !zr.verify_entry_crc(&entry.name)? {
             return Err(RocinError::Tampered(format!(
                 "ZIP64 CRC-32 verification failed for {}",
@@ -435,6 +502,45 @@ pub fn verify_capsule_zip_readback(
     let manifest_raw = zr.read_entry_bytes("manifest.json", 4 * 1024 * 1024)?;
     let manifest: CapsuleManifest = serde_json::from_slice(&manifest_raw)
         .map_err(|e| RocinError::Format(format!("invalid manifest.json: {e}")))?;
+
+    // Strict ZIP entry allowlist: reject unexpected entries AND smuggled decryptor.wasm.
+    for entry in &entry_list {
+        match entry.name.as_str() {
+            "manifest.json" | "capsule.rtime" | "SPEC_V1.md" | "KAT_VECTORS.json"
+            | "README_2036.txt" => {}
+            "decryptor.wasm" => {
+                if manifest.core.embedded_wasm.is_none() {
+                    return Err(RocinError::Tampered(
+                        "unexpected decryptor.wasm entry when manifest omits embedded_wasm".into(),
+                    ));
+                }
+            }
+            other => {
+                return Err(RocinError::Tampered(format!(
+                    "unexpected ZIP entry outside Rocin'Time capsule allowlist: {other}"
+                )));
+            }
+        }
+    }
+
+    // Verify required companion documents and their manifest SHA-256 digests.
+    if zr.find_entry("README_2036.txt").is_none() {
+        return Err(RocinError::Format("missing README_2036.txt entry".into()));
+    }
+    let spec_bytes = zr.read_entry_bytes("SPEC_V1.md", 4 * 1024 * 1024)?;
+    let actual_spec_sha: [u8; 32] = Sha256::digest(&spec_bytes).into();
+    if !ct_eq_hex_digest(&actual_spec_sha, &manifest.core.spec_sha256_hex) {
+        return Err(RocinError::Tampered(
+            "SPEC_V1.md SHA-256 does not match manifest.json".into(),
+        ));
+    }
+    let kat_bytes = zr.read_entry_bytes("KAT_VECTORS.json", 4 * 1024 * 1024)?;
+    let actual_kat_sha: [u8; 32] = Sha256::digest(&kat_bytes).into();
+    if !ct_eq_hex_digest(&actual_kat_sha, &manifest.core.kat_sha256_hex) {
+        return Err(RocinError::Tampered(
+            "KAT_VECTORS.json SHA-256 does not match manifest.json".into(),
+        ));
+    }
 
     if let Some(pk) = trusted_pqc_pk {
         verify_manifest_dual_pqc(&manifest, pk)?;
@@ -453,7 +559,7 @@ pub fn verify_capsule_zip_readback(
         checked_zip_entry_slice(zip_bytes, rtime_info.data_offset, rtime_info.size)
             .ok_or_else(|| RocinError::Format("capsule.rtime slice out of ZIP bounds".into()))?;
     let actual_sha512: [u8; 64] = Sha512::digest(rtime_slice).into();
-    if hex_encode(&actual_sha512) != manifest.core.capsule_rtime_sha512_hex {
+    if !ct_eq_hex_digest(&actual_sha512, &manifest.core.capsule_rtime_sha512_hex) {
         return Err(RocinError::Tampered(
             "capsule.rtime SHA-512 does not match manifest.json".into(),
         ));
@@ -465,14 +571,14 @@ pub fn verify_capsule_zip_readback(
                 "embedded_wasm.filename must be decryptor.wasm".into(),
             ));
         }
-        let wasm_bytes = zr.read_entry_bytes(&wasm_meta.filename, 32 * 1024 * 1024)?;
+        let wasm_bytes = zr.read_entry_bytes(&wasm_meta.filename, MAX_OPTIONAL_WASM_BYTES)?;
         if wasm_meta.size_bytes != wasm_bytes.len() as u64 {
             return Err(RocinError::Tampered(
                 "embedded WASM byte length does not match manifest.json".into(),
             ));
         }
         let wasm_sha512: [u8; 64] = Sha512::digest(&wasm_bytes).into();
-        if hex_encode(&wasm_sha512) != wasm_meta.sha512_hex {
+        if !ct_eq_hex_digest(&wasm_sha512, &wasm_meta.sha512_hex) {
             return Err(RocinError::Tampered(
                 "embedded WASM SHA-512 mismatch".into(),
             ));
@@ -494,17 +600,35 @@ pub fn verify_capsule_zip_readback(
         }
     }
 
-    let health = inspect_container_health(rtime_slice)?;
     let loc = locate_or_carve_container(rtime_slice)?;
+    if loc.carved || loc.rtime_start != 0 || loc.rtime_len != rtime_slice.len() {
+        return Err(RocinError::Tampered(
+            "capsule.rtime entry contains leading/trailing garbage or required carving".into(),
+        ));
+    }
+    let health = inspect_container_health(rtime_slice)?;
     let expected_mode = match loc.superblock.protection_mode {
         ProtectionMode::TwoFactorAnd => "two-factor-and",
         ProtectionMode::TimelockOnly => "timelock-only",
     };
-    if hex_encode(&loc.superblock.capsule_merkle_root) != manifest.core.capsule_merkle_root_hex
-        || hex_encode(&loc.superblock.capsule_id) != manifest.core.capsule_id_hex
+    if !ct_eq_hex_digest(
+        &loc.superblock.capsule_merkle_root,
+        &manifest.core.capsule_merkle_root_hex,
+    ) || !ct_eq_hex_digest(&loc.superblock.capsule_id, &manifest.core.capsule_id_hex)
+        || loc.superblock.format_version != manifest.core.format_version
+        || loc.superblock.layer_depth != manifest.core.layer_depth
+        || loc.superblock.created_round != manifest.core.created_round
         || loc.superblock.unlock_round != manifest.core.unlock_round
+        || loc.superblock.unlock_utc_sec != manifest.core.unlock_utc_unix
         || loc.superblock.is_test_only_domain != manifest.core.is_test_only_domain
         || expected_mode != manifest.core.protection_mode
+        || loc.geometry.tier.name() != manifest.core.geometry_tier
+        || loc.geometry.chunk_plain_len != manifest.core.chunk_plain_bytes
+        || loc.geometry.interleave_stripes != manifest.core.interleave_stripes
+        || manifest.core.fec_redundancy_percent != 100
+        || manifest.core.beacon_network != DRAND_NETWORK_ID
+        || manifest.core.beacon_scheme != DRAND_SCHEME_ID
+        || manifest.core.beacon_chain_hash != DRAND_CHAIN_HASH_HEX
     {
         return Err(RocinError::Tampered(
             "Superblock metadata does not match manifest.json".into(),
@@ -518,19 +642,35 @@ pub fn verify_manifest_dual_pqc(
     manifest: &CapsuleManifest,
     trusted_pk: &DualPqPublicKey,
 ) -> Result<()> {
-    if let Some(ref pk_ml_hex) = manifest.manifest_signer_mldsa65_pk_hex {
-        let embedded_ml = hex_decode(pk_ml_hex)?;
-        if embedded_ml != trusted_pk.mldsa65_pk {
-            return Err(RocinError::SignatureInvalid(
-                "manifest signer ML-DSA-65 public key does not match trusted key",
-            ));
+    match (
+        &manifest.manifest_signer_mldsa65_pk_hex,
+        &manifest.manifest_signer_slh_dsa_pk_hex,
+    ) {
+        (Some(pk_ml_hex), Some(pk_slh_hex)) => {
+            if pk_ml_hex.len() != MLDSA65_PK_LEN * 2
+                || pk_slh_hex.len() != SLH_DSA_SHA2_128S_PK_LEN * 2
+            {
+                return Err(RocinError::SignatureInvalid(
+                    "manifest signer public key hex length mismatch",
+                ));
+            }
+            let embedded_ml = hex_decode(pk_ml_hex)?;
+            if !ct_eq(&embedded_ml, &trusted_pk.mldsa65_pk) {
+                return Err(RocinError::SignatureInvalid(
+                    "manifest signer ML-DSA-65 public key does not match trusted key",
+                ));
+            }
+            let embedded_slh = hex_decode(pk_slh_hex)?;
+            if !ct_eq(&embedded_slh, &trusted_pk.slh_dsa_pk) {
+                return Err(RocinError::SignatureInvalid(
+                    "manifest signer SLH-DSA public key does not match trusted key",
+                ));
+            }
         }
-    }
-    if let Some(ref pk_slh_hex) = manifest.manifest_signer_slh_dsa_pk_hex {
-        let embedded_slh = hex_decode(pk_slh_hex)?;
-        if embedded_slh != trusted_pk.slh_dsa_pk {
+        (None, None) => {}
+        _ => {
             return Err(RocinError::SignatureInvalid(
-                "manifest signer SLH-DSA public key does not match trusted key",
+                "incomplete manifest signer public key pair",
             ));
         }
     }
@@ -571,7 +711,25 @@ pub fn scrub_and_repair_capsule_zip(
     damaged_copies: &[&[u8]],
     optional_pqc_signer: Option<&DualPqKeypair>,
 ) -> Result<(Vec<u8>, usize, ContainerHealthReport)> {
-    let (repaired_rtime, sb, repaired_shards) = scrub_and_repair_containers(damaged_copies)?;
+    if damaged_copies.is_empty() || damaged_copies.len() > MAX_CAPSULE_COPIES {
+        return Err(RocinError::InvalidInput(
+            "damaged copies count out of bounds (1..=32)".into(),
+        ));
+    }
+    // Fast path: extract `capsule.rtime` directly via Zip64Reader when intact, falling back to
+    // raw bytes (carving) when the ZIP directory or entry span is damaged.
+    let mut rtime_views: Vec<&[u8]> = Vec::with_capacity(damaged_copies.len());
+    for &raw in damaged_copies {
+        let extracted = Zip64Reader::open(Cursor::new(raw)).ok().and_then(|zr| {
+            let info = zr.find_entry("capsule.rtime")?;
+            let view = checked_zip_entry_slice(raw, info.data_offset, info.size)?;
+            locate_or_carve_container(view).ok()?;
+            Some(view)
+        });
+        rtime_views.push(extracted.unwrap_or(raw));
+    }
+
+    let (repaired_rtime, sb, repaired_shards) = scrub_and_repair_containers(&rtime_views)?;
     let geom = sb.geometry()?;
     let rtime_sha512: [u8; 64] = Sha512::digest(&repaired_rtime).into();
     let spec_sha256: [u8; 32] = Sha256::digest(EMBEDDED_SPEC_V1_MD.as_bytes()).into();
@@ -629,7 +787,14 @@ pub fn scrub_and_repair_capsule_zip(
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| RocinError::Format(format!("manifest json error: {e}")))?;
 
-    let mut fresh_zip = Vec::with_capacity(repaired_rtime.len() + 64 * 1024);
+    let fresh_cap = repaired_rtime
+        .len()
+        .checked_add(64 * 1024)
+        .ok_or_else(|| RocinError::Format("scrubbed ZIP buffer size overflow".into()))?;
+    let mut fresh_zip = Vec::new();
+    fresh_zip
+        .try_reserve_exact(fresh_cap)
+        .map_err(|_| RocinError::Format("scrubbed ZIP buffer allocation failed".into()))?;
     {
         let mut zw = Zip64Writer::new(Cursor::new(&mut fresh_zip));
         zw.write_bytes_entry("manifest.json", &manifest_bytes)?;
@@ -675,8 +840,10 @@ pub fn merge_rescue_capsule_zips(
     lock_duration: LockDuration,
     beacon_pk_g2_override: Option<[u8; 96]>,
 ) -> Result<UnlockedCapsuleOutput> {
-    if zip_copies.is_empty() {
-        return Err(RocinError::InvalidInput("no ZIP copies provided".into()));
+    if zip_copies.is_empty() || zip_copies.len() > MAX_CAPSULE_COPIES {
+        return Err(RocinError::InvalidInput(
+            "ZIP copies count out of bounds (1..=32)".into(),
+        ));
     }
 
     let mut used_carving = false;
@@ -684,7 +851,9 @@ pub fn merge_rescue_capsule_zips(
     for &z in zip_copies {
         let extracted = Zip64Reader::open(Cursor::new(z)).ok().and_then(|zr| {
             let info = zr.find_entry("capsule.rtime")?;
-            checked_zip_entry_slice(z, info.data_offset, info.size)
+            let view = checked_zip_entry_slice(z, info.data_offset, info.size)?;
+            locate_or_carve_container(view).ok()?;
+            Some(view)
         });
         if let Some(view) = extracted {
             rtime_views.push(view);
@@ -701,6 +870,9 @@ pub fn merge_rescue_capsule_zips(
         .ok_or_else(|| {
             RocinError::Format("no valid Superblock found in any supplied copy".into())
         })?;
+    if loc.carved {
+        used_carving = true;
+    }
     let sb = &loc.superblock;
     if sb.is_test_only_domain != lock_duration.is_test_only() {
         return Err(RocinError::Tampered(
@@ -711,6 +883,14 @@ pub fn merge_rescue_capsule_zips(
         .timelock_slots
         .first()
         .ok_or_else(|| RocinError::Format("empty timelock_slots".into()))?;
+    if slot0.slot_type != 1
+        || slot0.chain_hash != DRAND_CHAIN_HASH
+        || slot0.unlock_round != sb.unlock_round
+    {
+        return Err(RocinError::Tampered(
+            "Superblock timelock slot 0 inconsistent with drand quicknet header".into(),
+        ));
+    }
 
     let k_time = if let Some(pk) = beacon_pk_g2_override {
         BlsfulBackend::ibe_unseal(&pk, slot0.unlock_round, round_sig_g1, &slot0.ciphertext)?
@@ -782,6 +962,13 @@ fn sig_to_hex(sig: &DualPqSignature) -> DualPqSigHex {
 }
 
 fn hex_to_sig(h: &DualPqSigHex) -> Result<DualPqSignature> {
+    if h.mldsa65_sig_hex.len() != MLDSA65_SIG_LEN * 2
+        || h.slh_dsa_sha2_128s_sig_hex.len() != SLH_DSA_SHA2_128S_SIG_LEN * 2
+    {
+        return Err(RocinError::SignatureInvalid(
+            "dual PQC signature hex length mismatch",
+        ));
+    }
     Ok(DualPqSignature {
         mldsa65_sig: hex_decode(&h.mldsa65_sig_hex)?,
         slh_dsa_sig: hex_decode(&h.slh_dsa_sha2_128s_sig_hex)?,

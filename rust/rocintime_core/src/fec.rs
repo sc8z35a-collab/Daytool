@@ -64,6 +64,7 @@ pub fn compute_capsule_merkle_root(super_stripe_roots: &[[u8; 32]]) -> [u8; 32] 
 const MAX_MERGE_COPIES: usize = 32;
 const MAX_INTERLEAVE_STRIPES: usize = 64;
 const MAX_TOTAL_SHARDS: usize = 262_144;
+const MAX_SHARD_LEN: usize = 16 * 1024 * 1024;
 
 fn checked_super_stripe_dims(
     interleave_stripes: usize,
@@ -79,9 +80,9 @@ fn checked_super_stripe_dims(
             "invalid FEC interleave_stripes or k_per_stripe".into(),
         ));
     }
-    if shard_len == 0 || shard_len % 2 != 0 {
+    if shard_len == 0 || shard_len % 2 != 0 || shard_len > MAX_SHARD_LEN {
         return Err(RocinError::InvalidInput(
-            "shard_len must be non-zero and even".into(),
+            "shard_len must be non-zero, even, and <= 16 MiB".into(),
         ));
     }
     let shards_per_stripe = k_per_stripe
@@ -164,8 +165,14 @@ pub fn encode_super_stripe(
         .collect::<Result<Vec<_>>>()?;
 
     let hash_table_bytes = total_shards * 32;
-    let mut wire_bytes = Vec::with_capacity(wire_len);
-    let mut shard_hashes = Vec::with_capacity(total_shards);
+    let mut wire_bytes = Vec::new();
+    wire_bytes
+        .try_reserve_exact(wire_len)
+        .map_err(|_| RocinError::Format("Super-Stripe wire allocation failed".into()))?;
+    let mut shard_hashes = Vec::new();
+    shard_hashes
+        .try_reserve_exact(total_shards)
+        .map_err(|_| RocinError::Format("Super-Stripe hash table allocation failed".into()))?;
 
     // Emit interleaved shards: for slot_in_stripe in 0..2K, for stripe in 0..I.
     for slot in 0..shards_per_stripe {
@@ -188,7 +195,10 @@ pub fn encode_super_stripe(
     let super_stripe_root = compute_hash_table_root(&shard_hashes);
 
     // Append 3x TMR copies of the shard hash table.
-    let mut hash_table_raw = Vec::with_capacity(hash_table_bytes);
+    let mut hash_table_raw = Vec::new();
+    hash_table_raw
+        .try_reserve_exact(hash_table_bytes)
+        .map_err(|_| RocinError::Format("TMR hash table buffer allocation failed".into()))?;
     for d in &shard_hashes {
         hash_table_raw.extend_from_slice(d);
     }
@@ -205,6 +215,26 @@ pub fn encode_super_stripe(
 
 fn leak_rs_err(_e: reed_solomon_simd::Error) -> &'static str {
     "reed-solomon-simd operation failed"
+}
+
+fn compute_hash_table_root_from_raw(raw: &[u8], total_shards: usize) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"RT1/super-stripe-hashes/v1");
+    h.update((total_shards as u64).to_be_bytes());
+    h.update(raw);
+    h.finalize().into()
+}
+
+fn parse_hashes(raw: &[u8], total_shards: usize) -> Result<Vec<[u8; 32]>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_shards)
+        .map_err(|_| RocinError::Format("TMR hash table allocation failed".into()))?;
+    for i in 0..total_shards {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&raw[i * 32..(i + 1) * 32]);
+        out.push(h);
+    }
+    Ok(out)
 }
 
 /// Recovers the authoritative shard hash table from its 3x TMR suffix using bitwise/bytewise
@@ -229,17 +259,19 @@ pub fn recover_tmr_hash_table(
     let c0 = &tmr_bytes[0..table_len];
     let c1 = &tmr_bytes[table_len..2 * table_len];
     let c2 = &tmr_bytes[2 * table_len..3 * table_len];
+    let all_equal = c0 == c1 && c1 == c2;
 
-    // Fast path: check if any individual copy matches expected_root directly.
+    // Fast path: stream-hash each copy BEFORE allocating Vec<[u8; 32]>.
     let copies = [c0, c1, c2];
     if let Some(root) = expected_root {
-        let all_equal = c0 == c1 && c1 == c2;
         for copy in copies {
-            let parsed = parse_hashes(copy, total_shards);
-            if daytool_crypto_common::secure::ct_eq(&compute_hash_table_root(&parsed), root) {
-                return Ok((parsed, !all_equal));
+            let root_i = compute_hash_table_root_from_raw(copy, total_shards);
+            if daytool_crypto_common::secure::ct_eq(&root_i, root) {
+                return Ok((parse_hashes(copy, total_shards)?, !all_equal));
             }
         }
+    } else if all_equal {
+        return Ok((parse_hashes(c0, total_shards)?, false));
     }
 
     // Bitwise majority vote across the 3 copies: (a & b) | (b & c) | (a & c).
@@ -248,35 +280,105 @@ pub fn recover_tmr_hash_table(
         .try_reserve_exact(table_len)
         .map_err(|_| RocinError::Format("TMR hash table allocation failed".into()))?;
     voted.resize(table_len, 0u8);
-    let mut any_diff = false;
     for i in 0..table_len {
         let a = c0[i];
         let b = c1[i];
         let c = c2[i];
-        if a != b || b != c {
-            any_diff = true;
-        }
         voted[i] = (a & b) | (b & c) | (a & c);
     }
-    let parsed = parse_hashes(&voted, total_shards);
     if let Some(root) = expected_root {
-        if !daytool_crypto_common::secure::ct_eq(&compute_hash_table_root(&parsed), root) {
+        let voted_root = compute_hash_table_root_from_raw(&voted, total_shards);
+        if !daytool_crypto_common::secure::ct_eq(&voted_root, root) {
             return Err(RocinError::Tampered(
                 "Super-Stripe TMR hash table failed Merkle root check".into(),
             ));
         }
     }
-    Ok((parsed, any_diff))
+    Ok((parse_hashes(&voted, total_shards)?, !all_equal))
 }
 
-fn parse_hashes(raw: &[u8], total_shards: usize) -> Vec<[u8; 32]> {
-    (0..total_shards)
-        .map(|i| {
-            let mut h = [0u8; 32];
-            h.copy_from_slice(&raw[i * 32..(i + 1) * 32]);
-            h
-        })
-        .collect()
+pub(crate) fn recover_tmr_slices(
+    tmr_copies: &[&[u8]],
+    total_shards: usize,
+    expected_root: Option<&[u8; 32]>,
+) -> Result<Vec<[u8; 32]>> {
+    // 1. Prefer any copy whose TMR table matches `expected_root` (or, when `expected_root` is
+    //    `None`, prefer a copy whose 3 TMR slices are unanimous before falling back to voted).
+    let mut fallback_unverified: Option<Vec<[u8; 32]>> = None;
+    for tmr in tmr_copies {
+        if let Ok((h, tmr_repaired)) = recover_tmr_hash_table(tmr, total_shards, expected_root) {
+            if expected_root.is_some() || !tmr_repaired {
+                return Ok(h);
+            }
+            if fallback_unverified.is_none() {
+                fallback_unverified = Some(h);
+            }
+        }
+    }
+    if let Some(h) = fallback_unverified {
+        return Ok(h);
+    }
+
+    // 2. Cross-copy bitwise majority vote across all `3 * tmr_copies.len()` TMR hash table slices.
+    if tmr_copies.len() >= 2 {
+        let table_len = total_shards
+            .checked_mul(32)
+            .ok_or_else(|| RocinError::Format("TMR hash table size overflow".into()))?;
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(tmr_copies.len() * 3);
+        for tmr in tmr_copies {
+            if tmr.len() == table_len * 3 {
+                slices.push(&tmr[0..table_len]);
+                slices.push(&tmr[table_len..2 * table_len]);
+                slices.push(&tmr[2 * table_len..3 * table_len]);
+            }
+        }
+        if slices.len() >= 6 {
+            let mut voted = Vec::new();
+            voted
+                .try_reserve_exact(table_len)
+                .map_err(|_| RocinError::Format("TMR cross-copy allocation failed".into()))?;
+            voted.resize(table_len, 0u8);
+            let total_votes = slices.len();
+            for i in 0..table_len {
+                let mut byte = 0u8;
+                for bit in 0..8u8 {
+                    let mask = 1u8 << bit;
+                    let mut ones = 0usize;
+                    for s in &slices {
+                        if (s[i] & mask) != 0 {
+                            ones += 1;
+                        }
+                    }
+                    if ones * 2 > total_votes {
+                        byte |= mask;
+                    }
+                }
+                voted[i] = byte;
+            }
+            if let Some(root) = expected_root {
+                let voted_root = compute_hash_table_root_from_raw(&voted, total_shards);
+                if daytool_crypto_common::secure::ct_eq(&voted_root, root) {
+                    return parse_hashes(&voted, total_shards);
+                }
+            } else {
+                return parse_hashes(&voted, total_shards);
+            }
+        }
+    }
+
+    Err(RocinError::Tampered(
+        "no copy contained a valid Super-Stripe TMR hash table".into(),
+    ))
+}
+
+fn recover_tmr_across_copies(
+    copies: &[&[u8]],
+    data_region_len: usize,
+    total_shards: usize,
+    expected_root: Option<&[u8; 32]>,
+) -> Result<Vec<[u8; 32]>> {
+    let tmr_copies: Vec<&[u8]> = copies.iter().map(|c| &c[data_region_len..]).collect();
+    recover_tmr_slices(&tmr_copies, total_shards, expected_root)
 }
 
 /// Idea 10: Scans one Super-Stripe in parallel without decrypting and computes exact
@@ -303,7 +405,7 @@ pub fn inspect_super_stripe_health(
     let check_shard = |flat_idx: usize| -> bool {
         let start = flat_idx * shard_len;
         let shard = &wire_bytes[start..start + shard_len];
-        hash_shard(shard) == hashes[flat_idx]
+        daytool_crypto_common::secure::ct_eq(&hash_shard(shard), &hashes[flat_idx])
     };
     #[cfg(feature = "parallel")]
     let ok_flags: Vec<bool> = (0..total_shards).into_par_iter().map(check_shard).collect();
@@ -370,58 +472,53 @@ pub fn decode_or_merge_super_stripe(
         }
     }
 
-    // Recover authoritative shard hash table from the first copy whose TMR table passes root verification.
-    let mut auth_hashes: Option<Vec<[u8; 32]>> = None;
-    for c in copies {
-        if let Ok((h, _)) =
-            recover_tmr_hash_table(&c[data_region_len..], total_shards, expected_root)
-        {
-            auth_hashes = Some(h);
-            break;
-        }
-    }
-    let hashes = auth_hashes.ok_or_else(|| {
-        RocinError::Tampered("no copy contained a valid Super-Stripe TMR hash table".into())
-    })?;
+    let hashes = recover_tmr_across_copies(copies, data_region_len, total_shards, expected_root)?;
 
-    let select_shard = |flat_idx: usize| -> Option<&[u8]> {
+    // Track both the winning shard slice AND whether copy 0 was damaged at that slot
+    // so multi-copy merge rescue accurately reports repaired data shards.
+    let select_shard = |flat_idx: usize| -> (Option<&[u8]>, bool) {
         let start = flat_idx * shard_len;
         let expected = &hashes[flat_idx];
-        for c in copies {
+        for (copy_i, c) in copies.iter().enumerate() {
             let candidate = &c[start..start + shard_len];
-            if &hash_shard(candidate) == expected {
-                return Some(candidate);
+            if daytool_crypto_common::secure::ct_eq(&hash_shard(candidate), expected) {
+                return (Some(candidate), copy_i > 0);
             }
         }
-        None
+        (None, true)
     };
 
     #[cfg(feature = "parallel")]
-    let merged_shards: Vec<Option<&[u8]>> = (0..total_shards)
+    let merged_shards: Vec<(Option<&[u8]>, bool)> = (0..total_shards)
         .into_par_iter()
         .map(select_shard)
         .collect();
     #[cfg(not(feature = "parallel"))]
-    let merged_shards: Vec<Option<&[u8]>> = (0..total_shards).map(select_shard).collect();
+    let merged_shards: Vec<(Option<&[u8]>, bool)> = (0..total_shards).map(select_shard).collect();
 
     let decode_one_stripe = |s: usize| -> Result<(Vec<Vec<u8>>, usize)> {
         let mut orig_present: Vec<(usize, &[u8])> = Vec::with_capacity(k_per_stripe);
         let mut rec_present: Vec<(usize, &[u8])> = Vec::with_capacity(k_per_stripe);
+        let mut rescued_from_peer_copies = 0usize;
 
         for slot in 0..k_per_stripe {
             let flat_idx = slot * interleave_stripes + s;
-            if let Some(sh) = merged_shards[flat_idx] {
+            let (sh_opt, copy0_damaged) = merged_shards[flat_idx];
+            if let Some(sh) = sh_opt {
                 orig_present.push((slot, sh));
+                if copy0_damaged {
+                    rescued_from_peer_copies += 1;
+                }
             }
         }
         if orig_present.len() == k_per_stripe {
             let out: Vec<Vec<u8>> = orig_present.into_iter().map(|(_, b)| b.to_vec()).collect();
-            return Ok((out, 0usize));
+            return Ok((out, rescued_from_peer_copies));
         }
 
         for slot in k_per_stripe..shards_per_stripe {
             let flat_idx = slot * interleave_stripes + s;
-            if let Some(sh) = merged_shards[flat_idx] {
+            if let Some(sh) = merged_shards[flat_idx].0 {
                 rec_present.push((slot - k_per_stripe, sh));
             }
         }
@@ -450,13 +547,13 @@ pub fn decode_or_merge_super_stripe(
         let mut out = Vec::with_capacity(k_per_stripe);
         for slot in 0..k_per_stripe {
             let flat_idx = slot * interleave_stripes + s;
-            let shard_vec = if let Some(sh) = merged_shards[flat_idx] {
+            let shard_vec = if let Some(sh) = merged_shards[flat_idx].0 {
                 sh.to_vec()
             } else {
                 let rec = restored.get(&slot).ok_or_else(|| {
                     RocinError::Tampered("RS decoder omitted expected shard".into())
                 })?;
-                if hash_shard(rec) != hashes[flat_idx] {
+                if !daytool_crypto_common::secure::ct_eq(&hash_shard(rec), &hashes[flat_idx]) {
                     return Err(RocinError::Tampered(
                         "RS-restored shard failed SHA-256 verification".into(),
                     ));
@@ -465,7 +562,7 @@ pub fn decode_or_merge_super_stripe(
             };
             out.push(shard_vec);
         }
-        Ok((out, missing_originals))
+        Ok((out, missing_originals + rescued_from_peer_copies))
     };
 
     #[cfg(feature = "parallel")]
@@ -502,7 +599,9 @@ pub fn scrub_and_repair_super_stripe(
     shard_len: usize,
     expected_root: &[u8; 32],
 ) -> Result<(EncodedSuperStripe, usize)> {
-    let (data_shards, repaired_data) = decode_or_merge_super_stripe(
+    let (_shards_per_stripe, total_shards, _data_region_len, _expected_wire) =
+        checked_super_stripe_dims(interleave_stripes, k_per_stripe, shard_len)?;
+    let (data_shards, _repaired_data) = decode_or_merge_super_stripe(
         copies,
         interleave_stripes,
         k_per_stripe,
@@ -515,7 +614,17 @@ pub fn scrub_and_repair_super_stripe(
             "rebuilt Super-Stripe Merkle root mismatch after scrub".into(),
         ));
     }
-    Ok((rebuilt, repaired_data))
+    // Count every shard (both data and parity) that differed in copy 0 compared to the pristine rebuilt output.
+    let copy0 = copies[0];
+    let mut repaired_total = 0usize;
+    for flat_idx in 0..total_shards {
+        let start = flat_idx * shard_len;
+        let end = start + shard_len;
+        if copy0[start..end] != rebuilt.wire_bytes[start..end] {
+            repaired_total += 1;
+        }
+    }
+    Ok((rebuilt, repaired_total))
 }
 
 #[cfg(test)]

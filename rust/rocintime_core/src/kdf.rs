@@ -141,7 +141,16 @@ fn derive_slot_dual_key(
     capsule_salt: &[u8; 32],
     info: &[u8],
 ) -> Result<DualKey> {
-    let mut ikm = SecureBuf::zeroed(k_time.len() + argon2_out.len());
+    if k_time.len() != 32 || argon2_out.len() != 32 {
+        return Err(RocinError::InvalidInput(
+            "slot KDF inputs must each be 32 bytes".into(),
+        ));
+    }
+    let total = k_time
+        .len()
+        .checked_add(argon2_out.len())
+        .ok_or_else(|| RocinError::Format("slot IKM length overflow".into()))?;
+    let mut ikm = SecureBuf::zeroed(total);
     ikm.as_mut_slice()[..k_time.len()].copy_from_slice(k_time);
     ikm.as_mut_slice()[k_time.len()..].copy_from_slice(argon2_out);
     Ok(DualKey::derive(ikm.as_slice(), capsule_salt, info))
@@ -186,6 +195,9 @@ pub fn create_zero_oracle_slots(
 
     let pw_ct = seal_small(&pw_dk, SLOT_PW_AAD, k_user.as_slice())?;
     let rc_ct = seal_small(&rc_dk, SLOT_RC_AAD, k_user.as_slice())?;
+    if pw_ct.len() != WRAPPED_USER_SLOT_LEN || rc_ct.len() != WRAPPED_USER_SLOT_LEN {
+        return Err(RocinError::Crypto("wrapped user slot length mismatch"));
+    }
 
     let mut pw_wrapped_k_user = [0u8; WRAPPED_USER_SLOT_LEN];
     let mut rc_wrapped_k_user = [0u8; WRAPPED_USER_SLOT_LEN];
@@ -341,15 +353,15 @@ fn crc16_ccitt(data: &[u8]) -> u16 {
 fn encode_crockford_80bits(bytes10: &[u8; 10]) -> String {
     // 10 bytes = 80 bits = 16 Crockford Base32 chars, formatted as XXXX-XXXX-XXXX-XXXX.
     let mut out = String::with_capacity(19);
-    let mut bit_buf: u16 = 0;
+    let mut bit_buf = zeroize::Zeroizing::new(0u16);
     let mut bits: u8 = 0;
     let mut chars_emitted = 0usize;
     for &b in bytes10 {
-        bit_buf = (bit_buf << 8) | (b as u16);
+        *bit_buf = (*bit_buf << 8) | (b as u16);
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            let idx = ((bit_buf >> bits) & 0x1F) as usize;
+            let idx = ((*bit_buf >> bits) & 0x1F) as usize;
             if chars_emitted > 0 && chars_emitted % 4 == 0 {
                 out.push('-');
             }
@@ -375,7 +387,7 @@ fn decode_crockford_char(c: u8) -> Option<u8> {
     }
 }
 
-fn decode_crockford_line(line: &str) -> Result<[u8; 10]> {
+fn decode_crockford_line(line: &str) -> Result<zeroize::Zeroizing<[u8; 10]>> {
     if line.len() > MAX_RECOVERY_LINE_BYTES {
         return Err(RocinError::InvalidInput(
             "recovery line exceeds maximum length".into(),
@@ -392,21 +404,21 @@ fn decode_crockford_line(line: &str) -> Result<[u8; 10]> {
         ));
     }
     let mut out = zeroize::Zeroizing::new([0u8; 10]);
-    let mut bit_buf: u16 = 0;
+    let mut bit_buf = zeroize::Zeroizing::new(0u16);
     let mut bits: u8 = 0;
     let mut pos = 0usize;
     for &ch in cleaned.iter() {
         let val = decode_crockford_char(ch)
             .ok_or_else(|| RocinError::InvalidInput("invalid Crockford Base32 char".into()))?;
-        bit_buf = (bit_buf << 5) | (val as u16);
+        *bit_buf = (*bit_buf << 5) | (val as u16);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
-            out[pos] = ((bit_buf >> bits) & 0xFF) as u8;
+            out[pos] = ((*bit_buf >> bits) & 0xFF) as u8;
             pos += 1;
         }
     }
-    Ok(*out)
+    Ok(out)
 }
 
 /// Formats a 256-bit recovery secret into 4 printable lines, each carrying 64 bits of key + 16-bit CRC-16.
@@ -431,7 +443,7 @@ pub fn format_recovery_sheet(secret: &[u8; 32]) -> [String; 4] {
 pub fn parse_recovery_sheet(lines: &[String; 4]) -> Result<SecureBuf> {
     let mut secret = SecureBuf::zeroed(32);
     for (line_idx, line) in lines.iter().enumerate() {
-        let decoded = zeroize::Zeroizing::new(decode_crockford_line(line)?);
+        let decoded = decode_crockford_line(line)?;
         let mut crc_in = zeroize::Zeroizing::new([0u8; 9]);
         crc_in[0] = line_idx as u8;
         crc_in[1..9].copy_from_slice(&decoded[..8]);
@@ -446,6 +458,18 @@ pub fn parse_recovery_sheet(lines: &[String; 4]) -> Result<SecureBuf> {
         secret.as_mut_slice()[line_idx * 8..(line_idx + 1) * 8].copy_from_slice(&decoded[..8]);
     }
     Ok(secret)
+}
+
+fn normalize_crockford_block4(block: &str) -> Option<zeroize::Zeroizing<[u8; 4]>> {
+    let trimmed = block.trim();
+    if trimmed.len() != 4 || !trimmed.is_ascii() {
+        return None;
+    }
+    let mut vals = zeroize::Zeroizing::new([0u8; 4]);
+    for (dst, &b) in vals.iter_mut().zip(trimmed.as_bytes().iter()) {
+        *dst = decode_crockford_char(b)?;
+    }
+    Some(vals)
 }
 
 /// Verifies a 3-block dry-run confirmation quiz (`block_indices` in `0..16`, `answers` are 4-char blocks)
@@ -467,8 +491,24 @@ pub fn verify_recovery_quiz(
     {
         return false;
     }
-    let all_blocks: Vec<&str> = sheet.iter().flat_map(|line| line.split('-')).collect();
-    if all_blocks.len() != 16 || !all_blocks.iter().all(|b| b.len() == 4) {
+    // Fail closed if the recovery sheet itself fails Crockford Base32 or per-line CRC-16 checks.
+    if parse_recovery_sheet(sheet).is_err() {
+        return false;
+    }
+    let mut norm_blocks: Vec<zeroize::Zeroizing<[u8; 4]>> = Vec::with_capacity(16);
+    for line in sheet {
+        let parts: Vec<&str> = line.trim().split('-').collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        for p in parts {
+            let Some(b4) = normalize_crockford_block4(p) else {
+                return false;
+            };
+            norm_blocks.push(b4);
+        }
+    }
+    if norm_blocks.len() != 16 {
         return false;
     }
     let mut all_ok = true;
@@ -476,23 +516,15 @@ pub fn verify_recovery_quiz(
         if idx >= 16 || ans.len() > 32 {
             return false;
         }
-        let norm_ans = zeroize::Zeroizing::new(
-            ans.trim()
-                .chars()
-                .map(|c| match c.to_ascii_uppercase() {
-                    'O' => '0',
-                    'I' | 'L' => '1',
-                    other => other,
-                })
-                .collect::<String>(),
-        );
-        if norm_ans.len() != 4
-            || !daytool_crypto_common::secure::ct_eq(
-                norm_ans.as_bytes(),
-                all_blocks[idx].as_bytes(),
-            )
-        {
-            all_ok = false;
+        match normalize_crockford_block4(ans) {
+            Some(norm_ans) => {
+                if !daytool_crypto_common::secure::ct_eq(&*norm_ans, &*norm_blocks[idx]) {
+                    all_ok = false;
+                }
+            }
+            None => {
+                all_ok = false;
+            }
         }
     }
     all_ok

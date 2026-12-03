@@ -62,7 +62,7 @@ pub struct Fingerprint {
     pub tail: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResumeMeta {
     pub v: u32,
@@ -84,10 +84,32 @@ pub struct ResumeMeta {
     pub duration_ms: u64,
 }
 
+impl std::fmt::Debug for ResumeMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeMeta")
+            .field("v", &self.v)
+            .field("item_id", &self.item_id)
+            .field("source_path", &"<redacted>")
+            .field("display_name", &"<redacted>")
+            .field("kind", &self.kind)
+            .field("source_size", &self.source_size)
+            .field("completed_chunks", &self.completed_chunks)
+            .field("file_salt", &"<redacted>")
+            .field("chain_hash", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Drop for ResumeMeta {
     fn drop(&mut self) {
+        self.item_id.zeroize();
         self.source_path.zeroize();
         self.display_name.zeroize();
+        self.file_salt.zeroize();
+        self.chain_hash.zeroize();
+        self.fingerprint.head.zeroize();
+        self.fingerprint.mid.zeroize();
+        self.fingerprint.tail.zeroize();
     }
 }
 
@@ -102,7 +124,12 @@ pub fn seal_meta(meta_root: &SecureBuf, meta: &ResumeMeta) -> Result<Vec<u8>> {
     let mut aad = META_MAGIC.to_vec();
     aad.extend_from_slice(&item);
     let sealed = seal_small(&key, &aad, &json)?;
-    let mut out = Vec::with_capacity(8 + 32 + 16 + sealed.len());
+    let total = (8 + 32 + 16usize)
+        .checked_add(sealed.len())
+        .ok_or(PassError::Crypto("resume meta overflow"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| PassError::Crypto("resume meta allocation failed"))?;
     out.extend_from_slice(META_MAGIC);
     out.extend_from_slice(&salt);
     out.extend_from_slice(&item);
@@ -128,7 +155,13 @@ pub fn open_meta(meta_root: &SecureBuf, bytes: &[u8]) -> Result<ResumeMeta> {
     let json = open_small(&key, &aad, &bytes[56..])?;
     let meta: ResumeMeta = serde_json::from_slice(json.as_slice())
         .map_err(|_| PassError::Tampered("resume checkpoint content".into()))?;
-    if check_id(&meta.item_id)? != item {
+    if meta.v != 1 {
+        return Err(PassError::Unsupported(format!(
+            "resume checkpoint version {}",
+            meta.v
+        )));
+    }
+    if !crate::secure::ct_eq(&check_id(&meta.item_id)?, &item) {
         return Err(PassError::Tampered("resume checkpoint item".into()));
     }
     Ok(meta)
@@ -225,9 +258,8 @@ pub struct ImportRequest<'a> {
     pub duration_ms: u64,
 }
 
-fn mtime_ms(path: &Path) -> i64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
+fn mtime_ms_from_meta(meta: &fs::Metadata) -> i64 {
+    meta.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
@@ -237,7 +269,7 @@ fn mtime_ms(path: &Path) -> i64 {
 /// Detects the type by magic bytes (never by extension alone).
 pub fn probe_kind(path: &Path, name: &str) -> Result<MediaKind> {
     let mut head = [0u8; 128];
-    let mut f = File::open(path)?;
+    let mut f = crate::util::open_regular_readonly(path)?;
     let mut filled = 0usize;
     while filled < head.len() {
         match f.read(&mut head[filled..]) {
@@ -281,9 +313,12 @@ pub fn prepare_new(
     item_id: &str,
 ) -> Result<ImportWork> {
     let kind = probe_kind(req.source_path, req.display_name)?;
-    let size = fs::metadata(req.source_path)?.len();
+    let src_file = crate::util::open_regular_readonly(req.source_path)?;
+    let src_meta = src_file.metadata()?;
+    let size = src_meta.len();
+    let source_mtime_ms = mtime_ms_from_meta(&src_meta);
+    drop(src_file);
     let raw_id = check_id(item_id)?;
-    let source_mtime_ms = mtime_ms(req.source_path);
     let fp = fingerprint(req.source_path, size, 0)?;
     fs::create_dir_all(blobs_dir)?;
     let resume_path = blobs_dir.join(format!("{item_id}.vp26.resume"));
@@ -340,13 +375,17 @@ pub fn prepare_new(
 pub fn verify_resume(blobs_dir: &Path, meta: &ResumeMeta) -> Result<()> {
     let expected_uuid = check_id(&meta.item_id)?;
     let src = Path::new(&meta.source_path);
-    let md =
-        fs::metadata(src).map_err(|_| PassError::Tampered("元ファイルが見つかりません".into()))?;
-    if md.len() != meta.source_size || mtime_ms(src) != meta.source_mtime_ms {
+    let src_file = crate::util::open_regular_readonly(src)
+        .map_err(|_| PassError::Tampered("元ファイルが見つかりません".into()))?;
+    let md = src_file
+        .metadata()
+        .map_err(|_| PassError::Tampered("元ファイルが見つかりません".into()))?;
+    if md.len() != meta.source_size || mtime_ms_from_meta(&md) != meta.source_mtime_ms {
         return Err(PassError::Tampered(
             "元ファイルが変更されています（サイズ・更新日時）".into(),
         ));
     }
+    drop(src_file);
     let fp = &meta.fingerprint;
     let size = meta.source_size;
     let head = hex(&sha256_range(src, 0, size.min(fp.len))?);
@@ -360,14 +399,17 @@ pub fn verify_resume(blobs_dir: &Path, meta: &ResumeMeta) -> Result<()> {
         fp.tail_offset,
         fp.len.min(size.saturating_sub(fp.tail_offset)),
     )?);
-    if head != fp.head || mid != fp.mid || tail != fp.tail {
+    if !crate::secure::ct_eq(head.as_bytes(), fp.head.as_bytes())
+        || !crate::secure::ct_eq(mid.as_bytes(), fp.mid.as_bytes())
+        || !crate::secure::ct_eq(tail.as_bytes(), fp.tail.as_bytes())
+    {
         return Err(PassError::Tampered(
             "元ファイルの内容が変更されています（3 MiB 検証）".into(),
         ));
     }
     let partial = blobs_dir.join(format!("{}.vp26.resume", meta.item_id));
-    let mut f =
-        File::open(&partial).map_err(|_| PassError::NotFound("中断データがありません".into()))?;
+    let mut f = crate::util::open_regular_readonly(&partial)
+        .map_err(|_| PassError::NotFound("中断データがありません".into()))?;
     let needed = meta
         .completed_chunks
         .checked_mul(FULL_REC)
@@ -377,7 +419,9 @@ pub fn verify_resume(blobs_dir: &Path, meta: &ResumeMeta) -> Result<()> {
         return Err(PassError::Tampered("中断データが記録より短い".into()));
     }
     let header = read_header(&mut f)?;
-    if hex(&header.file_salt) != meta.file_salt || header.item_uuid != expected_uuid {
+    if !crate::secure::ct_eq(hex(&header.file_salt).as_bytes(), meta.file_salt.as_bytes())
+        || !crate::secure::ct_eq(&header.item_uuid, &expected_uuid)
+    {
         return Err(PassError::Tampered(
             "中断データの見出しが一致しません".into(),
         ));
@@ -395,10 +439,19 @@ pub fn prepare_resume(
     let kind = MediaKind::parse(&meta.kind).ok_or_else(|| PassError::Format("kind".into()))?;
     let resume_path = blobs_dir.join(format!("{}.vp26.resume", meta.item_id));
     let final_path = blobs_dir.join(format!("{}.vp26", meta.item_id));
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&resume_path)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(&resume_path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(PassError::Tampered(
+            "中断データが通常ファイルではありません".into(),
+        ));
+    }
     let header: ContainerHeader = read_header(&mut file)?;
     let keep = meta
         .completed_chunks
@@ -410,8 +463,10 @@ pub fn prepare_resume(
         .checked_mul(CHUNK as u64)
         .ok_or_else(|| PassError::Tampered("中断データのバイト数が不正です".into()))?;
     file.set_len(keep)?;
+    file.sync_all()?;
     file.seek(SeekFrom::Start(keep))?;
-    let writer = ContainerWriter::resume(file, root_dek.as_slice(), header, meta.completed_chunks);
+    let writer =
+        ContainerWriter::try_resume(file, root_dek.as_slice(), header, meta.completed_chunks)?;
     let chain: [u8; 32] = unhex(&meta.chain_hash)?
         .try_into()
         .map_err(|_| PassError::Format("chain".into()))?;
@@ -467,9 +522,13 @@ impl JobSink<'_> {
         self.meta.completed_chunks = n;
         self.meta.chain_hash = hex(&chain);
         let sealed = seal_meta(self.meta_root, self.meta)?;
-        if let Ok(mut slot) = self.shared.checkpoint.lock() {
-            *slot = Some(sealed);
-        }
+        let mut slot = self
+            .shared
+            .checkpoint
+            .lock()
+            .map_err(|_| PassError::Crypto("checkpoint mutex poisoned"))?;
+        *slot = Some(sealed);
+        drop(slot);
         self.shared.checkpoint_seq.fetch_add(1, Ordering::Release);
         self.last_ckp_chunks = n;
         self.last_ckp_at = Instant::now();
@@ -541,8 +600,22 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
     } = work;
     let mut boundaries = initial_boundaries(&hasher);
     let src_path = PathBuf::from(&meta.source_path);
-    let mut src = File::open(&src_path)?;
+    let mut src = match crate::util::open_regular_readonly(&src_path) {
+        Ok(f) => f,
+        Err(e) => {
+            drop(writer.abandon());
+            crate::util::shred_file(&resume_path);
+            return Err(e);
+        }
+    };
     let size = meta.source_size;
+    if src.metadata().map(|m| m.len()).ok() != Some(size) {
+        drop(writer.abandon());
+        crate::util::shred_file(&resume_path);
+        return Err(PassError::Tampered(
+            "元ファイルのサイズが取り込み開始前に変更されました".into(),
+        ));
+    }
     shared.total.store(size, Ordering::Relaxed);
     shared.done.store(skip_output.min(size), Ordering::Relaxed);
     let mut report = SanitizeReport::default();
@@ -608,21 +681,32 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
 
     match result {
         Ok(_) => {
-            let (file, plain_len) = writer.finish()?;
-            file.sync_all()?;
-            drop(file);
-            let hash = hasher.finish();
-            fs::rename(&resume_path, &final_path)?;
-            crate::util::sync_dir(final_path.parent().unwrap_or(Path::new(".")));
-            shared.done.store(size, Ordering::Relaxed);
-            Ok(ImportOutcome {
-                item_id: meta.item_id.clone(),
-                status: "done".into(),
-                plaintext_len: plain_len,
-                content_hash: hash,
-                report,
-                checkpoint_hex: None,
-            })
+            let finalize_res = (|| -> Result<u64> {
+                let (file, plain_len) = writer.finish()?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(&resume_path, &final_path)?;
+                crate::util::sync_dir(final_path.parent().unwrap_or(Path::new(".")));
+                Ok(plain_len)
+            })();
+            match finalize_res {
+                Ok(plain_len) => {
+                    let hash = hasher.finish();
+                    shared.done.store(size, Ordering::Relaxed);
+                    Ok(ImportOutcome {
+                        item_id: meta.item_id.clone(),
+                        status: "done".into(),
+                        plaintext_len: plain_len,
+                        content_hash: hash,
+                        report,
+                        checkpoint_hex: None,
+                    })
+                }
+                Err(e) => {
+                    crate::util::shred_file(&resume_path);
+                    Err(e)
+                }
+            }
         }
         Err(PassError::Cancelled) => {
             // Final checkpoint over the records already on disk; the buffered chunk dies.
@@ -631,22 +715,30 @@ pub fn run(work: ImportWork, shared: &JobShared) -> Result<ImportOutcome> {
             let file = writer.abandon();
             file.sync_all()?;
             drop(file);
-            let checkpoint_hex = match chain {
-                Some(chain) => {
-                    meta.completed_chunks = n;
-                    meta.chain_hash = hex(&chain);
-                    meta.fingerprint =
-                        fingerprint(&src_path, size, n.saturating_mul(CHUNK as u64).min(size))?;
-                    Some(hex(&seal_meta(&meta_root, &meta)?))
-                }
-                // Fall back to the last published checkpoint (it records fewer records;
-                // resuming truncates the file to them).
-                None => shared
+            let last_published = || {
+                shared
                     .checkpoint
                     .lock()
                     .ok()
                     .and_then(|c| c.clone())
-                    .map(|b| hex(&b)),
+                    .map(|b| hex(&b))
+            };
+            let checkpoint_hex = match chain {
+                Some(chain) => {
+                    meta.completed_chunks = n;
+                    meta.chain_hash = hex(&chain);
+                    match fingerprint(&src_path, size, n.saturating_mul(CHUNK as u64).min(size))
+                        .and_then(|fp| {
+                            meta.fingerprint = fp;
+                            seal_meta(&meta_root, &meta)
+                        }) {
+                        Ok(sealed) => Some(hex(&sealed)),
+                        Err(_) => last_published(),
+                    }
+                }
+                // Fall back to the last published checkpoint (it records fewer records;
+                // resuming truncates the file to them).
+                None => last_published(),
             };
             Ok(ImportOutcome {
                 item_id: meta.item_id.clone(),
@@ -690,7 +782,9 @@ pub fn resume_info(
     now: i64,
 ) -> ResumeInfo {
     let partial = if check_id(&meta.item_id).is_ok() {
-        fs::metadata(blobs_dir.join(format!("{}.vp26.resume", meta.item_id)))
+        fs::symlink_metadata(blobs_dir.join(format!("{}.vp26.resume", meta.item_id)))
+            .ok()
+            .filter(|m| m.file_type().is_file())
             .map(|m| m.len())
             .unwrap_or(0)
     } else {
@@ -714,14 +808,20 @@ pub fn resume_info(
     }
 }
 
-/// Deletes the partial container of an abandoned / expired job.
+/// Deletes the partial container of an abandoned / expired job (never following symlinks).
 pub fn discard_partial(blobs_dir: &Path, item_id: &str) -> Result<u64> {
     check_id(item_id)?;
     let p = blobs_dir.join(format!("{item_id}.vp26.resume"));
-    let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-    if p.exists() {
-        fs::remove_file(&p)?;
-    }
+    let len = match fs::symlink_metadata(&p) {
+        Ok(m) => {
+            let l = if m.file_type().is_file() { m.len() } else { 0 };
+            crate::util::shred_file(&p);
+            crate::util::sync_dir(blobs_dir);
+            l
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
     Ok(len)
 }
 

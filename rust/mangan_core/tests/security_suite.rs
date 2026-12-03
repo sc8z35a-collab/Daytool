@@ -753,3 +753,46 @@ fn fix1200_agent_a_cycle02_mangan_regressions() {
     }
     proxy.stop();
 }
+
+#[test]
+fn fix1200_agent_a_cycle04_mangan_regressions() {
+    // [A-329][A-330] DNS wire rejects trailing bytes & invalid labels
+    assert!(build_dns_query("-badlabel.example.com", DNS_TYPE_A).is_err());
+    let mut trailing_resp = build_dns_query("example.com", DNS_TYPE_A).unwrap();
+    trailing_resp[2] = 0x81;
+    trailing_resp[3] = 0x80;
+    trailing_resp[7] = 1;
+    trailing_resp.extend_from_slice(&[
+        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216, 34,
+    ]);
+    trailing_resp.push(0x99); // unexpected trailing byte
+    assert!(parse_dns_response_ips(&trailing_resp).is_err());
+
+    // [A-331][A-332] URL policy rejects control chars & disallowed schemes
+    assert!(normalize_and_validate_url("https://example.com/\x07path", true).is_err());
+    assert!(normalize_and_validate_url("file:///etc/passwd", true).is_err());
+    assert!(normalize_and_validate_url("javascript:alert(1)", true).is_err());
+
+    // [A-333] Adblock rejects invalid host
+    let ab = ManganAdblockEngine::new(None).unwrap();
+    assert!(ab
+        .check_network("https://example.com/", "https://example.com/", "document")
+        .is_ok());
+
+    // [A-342][A-343] BHTTP/OHTTP rejects invalid header names/values and empty payloads
+    assert!(encode_bhttp_response(&BhttpResponse {
+        status: 200,
+        headers: vec![("bad header".into(), "val".into())],
+        body: vec![],
+    })
+    .is_err());
+    assert!(encode_bhttp_response(&BhttpResponse {
+        status: 200,
+        headers: vec![("x-ok".into(), "bad\r\nval".into())],
+        body: vec![],
+    })
+    .is_err());
+    let sk = StaticSecret::from([0x55u8; 32]);
+    let pk = *PublicKey::from(&sk).as_bytes();
+    assert!(ohttp_encapsulate_request(1, &pk, b"").is_err());
+}

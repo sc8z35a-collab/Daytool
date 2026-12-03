@@ -145,7 +145,7 @@ impl VaultHeader {
 
     /// Body + ML-DSA-65 signature made with the hardware-derived signing key.
     pub fn sign(&self, header_signer: &MlDsaKeypair) -> Result<Vec<u8>> {
-        if header_signer.public_key() != self.mldsa_pk {
+        if !crate::secure::ct_eq(&header_signer.public_key(), &self.mldsa_pk) {
             return Err(PassError::InvalidInput(
                 "header signer does not match".into(),
             ));
@@ -371,8 +371,7 @@ pub const RECOVERY_CHARS: usize = 25; // 125 bits
 
 /// New single-use recovery code `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX` (Crockford base32).
 pub fn new_recovery_code() -> Result<zeroize::Zeroizing<String>> {
-    use zeroize::Zeroize;
-    let mut raw: [u8; RECOVERY_CHARS] = random_array()?;
+    let raw = zeroize::Zeroizing::new(random_array::<RECOVERY_CHARS>()?);
     let mut s = zeroize::Zeroizing::new(String::with_capacity(RECOVERY_CHARS + 4));
     for (i, b) in raw.iter().enumerate() {
         if i > 0 && i % 5 == 0 {
@@ -380,7 +379,6 @@ pub fn new_recovery_code() -> Result<zeroize::Zeroizing<String>> {
         }
         s.push(CROCKFORD[(b & 31) as usize] as char);
     }
-    raw.zeroize();
     Ok(s)
 }
 
@@ -405,6 +403,11 @@ pub fn normalize_recovery_code(input: &str) -> Result<zeroize::Zeroizing<String>
                 ))
             }
         };
+        if out.len() >= RECOVERY_CHARS {
+            return Err(PassError::InvalidInput(
+                "リカバリーコードは25文字です".into(),
+            ));
+        }
         out.push(mapped);
     }
     if out.len() != RECOVERY_CHARS {

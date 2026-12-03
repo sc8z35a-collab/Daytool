@@ -69,10 +69,9 @@ impl ManganRuntime {
     }
 
     pub fn stop_proxy_and_wipe(&self) {
-        if let Ok(mut guard) = self.proxy.lock() {
-            if let Some(mut p) = guard.take() {
-                p.stop();
-            }
+        let proxy = self.proxy.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut p) = proxy {
+            p.stop();
         }
     }
 }

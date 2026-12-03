@@ -39,14 +39,15 @@ impl KdfParams {
 
     pub fn validate(&self) -> Result<()> {
         // Upper bounds stop a forged header from requesting absurd work (DoS).
-        if self.m_kib < 8 * self.p_lanes.max(1) || self.m_kib > 2 * 1024 * 1024 {
-            return Err(PassError::InvalidInput("argon2 memory out of range".into()));
+        if self.p_lanes == 0 || self.p_lanes > 16 {
+            return Err(PassError::InvalidInput("argon2 lanes out of range".into()));
         }
         if self.t_cost == 0 || self.t_cost > 64 {
             return Err(PassError::InvalidInput("argon2 passes out of range".into()));
         }
-        if self.p_lanes == 0 || self.p_lanes > 16 {
-            return Err(PassError::InvalidInput("argon2 lanes out of range".into()));
+        let min_m = 8u32.saturating_mul(self.p_lanes);
+        if self.m_kib < min_m || self.m_kib > 2 * 1024 * 1024 {
+            return Err(PassError::InvalidInput("argon2 memory out of range".into()));
         }
         Ok(())
     }
@@ -75,6 +76,7 @@ pub fn argon2id(
 ) -> Result<SecureBuf> {
     const MAX_PASSWORD_BYTES: usize = 64 * 1024;
     const MAX_PEPPER_BYTES: usize = 1024;
+    const MAX_SALT_BYTES: usize = 1024;
     const MAX_OUT_LEN: usize = 1024;
     params.validate()?;
     if out_len == 0 || out_len > MAX_OUT_LEN {
@@ -82,8 +84,10 @@ pub fn argon2id(
             "argon2 output length out of range".into(),
         ));
     }
-    if salt.len() < 8 {
-        return Err(PassError::InvalidInput("argon2 salt too short".into()));
+    if salt.len() < 8 || salt.len() > MAX_SALT_BYTES {
+        return Err(PassError::InvalidInput(
+            "argon2 salt length out of range".into(),
+        ));
     }
     if password.len() > MAX_PASSWORD_BYTES || pepper.len() > MAX_PEPPER_BYTES {
         return Err(PassError::InvalidInput("argon2 input too large".into()));

@@ -99,12 +99,26 @@ pub fn seal_snapshot_with_params(
     let derived = argon2id(passphrase, &[], salt.as_slice(), params, 32)?;
     let dual = DualKey::derive(derived.as_slice(), salt.as_slice(), KDF_INFO);
 
-    let mut body = Zeroizing::new(Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD));
-    body.extend_from_slice(plaintext);
+    let body_cap = plaintext
+        .len()
+        .checked_add(DUAL_OVERHEAD)
+        .ok_or_else(|| PassError::InvalidInput("snapshot body size overflow".into()))?;
+    let mut body_raw = Vec::new();
+    body_raw
+        .try_reserve_exact(body_cap)
+        .map_err(|_| PassError::InvalidInput("snapshot body allocation failed".into()))?;
+    body_raw.extend_from_slice(plaintext);
+    let mut body = Zeroizing::new(body_raw);
     dual.seal_in_place(0, &header, &mut body)
         .map_err(|_| PassError::Crypto("snapshot_seal"))?;
 
-    let mut out = Vec::with_capacity(header.len() + body.len());
+    let out_cap = header
+        .len()
+        .checked_add(body.len())
+        .ok_or_else(|| PassError::InvalidInput("snapshot output size overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_cap)
+        .map_err(|_| PassError::InvalidInput("snapshot output allocation failed".into()))?;
     out.extend_from_slice(&header);
     out.extend_from_slice(&body);
     Ok(out)
@@ -223,7 +237,13 @@ pub fn open_snapshot(
     let dual = DualKey::derive(derived.as_slice(), salt.as_slice(), KDF_INFO);
 
     let aad = &container[..hdr.header_len];
-    let mut body = Zeroizing::new(container[hdr.header_len..].to_vec());
+    let body_slice = &container[hdr.header_len..];
+    let mut body_raw = Vec::new();
+    body_raw
+        .try_reserve_exact(body_slice.len())
+        .map_err(|_| PassError::InvalidInput("snapshot body allocation failed".into()))?;
+    body_raw.extend_from_slice(body_slice);
+    let mut body = Zeroizing::new(body_raw);
     dual.open_in_place(0, aad, &mut body)
         .map_err(|_| PassError::Tampered("snapshot authentication failed".into()))?;
 

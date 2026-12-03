@@ -110,6 +110,7 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     let mut builder = Builder::empty();
     builder
         .tags(allowed_tags)
+        .generic_attributes(HashSet::new())
         .tag_attributes(tag_attributes)
         .url_schemes(allowed_schemes)
         .url_relative(ammonia::UrlRelative::PassThrough)
@@ -124,8 +125,24 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
         .link_rel(Some("noopener noreferrer nofollow"))
         .strip_comments(true)
         .add_clean_content_tags([
-            "head", "title", "script", "style", "noscript", "template", "svg", "math", "iframe",
-            "object", "embed", "noembed", "noframes", "textarea",
+            "head",
+            "title",
+            "script",
+            "style",
+            "noscript",
+            "template",
+            "svg",
+            "math",
+            "iframe",
+            "object",
+            "embed",
+            "noembed",
+            "noframes",
+            "textarea",
+            "xmp",
+            "plaintext",
+            "listing",
+            "applet",
         ]);
 
     let sanitized_html = builder.clean(raw_html).to_string();
@@ -151,7 +168,57 @@ pub fn sanitize_for_airlock(source_url: &str, raw_html: &str) -> Result<AirlockD
     })
 }
 
+fn is_bidi_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+fn is_html_tag_boundary(b: Option<u8>) -> bool {
+    matches!(b, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c))
+}
+
+fn find_html_comment_end(after_open: &str) -> Option<usize> {
+    // WHATWG §13.2.5.49: handle abruptly closed comments `<!-->` and `<!--->`, plus `-->` / `--!>`.
+    if after_open.starts_with('>') {
+        return Some(1);
+    }
+    if after_open.starts_with("->") {
+        return Some(2);
+    }
+    let bytes = after_open.as_bytes();
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            if bytes[i + 2] == b'>' {
+                return Some(i + 3);
+            }
+            if bytes[i + 2] == b'!' && bytes.get(i + 3) == Some(&b'>') {
+                return Some(i + 4);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn strip_non_title_containers(html: &str) -> String {
+    const NON_TITLE_BLOCKS: &[&str] = &[
+        "script",
+        "style",
+        "svg",
+        "math",
+        "template",
+        "noscript",
+        "iframe",
+        "textarea",
+        "xmp",
+        "plaintext",
+        "noembed",
+        "noframes",
+        "object",
+    ];
     let mut out = String::with_capacity(html.len().min(65_536));
     let lower = html.to_ascii_lowercase();
     let mut pos = 0usize;
@@ -165,31 +232,84 @@ fn strip_non_title_containers(html: &str) -> String {
         let tag_start = pos + lt;
         let after_lt = &lower[tag_start..];
         if let Some(after_comment) = after_lt.strip_prefix("<!--") {
-            if let Some(end) = after_comment.find("-->") {
-                pos = tag_start + 4 + end + 3;
+            if let Some(end) = find_html_comment_end(after_comment) {
+                pos = tag_start + 4 + end;
                 continue;
             }
             break;
         }
         let mut skipped = false;
-        for block in ["script", "style", "svg", "template", "noscript"] {
+        for &block in NON_TITLE_BLOCKS {
             let open_pat = format!("<{block}");
             if let Some(rest_after_open) = after_lt.strip_prefix(&open_pat) {
                 let next = rest_after_open.as_bytes().first().copied();
-                if matches!(
-                    next,
-                    Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
-                ) {
-                    let close_pat = format!("</{block}");
-                    if let Some(rel_close) = rest_after_open.find(&close_pat) {
-                        let close_start = tag_start + open_pat.len() + rel_close + close_pat.len();
-                        if let Some(gt) = lower[close_start..].find('>') {
-                            pos = close_start + gt + 1;
-                            skipped = true;
-                            break;
-                        }
+                if is_html_tag_boundary(next) {
+                    let Some(open_gt) = find_tag_close_gt(&html[tag_start..]) else {
+                        pos = html.len();
+                        skipped = true;
+                        break;
+                    };
+                    let open_end = tag_start + open_gt + 1;
+                    let open_tag = &html[tag_start..open_end];
+                    // Foreign/void-capable containers like `<svg/>` or `<math/>` self-close.
+                    if matches!(block, "svg" | "math")
+                        && open_tag.trim_end_matches('>').trim_end().ends_with('/')
+                    {
+                        pos = open_end;
+                        skipped = true;
+                        break;
                     }
-                    pos = html.len();
+                    if block == "plaintext" {
+                        pos = html.len();
+                        skipped = true;
+                        break;
+                    }
+                    let nestable = matches!(block, "svg" | "math" | "template");
+                    let close_pat = format!("</{block}");
+                    let mut depth = 1usize;
+                    let mut scan = open_end;
+                    let mut found_end = None;
+                    while scan < lower.len() {
+                        let Some(rel_lt) = lower[scan..].find('<') else {
+                            break;
+                        };
+                        let cur = scan + rel_lt;
+                        let slice = &lower[cur..];
+                        if let Some(after_close) = slice.strip_prefix(&close_pat) {
+                            let b = after_close.as_bytes().first().copied();
+                            if is_html_tag_boundary(b) {
+                                if let Some(gt) = after_close.find('>') {
+                                    depth -= 1;
+                                    scan = cur + close_pat.len() + gt + 1;
+                                    if depth == 0 {
+                                        found_end = Some(scan);
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else if nestable {
+                            if let Some(after_nested) = slice.strip_prefix(&open_pat) {
+                                if is_html_tag_boundary(after_nested.as_bytes().first().copied()) {
+                                    if let Some(gt) = find_tag_close_gt(&html[cur..]) {
+                                        let nested_end = cur + gt + 1;
+                                        let self_closing = matches!(block, "svg" | "math")
+                                            && html[cur..nested_end]
+                                                .trim_end_matches('>')
+                                                .trim_end()
+                                                .ends_with('/');
+                                        if !self_closing {
+                                            depth = depth.saturating_add(1);
+                                        }
+                                        scan = nested_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        scan = cur + 1;
+                    }
+                    pos = found_end.unwrap_or(html.len());
                     skipped = true;
                     break;
                 }
@@ -211,10 +331,7 @@ fn find_html_tag_open(lower: &str, tag: &str) -> Option<usize> {
         let start = search_from + rel;
         let after = start + needle.len();
         let next = lower.as_bytes().get(after).copied();
-        if matches!(
-            next,
-            Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
-        ) {
+        if is_html_tag_boundary(next) {
             return Some(start);
         }
         search_from = after;
@@ -239,13 +356,30 @@ fn find_html_tag_close(lower: &str, tag: &str) -> Option<usize> {
 
 fn find_tag_close_gt(slice: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
+    let mut expect_attr_val = false;
     for (idx, b) in slice.bytes().enumerate() {
         match quote {
-            Some(q) if b == q => quote = None,
+            Some(q) if b == q => {
+                quote = None;
+                expect_attr_val = false;
+            }
             Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(idx),
-            None => {}
+            None => {
+                if b == b'>' {
+                    return Some(idx);
+                }
+                if expect_attr_val {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                    }
+                    expect_attr_val = false;
+                } else if b == b'=' {
+                    expect_attr_val = true;
+                }
+            }
         }
     }
     None
@@ -270,6 +404,7 @@ fn extract_html_title(html: &str) -> Option<String> {
         let decoded = decode_basic_entities(raw_title);
         let filtered: String = decoded
             .chars()
+            .filter(|c| !is_bidi_format_char(*c))
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let collapsed: String = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -285,20 +420,27 @@ fn extract_html_title(html: &str) -> Option<String> {
 fn html_to_readable_text(sanitized_html: &str) -> String {
     let mut out = String::with_capacity(sanitized_html.len() / 2);
     let mut in_tag = false;
+    let mut quote: Option<char> = None;
+    let mut expect_val = false;
     let mut tag_buf = String::new();
     for ch in sanitized_html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag_buf.clear();
+        if in_tag {
+            if let Some(q) = quote {
+                if ch == q {
+                    quote = None;
+                    expect_val = false;
+                }
+                continue;
             }
-            '>' if in_tag => {
+            if ch == '>' {
                 in_tag = false;
+                expect_val = false;
                 let tag = tag_buf
                     .trim_start_matches('/')
                     .split_whitespace()
                     .next()
                     .unwrap_or("")
+                    .trim_end_matches('/')
                     .to_ascii_lowercase();
                 if matches!(
                     tag.as_str(),
@@ -315,17 +457,46 @@ fn html_to_readable_text(sanitized_html: &str) -> String {
                         | "blockquote"
                         | "pre"
                         | "hr"
+                        | "article"
+                        | "section"
+                        | "main"
+                        | "header"
+                        | "footer"
+                        | "nav"
+                        | "dt"
+                        | "dd"
+                        | "table"
                 ) && !out.ends_with('\n')
                 {
                     out.push('\n');
+                } else if matches!(tag.as_str(), "td" | "th") && !out.ends_with([' ', '\n']) {
+                    out.push(' ');
                 }
+                continue;
             }
-            _ if in_tag => {
-                if tag_buf.len() < 32 {
-                    tag_buf.push(ch);
+            if expect_val {
+                if ch.is_ascii_whitespace() {
+                    continue;
                 }
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                }
+                expect_val = false;
+            } else if ch == '=' {
+                expect_val = true;
             }
-            _ => out.push(ch),
+            if tag_buf.len() < 32 {
+                tag_buf.push(ch);
+            }
+            continue;
+        }
+        if ch == '<' {
+            in_tag = true;
+            quote = None;
+            expect_val = false;
+            tag_buf.clear();
+        } else {
+            out.push(ch);
         }
     }
     let decoded = decode_basic_entities(&out);
@@ -395,17 +566,27 @@ fn extract_validated_links(sanitized_html: &str, base_url: &Url) -> Vec<AirlockL
 }
 
 fn extract_href_attr(attrs: &str) -> Option<&str> {
-    let lower = attrs.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("href") {
-        let idx = search_from + rel;
-        let boundary_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
-        search_from = idx + 4;
-        if !boundary_ok {
-            continue;
+    // Tokenize HTML attributes left-to-right so `href=...` embedded inside another
+    // quoted attribute value (e.g. `title="href='https://evil.example'"`) is skipped.
+    let bytes = attrs.as_bytes();
+    let mut cur = 0usize;
+    while cur < bytes.len() {
+        while cur < bytes.len() && (bytes[cur].is_ascii_whitespace() || bytes[cur] == b'/') {
+            cur += 1;
         }
-        let mut cur = idx + 4;
+        if cur >= bytes.len() {
+            break;
+        }
+        let name_start = cur;
+        while cur < bytes.len()
+            && !bytes[cur].is_ascii_whitespace()
+            && bytes[cur] != b'='
+            && bytes[cur] != b'/'
+            && bytes[cur] != b'>'
+        {
+            cur += 1;
+        }
+        let name = &attrs[name_start..cur];
         while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
             cur += 1;
         }
@@ -416,47 +597,79 @@ fn extract_href_attr(attrs: &str) -> Option<&str> {
         while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
             cur += 1;
         }
-        match bytes.get(cur).copied() {
-            Some(q @ (b'"' | b'\'')) => {
+        if cur >= bytes.len() {
+            break;
+        }
+        let (val, next_cur) = match bytes[cur] {
+            q @ (b'"' | b'\'') => {
                 let start = cur + 1;
-                let rest = &attrs[start..];
-                let end = rest.find(q as char)?;
-                return Some(&rest[..end]);
+                let end_rel = attrs[start..].find(q as char)?;
+                (&attrs[start..start + end_rel], start + end_rel + 1)
             }
-            _ => continue,
+            _ => {
+                let start = cur;
+                while cur < bytes.len() && !bytes[cur].is_ascii_whitespace() && bytes[cur] != b'>' {
+                    cur += 1;
+                }
+                (&attrs[start..cur], cur)
+            }
+        };
+        cur = next_cur;
+        if name.eq_ignore_ascii_case("href") {
+            return Some(val);
         }
     }
     None
 }
 
 fn decode_basic_entities(input: &str) -> String {
-    input
-        .replace("&lt;", "<")
-        .replace("&#60;", "<")
-        .replace("&#x3c;", "<")
-        .replace("&#X3C;", "<")
-        .replace("&#x3C;", "<")
-        .replace("&gt;", ">")
-        .replace("&#62;", ">")
-        .replace("&#x3e;", ">")
-        .replace("&#X3E;", ">")
-        .replace("&#x3E;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#34;", "\"")
-        .replace("&#x22;", "\"")
-        .replace("&#X22;", "\"")
-        .replace("&#39;", "'")
-        .replace("&#x27;", "'")
-        .replace("&#X27;", "'")
-        .replace("&apos;", "'")
-        .replace("&#x2f;", "/")
-        .replace("&#x2F;", "/")
-        .replace("&#x3d;", "=")
-        .replace("&#x3D;", "=")
-        .replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&#38;", "&")
-        .replace("&#x26;", "&")
-        .replace("&#X26;", "&")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let mut decoded = None;
+        let mut consumed = 0usize;
+        if let Some(semi) = after_amp.find(';') {
+            if semi > 0 && semi <= 12 {
+                let ent = &after_amp[..semi];
+                decoded = if let Some(num) = ent.strip_prefix('#') {
+                    let code = if let Some(hex) =
+                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num.parse::<u32>().ok()
+                    };
+                    code.and_then(char::from_u32)
+                        .filter(|&c| {
+                            c != '\0' && (!c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+                        })
+                        .map(|c| if c == '\u{00A0}' { ' ' } else { c })
+                } else {
+                    match ent.to_ascii_lowercase().as_str() {
+                        "lt" => Some('<'),
+                        "gt" => Some('>'),
+                        "quot" => Some('"'),
+                        "apos" => Some('\''),
+                        "nbsp" => Some(' '),
+                        "amp" => Some('&'),
+                        _ => None,
+                    }
+                };
+                if decoded.is_some() {
+                    consumed = semi + 1;
+                }
+            }
+        }
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after_amp[consumed..];
+        } else {
+            out.push('&');
+            rest = after_amp;
+        }
+    }
+    out.push_str(rest);
+    out
 }

@@ -25,7 +25,7 @@ pub const MAX_SECRET_CHARS: usize = 100;
 /// exported or streamed.
 pub const MAX_INLINE_BYTES: u64 = 128 * 1024 * 1024;
 
-#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretRecord {
     pub id: String,
@@ -43,6 +43,22 @@ pub struct SecretRecord {
     pub updated_at_ms: i64,
 }
 
+impl std::fmt::Debug for SecretRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRecord")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("username", &"<redacted>")
+            .field("url", &"<redacted>")
+            .field("notes", &"<redacted>")
+            .field("tags_len", &self.tags.len())
+            .field("value", &"<redacted>")
+            .field("created_at_ms", &self.created_at_ms)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish()
+    }
+}
+
 /// What the list screen gets: everything except the protected value.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,7 +74,7 @@ pub struct SecretSummary {
     pub updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretInput {
     #[serde(default)]
@@ -75,6 +91,20 @@ pub struct SecretInput {
     pub tags: Vec<String>,
     #[serde(default)]
     pub value: String,
+}
+
+impl std::fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretInput")
+            .field("id", &self.id)
+            .field("title", &"<redacted>")
+            .field("username", &"<redacted>")
+            .field("url", &"<redacted>")
+            .field("notes", &"<redacted>")
+            .field("tags_len", &self.tags.len())
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -186,16 +216,46 @@ impl VaultSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct VaultIndex {
+    #[serde(default)]
     pub version: u32,
+    #[serde(default)]
     pub secrets: Vec<SecretRecord>,
+    #[serde(default)]
     pub media: Vec<MediaRecord>,
+    #[serde(default)]
     pub archives: Vec<ArchiveRecord>,
+    #[serde(default)]
     pub settings: VaultSettings,
+    #[serde(default)]
     pub block_salt: String,
+    #[serde(default)]
     pub block_hashes: Vec<String>,
+}
+
+impl std::fmt::Debug for VaultIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultIndex")
+            .field("version", &self.version)
+            .field("secrets_count", &self.secrets.len())
+            .field("media_count", &self.media.len())
+            .field("archives_count", &self.archives.len())
+            .field("settings", &self.settings)
+            .field("block_salt", &"<redacted>")
+            .field("block_hashes_count", &self.block_hashes.len())
+            .finish()
+    }
+}
+
+impl Drop for VaultIndex {
+    fn drop(&mut self) {
+        self.secrets.clear();
+        self.media.clear();
+        self.block_salt.zeroize();
+        self.block_hashes.zeroize();
+    }
 }
 
 /// Chained content hash over 256 KiB chunks:
@@ -319,16 +379,23 @@ pub fn validate_secret_value(value: &str) -> Result<()> {
 
 const MAX_INDEX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_THUMB_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SECRETS: usize = 50_000;
+pub(crate) const MAX_SECRETS: usize = 50_000;
 
-fn validate_secret_input(input: &SecretInput) -> Result<()> {
-    validate_secret_value(&input.value)?;
-    if input.title.len() > 512
-        || input.username.len() > 512
-        || input.url.len() > 2048
-        || input.notes.len() > 65_536
-        || input.tags.len() > 64
-        || input.tags.iter().any(|t| t.len() > 128)
+pub(crate) fn validate_secret_fields(
+    title: &str,
+    username: &str,
+    url: &str,
+    notes: &str,
+    tags: &[String],
+    value: &str,
+) -> Result<()> {
+    validate_secret_value(value)?;
+    if title.len() > 512
+        || username.len() > 512
+        || url.len() > 2048
+        || notes.len() > 65_536
+        || tags.len() > 64
+        || tags.iter().any(|t| t.len() > 128)
     {
         return Err(PassError::InvalidInput(
             "シークレット項目が上限サイズを超えています".into(),
@@ -337,13 +404,28 @@ fn validate_secret_input(input: &SecretInput) -> Result<()> {
     Ok(())
 }
 
-fn read_bounded_file(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
-    let mut f = fs::File::open(path)?;
+fn validate_secret_input(input: &SecretInput) -> Result<()> {
+    validate_secret_fields(
+        &input.title,
+        &input.username,
+        &input.url,
+        &input.notes,
+        &input.tags,
+        &input.value,
+    )
+}
+
+pub(crate) fn read_bounded_file(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
+    let mut f = crate::util::open_regular_readonly(path)?;
     let meta_len = f.metadata()?.len();
     if meta_len > limit {
         return Err(PassError::Format(format!("{what} exceeds size limit")));
     }
     let mut out = Vec::new();
+    let cap = usize::try_from(meta_len)
+        .map_err(|_| PassError::Format(format!("{what} exceeds size limit")))?;
+    out.try_reserve_exact(cap)
+        .map_err(|_| PassError::Format(format!("{what} allocation failed")))?;
     let mut limited = f.by_ref().take(limit.saturating_add(1));
     limited.read_to_end(&mut out)?;
     if out.len() as u64 > limit {
@@ -384,6 +466,12 @@ impl Session {
         let plain = container::open_bytes(root_dek.as_slice(), &bytes, Some(header.vault_id))?;
         let index: VaultIndex = serde_json::from_slice(&plain)
             .map_err(|_| PassError::Tampered("secrets.vdb content".into()))?;
+        if index.version != 1 {
+            return Err(PassError::Unsupported(format!(
+                "secrets.vdb version {}",
+                index.version
+            )));
+        }
         Ok(Session {
             dir: dir.to_path_buf(),
             header,
@@ -401,10 +489,8 @@ impl Session {
         block: Option<&BlockList>,
     ) -> Result<Session> {
         fs::create_dir_all(dir.join(BLOBS_DIR))?;
-        let mut index = VaultIndex {
-            version: 1,
-            ..Default::default()
-        };
+        let mut index = VaultIndex::default();
+        index.version = 1;
         match block {
             Some(b) => {
                 index.block_salt = hex(&b.salt);
@@ -447,9 +533,18 @@ impl Session {
     }
 
     pub fn set_block_list(&mut self, list: &BlockList) -> Result<()> {
-        self.index.block_salt = hex(&list.salt);
-        self.index.block_hashes = list.hex_hashes();
-        self.save_index()
+        let prev_salt = std::mem::replace(&mut self.index.block_salt, hex(&list.salt));
+        let prev_hashes = std::mem::replace(&mut self.index.block_hashes, list.hex_hashes());
+        if let Err(e) = self.save_index() {
+            self.index.block_salt = prev_salt;
+            self.index.block_hashes = prev_hashes;
+            return Err(e);
+        }
+        let mut prev_salt = prev_salt;
+        let mut prev_hashes = prev_hashes;
+        prev_salt.zeroize();
+        prev_hashes.zeroize();
+        Ok(())
     }
 
     // --- paths ------------------------------------------------------------------------
@@ -510,24 +605,34 @@ impl Session {
         } else {
             input.title.clone()
         };
-        let id = match &input.id {
+        match &input.id {
             Some(id) if !id.is_empty() => {
                 check_id(id)?;
-                let rec = self
+                let pos = self
                     .index
                     .secrets
-                    .iter_mut()
-                    .find(|s| &s.id == id)
+                    .iter()
+                    .position(|s| &s.id == id)
                     .ok_or_else(|| PassError::NotFound("secret".into()))?;
-                rec.title = title;
-                rec.username = input.username.clone();
-                rec.url = input.url.clone();
-                rec.notes = input.notes.clone();
-                rec.tags = input.tags.clone();
-                rec.value.zeroize();
-                rec.value = input.value.clone();
-                rec.updated_at_ms = now;
-                id.clone()
+                let created_at_ms = self.index.secrets[pos].created_at_ms;
+                let replacement = SecretRecord {
+                    id: id.clone(),
+                    title,
+                    username: input.username.clone(),
+                    url: input.url.clone(),
+                    notes: input.notes.clone(),
+                    tags: input.tags.clone(),
+                    value: input.value.clone(),
+                    created_at_ms,
+                    updated_at_ms: now,
+                };
+                let prev = std::mem::replace(&mut self.index.secrets[pos], replacement);
+                if let Err(e) = self.save_index() {
+                    self.index.secrets[pos] = prev;
+                    return Err(e);
+                }
+                drop(prev);
+                Ok(id.clone())
             }
             _ => {
                 if self.index.secrets.len() >= MAX_SECRETS {
@@ -547,11 +652,13 @@ impl Session {
                     created_at_ms: now,
                     updated_at_ms: now,
                 });
-                id
+                if let Err(e) = self.save_index() {
+                    self.index.secrets.pop();
+                    return Err(e);
+                }
+                Ok(id)
             }
-        };
-        self.save_index()?;
-        Ok(id)
+        }
     }
 
     pub fn delete_secret(&mut self, id: &str) -> Result<()> {
@@ -571,14 +678,16 @@ impl Session {
     pub fn import_secrets(&mut self, inputs: &[SecretInput]) -> Result<(usize, usize)> {
         let now = now_ms();
         let prev_len = self.index.secrets.len();
-        let mut ok = 0;
+        let mut staged: Vec<SecretRecord> = Vec::new();
         let mut skipped = 0;
         for input in inputs {
-            if validate_secret_input(input).is_err() || self.index.secrets.len() >= MAX_SECRETS {
+            if validate_secret_input(input).is_err()
+                || prev_len.saturating_add(staged.len()) >= MAX_SECRETS
+            {
                 skipped += 1;
                 continue;
             }
-            self.index.secrets.push(SecretRecord {
+            staged.push(SecretRecord {
                 id: new_id()?,
                 title: if input.title.trim().is_empty() {
                     "取り込み".into()
@@ -593,8 +702,12 @@ impl Session {
                 created_at_ms: now,
                 updated_at_ms: now,
             });
-            ok += 1;
         }
+        let ok = staged.len();
+        if ok == 0 {
+            return Ok((0, skipped));
+        }
+        self.index.secrets.extend(staged);
         if let Err(e) = self.save_index() {
             self.index.secrets.truncate(prev_len);
             return Err(e);
@@ -614,7 +727,7 @@ impl Session {
 
     pub fn open_blob(&self, id: &str) -> Result<ContainerReader<fs::File>> {
         let rec = self.media(id)?;
-        let f = fs::File::open(self.blob_path(&rec.id)?)?;
+        let f = crate::util::open_regular_readonly(&self.blob_path(&rec.id)?)?;
         let reader = ContainerReader::open(f, self.root_dek.as_slice())?;
         let expected = check_id(id)?;
         if reader.header().item_uuid != expected {
@@ -631,7 +744,12 @@ impl Session {
                 "大きすぎるため画面に表示できません（書き出しを使ってください）".into(),
             ));
         }
-        let mut out = Zeroizing::new(Vec::with_capacity(reader.plaintext_len() as usize));
+        let plain_len = usize::try_from(reader.plaintext_len())
+            .map_err(|_| PassError::InvalidInput("media size overflow".into()))?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(plain_len)
+            .map_err(|_| PassError::InvalidInput("media allocation failed".into()))?;
+        let mut out = Zeroizing::new(raw);
         reader.for_each_chunk(|c| {
             out.extend_from_slice(c);
             Ok(())
@@ -698,7 +816,8 @@ impl Session {
         Ok(id)
     }
 
-    /// Re-encrypts edited text in place (fresh file salt: no key / nonce reuse).
+    /// Re-encrypts edited text in place (fresh file salt: no key / nonce reuse), keeping
+    /// the previous encrypted blob until `secrets.vdb` commits so index and blob never diverge.
     pub fn save_text(&mut self, id: &str, text: &[u8]) -> Result<()> {
         if text.len() as u64 > MAX_INLINE_BYTES {
             return Err(PassError::InvalidInput(
@@ -713,8 +832,28 @@ impl Session {
                 "テキスト以外は編集できません".into(),
             ));
         }
+        let blob_path = self.blob_path(id)?;
+        let blobs_dir = self.blobs_dir();
         let sealed = container::seal_bytes(self.root_dek.as_slice(), check_id(id)?, text)?;
-        atomic_write(&self.blob_path(id)?, &sealed)?;
+        let suffix = new_id()?;
+        let staged_path = blobs_dir.join(format!("{id}.vp26.stage.{suffix}"));
+        let backup_path = blobs_dir.join(format!("{id}.vp26.bak.{suffix}"));
+        atomic_write(&staged_path, &sealed)?;
+        let had_old = blob_path.exists();
+        if had_old {
+            if let Err(e) = fs::rename(&blob_path, &backup_path) {
+                let _ = fs::remove_file(&staged_path);
+                return Err(e.into());
+            }
+        }
+        if let Err(e) = fs::rename(&staged_path, &blob_path) {
+            if had_old {
+                let _ = fs::rename(&backup_path, &blob_path);
+            }
+            let _ = fs::remove_file(&staged_path);
+            return Err(e.into());
+        }
+        crate::util::sync_dir(&blobs_dir);
         let hash = ContentHasher::of(text);
         let prev = self
             .index
@@ -728,6 +867,10 @@ impl Session {
             r.updated_at_ms = now_ms();
         }
         if let Err(e) = self.save_index() {
+            if had_old {
+                let _ = fs::rename(&backup_path, &blob_path);
+                crate::util::sync_dir(&blobs_dir);
+            }
             if let (Some((sz, ch, ts)), Some(r)) =
                 (prev, self.index.media.iter_mut().find(|m| m.id == id))
             {
@@ -736,6 +879,10 @@ impl Session {
                 r.updated_at_ms = ts;
             }
             return Err(e);
+        }
+        if had_old {
+            let _ = fs::remove_file(&backup_path);
+            crate::util::sync_dir(&blobs_dir);
         }
         Ok(())
     }
@@ -757,6 +904,7 @@ impl Session {
     pub fn delete_media(&mut self, id: &str) -> Result<()> {
         let blob = self.blob_path(id)?;
         let thumb = self.thumb_path(id)?;
+        let resume = self.resume_path(id)?;
         let Some(pos) = self.index.media.iter().position(|m| m.id == id) else {
             return Err(PassError::NotFound("media".into()));
         };
@@ -767,6 +915,8 @@ impl Session {
         }
         let _ = fs::remove_file(blob);
         let _ = fs::remove_file(thumb);
+        let _ = fs::remove_file(resume);
+        crate::util::sync_dir(&self.blobs_dir());
         Ok(())
     }
 
@@ -817,10 +967,14 @@ impl Session {
             Ok(())
         });
         match res.and_then(|_| file.sync_all().map_err(PassError::from)) {
-            Ok(()) => Ok(path),
+            Ok(()) => {
+                crate::util::sync_dir(dest_dir);
+                Ok(path)
+            }
             Err(e) => {
                 drop(file);
-                let _ = fs::remove_file(&path);
+                crate::util::shred_file(&path);
+                crate::util::sync_dir(dest_dir);
                 Err(e)
             }
         }
@@ -874,7 +1028,7 @@ pub fn split_name(name: &str) -> (String, String) {
 
 /// Reads `len` bytes at `offset` of a plain file and hashes them (resume fingerprints).
 pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
-    let mut f = fs::File::open(path)?;
+    let mut f = crate::util::open_regular_readonly(path)?;
     f.seek(SeekFrom::Start(offset))?;
     let mut h = Sha256::new();
     let mut left = len;
@@ -895,20 +1049,45 @@ pub fn sha256_range(path: &Path, offset: u64, len: u64) -> Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
-/// Convenience for tests and inline items: seals `data` as a blob for `id`.
+/// Convenience for tests and inline items: seals `data` as a blob for `id` atomically.
 pub fn write_blob(root_dek: &[u8], path: &Path, id: [u8; 16], data: &[u8]) -> Result<()> {
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| PassError::InvalidInput("blob path without file name".into()))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| PassError::InvalidInput("blob path without parent".into()))?;
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+    }
+    let suffix = new_id()?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".{suffix}.tmp"));
+    let tmp = path.with_file_name(tmp_name);
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let f = opts.open(path)?;
-    let mut w = ContainerWriter::create(f, root_dek, id)?;
-    w.write(data)?;
-    let (f, _) = w.finish()?;
-    f.sync_all()?;
+    let write_res = (|| -> Result<()> {
+        let f = opts.open(&tmp)?;
+        let mut w = ContainerWriter::create(f, root_dek, id)?;
+        w.write(data)?;
+        let (f, _) = w.finish()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        crate::util::shred_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        crate::util::shred_file(&tmp);
+        return Err(e.into());
+    }
+    crate::util::sync_dir(dir);
     Ok(())
 }
 

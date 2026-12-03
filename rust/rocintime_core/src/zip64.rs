@@ -40,6 +40,53 @@ pub struct ZipEntryInfo {
     pub local_header_offset: u64,
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+fn is_reserved_windows_stem(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "CONIN$"
+            | "CONOUT$"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
 fn validate_entry_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(RocinError::InvalidInput(
@@ -51,10 +98,18 @@ fn validate_entry_name(name: &str) -> Result<()> {
         || name.starts_with('\\')
         || name.contains('\\')
         || name.contains(':')
-        || name
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || name.chars().any(|c| {
+            matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() || is_bidi_control(c)
+        })
         || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.ends_with('.')
+                || seg.ends_with(' ')
+                || is_reserved_windows_stem(seg)
+        })
     {
         return Err(RocinError::InvalidInput(format!(
             "unsafe ZIP entry name: {name}"
@@ -78,6 +133,7 @@ pub struct Zip64Writer<W: Write + Seek> {
     inner: W,
     entries: Vec<WrittenEntry>,
     finished: bool,
+    poisoned: bool,
 }
 
 impl<W: Write + Seek> Zip64Writer<W> {
@@ -86,6 +142,7 @@ impl<W: Write + Seek> Zip64Writer<W> {
             inner,
             entries: Vec::new(),
             finished: false,
+            poisoned: false,
         }
     }
 
@@ -106,6 +163,11 @@ impl<W: Write + Seek> Zip64Writer<W> {
                 "ZIP writer already finalized".into(),
             ));
         }
+        if self.poisoned {
+            return Err(RocinError::Format(
+                "ZIP writer stream poisoned after prior write error".into(),
+            ));
+        }
         if self.entries.len() >= MAX_ENTRIES {
             return Err(RocinError::InvalidInput("too many ZIP entries".into()));
         }
@@ -122,6 +184,10 @@ impl<W: Write + Seek> Zip64Writer<W> {
 
         let name_bytes = name.as_bytes();
         let local_header_offset = self.inner.stream_position()?;
+
+        // Mark poisoned before writing to `inner` so any mid-entry I/O error prevents
+        // subsequent entries or `finish()` from producing a corrupt ZIP stream.
+        self.poisoned = true;
 
         // Local File Header (30 B) + filename + ZIP64 extra field (20 B: tag(2)+sz(2)+uncomp(8)+comp(8)).
         write_local_header(&mut self.inner, name_bytes, 0, 0)?;
@@ -159,6 +225,7 @@ impl<W: Write + Seek> Zip64Writer<W> {
             size: total_size,
             local_header_offset,
         });
+        self.poisoned = false;
 
         Ok(ZipEntryInfo {
             name: name.to_string(),
@@ -176,6 +243,11 @@ impl<W: Write + Seek> Zip64Writer<W> {
                 "ZIP writer already finalized".into(),
             ));
         }
+        if self.poisoned {
+            return Err(RocinError::Format(
+                "cannot finalize poisoned ZIP writer".into(),
+            ));
+        }
         self.finished = true;
 
         let cd_offset = self.inner.stream_position()?;
@@ -183,7 +255,9 @@ impl<W: Write + Seek> Zip64Writer<W> {
             write_central_header(&mut self.inner, entry)?;
         }
         let cd_end = self.inner.stream_position()?;
-        let cd_size = cd_end - cd_offset;
+        let cd_size = cd_end
+            .checked_sub(cd_offset)
+            .ok_or_else(|| RocinError::Format("ZIP central directory position regressed".into()))?;
         let entry_count = self.entries.len() as u64;
 
         // ZIP64 End of Central Directory Record (56 bytes total; size field = 44).
@@ -315,22 +389,17 @@ impl<R: Read + Seek> Zip64Reader<R> {
         let cd_disk = u16::from_le_bytes(eocd[6..8].try_into().unwrap());
         let disk_entries_16 = u16::from_le_bytes(eocd[8..10].try_into().unwrap());
         let total_entries_16 = u16::from_le_bytes(eocd[10..12].try_into().unwrap());
+        let eocd_cd_size_32 = u32::from_le_bytes(eocd[12..16].try_into().unwrap());
+        let eocd_cd_offset_32 = u32::from_le_bytes(eocd[16..20].try_into().unwrap());
         if disk_no != 0 || cd_disk != 0 {
             return Err(RocinError::Format("multi-disk ZIP not supported".into()));
         }
-        if disk_entries_16 != u16::MAX
-            && total_entries_16 != u16::MAX
-            && disk_entries_16 != total_entries_16
-        {
-            return Err(RocinError::Format(
-                "multi-disk ZIP entry count mismatch".into(),
-            ));
-        }
 
         let mut total_entries = total_entries_16 as u64;
-        let mut cd_size = u32::from_le_bytes(eocd[12..16].try_into().unwrap()) as u64;
-        let mut cd_offset = u32::from_le_bytes(eocd[16..20].try_into().unwrap()) as u64;
+        let mut cd_size = eocd_cd_size_32 as u64;
+        let mut cd_offset = eocd_cd_offset_32 as u64;
         let mut cd_upper_bound = eocd_pos;
+        let mut has_zip64 = false;
 
         // Check for ZIP64 EOCD Locator immediately preceding EOCD.
         if eocd_pos >= 20 {
@@ -341,7 +410,7 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 let z64_disk = u32::from_le_bytes(loc[4..8].try_into().unwrap());
                 let z64_offset = u64::from_le_bytes(loc[8..16].try_into().unwrap());
                 let total_disks = u32::from_le_bytes(loc[16..20].try_into().unwrap());
-                if z64_disk != 0 || total_disks > 1 {
+                if z64_disk != 0 || total_disks != 1 {
                     return Err(RocinError::Format("multi-disk ZIP64 not supported".into()));
                 }
                 if z64_offset
@@ -375,6 +444,35 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
                 cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
                 cd_upper_bound = z64_offset;
+                has_zip64 = true;
+
+                // Cross-check non-sentinel standard EOCD fields against ZIP64 EOCD.
+                if (disk_entries_16 != u16::MAX && disk_entries_16 as u64 != total_entries)
+                    || (total_entries_16 != u16::MAX && total_entries_16 as u64 != total_entries)
+                    || (eocd_cd_size_32 != u32::MAX && eocd_cd_size_32 as u64 != cd_size)
+                    || (eocd_cd_offset_32 != u32::MAX && eocd_cd_offset_32 as u64 != cd_offset)
+                {
+                    return Err(RocinError::Format(
+                        "ZIP EOCD fields inconsistent with ZIP64 EOCD".into(),
+                    ));
+                }
+            }
+        }
+
+        if !has_zip64 {
+            if disk_entries_16 == u16::MAX
+                || total_entries_16 == u16::MAX
+                || eocd_cd_size_32 == u32::MAX
+                || eocd_cd_offset_32 == u32::MAX
+            {
+                return Err(RocinError::Format(
+                    "ZIP EOCD sentinel present without valid ZIP64 EOCD".into(),
+                ));
+            }
+            if disk_entries_16 != total_entries_16 {
+                return Err(RocinError::Format(
+                    "multi-disk ZIP entry count mismatch".into(),
+                ));
             }
         }
 
@@ -384,6 +482,14 @@ impl<R: Read + Seek> Zip64Reader<R> {
         if cd_size > MAX_CD_SIZE {
             return Err(RocinError::Format(
                 "ZIP central directory exceeds safety limit".into(),
+            ));
+        }
+        if total_entries
+            .checked_mul(46)
+            .is_none_or(|min_cd| cd_size < min_cd)
+        {
+            return Err(RocinError::Format(
+                "ZIP central directory smaller than minimum entry header size".into(),
             ));
         }
         if cd_offset
@@ -396,7 +502,13 @@ impl<R: Read + Seek> Zip64Reader<R> {
         }
 
         inner.seek(SeekFrom::Start(cd_offset))?;
-        let mut cd_buf = vec![0u8; cd_size as usize];
+        let cd_size_usize = usize::try_from(cd_size)
+            .map_err(|_| RocinError::Format("ZIP central directory size overflow".into()))?;
+        let mut cd_buf = Vec::new();
+        cd_buf
+            .try_reserve_exact(cd_size_usize)
+            .map_err(|_| RocinError::Format("ZIP central directory allocation failed".into()))?;
+        cd_buf.resize(cd_size_usize, 0u8);
         inner.read_exact(&mut cd_buf)?;
 
         let mut pos = 0usize;
@@ -438,10 +550,18 @@ impl<R: Read + Seek> Zip64Reader<R> {
                 ));
             }
             let ext_attrs = u32::from_le_bytes(h[38..42].try_into().unwrap());
-            // Reject UNIX symlink mode bits (0o120000) in upper 16 bits of external attributes.
+            // Reject MS-DOS directory bit (0x10) and any non-regular UNIX file type bits
+            // (symlinks, FIFOs, devices, sockets, directories).
+            if (ext_attrs & 0x10) != 0 {
+                return Err(RocinError::Format(
+                    "directory entries forbidden in ZIP64".into(),
+                ));
+            }
             let unix_mode = (ext_attrs >> 16) & 0o170_000;
-            if unix_mode == 0o120_000 {
-                return Err(RocinError::Format("symlinks forbidden in ZIP64".into()));
+            if unix_mode != 0 && unix_mode != 0o100_000 {
+                return Err(RocinError::Format(
+                    "non-regular Unix file types forbidden in ZIP64".into(),
+                ));
             }
             let lfh_32 = u32::from_le_bytes(h[42..46].try_into().unwrap());
 
