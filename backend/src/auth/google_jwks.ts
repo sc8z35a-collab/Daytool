@@ -41,10 +41,22 @@ const CLOCK_SKEW_SECONDS = 60;
 const FORCED_REFRESH_COOLDOWN_MS = 30 * 1000;
 const MAX_JWKS_CACHE_ENTRIES = 32;
 const MAX_ID_TOKEN_LENGTH = 16_384;
+const MAX_JWKS_RESPONSE_BYTES = 256 * 1024; // 256 KiB DoS guard
+const RSA_PRIVATE_JWK_PARAMS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth'] as const;
+const FORBIDDEN_RSA_KEY_OPS = new Set([
+  'sign',
+  'decrypt',
+  'encrypt',
+  'wrapKey',
+  'unwrapKey',
+  'deriveKey',
+  'deriveBits',
+]);
 
 // Per-isolate memory cache keyed by JWKS URL
 const memoryJwksCache = new Map<string, CachedJwks>();
 const lastForcedRefreshMs = new Map<string, number>();
+const inFlightJwksFetches = new Map<string, Promise<Map<string, GoogleJwksKey>>>();
 
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   if (!map.has(key) && map.size >= maxSize) {
@@ -62,6 +74,7 @@ export async function clearJwksCacheForTesting(
   const urls = new Set<string>([jwksUrl, ...memoryJwksCache.keys()]);
   memoryJwksCache.clear();
   lastForcedRefreshMs.clear();
+  inFlightJwksFetches.clear();
   const cfCache =
     typeof caches !== 'undefined' && 'default' in caches
       ? (caches as CacheStorage & { default?: Cache }).default
@@ -130,17 +143,224 @@ function sanitizePictureUrl(raw: unknown): string | null {
   }
 }
 
-function parseMaxAgeMs(cacheControlHeader: string | null): number {
-  if (!cacheControlHeader) return DEFAULT_CACHE_TTL_MS;
-  const match = /max-age=(\d+)/i.exec(cacheControlHeader);
-  if (!match?.[1]) return DEFAULT_CACHE_TTL_MS;
-  const seconds = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(seconds) || seconds <= 0) return DEFAULT_CACHE_TTL_MS;
-  // Cap at 6 hours to keep rotation responsive
-  return Math.min(seconds * 1000, 6 * 60 * 60 * 1000);
+function parseCacheTtlMs(cacheControlHeader: string | null, ageHeader: string | null): number {
+  let maxAgeMs = DEFAULT_CACHE_TTL_MS;
+  if (cacheControlHeader) {
+    if (/(?:^|,|\s)(?:no-store|no-cache)(?:$|,|\s)/i.test(cacheControlHeader)) {
+      return 0;
+    }
+    const match = /(?:^|,|\s)max-age=(\d+)/i.exec(cacheControlHeader);
+    if (match?.[1]) {
+      const seconds = Number.parseInt(match[1], 10);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        return 0;
+      }
+      // Cap at 6 hours to keep rotation responsive
+      maxAgeMs = Math.min(seconds * 1000, 6 * 60 * 60 * 1000);
+    }
+  }
+  if (ageHeader) {
+    const trimmedAge = ageHeader.trim();
+    if (/^\d+$/.test(trimmedAge)) {
+      const ageSec = Number.parseInt(trimmedAge, 10);
+      if (Number.isFinite(ageSec) && ageSec > 0) {
+        maxAgeMs = Math.max(0, maxAgeMs - ageSec * 1000);
+      }
+    }
+  }
+  return maxAgeMs;
+}
+
+async function readBoundedResponseText(res: Response, maxBytes: number): Promise<string> {
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel();
+            throw new Error('Response body exceeds size limit');
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(merged);
+  }
+  const buf = new Uint8Array(await res.arrayBuffer());
+  if (buf.byteLength > maxBytes) {
+    throw new Error('Response body exceeds size limit');
+  }
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(buf);
+}
+
+function sanitizeRsaJwk(rawKey: unknown): GoogleJwksKey | null {
+  if (!rawKey || typeof rawKey !== 'object' || Array.isArray(rawKey)) {
+    return null;
+  }
+  const key = rawKey as Record<string, unknown>;
+  for (const param of RSA_PRIVATE_JWK_PARAMS) {
+    if (key[param] !== undefined) return null;
+  }
+  if (
+    typeof key.kid !== 'string' ||
+    key.kid.length === 0 ||
+    key.kid.length > 128 ||
+    /[\x00-\x1f\x7f]/.test(key.kid) ||
+    key.kty !== 'RSA' ||
+    typeof key.n !== 'string' ||
+    key.n.length === 0 ||
+    typeof key.e !== 'string' ||
+    key.e.length === 0 ||
+    (key.use !== undefined && key.use !== 'sig') ||
+    (key.alg !== undefined && key.alg !== 'RS256')
+  ) {
+    return null;
+  }
+  if (key.key_ops !== undefined) {
+    if (
+      !Array.isArray(key.key_ops) ||
+      !key.key_ops.every((op) => typeof op === 'string' && !FORBIDDEN_RSA_KEY_OPS.has(op)) ||
+      !key.key_ops.includes('verify')
+    ) {
+      return null;
+    }
+  }
+  try {
+    const nBytes = base64UrlToUint8Array(key.n);
+    const eBytes = base64UrlToUint8Array(key.e);
+    // Require at least 2048-bit RSA modulus and an odd exponent >= 3
+    if (nBytes.byteLength < 256 || (nBytes[0] ?? 0) === 0) return null;
+    if (eBytes.byteLength === 0 || eBytes.byteLength > 8) return null;
+    const isOne = eBytes.every((b, idx) => (idx === eBytes.length - 1 ? b === 1 : b === 0));
+    const isOdd = (eBytes[eBytes.length - 1]! & 1) === 1;
+    if (isOne || !isOdd) return null;
+  } catch {
+    return null;
+  }
+  return {
+    kty: 'RSA',
+    kid: key.kid,
+    n: key.n,
+    e: key.e,
+    alg: 'RS256',
+    use: 'sig',
+  };
 }
 
 const JWKS_FETCH_TIMEOUT_MS = 10_000;
+
+async function fetchJwksUncached(
+  jwksUrl: string,
+  forceRefresh: boolean,
+  fetcher: typeof fetch,
+): Promise<Map<string, GoogleJwksKey>> {
+  const now = Date.now();
+  // Try Cloudflare Cache API if available in runtime
+  let response: Response | undefined;
+  let fetchedFresh = false;
+  const cfCache =
+    typeof caches !== 'undefined' && 'default' in caches
+      ? (caches as CacheStorage & { default?: Cache }).default
+      : undefined;
+  const cacheKey = new Request(jwksUrl, { method: 'GET' });
+
+  if (!forceRefresh && cfCache) {
+    response = await cfCache.match(cacheKey);
+  }
+
+  if (!response) {
+    let fetched: Response;
+    try {
+      const fetchInit: RequestInit = {
+        headers: { accept: 'application/json' },
+        redirect: 'error',
+        ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? { signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS) }
+          : {}),
+      };
+      fetched = await fetcher(jwksUrl, fetchInit);
+    } catch {
+      throw new HttpError(
+        502,
+        'GOOGLE_JWKS_UNAVAILABLE',
+        'Failed to contact Google JWKS endpoint.',
+      );
+    }
+    if (!fetched.ok) {
+      throw new HttpError(
+        502,
+        'GOOGLE_JWKS_UNAVAILABLE',
+        `Failed to fetch Google JWKS (HTTP ${fetched.status}).`,
+      );
+    }
+    response = fetched;
+    fetchedFresh = true;
+  }
+
+  const cacheTtlMs = parseCacheTtlMs(
+    response.headers.get('cache-control'),
+    fetchedFresh ? null : response.headers.get('age'),
+  );
+  const cacheClone = fetchedFresh && cfCache && cacheTtlMs > 0 ? response.clone() : undefined;
+  let parsed: JwksResponse;
+  try {
+    const text = await readBoundedResponseText(response, MAX_JWKS_RESPONSE_BYTES);
+    parsed = JSON.parse(text) as JwksResponse;
+  } catch {
+    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Invalid JSON from Google JWKS endpoint.');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
+    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Missing keys array in Google JWKS.');
+  }
+
+  const keyMap = new Map<string, GoogleJwksKey>();
+  for (const rawKey of parsed.keys) {
+    const clean = sanitizeRsaJwk(rawKey);
+    if (clean) {
+      keyMap.set(clean.kid, clean);
+    }
+  }
+  if (keyMap.size === 0) {
+    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Google JWKS contained no valid RSA signing keys.');
+  }
+
+  if (cacheClone && cfCache) {
+    try {
+      await cfCache.put(cacheKey, cacheClone);
+    } catch {
+      // Ignore cache storage errors in isolated test environments
+    }
+  }
+
+  if (cacheTtlMs > 0) {
+    setBoundedMap(
+      memoryJwksCache,
+      jwksUrl,
+      {
+        keys: keyMap,
+        expiresAtMs: now + cacheTtlMs,
+      },
+      MAX_JWKS_CACHE_ENTRIES,
+    );
+  }
+
+  return keyMap;
+}
 
 async function fetchJwks(
   jwksUrl: string,
@@ -165,100 +385,19 @@ async function fetchJwks(
     }
   }
 
-  // Try Cloudflare Cache API if available in runtime
-  let response: Response | undefined;
-  let fetchedFresh = false;
-  const cfCache =
-    typeof caches !== 'undefined' && 'default' in caches
-      ? (caches as CacheStorage & { default?: Cache }).default
-      : undefined;
-  const cacheKey = new Request(jwksUrl, { method: 'GET' });
-
-  if (!forceRefresh && cfCache) {
-    response = await cfCache.match(cacheKey);
+  const inFlightKey = `${jwksUrl}|${forceRefresh ? 'force' : 'normal'}`;
+  const existing = inFlightJwksFetches.get(inFlightKey);
+  if (existing) {
+    return existing;
   }
 
-  if (!response) {
-    let fetched: Response;
-    try {
-      const fetchInit: RequestInit = {
-        headers: { accept: 'application/json' },
-        ...(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? { signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS) }
-          : {}),
-      };
-      fetched = await fetcher(jwksUrl, fetchInit);
-    } catch {
-      throw new HttpError(
-        502,
-        'GOOGLE_JWKS_UNAVAILABLE',
-        'Failed to contact Google JWKS endpoint.',
-      );
+  const pending = fetchJwksUncached(jwksUrl, forceRefresh, fetcher).finally(() => {
+    if (inFlightJwksFetches.get(inFlightKey) === pending) {
+      inFlightJwksFetches.delete(inFlightKey);
     }
-    if (!fetched.ok) {
-      throw new HttpError(
-        502,
-        'GOOGLE_JWKS_UNAVAILABLE',
-        `Failed to fetch Google JWKS (HTTP ${fetched.status}).`,
-      );
-    }
-    response = fetched;
-    fetchedFresh = true;
-  }
-
-  const maxAgeMs = parseMaxAgeMs(response.headers.get('cache-control'));
-  const cacheClone = fetchedFresh && cfCache ? response.clone() : undefined;
-  let parsed: JwksResponse;
-  try {
-    parsed = (await response.json()) as JwksResponse;
-  } catch {
-    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Invalid JSON from Google JWKS endpoint.');
-  }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
-    throw new HttpError(502, 'GOOGLE_JWKS_INVALID', 'Missing keys array in Google JWKS.');
-  }
-
-  if (cacheClone && cfCache) {
-    try {
-      await cfCache.put(cacheKey, cacheClone);
-    } catch {
-      // Ignore cache storage errors in isolated test environments
-    }
-  }
-
-  const keyMap = new Map<string, GoogleJwksKey>();
-  for (const key of parsed.keys) {
-    if (
-      key &&
-      typeof key === 'object' &&
-      !Array.isArray(key) &&
-      key.d === undefined &&
-      typeof key.kid === 'string' &&
-      key.kid.length > 0 &&
-      key.kty === 'RSA' &&
-      typeof key.n === 'string' &&
-      key.n.length > 0 &&
-      typeof key.e === 'string' &&
-      key.e.length > 0 &&
-      (key.use === undefined || key.use === 'sig') &&
-      (key.alg === undefined || key.alg === 'RS256')
-    ) {
-      keyMap.set(key.kid, key);
-    }
-  }
-
-  setBoundedMap(
-    memoryJwksCache,
-    jwksUrl,
-    {
-      keys: keyMap,
-      expiresAtMs: now + maxAgeMs,
-    },
-    MAX_JWKS_CACHE_ENTRIES,
-  );
-
-  return keyMap;
+  });
+  setBoundedMap(inFlightJwksFetches, inFlightKey, pending, MAX_JWKS_CACHE_ENTRIES);
+  return pending;
 }
 
 export interface VerifyGoogleTokenOptions {
@@ -272,7 +411,8 @@ export async function verifyGoogleIdToken(
   idToken: string,
   options: VerifyGoogleTokenOptions,
 ): Promise<VerifiedGoogleClaims> {
-  if (options.allowedClientIds.length === 0) {
+  const allowedClientIds = options.allowedClientIds.map((c) => c.trim()).filter((c) => c.length > 0);
+  if (allowedClientIds.length === 0) {
     throw new HttpError(
       500,
       'SERVER_MISCONFIGURED',
@@ -290,7 +430,7 @@ export async function verifyGoogleIdToken(
   }
 
   const [headerB64, payloadB64, signatureB64] = parts as [string, string, string];
-  const header = decodeJwtPart<{ alg?: string; kid?: string; typ?: string }>(
+  const header = decodeJwtPart<{ alg?: string; kid?: string; typ?: string; crit?: unknown }>(
     headerB64,
     'header',
   );
@@ -302,6 +442,9 @@ export async function verifyGoogleIdToken(
   if (header.typ !== undefined && header.typ !== 'JWT') {
     throw new HttpError(401, 'INVALID_ID_TOKEN', 'Unsupported Google ID token typ.');
   }
+  if (header.crit !== undefined) {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Unsupported critical header in Google ID token.');
+  }
   if (!header.kid || typeof header.kid !== 'string' || header.kid.length > 128 || /[\x00-\x1f\x7f]/.test(header.kid)) {
     throw new HttpError(401, 'MISSING_KID', 'Google ID token header missing or invalid kid.');
   }
@@ -312,13 +455,13 @@ export async function verifyGoogleIdToken(
   let keys = await fetchJwks(jwksUrl, false, fetcher);
   let jwk = keys.get(header.kid);
   if (!jwk) {
-    // Handle key rotation by forcing a refresh, bounded by a per-isolate cooldown so
-    // an attacker flooding unknown kids cannot amplify outbound JWKS fetches.
+    // Handle key rotation by forcing a refresh, bounded by a per-isolate cooldown recorded
+    // BEFORE awaiting fetch so concurrent unknown kids cannot race past the cooldown.
     const nowMs = Date.now();
     const lastForced = lastForcedRefreshMs.get(jwksUrl) ?? 0;
     if (nowMs - lastForced >= FORCED_REFRESH_COOLDOWN_MS) {
-      keys = await fetchJwks(jwksUrl, true, fetcher);
       setBoundedMap(lastForcedRefreshMs, jwksUrl, nowMs, MAX_JWKS_CACHE_ENTRIES);
+      keys = await fetchJwks(jwksUrl, true, fetcher);
       jwk = keys.get(header.kid);
     }
   }
@@ -370,11 +513,20 @@ export async function verifyGoogleIdToken(
     throw new HttpError(401, 'INVALID_ID_TOKEN', 'Invalid Google ID token nbf claim.');
   }
   const nbf = typeof payload.nbf === 'number' ? payload.nbf : undefined;
+  if (
+    payload.azp !== undefined &&
+    (typeof payload.azp !== 'string' ||
+      payload.azp.trim().length === 0 ||
+      payload.azp.length > 255 ||
+      /[\x00-\x1f\x7f]/.test(payload.azp))
+  ) {
+    throw new HttpError(401, 'INVALID_ID_TOKEN', 'Invalid Google ID token azp claim.');
+  }
 
   if (!VALID_ISSUERS.has(iss)) {
     throw new HttpError(401, 'INVALID_ISSUER', 'Invalid Google ID token issuer.');
   }
-  if (!options.allowedClientIds.includes(aud)) {
+  if (aud.length === 0 || !allowedClientIds.includes(aud)) {
     throw new HttpError(401, 'INVALID_AUDIENCE', 'Google ID token audience does not match allowed client IDs.');
   }
   if (!sub.trim() || sub.length > 255 || /[\x00-\x1f\x7f]/.test(sub)) {
@@ -389,7 +541,7 @@ export async function verifyGoogleIdToken(
   if (!Number.isFinite(exp) || exp <= nowSeconds - CLOCK_SKEW_SECONDS) {
     throw new HttpError(401, 'TOKEN_EXPIRED', 'Google ID token has expired.');
   }
-  if (nbf !== undefined && nbf > nowSeconds + CLOCK_SKEW_SECONDS) {
+  if (nbf !== undefined && (nbf >= exp || nbf > nowSeconds + CLOCK_SKEW_SECONDS)) {
     throw new HttpError(401, 'TOKEN_NOT_YET_VALID', 'Google ID token is not yet valid.');
   }
   if (!Number.isFinite(iat) || iat <= 0 || iat > nowSeconds + CLOCK_SKEW_SECONDS || exp <= iat) {

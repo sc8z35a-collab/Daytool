@@ -68,7 +68,7 @@ function buildUnitCubeVerts() {
   return out;
 }
 
-function invertMat4(out, a) {
+export function invertMat4(out, a) {
   const a00=a[0],a01=a[1],a02=a[2],a03=a[3],a10=a[4],a11=a[5],a12=a[6],a13=a[7],
         a20=a[8],a21=a[9],a22=a[10],a23=a[11],a30=a[12],a31=a[13],a32=a[14],a33=a[15];
   const b00=a00*a11-a01*a10,b01=a00*a12-a02*a10,b02=a00*a13-a03*a10,
@@ -76,7 +76,7 @@ function invertMat4(out, a) {
         b06=a20*a31-a21*a30,b07=a20*a32-a22*a30,b08=a20*a33-a23*a30,
         b09=a21*a32-a22*a31,b10=a21*a33-a23*a31,b11=a22*a33-a23*a32;
   let det = b00*b11-b01*b10+b02*b09+b03*b08-b04*b07+b05*b06;
-  if (!det) return mat4Identity(out);
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return mat4Identity(out);
   det = 1 / det;
   out[0]=(a11*b11-a12*b10+a13*b09)*det; out[1]=(a02*b10-a01*b11-a03*b09)*det;
   out[2]=(a31*b05-a32*b04+a33*b03)*det; out[3]=(a22*b04-a21*b05-a23*b03)*det;
@@ -94,6 +94,8 @@ export class VoxelRenderer {
     this.canvas = canvas;
     this.gl = null;
     this.contextLost = false;
+    this._gpuReady = false;
+    this._rebuildToken = 0;
     this.displayP3Active = false;
     this.floatFboSupported = false;
     this.voxelTransport = "unloaded";
@@ -199,33 +201,18 @@ export class VoxelRenderer {
     this._onContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
+      this._gpuReady = false;
+      this._rebuildToken++;
     };
     this._onContextRestored = () => {
+      this._gpuReady = false;
       this.contextLost = false;
       this._rebuildGpuState().catch(() => {});
     };
     this.canvas.addEventListener("webglcontextlost", this._onContextLost);
     this.canvas.addEventListener("webglcontextrestored", this._onContextRestored);
 
-    // Display-P3 wide color gamut (WebView Android 104+ — Q18:A)
-    try {
-      if ("drawingBufferColorSpace" in gl) {
-        gl.drawingBufferColorSpace = "display-p3";
-        this.displayP3Active = gl.drawingBufferColorSpace === "display-p3";
-      }
-    } catch {
-      this.displayP3Active = false;
-    }
-
-    // Float render target extension check (MDN Best Practices)
-    const extFloat = gl.getExtension("EXT_color_buffer_float");
-    const extHalf = gl.getExtension("EXT_color_buffer_half_float");
-    this.floatFboSupported = !!(extFloat || extHalf);
-
-    const extProvoking = gl.getExtension("WEBGL_provoking_vertex");
-    if (extProvoking) {
-      extProvoking.provokingVertexWEBGL(extProvoking.FIRST_VERTEX_CONVENTION_WEBGL);
-    }
+    this._initGlCapabilities();
 
     if (onProgress) onProgress(0.15, "シェーダ並列コンパイル中...");
     await this._compileAllProgramsParallel(onProgress);
@@ -250,6 +237,7 @@ export class VoxelRenderer {
 
     if (onProgress) onProgress(0.92, "GPU パイプライン事前確定中...");
     this._runDummyPrewarmDraw();
+    this._gpuReady = !this.contextLost && !!this.gl;
     if (onProgress) onProgress(1.0, "準備完了");
     return {
       displayP3: this.displayP3Active,
@@ -257,6 +245,30 @@ export class VoxelRenderer {
       voxelTransport: this.voxelTransport,
       virtualViewport: this.vpInfo,
     };
+  }
+
+  _initGlCapabilities() {
+    const gl = this.gl;
+    if (!gl) return;
+    // Display-P3 wide color gamut (WebView Android 104+ — Q18:A)
+    try {
+      if ("drawingBufferColorSpace" in gl) {
+        gl.drawingBufferColorSpace = "display-p3";
+        this.displayP3Active = gl.drawingBufferColorSpace === "display-p3";
+      }
+    } catch {
+      this.displayP3Active = false;
+    }
+
+    // Float render target extension check (MDN Best Practices)
+    const extFloat = gl.getExtension("EXT_color_buffer_float");
+    const extHalf = gl.getExtension("EXT_color_buffer_half_float");
+    this.floatFboSupported = !!(extFloat || extHalf);
+
+    const extProvoking = gl.getExtension("WEBGL_provoking_vertex");
+    if (extProvoking) {
+      extProvoking.provokingVertexWEBGL(extProvoking.FIRST_VERTEX_CONVENTION_WEBGL);
+    }
   }
 
   _deleteGpuObjects() {
@@ -282,6 +294,8 @@ export class VoxelRenderer {
   }
 
   dispose() {
+    this._rebuildToken++;
+    this._gpuReady = false;
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
       this._resizeObserver = null;
@@ -299,12 +313,21 @@ export class VoxelRenderer {
   }
 
   async _rebuildGpuState() {
+    const token = ++this._rebuildToken;
+    this._gpuReady = false;
+    if (!this.gl || this.contextLost) return;
     this._deleteGpuObjects();
+    this._initGlCapabilities();
     await this._compileAllProgramsParallel(null);
+    if (token !== this._rebuildToken || !this.gl || this.contextLost) return;
     await this._loadFontTexture("gen/font_atlas.png");
+    if (token !== this._rebuildToken || !this.gl || this.contextLost) return;
     this._setupGeometryBuffers();
     this._allocateFramebuffers();
     this._runDummyPrewarmDraw();
+    if (token === this._rebuildToken && this.gl && !this.contextLost) {
+      this._gpuReady = true;
+    }
   }
 
   /** Q35:A KHR_parallel_shader_compile non-blocking parallel compile & link! */
@@ -394,23 +417,41 @@ export class VoxelRenderer {
   }
 
   _loadFontTexture(url) {
-    const gl = this.gl;
+    const expectedGl = this.gl;
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = async () => {
-        if (typeof img.decode === "function") await img.decode().catch(() => {});
-        const tex = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, img.naturalWidth, img.naturalHeight);
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, img);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        this.fontTex = tex;
-        resolve();
+        try {
+          if (typeof img.decode === "function") await img.decode().catch(() => {});
+          if (!this.gl || this.gl !== expectedGl || this.contextLost) {
+            reject(new Error("WebGL context unavailable after font atlas load"));
+            return;
+          }
+          if (!(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
+            reject(new Error("Invalid font atlas dimensions"));
+            return;
+          }
+          const gl = this.gl;
+          if (this.fontTex) {
+            gl.deleteTexture(this.fontTex);
+            this.fontTex = null;
+          }
+          const tex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, tex);
+          gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, img.naturalWidth, img.naturalHeight);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, img);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          this.fontTex = tex;
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
       };
       img.onerror = () => reject(new Error(`Font atlas failed: ${url}`));
+      img.onabort = () => reject(new Error(`Font atlas aborted: ${url}`));
       img.src = url;
     });
   }
@@ -673,6 +714,9 @@ export class VoxelRenderer {
     this.summonPopAnim = 0.0;
     const col =
       element === "cryo" ? [0.22, 0.88, 1.0] : element === "heat" ? [1.0, 0.36, 0.14] : [1.0, 0.82, 0.25];
+    if (this.flashLights.length >= 16) {
+      this.flashLights.shift();
+    }
     this.flashLights.push({ x: originX, y: originY + 12, z: originZ + 4, r: 34, col, intensity: 2.8, life: 0.45 });
     if (shatterFirst) {
       this.spawnCharacterShatter(charId, originX, originY, originZ, 1.15);
@@ -683,7 +727,8 @@ export class VoxelRenderer {
 
   /** Q20:A Full Voxel Physical Collapse & Reconstruction using exact sculpted character cells! */
   spawnCharacterShatter(charId, ox = 0, oy = 1, oz = -2, power = 1.0, rebuildAfter = false) {
-    const ch = this.voxelCatalog?.characters?.[charId];
+    const chars = this.voxelCatalog?.characters;
+    const ch = chars && Object.hasOwn(chars, charId) ? chars[charId] : null;
     if (!ch || !ch.debris) return;
     const cap = this.qualityTier === 0 ? MAX_DEBRIS : this.qualityTier === 1 ? 2048 : this.qualityTier === 2 ? 1024 : 320;
     const cells = ch.debris;
@@ -761,7 +806,9 @@ export class VoxelRenderer {
   }
 
   setHostEffectiveFps(fps) {
-    this.hostEffectiveFps = fps;
+    if (typeof fps === "number" && Number.isFinite(fps) && fps >= 15 && fps <= 240) {
+      this.hostEffectiveFps = fps;
+    }
   }
 
   setQualityOverride(mode) {
@@ -813,12 +860,14 @@ export class VoxelRenderer {
   }
 
   _stepDebrisPhysics(dt) {
+    const safeDt = typeof dt === "number" && Number.isFinite(dt) ? Math.max(0, Math.min(0.1, dt)) : 0;
+    if (safeDt === 0) return;
     if (this.debrisRebuilding) {
-      this.debrisRebuildTimer -= dt;
+      this.debrisRebuildTimer -= safeDt;
     }
     let write = 0;
     for (let i = 0; i < this.debrisCount; i++) {
-      const life = this.debrisLife[i] - dt;
+      const life = this.debrisLife[i] - safeDt;
       if (life <= 0) continue;
       const base = i * DEBRIS_STRIDE;
       const vb = i * 3;
@@ -834,7 +883,7 @@ export class VoxelRenderer {
         const hx = this.debrisHome[vb];
         const hy = this.debrisHome[vb + 1];
         const hz = this.debrisHome[vb + 2];
-        const k = Math.min(1, dt * 11.0);
+        const k = Math.min(1, safeDt * 11.0);
         x += (hx - x) * k;
         y += (hy - y) * k;
         z += (hz - z) * k;
@@ -842,19 +891,19 @@ export class VoxelRenderer {
         this.debrisInstData[base + 9] *= 0.84;
         this.debrisInstData[base + 10] *= 0.84;
       } else {
-        vy -= 44.0 * dt;
-        x += vx * dt;
-        y += vy * dt;
-        z += vz * dt;
+        vy -= 44.0 * safeDt;
+        x += vx * safeDt;
+        y += vy * safeDt;
+        z += vz * safeDt;
         if (y < 0.35) {
           y = 0.35;
           vy = -vy * 0.42;
           vx *= 0.76;
           vz *= 0.76;
         }
-        this.debrisInstData[base + 8] += vx * dt * 0.4;
-        this.debrisInstData[base + 9] += vy * dt * 0.4;
-        this.debrisInstData[base + 10] += vz * dt * 0.3;
+        this.debrisInstData[base + 8] += vx * safeDt * 0.4;
+        this.debrisInstData[base + 9] += vy * safeDt * 0.4;
+        this.debrisInstData[base + 10] += vz * safeDt * 0.3;
       }
 
       if (write !== i) {
@@ -882,22 +931,24 @@ export class VoxelRenderer {
 
   /** Renders a complete 120Hz frame of the 2.5D voxel world + Layer-3 independent HUD. */
   renderFrame(dt, frameMs, state) {
-    if (!this.gl || this.contextLost || !this.voxelCatalog) return;
+    if (!this.gl || this.contextLost || !this._gpuReady || !this.voxelCatalog) return;
     const gl = this.gl;
+    const safeDt = typeof dt === "number" && Number.isFinite(dt) ? Math.max(0, Math.min(0.1, dt)) : 0;
     this.frameCounter++;
     this._updateQualityTier(frameMs);
 
-    const effDt = this.hitStopTimer > 0 ? dt * 0.12 : dt;
-    if (this.hitStopTimer > 0) this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
-    this.shakeAmp *= Math.exp(-dt * 14.0);
-    this.summonPopAnim = Math.min(1.0, this.summonPopAnim + dt * 5.2);
-    this.feverFlash = state.feverActive ? Math.min(1, this.feverFlash + dt * 5) : Math.max(0, this.feverFlash - dt * 3);
-    const targetCryo = state.avgTemperature < -0.05 ? Math.min(1, -state.avgTemperature * 1.4) : 0;
-    this.cryoMix += (targetCryo - this.cryoMix) * Math.min(1, dt * 6);
+    const effDt = this.hitStopTimer > 0 ? safeDt * 0.12 : safeDt;
+    if (this.hitStopTimer > 0) this.hitStopTimer = Math.max(0, this.hitStopTimer - safeDt);
+    this.shakeAmp *= Math.exp(-safeDt * 14.0);
+    this.summonPopAnim = Math.min(1.0, this.summonPopAnim + safeDt * 5.2);
+    this.feverFlash = state.feverActive ? Math.min(1, this.feverFlash + safeDt * 5) : Math.max(0, this.feverFlash - safeDt * 3);
+    const avgTemp = Number.isFinite(state.avgTemperature) ? state.avgTemperature : 0;
+    const targetCryo = avgTemp < -0.05 ? Math.min(1, -avgTemp * 1.4) : 0;
+    this.cryoMix += (targetCryo - this.cryoMix) * Math.min(1, safeDt * 6);
     this._stepDebrisPhysics(effDt);
 
     for (let i = this.flashLights.length - 1; i >= 0; i--) {
-      this.flashLights[i].life -= dt;
+      this.flashLights[i].life -= safeDt;
       if (this.flashLights[i].life <= 0) this.flashLights.splice(i, 1);
     }
 
@@ -906,7 +957,7 @@ export class VoxelRenderer {
 
     // --- Camera Setup (Pixel-Snapped Orthographic 2.5D Isometric or 360 Bestiary Turntable) ---
     const { virtW, virtH, drawW, drawH, offsetX, offsetY } = this.vpInfo;
-    const aspect = virtW / virtH;
+    const aspect = virtW / Math.max(1, virtH);
     const zoomBase = this.viewerMode ? 17.5 / Math.max(0.55, Math.min(2.2, this.orbitZoom)) : 29.0;
     const halfW = zoomBase * aspect;
     const halfH = zoomBase;
@@ -1048,7 +1099,9 @@ export class VoxelRenderer {
   _drawCharacterParts(progObj, partsMap, isShadow, baseX, baseY, baseZ, scale, yawRad, timeSec, beatPhase, voiceEnv, popScale) {
     const gl = this.gl;
     const mainId = partsMap.head || "harun";
-    const isCryo = CHARACTERS[mainId]?.element === "cryo" || CHARACTERS[partsMap.body]?.element === "cryo";
+    const headChar = Object.hasOwn(CHARACTERS, mainId) ? CHARACTERS[mainId] : null;
+    const bodyChar = Object.hasOwn(CHARACTERS, partsMap.body) ? CHARACTERS[partsMap.body] : null;
+    const isCryo = headChar?.element === "cryo" || bodyChar?.element === "cryo";
     this._buildCharacterRigMatrices(mainId, timeSec, beatPhase, voiceEnv, isCryo, popScale);
     mat4PartTransform(this.mModel, baseX, baseY, baseZ, 0, yawRad, 0, scale, scale, scale, 0, 0, 0);
 
@@ -1064,8 +1117,9 @@ export class VoxelRenderer {
       ["3", partsMap.prop],
       ["4", partsMap.jaw],
     ];
+    const chars = this.voxelCatalog.characters;
     for (const [pKey, cid] of partOrder) {
-      const meta = this.voxelCatalog.characters[cid]?.parts?.[pKey];
+      const meta = chars && Object.hasOwn(chars, cid) ? chars[cid]?.parts?.[pKey] : null;
       if (!meta || meta.vertexCount === 0) continue;
       gl.drawArrays(gl.TRIANGLES, meta.byteOffset / 16, meta.vertexCount);
     }
@@ -1459,9 +1513,15 @@ export class VoxelRenderer {
 
       // Approaching notes with Colorblind Dual-Coding (Shape + Color + Syllable glyph)
       const horizonSec = 1.65;
-      for (const n of hud.notes) {
+      const startIdx =
+        Number.isInteger(hud.nextNoteCursor) && hud.nextNoteCursor > 0
+          ? Math.max(0, hud.nextNoteCursor - 4)
+          : 0;
+      for (let i = startIdx; i < hud.notes.length; i++) {
+        const n = hud.notes[i];
         const dtSec = n.targetSec - hud.songSec;
-        if (dtSec < -0.15 || dtSec > horizonSec || n.judged) continue;
+        if (dtSec > horizonSec) break;
+        if (dtSec < -0.15 || n.judged) continue;
         const frac = dtSec / horizonSec;
         const nx = judgeX + frac * (trackRight - judgeX);
         const ny = laneTop + laneH * 0.5;

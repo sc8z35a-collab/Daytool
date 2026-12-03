@@ -19,6 +19,13 @@ from .extractor import ExtractedDocument
 from .security import wrap_untrusted_content
 
 _MAX_REGEX_PATTERN_LEN = 512
+_MAX_MATCH_EXCERPT_CHARS = 8_000
+_MAX_QUANTIFIER_BOUND = 1_000
+
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 
 
 @dataclass(frozen=True)
@@ -63,21 +70,44 @@ class PageCacheStore:
         self._init_schema()
 
     @contextlib.contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        if self._db_path.parent.is_symlink():
+            raise OSError(f"Refusing symlinked cache directory: {self._db_path.parent}")
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        if self._db_path.is_symlink():
-            raise OSError(f"Refusing symlinked cache database: {self._db_path}")
-        conn = sqlite3.connect(str(self._db_path), timeout=5.0)
+        sidecars = (
+            self._db_path,
+            Path(f"{self._db_path}-wal"),
+            Path(f"{self._db_path}-shm"),
+        )
+        for p in sidecars:
+            if p.is_symlink():
+                raise OSError(f"Refusing symlinked cache database file: {p}")
+        conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=5.0,
+            isolation_level=None if immediate else "",
+        )
         try:
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA journal_mode=WAL;")
-            try:
-                if not self._db_path.is_symlink():
-                    os.chmod(self._db_path, 0o600)
-            except OSError:
-                pass
-            with conn:
-                yield conn
+            for p in sidecars:
+                try:
+                    if p.exists() and not p.is_symlink():
+                        os.chmod(p, 0o600)
+                except OSError:
+                    pass
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield conn
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+            else:
+                with conn:
+                    yield conn
         finally:
             conn.close()
 
@@ -140,7 +170,7 @@ class PageCacheStore:
             + len(tables_json.encode("utf-8"))
             + len(code_json.encode("utf-8"))
         )
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO pages(
@@ -271,7 +301,7 @@ class PageCacheStore:
     def open_tab(self, page: CachedPage) -> dict[str, Any]:
         now = time.time()
         tab_id = f"tab_{page.page_id[:8]}"
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             conn.execute(
                 """
                 INSERT INTO tabs(tab_id, page_id, url, title, cursor_pos, updated_at)
@@ -310,34 +340,40 @@ class PageCacheStore:
         ]
 
     def close_tab(self, tab_id: str) -> bool:
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             cur = conn.execute("DELETE FROM tabs WHERE tab_id = ?", (tab_id,))
             return cur.rowcount > 0
 
     def clear_tabs(self) -> int:
-        with self._connect() as conn:
+        with self._connect(immediate=True) as conn:
             cur = conn.execute("DELETE FROM tabs")
             return cur.rowcount
 
 
 def _slice_json_items_bounded(items: list[Any], start: int, limit: int) -> tuple[str, int | None, bool]:
-    """Serialize a slice of structured items within `limit` chars without emitting broken JSON."""
+    """Serialize a slice of structured items within `limit` chars, always emitting valid JSON."""
     if start >= len(items):
         return "[]", None, False
     selected: list[Any] = []
-    approx_chars = 2
+    body = "[]"
     idx = start
     while idx < len(items):
-        encoded = json.dumps(items[idx], ensure_ascii=False, indent=2)
-        if selected and approx_chars + len(encoded) + 2 > limit:
+        candidate = json.dumps([*selected, items[idx]], ensure_ascii=False, indent=2)
+        if len(candidate) > limit:
+            if not selected:
+                # Single item exceeds limit: emit valid bounded JSON preview without broken syntax
+                raw_single = json.dumps(items[idx], ensure_ascii=False)
+                preview_cap = max(32, limit - 96)
+                fallback_obj = [{"truncated": True, "item_index": idx, "preview": raw_single[:preview_cap]}]
+                body = json.dumps(fallback_obj, ensure_ascii=False, indent=2)
+                idx += 1
+                next_cur = idx if idx < len(items) else None
+                return body, next_cur, True
             break
         selected.append(items[idx])
-        approx_chars += len(encoded) + 2
+        body = candidate
         idx += 1
-    body = json.dumps(selected, ensure_ascii=False, indent=2)
-    truncated = len(body) > limit or idx < len(items)
-    if len(body) > limit:
-        body = body[:limit]
+    truncated = idx < len(items)
     next_cur = idx if idx < len(items) else None
     return body, next_cur, truncated
 
@@ -375,10 +411,8 @@ def slice_page_lossless(
         }
 
     if view == "links":
-        slice_links = page.links[safe_cursor : safe_cursor + 100]
-        body_raw = json.dumps(slice_links, ensure_ascii=False, indent=2)
+        body_raw, next_cur, truncated = _slice_json_items_bounded(page.links, safe_cursor, limit)
         wrapped, nonce = wrap_untrusted_content(body_raw, source_url=page.url)
-        next_cur = safe_cursor + len(slice_links) if safe_cursor + len(slice_links) < len(page.links) else None
         return {
             "page_id": page.page_id,
             "url": page.url,
@@ -387,6 +421,7 @@ def slice_page_lossless(
             "cursor": safe_cursor,
             "next_cursor": next_cur,
             "has_more": next_cur is not None,
+            "truncated": truncated,
             "injection_warnings": page.injection_warnings,
             "nonce": nonce,
             "content": wrapped,
@@ -482,6 +517,49 @@ def _split_paragraphs_with_offsets(text: str) -> list[tuple[int, str]]:
     return paragraphs
 
 
+def _is_redos_unsafe_regex(pattern: str) -> bool:
+    """Reject catastrophic backtracking regex ASTs (nested repeats, backrefs, quantified alternations)."""
+    parsed = _re_parser.parse(pattern)
+    maxrepeat = _re_parser.MAXREPEAT
+
+    def _walk(nodes: Any, in_repeat: bool) -> bool:
+        for op, av in nodes:
+            if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+                _, hi, sub = av
+                is_multi = (hi == maxrepeat) or (hi > 1)
+                if hi != maxrepeat and hi > _MAX_QUANTIFIER_BOUND:
+                    return True
+                if in_repeat and is_multi:
+                    return True
+                if _walk(sub, in_repeat or is_multi):
+                    return True
+            elif op in (_re_parser.GROUPREF, _re_parser.GROUPREF_EXISTS):
+                return True
+            elif op == _re_parser.SUBPATTERN:
+                if _walk(av[3], in_repeat):
+                    return True
+            elif op == _re_parser.BRANCH:
+                if in_repeat:
+                    return True
+                for branch in av[1]:
+                    if _walk(branch, in_repeat):
+                        return True
+            elif op in (_re_parser.ASSERT, _re_parser.ASSERT_NOT):
+                if _walk(av[1], in_repeat):
+                    return True
+        return False
+
+    return _walk(parsed, False)
+
+
+def _bound_excerpt(text: str, *, anchor: int = 0, max_chars: int = _MAX_MATCH_EXCERPT_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    half = max_chars // 2
+    lo = max(0, min(len(text) - max_chars, anchor - half))
+    return text[lo : lo + max_chars]
+
+
 def search_in_page(
     page: CachedPage,
     pattern: str,
@@ -502,19 +580,23 @@ def search_in_page(
         if len(pattern) > _MAX_REGEX_PATTERN_LEN:
             return {"ok": False, "error": f"REGEX_TOO_LONG:{len(pattern)}", "matches": []}
         try:
+            if _is_redos_unsafe_regex(pattern):
+                return {"ok": False, "error": "UNSAFE_REGEX_REDOS", "matches": []}
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error as exc:
             return {"ok": False, "error": f"INVALID_REGEX:{exc}", "matches": []}
         for i, (offset, para) in enumerate(paragraphs):
-            if rx.search(para):
+            m = rx.search(para)
+            if m:
                 lo = max(0, i - ctx_paras)
                 hi = min(len(paragraphs), i + ctx_paras + 1)
-                excerpt = "\n\n".join(p[1] for p in paragraphs[lo:hi])
+                excerpt = _bound_excerpt("\n\n".join(p[1] for p in paragraphs[lo:hi]), anchor=m.start())
                 matches.append({"paragraph_index": i, "cursor": offset, "score": 1.0, "excerpt": excerpt})
                 if len(matches) >= cap_matches:
                     break
     else:
-        terms = [t.lower() for t in re.findall(r"[\w\u3040-\u30ff\u4e00-\u9fff]+", pattern) if len(t) >= 2]
+        raw_terms = [t.lower() for t in re.findall(r"[\w\u3040-\u30ff\u4e00-\u9fff]+", pattern) if len(t) >= 2]
+        terms = list(dict.fromkeys(raw_terms))[:64]
         if not terms:
             terms = [pattern.strip().lower()] if pattern.strip() else []
         n_docs = max(1, len(paragraphs))
@@ -536,7 +618,7 @@ def search_in_page(
         for score, i, offset in scored[:cap_matches]:
             lo = max(0, i - ctx_paras)
             hi = min(len(paragraphs), i + ctx_paras + 1)
-            excerpt = "\n\n".join(p[1] for p in paragraphs[lo:hi])
+            excerpt = _bound_excerpt("\n\n".join(p[1] for p in paragraphs[lo:hi]))
             matches.append({"paragraph_index": i, "cursor": offset, "score": round(score, 3), "excerpt": excerpt})
 
     wrapped_matches = []

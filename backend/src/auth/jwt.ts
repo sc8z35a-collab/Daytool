@@ -72,6 +72,9 @@ async function importHmacKey(
   );
 }
 
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const JKT_RE = /^[A-Za-z0-9_-]{32,128}$/;
+
 export async function signAccessToken(
   params: {
     userId: string;
@@ -84,11 +87,18 @@ export async function signAccessToken(
   },
   secret: string,
 ): Promise<{ token: string; expiresAtMs: number }> {
-  if (!params.userId.trim() || !params.deviceId.trim() || !params.email.trim()) {
+  if (
+    !params.userId.trim() ||
+    !params.deviceId.trim() ||
+    !params.email.trim() ||
+    CONTROL_CHAR_RE.test(params.userId) ||
+    CONTROL_CHAR_RE.test(params.deviceId) ||
+    CONTROL_CHAR_RE.test(params.email)
+  ) {
     throw new HttpError(
       500,
       'SERVER_MISCONFIGURED',
-      'Access token userId, deviceId, and email must be non-empty.',
+      'Access token userId, deviceId, and email must be non-empty without control characters.',
     );
   }
   if (
@@ -100,6 +110,33 @@ export async function signAccessToken(
       500,
       'SERVER_MISCONFIGURED',
       `Access token TTL must be an integer between 1 and ${MAX_ACCESS_TOKEN_TTL_SECONDS} seconds.`,
+    );
+  }
+  if (
+    params.nowSeconds !== undefined &&
+    (!Number.isSafeInteger(params.nowSeconds) || params.nowSeconds <= 0)
+  ) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      'Access token nowSeconds must be a positive safe integer.',
+    );
+  }
+  if (
+    params.epoch !== undefined &&
+    (!Number.isSafeInteger(params.epoch) || params.epoch < 1)
+  ) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      'Access token epoch must be a positive safe integer.',
+    );
+  }
+  if (params.jkt !== undefined && !JKT_RE.test(params.jkt)) {
+    throw new HttpError(
+      500,
+      'SERVER_MISCONFIGURED',
+      'Access token jkt must be a valid base64url thumbprint.',
     );
   }
   const nowSec = params.nowSeconds ?? Math.floor(Date.now() / 1000);
@@ -173,8 +210,8 @@ export async function verifyAccessToken(
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unable to decode access token.');
   }
 
-  if (header.alg !== 'HS256' || header.typ !== 'JWT') {
-    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unsupported JWT algorithm or type.');
+  if (header.alg !== 'HS256' || header.typ !== 'JWT' || header.crit !== undefined) {
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Unsupported JWT algorithm, type, or critical header.');
   }
 
   const key = await importHmacKey(secret, ['verify']);
@@ -183,6 +220,9 @@ export async function verifyAccessToken(
     signature = base64UrlToUint8Array(signatureB64);
   } catch {
     // atob() throws on non-base64url input: a malformed token is a 401, not a 500.
+    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token signature.');
+  }
+  if (signature.byteLength !== 32) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Malformed access token signature.');
   }
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
@@ -196,50 +236,84 @@ export async function verifyAccessToken(
   if (
     payload.iss !== TOKEN_ISSUER ||
     typeof payload.sub !== 'string' ||
-    payload.sub.length === 0 ||
+    payload.sub.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(payload.sub) ||
     typeof payload.deviceId !== 'string' ||
-    payload.deviceId.length === 0 ||
+    payload.deviceId.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(payload.deviceId) ||
     typeof payload.email !== 'string' ||
-    payload.email.trim().length === 0
+    payload.email.trim().length === 0 ||
+    CONTROL_CHAR_RE.test(payload.email)
   ) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token claims.');
   }
 
   const nowSec = nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec) {
+  if (typeof payload.exp !== 'number' || !Number.isSafeInteger(payload.exp) || payload.exp <= nowSec) {
     throw new HttpError(401, 'ACCESS_TOKEN_EXPIRED', 'Access token has expired.');
   }
   if (
     typeof payload.iat !== 'number' ||
-    !Number.isFinite(payload.iat) ||
+    !Number.isSafeInteger(payload.iat) ||
     payload.iat <= 0 ||
     payload.iat > nowSec + MAX_IAT_FUTURE_SKEW_SECONDS ||
     payload.exp <= payload.iat
   ) {
     throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token issued-at claim.');
   }
-  if (
-    payload.epoch !== undefined &&
-    (typeof payload.epoch !== 'number' || !Number.isSafeInteger(payload.epoch) || payload.epoch < 1)
-  ) {
-    throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token session epoch.');
+  if (payload.nbf !== undefined) {
+    if (
+      typeof payload.nbf !== 'number' ||
+      !Number.isSafeInteger(payload.nbf) ||
+      payload.nbf <= 0 ||
+      payload.nbf >= payload.exp ||
+      payload.nbf > nowSec
+    ) {
+      throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Access token is not yet valid.');
+    }
   }
+  let jti: string | undefined;
+  if (payload.jti !== undefined) {
+    if (
+      typeof payload.jti !== 'string' ||
+      payload.jti.trim().length === 0 ||
+      payload.jti.length > 128 ||
+      CONTROL_CHAR_RE.test(payload.jti)
+    ) {
+      throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token jti claim.');
+    }
+    jti = payload.jti;
+  }
+  let epoch: number | undefined;
+  if (payload.epoch !== undefined) {
+    if (typeof payload.epoch !== 'number' || !Number.isSafeInteger(payload.epoch) || payload.epoch < 1) {
+      throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token session epoch.');
+    }
+    epoch = payload.epoch;
+  }
+  let cnf: { jkt: string } | undefined;
   if (payload.cnf !== undefined) {
     if (typeof payload.cnf !== 'object' || payload.cnf === null || Array.isArray(payload.cnf)) {
       throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token cnf claim.');
     }
     const jkt = (payload.cnf as Record<string, unknown>).jkt;
-    if (
-      typeof jkt !== 'string' ||
-      jkt.length < 32 ||
-      jkt.length > 128 ||
-      !/^[A-Za-z0-9_-]+$/.test(jkt)
-    ) {
+    if (typeof jkt !== 'string' || !JKT_RE.test(jkt)) {
       throw new HttpError(401, 'INVALID_ACCESS_TOKEN', 'Invalid access token cnf.jkt claim.');
     }
+    cnf = { jkt };
   }
 
-  return payload as unknown as AccessTokenPayload;
+  return {
+    sub: payload.sub,
+    deviceId: payload.deviceId,
+    email: payload.email,
+    iss: payload.iss,
+    iat: payload.iat,
+    exp: payload.exp,
+    ...(jti !== undefined ? { jti } : {}),
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(cnf !== undefined ? { cnf } : {}),
+  };
 }
 
 export function generateOpaqueRefreshToken(): string {

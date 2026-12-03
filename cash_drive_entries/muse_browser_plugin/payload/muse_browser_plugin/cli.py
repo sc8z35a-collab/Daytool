@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,18 +24,33 @@ from .security import detect_muse_environment
 from .telemetry import TelemetryLogger
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_MANIFEST_BYTES = 1024 * 1024
+_MAX_STEPS_JSON_CHARS = 65_536
 
 
 def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
     """Verify every payload file against MANIFEST.sha256 (Q5:A fail-closed integrity)."""
+    if install_root.is_symlink():
+        return {"verified": False, "error": f"SYMLINK_ROOT:{install_root}", "checked": 0, "mismatches": ["symlink_root"]}
     manifest_path = install_root / "MANIFEST.sha256"
     if not manifest_path.is_file() or manifest_path.is_symlink():
-        return {"verified": False, "error": f"MANIFEST_MISSING:{manifest_path}", "checked": 0}
+        return {"verified": False, "error": f"MANIFEST_MISSING:{manifest_path}", "checked": 0, "mismatches": ["manifest_missing"]}
+    try:
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(manifest_path), open_flags)
+        with os.fdopen(fd, "rb") as fh:
+            manifest_bytes = fh.read(_MAX_MANIFEST_BYTES + 1)
+        if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
+            return {"verified": False, "error": "MANIFEST_TOO_LARGE", "checked": 0, "mismatches": ["manifest_too_large"]}
+        manifest_text = manifest_bytes.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"verified": False, "error": f"MANIFEST_READ_ERROR:{exc}", "checked": 0, "mismatches": ["manifest_unreadable"]}
+
     root_resolved = install_root.resolve()
     mismatches: list[str] = []
     seen_rels: set[str] = set()
     checked = 0
-    for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+    for raw_line in manifest_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -46,27 +62,75 @@ def verify_manifest_sha256(install_root: Path) -> dict[str, Any]:
         if not _SHA256_HEX_RE.fullmatch(expected_sha):
             mismatches.append(f"invalid_sha256:{rel}")
             continue
-        if rel in seen_rels:
-            mismatches.append(f"duplicate:{rel}")
+        if not rel or "\\" in rel or rel.startswith("/") or any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel):
+            mismatches.append(f"path_escape:{rel}")
             continue
-        seen_rels.add(rel)
-        raw_target = install_root / rel
-        if raw_target.is_symlink():
+        rel_parts = Path(rel).parts
+        if any(part == ".." for part in rel_parts):
+            mismatches.append(f"path_escape:{rel}")
+            continue
+        # Check every intermediate component & leaf for symlinks (blocks dir-symlink bypass)
+        cur = install_root
+        has_symlink = False
+        for part in rel_parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                has_symlink = True
+                break
+        if has_symlink:
             mismatches.append(f"symlink_forbidden:{rel}")
             continue
+        raw_target = install_root / rel
         target = raw_target.resolve()
         try:
-            target.relative_to(root_resolved)
+            canon_rel = target.relative_to(root_resolved).as_posix()
         except ValueError:
             mismatches.append(f"path_escape:{rel}")
             continue
-        if not target.is_file():
+        if canon_rel in seen_rels:
+            mismatches.append(f"duplicate:{rel}")
+            continue
+        seen_rels.add(canon_rel)
+        try:
+            st = raw_target.lstat()
+        except OSError:
+            mismatches.append(f"missing:{rel}")
+            continue
+        if not stat.S_ISREG(st.st_mode):
             mismatches.append(f"missing:{rel}")
             continue
         actual_sha = hashlib.sha256(target.read_bytes()).hexdigest().lower()
         checked += 1
         if not hmac.compare_digest(actual_sha, expected_sha):
             mismatches.append(f"mismatch:{rel}")
+
+    # Fail closed if any unverified or symlinked Python code file exists inside muse_browser_plugin/
+    pkg_dir = install_root / "muse_browser_plugin"
+    if pkg_dir.is_symlink():
+        mismatches.append("symlink_forbidden:muse_browser_plugin")
+    elif pkg_dir.is_dir():
+        for walk_root, dirs, files in os.walk(pkg_dir, followlinks=False):
+            walk_path = Path(walk_root)
+            for d in list(dirs):
+                dp = walk_path / d
+                if dp.is_symlink():
+                    mismatches.append(f"symlink_forbidden:{dp.relative_to(install_root).as_posix()}")
+                    dirs.remove(d)
+                elif d == "__pycache__":
+                    dirs.remove(d)
+            for fn in sorted(files):
+                if fn.endswith(".pyc"):
+                    continue
+                fp = walk_path / fn
+                rel_posix = fp.relative_to(install_root).as_posix()
+                if fp.is_symlink():
+                    mismatches.append(f"symlink_forbidden:{rel_posix}")
+                    continue
+                if fn.endswith(".py") and rel_posix not in seen_rels:
+                    mismatches.append(f"unverified_code_file:{rel_posix}")
+
     return {
         "verified": len(mismatches) == 0 and checked > 0,
         "checked": checked,
@@ -139,7 +203,7 @@ def run_doctor(cfg: PluginConfig) -> dict[str, Any]:
         if os.environ.get(env_var, "").strip()
     ]
     report = {
-        "ok": True,
+        "ok": bool(manifest_check["verified"]),
         "plugin_version": __version__,
         "manifest_integrity": manifest_check,
         "muse_vm": {
@@ -306,10 +370,12 @@ def main(argv: list[str] | None = None) -> int:
             )
     elif args.cmd == "act":
         try:
+            if len(args.steps_json) > _MAX_STEPS_JSON_CHARS:
+                raise ValueError(f"steps-json exceeds {_MAX_STEPS_JSON_CHARS} chars")
             steps = json.loads(args.steps_json)
             if not isinstance(steps, list):
                 raise ValueError("steps-json must be a JSON list")
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             out = {"ok": False, "error": f"INVALID_STEPS_JSON:{exc}"}
         else:
             engine = HybridBrowserEngine(cfg, cache, cb, telemetry)

@@ -6,12 +6,12 @@
 import { HarunAudioEngine } from "../audio/audio_engine.mjs";
 import { CashDriveRpcClient, PartitionedSaveStore } from "../bridge/cash_drive_bridge.mjs";
 import { CHARACTERS, CHARACTER_ORDER, DIFFICULTIES, STAGES } from "../core/catalog.mjs";
-import { ChaosReplayRecorder, FIXED_DT, HarunCallSimulation } from "../core/simulation.mjs";
+import { ChaosReplayRecorder, FIXED_DT, FIXED_HZ, HarunCallSimulation } from "../core/simulation.mjs";
 import { VoxelRenderer } from "../gfx/voxel_renderer.mjs";
 
-const $ = (id) => document.getElementById(id);
+const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
-class HarunCallApp {
+export class HarunCallApp {
   constructor() {
     this.rpc = new CashDriveRpcClient();
     this.store = new PartitionedSaveStore(this.rpc);
@@ -54,9 +54,11 @@ class HarunCallApp {
     this.replayData = null;
     this.replayCursor = 0;
     this.replaySlow = false;
+    this.replayMaxTicks = 0;
 
     // Calibration metronome state
     this.calibTimer = null;
+    this._calibFlashTimeout = null;
     this.calibLastBeatMs = 0;
     this.calibSamples = [];
 
@@ -65,9 +67,16 @@ class HarunCallApp {
     this.heartbeatInterval = null;
     this._heartbeatInFlight = false;
     this._startingStage = false;
+    this._startingReplay = false;
+    this._finishingStage = false;
     this._savingReplay = false;
     this._shatterTimeout = null;
     this._replayCompleted = false;
+    this._rafId = null;
+    this._disposed = false;
+    this._onVisibilityChange = null;
+    this._onKeyDown = null;
+    this._onPageHide = null;
   }
 
   async boot() {
@@ -121,15 +130,54 @@ class HarunCallApp {
     }, 2000);
 
     // Pause cleanly on Android onPause / background switch (Android 17 audio hardening)
-    document.addEventListener("visibilitychange", () => {
+    this._onVisibilityChange = () => {
       if (document.hidden) {
         this.audio.pause();
         if (this.mode === "play") this._openPause();
       }
-    });
+    };
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
+    this._onPageHide = () => this.dispose();
+    window.addEventListener("pagehide", this._onPageHide);
 
     this.lastFrameTs = performance.now();
-    requestAnimationFrame((ts) => this._loop(ts));
+    this._rafId = requestAnimationFrame((ts) => this._loop(ts));
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+    if (this.heartbeatInterval) {
+      clearInterval(this.heartbeatInterval);
+      this.heartbeatInterval = null;
+    }
+    this._stopCalibMetronome();
+    if (this._shatterTimeout) {
+      clearTimeout(this._shatterTimeout);
+      this._shatterTimeout = null;
+    }
+    this._clearPendingPointerTimers();
+    if (typeof document !== "undefined" && this._onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._onVisibilityChange = null;
+    }
+    if (typeof window !== "undefined") {
+      if (this._onKeyDown) {
+        window.removeEventListener("keydown", this._onKeyDown);
+        this._onKeyDown = null;
+      }
+      if (this._onPageHide) {
+        window.removeEventListener("pagehide", this._onPageHide);
+        this._onPageHide = null;
+      }
+    }
+    this.audio.dispose();
+    this.renderer.dispose();
+    this.rpc.dispose();
   }
 
   _setLoader(progress, statusText) {
@@ -255,6 +303,7 @@ class HarunCallApp {
   async _startStage(stageId, difficultyId) {
     if (this._startingStage || !this.save) return;
     this._startingStage = true;
+    this._finishingStage = false;
     try {
       await this.audio.unlock();
       if (this.audio.coreBuffers.size === 0) await this.audio.loadCorePack();
@@ -285,6 +334,10 @@ class HarunCallApp {
       this._switchMode("play");
       this.audio.startBgm(st.bgmId, 0);
       this.audio.playSfx("sfx_golden_gong");
+    } catch {
+      this.audio.stopBgm();
+      this._renderMenuUI();
+      this._switchMode("menu");
     } finally {
       this._startingStage = false;
     }
@@ -305,70 +358,88 @@ class HarunCallApp {
   }
 
   async _finishStage(summary) {
-    this.audio.stopBgm();
-    this.lastSummary = summary;
-    this.audio.playSfx(summary.rank.startsWith("S") ? "sfx_rank_s" : "sfx_unlock");
-
-    // Persist progress & bestiary into partitioned self-healing Cash Drive KV (Q26:A)
-    const prev = this.save.progress.stages[summary.stageId];
-    if (!prev || summary.score > prev.bestScore) {
-      this.save.progress.stages[summary.stageId] = {
-        bestScore: summary.score,
-        bestRank: summary.rank,
-        bestCombo: Math.max(prev?.bestCombo || 0, summary.maxCombo),
-        plays: (prev?.plays || 0) + 1,
-      };
-    } else {
-      prev.plays = (prev.plays || 0) + 1;
-    }
-    const titleSet = new Set([...(this.save.progress.unlockedTitles || []), ...summary.unlockedTitles]);
-    this.save.progress.unlockedTitles = Array.from(titleSet);
-
-    for (const cid of summary.discoveredChars) {
-      this.save.bestiary.characters[cid] = (this.save.bestiary.characters[cid] || 0) + 1;
-    }
-    const hybMap = new Map(this.save.bestiary.hybrids.map((h) => [h.hybridId, h]));
-    for (const h of summary.discoveredHybrids) {
-      const ex = hybMap.get(h.hybridId);
-      if (ex) ex.count = (ex.count || 1) + 1;
-      else hybMap.set(h.hybridId, { ...h, count: 1 });
-    }
-    this.save.bestiary.hybrids = Array.from(hybMap.values()).slice(-24);
-
+    if (this._finishingStage || !this.save) return;
+    this._finishingStage = true;
     try {
-      await this.store.writePartition("progress.v1", this.save.progress);
-      await this.store.writePartition("bestiary.v1", this.save.bestiary);
-    } catch {
-      // Non-fatal save error
+      const stageTitle = this.sim?.stage?.titleJa || summary.stageId;
+      const diffLabel = this.sim?.difficulty?.labelJa || summary.difficultyId;
+      this.audio.stopBgm();
+      this.lastSummary = summary;
+      this.audio.playSfx(summary.rank.startsWith("S") ? "sfx_rank_s" : "sfx_unlock");
+
+      // Persist progress & bestiary into partitioned self-healing Cash Drive KV (Q26:A)
+      const prev = Object.hasOwn(this.save.progress.stages, summary.stageId)
+        ? this.save.progress.stages[summary.stageId]
+        : null;
+      if (!prev || typeof prev !== "object" || summary.score > (prev.bestScore || 0)) {
+        this.save.progress.stages[summary.stageId] = {
+          bestScore: summary.score,
+          bestRank: summary.rank,
+          bestCombo: Math.max(prev?.bestCombo || 0, summary.maxCombo),
+          plays: (prev?.plays || 0) + 1,
+        };
+      } else {
+        prev.plays = (prev.plays || 0) + 1;
+      }
+      const titleSet = new Set([...(this.save.progress.unlockedTitles || []), ...summary.unlockedTitles]);
+      this.save.progress.unlockedTitles = Array.from(titleSet);
+
+      for (const cid of summary.discoveredChars) {
+        if (Object.hasOwn(CHARACTERS, cid)) {
+          this.save.bestiary.characters[cid] = (this.save.bestiary.characters[cid] || 0) + 1;
+        }
+      }
+      const hybMap = new Map(
+        (this.save.bestiary.hybrids || [])
+          .filter((h) => h && typeof h === "object" && typeof h.hybridId === "string")
+          .map((h) => [h.hybridId, h]),
+      );
+      for (const h of summary.discoveredHybrids) {
+        const ex = hybMap.get(h.hybridId);
+        if (ex) ex.count = (ex.count || 1) + 1;
+        else hybMap.set(h.hybridId, { ...h, count: 1 });
+      }
+      this.save.bestiary.hybrids = Array.from(hybMap.values()).slice(-24);
+
+      try {
+        await this.store.writePartition("progress.v1", this.save.progress);
+        await this.store.writePartition("bestiary.v1", this.save.bestiary);
+      } catch {
+        // Non-fatal save error
+      }
+
+      $("resRank").textContent = summary.rank;
+      $("resTitle").textContent = `${stageTitle} 完了`;
+      $("resSub").textContent = `${diffLabel} · 精度 ${Math.round(summary.accuracy * 100)}%`;
+
+      const grid = $("resStatsGrid");
+      grid.textContent = "";
+      const stats = [
+        `SCORE: ${summary.score}`,
+        `MAX COMBO: ${summary.maxCombo}`,
+        `PERFECT: ${summary.perfectCount}`,
+        `GOOD / MISS: ${summary.goodCount} / ${summary.missCount}`,
+        `冷却カウンター: ${summary.coolDownCounters}回`,
+        `変異召喚: ${summary.discoveredHybrids.length}種`,
+      ];
+      for (const line of stats) {
+        const div = document.createElement("div");
+        div.className = "stat-pill";
+        div.textContent = line;
+        grid.appendChild(div);
+      }
+
+      const disc = $("resDiscoveries");
+      const names = summary.discoveredChars
+        .map((id) => (Object.hasOwn(CHARACTERS, id) ? CHARACTERS[id].shortJa : id))
+        .join("・");
+      disc.textContent = `今回の召喚: ${names}${summary.discoveredHybrids.length > 0 ? ` ＋ 変異体 ${summary.discoveredHybrids[0].nameJa}` : ""}`;
+      $("btnSaveReplay").disabled = false;
+      $("btnSaveReplay").textContent = `カオス再現を保存 (${Math.ceil(summary.replayJson.length / 1024)} KiB)`;
+      this._switchMode("result");
+    } finally {
+      this._finishingStage = false;
     }
-
-    $("resRank").textContent = summary.rank;
-    $("resTitle").textContent = `${this.sim.stage.titleJa} 完了`;
-    $("resSub").textContent = `${this.sim.difficulty.labelJa} · 精度 ${Math.round(summary.accuracy * 100)}%`;
-
-    const grid = $("resStatsGrid");
-    grid.textContent = "";
-    const stats = [
-      `SCORE: ${summary.score}`,
-      `MAX COMBO: ${summary.maxCombo}`,
-      `PERFECT: ${summary.perfectCount}`,
-      `GOOD / MISS: ${summary.goodCount} / ${summary.missCount}`,
-      `冷却カウンター: ${summary.coolDownCounters}回`,
-      `変異召喚: ${summary.discoveredHybrids.length}種`,
-    ];
-    for (const line of stats) {
-      const div = document.createElement("div");
-      div.className = "stat-pill";
-      div.textContent = line;
-      grid.appendChild(div);
-    }
-
-    const disc = $("resDiscoveries");
-    const names = summary.discoveredChars.map((id) => CHARACTERS[id]?.shortJa || id).join("・");
-    disc.textContent = `今回の召喚: ${names}${summary.discoveredHybrids.length > 0 ? ` ＋ 変異体 ${summary.discoveredHybrids[0].nameJa}` : ""}`;
-    $("btnSaveReplay").disabled = false;
-    $("btnSaveReplay").textContent = `カオス再現を保存 (${Math.ceil(summary.replayJson.length / 1024)} KiB)`;
-    this._switchMode("result");
   }
 
   // --- 360 Bestiary Viewer (Q38:A) ---
@@ -377,7 +448,7 @@ class HarunCallApp {
     this._tapSfx("sfx_ui_tap");
     this.bestiaryList = [];
     for (const cid of CHARACTER_ORDER) {
-      if (this.save.bestiary.characters[cid]) {
+      if (Object.hasOwn(this.save.bestiary.characters, cid) && this.save.bestiary.characters[cid]) {
         const c = CHARACTERS[cid];
         this.bestiaryList.push({
           id: cid,
@@ -392,15 +463,16 @@ class HarunCallApp {
         });
       }
     }
+    const safeCharId = (raw) => (typeof raw === "string" && Object.hasOwn(CHARACTERS, raw) ? raw : "harun");
     for (const h of this.save.bestiary.hybrids || []) {
       if (!h || typeof h !== "object") continue;
       const rawParts = h.parts && typeof h.parts === "object" ? h.parts : {};
       const safeParts = {
-        body: CHARACTERS[rawParts.body] ? rawParts.body : "harun",
-        head: CHARACTERS[rawParts.head] ? rawParts.head : "harun",
-        accessory: CHARACTERS[rawParts.accessory] ? rawParts.accessory : "harun",
-        prop: CHARACTERS[rawParts.prop] ? rawParts.prop : "harun",
-        jaw: CHARACTERS[rawParts.jaw] ? rawParts.jaw : "harun",
+        body: safeCharId(rawParts.body),
+        head: safeCharId(rawParts.head),
+        accessory: safeCharId(rawParts.accessory),
+        prop: safeCharId(rawParts.prop),
+        jaw: safeCharId(rawParts.jaw),
       };
       this.bestiaryList.push({
         id: h.hybridId || `hyb_${safeParts.head}_${safeParts.body}`,
@@ -487,22 +559,42 @@ class HarunCallApp {
   }
 
   async _startReplayWatch(parsedReplay) {
-    await this.audio.unlock();
-    const st = STAGES.find((s) => s.id === parsedReplay.stageId) || STAGES[0];
-    await this.audio.loadStagePack(st.audioPack);
-    this.sim = new HarunCallSimulation({
-      stageId: parsedReplay.stageId,
-      difficultyId: parsedReplay.difficultyId,
-      seedHex: parsedReplay.seedHex,
-    });
-    this.replayData = parsedReplay;
-    this.replayCursor = 0;
-    this.replaySlow = false;
-    this._replayCompleted = false;
-    $("btnReplaySlow").textContent = "0.5x スロー";
-    this.renderer.orbitYaw = 0;
-    this._switchMode("replay_watch");
-    this.audio.startBgm(st.bgmId, 0);
+    if (this._startingReplay) return;
+    this._startingReplay = true;
+    try {
+      await this.audio.unlock();
+      const st = STAGES.find((s) => s.id === parsedReplay.stageId) || STAGES[0];
+      await this.audio.loadStagePack(st.audioPack);
+      this.sim = new HarunCallSimulation({
+        stageId: parsedReplay.stageId,
+        difficultyId: parsedReplay.difficultyId,
+        seedHex: parsedReplay.seedHex,
+      });
+      this.replayData = parsedReplay;
+      this.replayCursor = 0;
+      this.replaySlow = false;
+      this._replayCompleted = false;
+      this.fixedAcc = 0;
+      if (this.sim.stage.endless) {
+        const lastEvTick = (parsedReplay.events || []).reduce((mx, ev) => (ev[0] > mx ? ev[0] : mx), 0);
+        const fallbackTicks = Math.max(Math.ceil((this.sim.chart.totalDurationSec + 1) * FIXED_HZ), lastEvTick + FIXED_HZ * 2);
+        this.replayMaxTicks =
+          Number.isInteger(parsedReplay.durationTicks) && parsedReplay.durationTicks > 0
+            ? Math.min(FIXED_HZ * 600, parsedReplay.durationTicks)
+            : Math.min(FIXED_HZ * 600, fallbackTicks);
+      } else {
+        this.replayMaxTicks = 0;
+      }
+      $("btnReplaySlow").textContent = "0.5x スロー";
+      this.renderer.orbitYaw = 0;
+      this._switchMode("replay_watch");
+      this.audio.startBgm(st.bgmId, 0);
+    } catch {
+      this.audio.stopBgm();
+      this._switchMode("replays");
+    } finally {
+      this._startingReplay = false;
+    }
   }
 
   // --- Audio Sync Calibration (Q25:A) ---
@@ -546,6 +638,10 @@ class HarunCallApp {
     if (this.calibTimer) {
       clearInterval(this.calibTimer);
       this.calibTimer = null;
+    }
+    if (this._calibFlashTimeout) {
+      clearTimeout(this._calibFlashTimeout);
+      this._calibFlashTimeout = null;
     }
   }
 
@@ -706,8 +802,12 @@ class HarunCallApp {
         this.calibTimer = setInterval(() => {
           this.calibLastBeatMs = performance.now();
           this.audio.playSfx("sfx_tick");
-          $("calibFlashDot").classList.add("flash");
-          setTimeout(() => $("calibFlashDot").classList.remove("flash"), 85);
+          $("calibFlashDot")?.classList.add("flash");
+          if (this._calibFlashTimeout) clearTimeout(this._calibFlashTimeout);
+          this._calibFlashTimeout = setTimeout(() => {
+            this._calibFlashTimeout = null;
+            $("calibFlashDot")?.classList.remove("flash");
+          }, 85);
         }, 500);
       }
     });
@@ -795,13 +895,14 @@ class HarunCallApp {
     });
 
     // Desktop keyboard support for quick testing (A/S/K/L + ArrowDown/ArrowUp)
-    window.addEventListener("keydown", (e) => {
+    this._onKeyDown = (e) => {
       if (this.mode !== "play" || !this.sim || e.repeat) return;
       const map = { KeyA: 0, KeyS: 1, KeyK: 2, KeyL: 3 };
-      if (e.code in map) this._firePadTap(map[e.code], e.shiftKey ? "down" : "none");
+      if (Object.hasOwn(map, e.code)) this._firePadTap(map[e.code], e.shiftKey ? "down" : "none");
       else if (e.code === "ArrowDown") this._firePadTap(3, "down");
       else if (e.code === "ArrowUp") this._firePadTap(0, "up");
-    });
+    };
+    window.addEventListener("keydown", this._onKeyDown);
   }
 
   _firePadTap(padIdx, flick) {
@@ -863,7 +964,7 @@ class HarunCallApp {
         this.renderer.injectThermalBurst(0.5, 0.5, 0.45, sm.element === "cryo" ? -1.1 : 0.75);
         this.renderer.triggerCameraPunch(sm.element === "cryo" ? 0.9 : 0.65, 0.02);
       } else if (ev.type === "stage_complete" && this.mode === "play") {
-        this._finishStage(ev);
+        this._finishStage(ev).catch(() => {});
       }
     }
   }
@@ -908,9 +1009,47 @@ class HarunCallApp {
     }
   }
 
+  _stepReplayPlayback(dt) {
+    if (!this.sim || !this.replayData) return;
+    const rate = this.replaySlow ? 0.5 : 1.0;
+    this.fixedAcc += dt * rate;
+    const flickMap = ["none", "down", "up"];
+    const hitEndlessLimit = () =>
+      this.sim.stage.endless && this.replayMaxTicks > 0 && this.sim.tick >= this.replayMaxTicks;
+    while (this.fixedAcc >= FIXED_DT && !this.sim.finished && !hitEndlessLimit()) {
+      this.sim.stepFixed(null);
+      while (
+        this.replayCursor < this.replayData.events.length &&
+        this.replayData.events[this.replayCursor][0] <= this.sim.tick
+      ) {
+        const [, pad, fc] = this.replayData.events[this.replayCursor++];
+        this.sim.handleInput(pad, flickMap[fc] || "none", false);
+      }
+      this.fixedAcc -= FIXED_DT;
+    }
+    this._processSimEvents();
+    const replayDone = this.sim.finished || hitEndlessLimit();
+    const statusEl = $("replayStatusText");
+    if (replayDone) {
+      if (!this._replayCompleted) {
+        this._replayCompleted = true;
+        this.audio.stopBgm();
+      }
+      if (statusEl) {
+        statusEl.textContent =
+          `再現完了 SCORE ${this.sim.score} · MAX COMBO ${this.sim.maxCombo} · ドラッグで 360° 回転`;
+      }
+    } else if (statusEl) {
+      statusEl.textContent =
+        `再現中 SCORE ${this.sim.score} · COMBO ${this.sim.combo} · ドラッグで 360° 回転`;
+    }
+  }
+
   _loop(ts) {
-    const rawFrameMs = Math.max(0.5, ts - this.lastFrameTs);
-    this.lastFrameTs = ts;
+    if (this._disposed) return;
+    const rawDelta = Number.isFinite(ts) && Number.isFinite(this.lastFrameTs) ? ts - this.lastFrameTs : 8.33;
+    const rawFrameMs = Math.max(0.5, rawDelta);
+    if (Number.isFinite(ts)) this.lastFrameTs = ts;
     // Clamp dt on resume after Android onPause() so timers never explode
     const dt = Math.min(0.0333, rawFrameMs / 1000);
     this.timeSec += dt;
@@ -936,32 +1075,7 @@ class HarunCallApp {
       this.audio.updateTemperatureDsp(this.sim.thermal.avgTemperature);
       this._updatePlayDomHud();
     } else if (this.mode === "replay_watch" && this.sim && this.replayData) {
-      const rate = this.replaySlow ? 0.5 : 1.0;
-      this.fixedAcc += dt * rate;
-      const flickMap = ["none", "down", "up"];
-      while (this.fixedAcc >= FIXED_DT && !this.sim.finished) {
-        this.sim.stepFixed(null);
-        while (
-          this.replayCursor < this.replayData.events.length &&
-          this.replayData.events[this.replayCursor][0] <= this.sim.tick
-        ) {
-          const [, pad, fc] = this.replayData.events[this.replayCursor++];
-          this.sim.handleInput(pad, flickMap[fc] || "none", false);
-        }
-        this.fixedAcc -= FIXED_DT;
-      }
-      this._processSimEvents();
-      if (this.sim.finished) {
-        if (!this._replayCompleted) {
-          this._replayCompleted = true;
-          this.audio.stopBgm();
-        }
-        $("replayStatusText").textContent =
-          `再現完了 SCORE ${this.sim.score} · MAX COMBO ${this.sim.maxCombo} · ドラッグで 360° 回転`;
-      } else {
-        $("replayStatusText").textContent =
-          `再現中 SCORE ${this.sim.score} · COMBO ${this.sim.combo} · ドラッグで 360° 回転`;
-      }
+      this._stepReplayPlayback(dt);
     }
 
     // Prepare render state
@@ -986,6 +1100,7 @@ class HarunCallApp {
             judgeText: this.judgeText,
             combo: this.sim?.combo || 0,
             songSec: this.sim?.songSec || 0,
+            nextNoteCursor: this.sim?.nextNoteCursor || 0,
             notes: this.sim?.chart?.notes || null,
           }
         : null;
@@ -1002,11 +1117,14 @@ class HarunCallApp {
       hudOverlay,
     });
 
-    requestAnimationFrame((nextTs) => this._loop(nextTs));
+    this._rafId = requestAnimationFrame((nextTs) => this._loop(nextTs));
   }
 }
 
-const app = new HarunCallApp();
-app.boot().catch((err) => {
-  $("loaderStatus").textContent = `初期化エラー: ${err?.message || err}`;
-});
+if (typeof document !== "undefined" && document.getElementById("glCanvas")) {
+  const app = new HarunCallApp();
+  app.boot().catch((err) => {
+    const status = $("loaderStatus");
+    if (status) status.textContent = `初期化エラー: ${err?.message || err}`;
+  });
+}

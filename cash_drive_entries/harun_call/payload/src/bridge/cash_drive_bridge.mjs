@@ -42,6 +42,8 @@ export const DEFAULT_REPLAYS = Object.freeze({
 const MAX_RPC_QUEUE = 64;
 const HEX_SEED_RE = /^[0-9a-fA-F]{16,}$/;
 const TEXT_ENCODER = new TextEncoder();
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const VALID_RANKS = new Set(["S+", "S", "A", "B", "C"]);
 
 function isPlainObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -53,6 +55,56 @@ function clampFinite(v, fallback, lo, hi) {
   return Math.max(lo, Math.min(hi, n));
 }
 
+function sanitizeStagesMap(rawStages) {
+  const out = {};
+  if (!isPlainObject(rawStages)) return out;
+  for (const [k, rec] of Object.entries(rawStages)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k) || !isPlainObject(rec)) continue;
+    out[k] = {
+      bestScore: Math.floor(clampFinite(rec.bestScore, 0, 0, 1e9)),
+      bestRank: typeof rec.bestRank === "string" && VALID_RANKS.has(rec.bestRank) ? rec.bestRank : "C",
+      bestCombo: Math.floor(clampFinite(rec.bestCombo, 0, 0, 1e6)),
+      plays: Math.floor(clampFinite(rec.plays, 0, 0, 1e6)),
+    };
+  }
+  return out;
+}
+
+function sanitizeCharactersMap(rawChars) {
+  const out = { ...DEFAULT_BESTIARY.characters };
+  if (!isPlainObject(rawChars)) return out;
+  for (const [k, cnt] of Object.entries(rawChars)) {
+    if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+    const safeCnt = Math.floor(clampFinite(cnt, 0, 0, 1e6));
+    if (safeCnt > 0) out[k] = safeCnt;
+  }
+  return out;
+}
+
+function sanitizeHybridsList(rawHybrids) {
+  if (!Array.isArray(rawHybrids)) return [];
+  const out = [];
+  for (const h of rawHybrids) {
+    if (!isPlainObject(h) || typeof h.hybridId !== "string" || !h.hybridId) continue;
+    const rawParts = isPlainObject(h.parts) ? h.parts : {};
+    const parts = {};
+    for (const slot of ["body", "head", "accessory", "prop", "jaw"]) {
+      if (typeof rawParts[slot] === "string" && !FORBIDDEN_PROTO_KEYS.has(rawParts[slot])) {
+        parts[slot] = rawParts[slot];
+      }
+    }
+    out.push({
+      hybridId: h.hybridId.slice(0, 96),
+      nameJa: typeof h.nameJa === "string" ? h.nameJa.slice(0, 80) : "ハイブリッド",
+      lineJa: typeof h.lineJa === "string" ? h.lineJa.slice(0, 80) : "呼んだ？",
+      parts,
+      count: Math.floor(clampFinite(h.count, 1, 1, 1e6)),
+    });
+    if (out.length >= 24) break;
+  }
+  return out;
+}
+
 /** Low-level serialized JSON-RPC client for `window.cashDriveBridge` (with headless mock support). */
 export class CashDriveRpcClient {
   constructor(bridgeObj = null) {
@@ -62,6 +114,7 @@ export class CashDriveRpcClient {
     this.mockKv = new Map();
     this.seedHex = "486172756e43616c6c32303236563031";
     this.effectiveFps = 120;
+    this._disposed = false;
     this._boundMessageHandler = (ev) => this._onBridgeMessage(ev);
 
     if (this.bridge && typeof this.bridge.addEventListener === "function") {
@@ -72,6 +125,7 @@ export class CashDriveRpcClient {
   }
 
   dispose() {
+    this._disposed = true;
     if (this.inFlight) {
       clearTimeout(this.inFlight.timer);
       const pending = this.inFlight;
@@ -87,13 +141,28 @@ export class CashDriveRpcClient {
     } else if (this.bridge && "onmessage" in this.bridge && this.bridge.onmessage === this._boundMessageHandler) {
       this.bridge.onmessage = null;
     }
+    this.bridge = null;
   }
 
   isNativeBridgeAvailable() {
-    return !!(this.bridge && typeof this.bridge.postMessage === "function");
+    return !this._disposed && !!(this.bridge && typeof this.bridge.postMessage === "function");
   }
 
   _onBridgeMessage(ev) {
+    if (this._disposed) return;
+    if (
+      typeof window !== "undefined" &&
+      ev &&
+      typeof ev === "object" &&
+      typeof ev.origin === "string" &&
+      ev.origin !== "" &&
+      ev.origin !== "null" &&
+      window.location?.origin &&
+      window.location.origin !== "null" &&
+      ev.origin !== window.location.origin
+    ) {
+      return;
+    }
     const active = this.inFlight;
     if (!active) return;
     this.inFlight = null;
@@ -111,7 +180,7 @@ export class CashDriveRpcClient {
   }
 
   _pump() {
-    if (this.inFlight || this.queue.length === 0) return;
+    if (this._disposed || this.inFlight || this.queue.length === 0) return;
     const item = this.queue.shift();
     this.inFlight = item;
     item.timer = setTimeout(() => {
@@ -132,6 +201,12 @@ export class CashDriveRpcClient {
   }
 
   async call(payload) {
+    if (this._disposed) {
+      return { ok: false, error: "RPC_DISPOSED" };
+    }
+    if (!isPlainObject(payload) || typeof payload.method !== "string" || payload.method.length === 0) {
+      return { ok: false, error: "INVALID_PAYLOAD" };
+    }
     if (!this.isNativeBridgeAvailable()) {
       return this._mockCall(payload);
     }
@@ -153,10 +228,16 @@ export class CashDriveRpcClient {
       return Promise.resolve({ ok: true });
     }
     if (m === "kv.get") {
+      if (typeof payload.key !== "string" || payload.key.length === 0) {
+        return Promise.resolve({ ok: false, error: "INVALID_KEY" });
+      }
       const val = this.mockKv.has(payload.key) ? this.mockKv.get(payload.key) : null;
       return Promise.resolve({ ok: true, value: val });
     }
     if (m === "kv.put") {
+      if (typeof payload.key !== "string" || payload.key.length === 0) {
+        return Promise.resolve({ ok: false, error: "INVALID_KEY" });
+      }
       const val = String(payload.value ?? "");
       if (TEXT_ENCODER.encode(val).length > 256 * 1024) {
         return Promise.resolve({ ok: false, error: "VALUE_TOO_LARGE" });
@@ -165,6 +246,9 @@ export class CashDriveRpcClient {
       return Promise.resolve({ ok: true });
     }
     if (m === "kv.delete") {
+      if (typeof payload.key !== "string" || payload.key.length === 0) {
+        return Promise.resolve({ ok: false, error: "INVALID_KEY" });
+      }
       this.mockKv.delete(payload.key);
       return Promise.resolve({ ok: true });
     }
@@ -240,29 +324,9 @@ export class PartitionedSaveStore {
     }
   }
 
-  async readPartition(key, fallbackDefault) {
-    const primaryRes = await this.rpc.call({ method: "kv.get", key });
-    const primaryData = primaryRes?.ok ? PartitionedSaveStore.unwrapEnvelope(primaryRes.value) : null;
-    if (primaryData !== null) {
-      return { data: primaryData, recoveredFromBackup: false };
-    }
-
-    // Primary missing or corrupted -> self-heal from *.bak
-    const bakKey = `${key}.bak`;
-    const bakRes = await this.rpc.call({ method: "kv.get", key: bakKey });
-    const bakData = bakRes?.ok ? PartitionedSaveStore.unwrapEnvelope(bakRes.value) : null;
-    if (bakData !== null) {
-      // Repair primary partition automatically
-      await this.rpc.call({ method: "kv.put", key, value: PartitionedSaveStore.wrapEnvelope(bakData) });
-      return { data: bakData, recoveredFromBackup: true };
-    }
-
-    return { data: structuredClone(fallbackDefault), recoveredFromBackup: false };
-  }
-
-  async writePartition(key, data) {
+  async _withPartitionLock(key, fn) {
     const prev = this._writeLocks.get(key) || Promise.resolve();
-    const next = prev.catch(() => {}).then(() => this._writePartitionSerialized(key, data));
+    const next = prev.catch(() => {}).then(fn);
     this._writeLocks.set(key, next);
     try {
       return await next;
@@ -273,16 +337,45 @@ export class PartitionedSaveStore {
     }
   }
 
+  async readPartition(key, fallbackDefault) {
+    return this._withPartitionLock(key, async () => {
+      const primaryRes = await this.rpc.call({ method: "kv.get", key });
+      const primaryData = primaryRes?.ok ? PartitionedSaveStore.unwrapEnvelope(primaryRes.value) : null;
+      if (primaryData !== null) {
+        return { data: primaryData, recoveredFromBackup: false };
+      }
+
+      // Primary missing or corrupted -> self-heal from *.bak under partition lock
+      const bakKey = `${key}.bak`;
+      const bakRes = await this.rpc.call({ method: "kv.get", key: bakKey });
+      const bakData = bakRes?.ok ? PartitionedSaveStore.unwrapEnvelope(bakRes.value) : null;
+      if (bakData !== null) {
+        // Repair primary partition automatically
+        await this.rpc.call({ method: "kv.put", key, value: PartitionedSaveStore.wrapEnvelope(bakData) });
+        return { data: bakData, recoveredFromBackup: true };
+      }
+
+      return { data: structuredClone(fallbackDefault), recoveredFromBackup: false };
+    });
+  }
+
+  async writePartition(key, data) {
+    return this._withPartitionLock(key, () => this._writePartitionSerialized(key, data));
+  }
+
   async _writePartitionSerialized(key, data) {
     const wrapped = PartitionedSaveStore.wrapEnvelope(data);
     if (TEXT_ENCODER.encode(wrapped).length > MAX_KV_VALUE_BYTES) {
       throw new Error(`KV partition '${key}' exceeded safe cap (${MAX_KV_VALUE_BYTES} B)`);
     }
 
-    // Phase 1: Preserve existing valid primary into `*.bak` before overwriting
+    // Phase 1: Preserve existing valid primary into `*.bak` before overwriting (fail closed if backup fails)
     const existing = await this.rpc.call({ method: "kv.get", key });
     if (existing?.ok && PartitionedSaveStore.unwrapEnvelope(existing.value) !== null) {
-      await this.rpc.call({ method: "kv.put", key: `${key}.bak`, value: existing.value });
+      const bakPut = await this.rpc.call({ method: "kv.put", key: `${key}.bak`, value: existing.value });
+      if (!bakPut?.ok) {
+        throw new Error(`KV backup write failed for '${key}': ${bakPut?.error || "UNKNOWN"}`);
+      }
     }
 
     // Phase 2: Commit new verified envelope into primary key
@@ -314,6 +407,16 @@ export class PartitionedSaveStore {
     const rawBestiary = isPlainObject(bestiary.data) ? bestiary.data : {};
     const rawReplays = isPlainObject(replays.data) ? replays.data : {};
     const validQualityModes = new Set(["auto", "ultra", "balanced", "performance"]);
+    const safeUnlockedTitles = Array.isArray(rawProgress.unlockedTitles)
+      ? Array.from(
+          new Set(rawProgress.unlockedTitles.filter((t) => typeof t === "string" && t.length > 0 && t.length <= 64)),
+        ).slice(0, 32)
+      : [];
+    const safeReplayItems = Array.isArray(rawReplays.items)
+      ? rawReplays.items
+          .filter((item) => typeof item === "string" && item.length > 0 && TEXT_ENCODER.encode(item).length <= 64 * 1024)
+          .slice(0, 4)
+      : [];
     return {
       settings: {
         audioOffsetMs: clampFinite(rawSettings.audioOffsetMs, DEFAULT_SETTINGS.audioOffsetMs, -250, 250),
@@ -328,18 +431,15 @@ export class PartitionedSaveStore {
         tutorialDone: Boolean(rawSettings.tutorialDone),
       },
       progress: {
-        stages: isPlainObject(rawProgress.stages) ? { ...rawProgress.stages } : {},
-        unlockedTitles: Array.isArray(rawProgress.unlockedTitles) ? rawProgress.unlockedTitles : [],
+        stages: sanitizeStagesMap(rawProgress.stages),
+        unlockedTitles: safeUnlockedTitles,
       },
       bestiary: {
-        characters: {
-          ...DEFAULT_BESTIARY.characters,
-          ...(isPlainObject(rawBestiary.characters) ? rawBestiary.characters : {}),
-        },
-        hybrids: Array.isArray(rawBestiary.hybrids) ? rawBestiary.hybrids : [],
+        characters: sanitizeCharactersMap(rawBestiary.characters),
+        hybrids: sanitizeHybridsList(rawBestiary.hybrids),
       },
       replays: {
-        items: Array.isArray(rawReplays.items) ? rawReplays.items : [],
+        items: safeReplayItems,
       },
       recoveredAny:
         settings.recoveredFromBackup ||
