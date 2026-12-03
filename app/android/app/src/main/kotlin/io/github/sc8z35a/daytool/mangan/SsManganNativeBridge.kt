@@ -42,9 +42,16 @@ object SsManganNativeBridge {
                     .toByteArray(Charsets.UTF_8),
             )
         }
+        if (method.isBlank() || method.length > 64 || payload.size > SsManganGatePolicy.MAX_BLOCKLIST_BYTES) {
+            return NativeReply(
+                ok = false,
+                bytes = """{"code":"invalid_args","reason":"method_or_payload_bounds"}"""
+                    .toByteArray(Charsets.UTF_8),
+            )
+        }
         val raw = try {
             nativeInvoke(method, args.toString(), payload)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return NativeReply(
                 ok = false,
                 bytes = """{"code":"jni_error","reason":"invoke_failed"}""".toByteArray(Charsets.UTF_8),
@@ -56,9 +63,13 @@ object SsManganNativeBridge {
                 bytes = """{"code":"empty_reply","reason":"null_response"}""".toByteArray(Charsets.UTF_8),
             )
         }
-        val status = raw[0].toInt() and 0xFF
-        val body = raw.copyOfRange(1, raw.size)
-        return NativeReply(ok = status == 0, bytes = body)
+        return try {
+            val status = raw[0].toInt() and 0xFF
+            val body = raw.copyOfRange(1, raw.size)
+            NativeReply(ok = status == 0, bytes = body)
+        } finally {
+            raw.fill(0)
+        }
     }
 
     fun checkRequest(url: String, sourceUrl: String = "", requestType: String = "document"): JSONObject? {
@@ -73,6 +84,7 @@ object SsManganNativeBridge {
     }
 
     fun sanitizeAirlock(sourceUrl: String, htmlBytes: ByteArray): JSONObject? {
+        if (htmlBytes.isEmpty() || htmlBytes.size > SsManganGatePolicy.MAX_HTML_BYTES) return null
         val res = invoke(
             "sanitizeAirlock",
             JSONObject().put("source_url", sourceUrl),
@@ -93,11 +105,17 @@ object SsManganNativeBridge {
     }
 
     fun startLoopbackProxy(mode: String, proxyHost: String = "", proxyPort: Int = 0): Int? {
+        if (mode !in setOf("vpn", "http_proxy", "socks5_proxy", "fail_closed")) return null
+        if ((mode == "http_proxy" || mode == "socks5_proxy") &&
+            !SsManganGatePolicy.isValidExternalProxy(mode, proxyHost, proxyPort)
+        ) {
+            return null
+        }
         val res = invoke(
             "startLoopbackProxy",
             JSONObject()
                 .put("mode", mode)
-                .put("proxy_host", proxyHost)
+                .put("proxy_host", proxyHost.trim())
                 .put("proxy_port", proxyPort),
         )
         if (!res.ok) return null
@@ -124,35 +142,44 @@ object SsManganNativeBridge {
     }
 
     fun parseDnsResponse(wireResponse: ByteArray): List<String> {
+        if (wireResponse.isEmpty() || wireResponse.size > 4096) return emptyList()
         val res = invoke("parseDnsResponse", JSONObject(), wireResponse)
         if (!res.ok) return emptyList()
         val arr = runCatching { res.asJson().optJSONArray("ips") }.getOrNull() ?: return emptyList()
         val out = mutableListOf<String>()
         for (i in 0 until arr.length()) {
-            val ip = arr.optString(i, "")
-            if (ip.isNotEmpty()) out.add(ip)
+            val ip = arr.optString(i, "").trim()
+            if (ip.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(ip)) {
+                out.add(ip)
+            }
         }
         return out
     }
 
     fun putDohIps(host: String, ips: List<String>) {
-        if (ips.isEmpty()) return
+        val cleanHost = host.trim().lowercase(java.util.Locale.ROOT)
+        if (cleanHost.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(cleanHost)) return
+        val safeIps = ips.map { it.trim() }
+            .filter { it.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(it) }
+        if (safeIps.isEmpty()) return
         val arr = JSONArray()
-        ips.forEach(arr::put)
+        safeIps.forEach(arr::put)
         runCatching {
             invoke(
                 "putDohIps",
-                JSONObject().put("host", host).put("ips", arr),
+                JSONObject().put("host", cleanHost).put("ips", arr),
             )
         }
     }
 
     fun loadExtraFilters(rulesBytes: ByteArray): Int? {
+        if (rulesBytes.isEmpty() || rulesBytes.size > SsManganGatePolicy.MAX_BLOCKLIST_BYTES) return null
         val res = invoke("loadExtraFilters", JSONObject(), rulesBytes)
         return if (res.ok) runCatching { res.asJson().optInt("ruleCount", 0) }.getOrNull() else null
     }
 
     fun loadThreatFeed(feedBytes: ByteArray): Int? {
+        if (feedBytes.isEmpty() || feedBytes.size > SsManganGatePolicy.MAX_BLOCKLIST_BYTES) return null
         val res = invoke("loadThreatFeed", JSONObject(), feedBytes)
         return if (res.ok) runCatching { res.asJson().optInt("total", 0) }.getOrNull() else null
     }

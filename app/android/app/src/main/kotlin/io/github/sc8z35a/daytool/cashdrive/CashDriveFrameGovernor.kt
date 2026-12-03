@@ -70,10 +70,16 @@ object CashDriveFrameGovernor {
               var lastDispatched = 0;
               var nextId = 1;
               var handles = new Map();
+              var MAX_HANDLES = 2048;
               window.requestAnimationFrame = function(cb) {
+                if (typeof cb !== 'function') return 0;
+                if (handles.size >= MAX_HANDLES) return 0;
                 var id = nextId++;
                 function step(ts) {
                   if (!handles.has(id)) return;
+                  if (ts < lastDispatched) {
+                    lastDispatched = 0;
+                  }
                   if (lastDispatched === 0 || (ts - lastDispatched) >= (minInterval - 0.5)) {
                     handles.delete(id);
                     lastDispatched = ts;
@@ -98,15 +104,27 @@ object CashDriveFrameGovernor {
 
     /** Applies preferred refresh rate hint to the runner window and optional Surface. */
     fun applyNativeFrameRateHint(activity: Activity, surface: Surface?, effectiveFps: Int) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val fpsFloat = effectiveFps.coerceIn(30, 120).toFloat()
         runCatching {
-            val lp = activity.window.attributes
+            val win = activity.window ?: return@runCatching
+            val lp = win.attributes
             lp.preferredRefreshRate = fpsFloat
-            activity.window.attributes = lp
+            win.attributes = lp
         }
-        if (surface != null && surface.isValid && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                surface.setFrameRate(fpsFloat, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        if (surface != null && surface.isValid) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    surface.setFrameRate(
+                        fpsFloat,
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                    )
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    surface.setFrameRate(fpsFloat, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                }
             }
         }
     }

@@ -66,13 +66,18 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     private val paused = AtomicBoolean(false)
     private val lifecyclePaused = AtomicBoolean(false)
     private val singleStepRequested = AtomicBoolean(false)
+    private val handshakeAccepted = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val nativeLock = java.util.concurrent.locks.ReentrantLock()
+    private var handshakeTimeoutRunnable: Runnable? = null
 
     @Volatile
     private var brokerMessenger: Messenger? = null
     private var brokerBindAttempted = false
     private var thermalListener: PowerManager.OnThermalStatusChangedListener? = null
+    @Volatile
+    private var activeSurfaceHolder: SurfaceHolder? = null
+    private var pendingSbirBytes: ByteArray? = null
 
     @Volatile private var currentTier = SimBenchGatePolicy.QualityTier.BALANCED_60
     @Volatile private var currentThermalStatus = 0
@@ -85,6 +90,7 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var nativeHandle: Long = 0L
     @Volatile private var renderThread: Thread? = null
 
+    private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var lastTouchX = 0f
     private var lastTouchY = 0f
 
@@ -105,12 +111,29 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     private val replyMessenger = Messenger(
         object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
+                if (isFinishing || isDestroyed) return
                 val payload = msg.peekData() ?: Bundle()
                 when (msg.what) {
                     SimBenchBrokerService.MSG_HANDSHAKE -> {
+                        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+                        handshakeTimeoutRunnable = null
                         val accepted = payload.getBoolean(SimBenchBrokerService.RESULT_ACCEPTED, false)
                         if (!accepted) {
                             finishAndRemoveTask()
+                        } else if (handshakeAccepted.compareAndSet(false, true)) {
+                            val sbir = pendingSbirBytes
+                            pendingSbirBytes = null
+                            try {
+                                initNativeEngine(sbir)
+                            } finally {
+                                sbir?.fill(0)
+                            }
+                            activeSurfaceHolder?.let { h ->
+                                if (h.surface?.isValid == true) {
+                                    applySurfaceFrameRate(h.surface)
+                                    startRenderLoop(h)
+                                }
+                            }
                         }
                     }
                     SimBenchBrokerService.MSG_TERMINATE_SESSION -> {
@@ -182,20 +205,34 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
         optoThermalEnabled = intent?.getBooleanExtra(EXTRA_OPTO_THERMAL, true) ?: true
         modalAudioEnabled = intent?.getBooleanExtra(EXTRA_MODAL_AUDIO, true) ?: true
         lockAuthoredPhysics = intent?.getBooleanExtra(EXTRA_LOCK_PHYSICS, false) ?: false
+        pendingSbirBytes = intent?.getByteArrayExtra(EXTRA_SBIR_BYTES)?.copyOf()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                am?.setProcessStateSummary("sim_worker:$currentPresetId".toByteArray(Charsets.UTF_8))
+            }
+        }
+
+        buildUi()
+        registerThermalObserver()
 
         val brokerIntent = Intent(this, SimBenchBrokerService::class.java)
-        brokerBindAttempted = true
         val bound = runCatching {
             bindService(brokerIntent, brokerConn, Context.BIND_AUTO_CREATE)
         }.getOrDefault(false)
+        brokerBindAttempted = bound
         if (!bound) {
             finishAndRemoveTask()
             return
         }
-
-        buildUi()
-        initNativeEngine(intent?.getByteArrayExtra(EXTRA_SBIR_BYTES))
-        registerThermalObserver()
+        val timeout = Runnable {
+            if (!handshakeAccepted.get() && !isFinishing && !isDestroyed) {
+                finishAndRemoveTask()
+            }
+        }
+        handshakeTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 5_000L)
     }
 
     private fun buildUi() {
@@ -331,11 +368,12 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
         if (!SimNativeBridge.isCoreAvailable) return
         nativeLock.lock()
         try {
+            if (nativeHandle != 0L) return
             val h = SimNativeBridge.nativeCreateEngine(currentTier.code, 48000)
             if (h != 0L) {
                 nativeHandle = h
                 if (sbirBytes != null && sbirBytes.isNotEmpty()) {
-                    SimNativeBridge.nativeLoadSbir1(h, sbirBytes)
+                    SimNativeBridge.safeLoadSbir1(h, sbirBytes)
                 } else {
                     SimNativeBridge.nativeLoadPreset(h, currentPresetId)
                 }
@@ -372,14 +410,13 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
         if (surface == null || !surface.isValid) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val eff = SimBenchGatePolicy.resolveEffectiveTier(currentTier, currentThermalStatus)
-            val strategy = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                Surface.CHANGE_FRAME_RATE_ALWAYS
-            } else {
-                0
-            }
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    surface.setFrameRate(eff.targetFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, strategy)
+                    surface.setFrameRate(
+                        eff.targetFps.toFloat(),
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                    )
                 } else {
                     surface.setFrameRate(eff.targetFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
                 }
@@ -408,24 +445,57 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleCanvasTouch(viewW: Int, viewH: Int, ev: MotionEvent) {
-        val rawX = ev.x
-        val rawY = ev.y
-        if (!rawX.isFinite() || !rawY.isFinite()) return
-        val action = ev.actionMasked
-        val nx = (rawX / viewW).coerceIn(0f, 1f)
-        val ny = (rawY / viewH).coerceIn(0f, 1f)
-        val vx = if (action == MotionEvent.ACTION_MOVE) ((rawX - lastTouchX) * 0.4f).coerceIn(-1000f, 1000f) else 0f
-        val vy = if (action == MotionEvent.ACTION_MOVE) (-(rawY - lastTouchY) * 0.4f).coerceIn(-1000f, 1000f) else 0f
-        lastTouchX = rawX
-        lastTouchY = rawY
-        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-            withNativeEngine(Unit) { h ->
-                SimNativeBridge.nativeApplyTouch(h, nx, ny, vx, vy, activeToolMode)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = ev.getPointerId(0)
+                val rawX = ev.getX(0)
+                val rawY = ev.getY(0)
+                if (!rawX.isFinite() || !rawY.isFinite()) return
+                lastTouchX = rawX
+                lastTouchY = rawY
+                val nx = (rawX / viewW).coerceIn(0f, 1f)
+                val ny = (rawY / viewH).coerceIn(0f, 1f)
+                withNativeEngine(Unit) { h ->
+                    SimNativeBridge.safeApplyTouch(h, nx, ny, 0f, 0f, activeToolMode)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val idx = ev.findPointerIndex(activePointerId)
+                if (idx < 0) return
+                val rawX = ev.getX(idx)
+                val rawY = ev.getY(idx)
+                if (!rawX.isFinite() || !rawY.isFinite()) return
+                val nx = (rawX / viewW).coerceIn(0f, 1f)
+                val ny = (rawY / viewH).coerceIn(0f, 1f)
+                val vx = ((rawX - lastTouchX) * 0.4f).coerceIn(-1000f, 1000f)
+                val vy = (-(rawY - lastTouchY) * 0.4f).coerceIn(-1000f, 1000f)
+                lastTouchX = rawX
+                lastTouchY = rawY
+                withNativeEngine(Unit) { h ->
+                    SimNativeBridge.safeApplyTouch(h, nx, ny, vx, vy, activeToolMode)
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIdx = ev.actionIndex
+                if (ev.getPointerId(liftedIdx) == activePointerId) {
+                    val newIdx = if (liftedIdx == 0) 1 else 0
+                    if (newIdx < ev.pointerCount) {
+                        activePointerId = ev.getPointerId(newIdx)
+                        lastTouchX = ev.getX(newIdx)
+                        lastTouchY = ev.getY(newIdx)
+                    } else {
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                activePointerId = MotionEvent.INVALID_POINTER_ID
             }
         }
     }
 
     private fun triggerDualGearExport() {
+        if (!handshakeAccepted.get() || isFinishing || isDestroyed) return
         val intent = SimExportForegroundService.buildStartIntent(
             context = this,
             presetId = currentPresetId,
@@ -455,6 +525,7 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
                         putString(SimBenchBrokerService.EXTRA_EVENT_CODE, code)
                         putString(SimBenchBrokerService.EXTRA_EVENT_DETAIL, detail)
                     }
+                    replyTo = replyMessenger
                 },
             )
         }
@@ -471,15 +542,24 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        applySurfaceFrameRate(holder.surface)
-        startRenderLoop(holder)
+        activeSurfaceHolder = holder
+        if (handshakeAccepted.get()) {
+            applySurfaceFrameRate(holder.surface)
+            startRenderLoop(holder)
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        applySurfaceFrameRate(holder.surface)
+        activeSurfaceHolder = holder
+        if (handshakeAccepted.get()) {
+            applySurfaceFrameRate(holder.surface)
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (activeSurfaceHolder === holder) {
+            activeSurfaceHolder = null
+        }
         stopRenderLoop()
     }
 
@@ -489,93 +569,103 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
         val thread = Thread({
             val paint = Paint(Paint.ANTI_ALIAS_FLAG)
             var frameCount = 0L
-            while (running.get()) {
-                if (lifecyclePaused.get()) {
-                    try {
-                        Thread.sleep(50L)
-                    } catch (_: InterruptedException) {
-                        if (!running.get()) break
+            var reusableBitmap: Bitmap? = null
+            try {
+                while (running.get()) {
+                    if (lifecyclePaused.get()) {
+                        try {
+                            Thread.sleep(50L)
+                        } catch (_: InterruptedException) {
+                            if (!running.get()) break
+                        }
+                        continue
                     }
-                    continue
-                }
-                val eff = SimBenchGatePolicy.resolveEffectiveTier(currentTier, currentThermalStatus)
-                val frameBudgetMs = (1000L / eff.targetFps.coerceAtLeast(24)).coerceAtLeast(8L)
-                val t0 = System.nanoTime()
+                    val eff = SimBenchGatePolicy.resolveEffectiveTier(currentTier, currentThermalStatus)
+                    val frameBudgetMs = (1000L / eff.targetFps.coerceAtLeast(24)).coerceAtLeast(8L)
+                    val t0 = System.nanoTime()
 
-                val doStep = !paused.get() || singleStepRequested.getAndSet(false)
-                val rw = (480 * eff.renderScale).toInt().coerceIn(320, 720)
-                val rh = (270 * eff.renderScale).toInt().coerceIn(180, 405)
-                var telemetryText = ""
+                    val doStep = !paused.get() || singleStepRequested.getAndSet(false)
+                    val rw = (480 * eff.renderScale).toInt().coerceIn(320, 720)
+                    val rh = (270 * eff.renderScale).toInt().coerceIn(180, 405)
+                    var telemetryText = ""
 
-                val nativeResult = withNativeEngine<Pair<ByteArray?, DoubleArray?>?>(null) { h ->
-                    if (doStep) {
-                        SimNativeBridge.nativeStep(h, (1.0f / eff.targetFps.toFloat()) * timeScale)
+                    val nativeResult = withNativeEngine<Pair<ByteArray?, DoubleArray?>?>(null) { h ->
+                        if (doStep) {
+                            SimNativeBridge.safeStep(h, (1.0f / eff.targetFps.toFloat()) * timeScale)
+                        }
+                        val rgba = SimNativeBridge.safeRenderRgba(h, rw, rh)
+                        val tel = SimNativeBridge.nativeGetTelemetry(h)
+                        rgba to tel
                     }
-                    val rgba = SimNativeBridge.nativeRenderRgba(h, rw, rh)
-                    val tel = SimNativeBridge.nativeGetTelemetry(h)
-                    rgba to tel
-                }
 
-                if (nativeResult != null) {
-                    val (rgba, tel) = nativeResult
-                    val expectedBytes = rw * rh * 4
-                    if (rgba != null && rgba.size >= expectedBytes) {
+                    if (nativeResult != null) {
+                        val (rgba, tel) = nativeResult
+                        val expectedLong = rw.toLong() * rh.toLong() * 4L
+                        if (rgba != null && expectedLong > 0L && rgba.size.toLong() >= expectedLong) {
+                            val expectedBytes = expectedLong.toInt()
+                            val canvas = runCatching { holder.lockCanvas() }.getOrNull()
+                            if (canvas != null) {
+                                try {
+                                    var bmp = reusableBitmap
+                                    if (bmp == null || bmp.isRecycled || bmp.width != rw || bmp.height != rh) {
+                                        runCatching { bmp?.recycle() }
+                                        bmp = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
+                                        reusableBitmap = bmp
+                                    }
+                                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expectedBytes))
+                                    canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
+                                } catch (_: Exception) {
+                                } finally {
+                                    runCatching { holder.unlockCanvasAndPost(canvas) }
+                                }
+                            }
+                        }
+                        if (tel != null && tel.size >= 14) {
+                            val thermBadge = if (eff.downgraded) " [熱縮退:${eff.reasonCode}]" else ""
+                            val maxT = if (tel[11].isFinite()) tel[11] else 0.0
+                            val ramMb = if (tel[13].isFinite()) tel[13] / (1024.0 * 1024.0) else 0.0
+                            telemetryText = "Tier: ${eff.targetFps}Hz (RC:${eff.rcCascades}) | Bodies:${tel[4].toInt()} " +
+                                "Particles:${tel[5].toInt()} (Steam:${tel[6].toInt()}) | MaxT:${"%.1f".format(java.util.Locale.ROOT, maxT)}K | " +
+                                "RAM:${"%.1f".format(java.util.Locale.ROOT, ramMb)}MB$thermBadge"
+                        }
+                    } else {
+                        // Clean software preview loop when native .so is absent in host/unbuilt debug builds
                         val canvas = runCatching { holder.lockCanvas() }.getOrNull()
                         if (canvas != null) {
-                            var bmp: Bitmap? = null
                             try {
-                                bmp = Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888)
-                                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba, 0, expectedBytes))
-                                canvas.drawBitmap(bmp, null, Rect(0, 0, canvas.width, canvas.height), null)
-                            } catch (_: Throwable) {
+                                drawFallbackPreview(canvas, paint, frameCount, eff)
                             } finally {
-                                runCatching { bmp?.recycle() }
                                 runCatching { holder.unlockCanvasAndPost(canvas) }
                             }
                         }
+                        telemetryText = "Preview Mode (${eff.targetFps}Hz, RC:${eff.rcCascades}) — build libsim_core.so for full Vulkan/C++20"
                     }
-                    if (tel != null && tel.size >= 14) {
-                        val thermBadge = if (eff.downgraded) " [熱縮退:${eff.reasonCode}]" else ""
-                        val maxT = if (tel[11].isFinite()) tel[11] else 0.0
-                        val ramMb = if (tel[13].isFinite()) tel[13] / (1024.0 * 1024.0) else 0.0
-                        telemetryText = "Tier: ${eff.targetFps}Hz (RC:${eff.rcCascades}) | Bodies:${tel[4].toInt()} " +
-                            "Particles:${tel[5].toInt()} (Steam:${tel[6].toInt()}) | MaxT:${"%.1f".format(java.util.Locale.US, maxT)}K | " +
-                            "RAM:${"%.1f".format(java.util.Locale.US, ramMb)}MB$thermBadge"
+
+                    frameCount += 1
+                    if (frameCount % 6L == 0L && telemetryText.isNotEmpty()) {
+                        val textToPost = telemetryText
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed && ::hudTelemetry.isInitialized) {
+                                hudTelemetry.text = textToPost
+                            }
+                        }
                     }
-                } else {
-                    // Clean software preview loop when native .so is absent in host/unbuilt debug builds
-                    val canvas = runCatching { holder.lockCanvas() }.getOrNull()
-                    if (canvas != null) {
+
+                    val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+                    val sleepMs = frameBudgetMs - elapsedMs
+                    if (sleepMs > 0L) {
                         try {
-                            drawFallbackPreview(canvas, paint, frameCount, eff)
-                        } finally {
-                            runCatching { holder.unlockCanvasAndPost(canvas) }
-                        }
-                    }
-                    telemetryText = "Preview Mode (${eff.targetFps}Hz, RC:${eff.rcCascades}) — build libsim_core.so for full Vulkan/C++20"
-                }
-
-                frameCount += 1
-                if (frameCount % 6L == 0L && telemetryText.isNotEmpty()) {
-                    val textToPost = telemetryText
-                    mainHandler.post {
-                        if (!isFinishing && !isDestroyed && ::hudTelemetry.isInitialized) {
-                            hudTelemetry.text = textToPost
+                            Thread.sleep(sleepMs)
+                        } catch (_: InterruptedException) {
+                            if (!running.get()) break
                         }
                     }
                 }
-
-                val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-                val sleepMs = frameBudgetMs - elapsedMs
-                if (sleepMs > 0L) {
-                    try {
-                        Thread.sleep(sleepMs)
-                    } catch (_: InterruptedException) {
-                        if (!running.get()) break
-                    }
-                }
+            } finally {
+                runCatching { reusableBitmap?.recycle() }
+                reusableBitmap = null
             }
-        }, "simbench-render-loop")
+        }, "simbench-render-loop").apply { isDaemon = true }
         renderThread = thread
         thread.start()
     }
@@ -623,6 +713,11 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        handshakeTimeoutRunnable = null
+        pendingSbirBytes?.fill(0)
+        pendingSbirBytes = null
+        activeSurfaceHolder = null
         stopRenderLoop()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             thermalListener?.let { l ->

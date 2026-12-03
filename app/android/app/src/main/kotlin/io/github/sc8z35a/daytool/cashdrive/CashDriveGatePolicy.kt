@@ -34,6 +34,7 @@ object CashDriveGatePolicy {
         val quarantineServiceVerified: Boolean,
         val entryQuarantined: Boolean = false,
         val isDebugBuild: Boolean = false,
+        val brokerServiceVerified: Boolean = true,
     )
 
     data class GateOutcome(
@@ -44,6 +45,7 @@ object CashDriveGatePolicy {
     )
 
     private val ALLOWED_TRUST_TIERS = setOf("tier_a", "tier_b", "tier_c")
+    private val RPC_KEY_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
 
     /**
      * Evaluates Cash Drive runtime access:
@@ -54,7 +56,7 @@ object CashDriveGatePolicy {
     fun evaluate(input: GateInput): GateOutcome {
         val platformSupported = input.apiLevel >= MIN_REQUIRED_API && input.is64Bit
         val reasons = mutableListOf<String>()
-        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.US)
+        val normalizedTier = input.trustTier.trim().lowercase(java.util.Locale.ROOT)
 
         if (!platformSupported) {
             reasons.add("作品実行には Android 16 (API 36+) かつ 64-bit 端末が必要です（現在: API ${input.apiLevel}／閲覧専用モード）")
@@ -72,6 +74,9 @@ object CashDriveGatePolicy {
         }
         if (!input.runnerProcessVerified) {
             reasons.add("専用隔離プロセス :cash_drive の構成検証に失敗しました")
+        }
+        if (!input.brokerServiceVerified) {
+            reasons.add("Cash Drive ブローカーサービスの非公開・メインプロセス構成検証に失敗しました")
         }
         if (!input.quarantineServiceVerified) {
             reasons.add("ゼロ権限 isolatedProcess プレ検疫サービスの構成検証に失敗しました")
@@ -125,16 +130,17 @@ object CashDriveGatePolicy {
     /** Fail-closed URL check for `shouldInterceptRequest` / `shouldOverrideUrlLoading`. */
     fun isAllowedVirtualRequest(entryId: String, rawUrl: String): Boolean {
         if (!isValidEntryId(entryId)) return false
-        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F }) return false
-        val trimmed = rawUrl.trim()
-        if (trimmed.length > 4096 || trimmed.any { it.isWhitespace() }) return false
+        if (rawUrl.isEmpty() || rawUrl.length > 4096) return false
+        if (rawUrl.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() }) return false
         val expectedPrefix = "${virtualOriginFor(entryId)}/"
-        if (!trimmed.startsWith(expectedPrefix)) return false
-        val pathPart = trimmed.substring(expectedPrefix.length).substringBefore('?').substringBefore('#')
-        val lowerPath = pathPart.lowercase()
+        if (!rawUrl.startsWith(expectedPrefix)) return false
+        val pathPart = rawUrl.substring(expectedPrefix.length).substringBefore('?').substringBefore('#')
+        val lowerPath = pathPart.lowercase(java.util.Locale.ROOT)
         if (pathPart.contains("..") ||
             pathPart.contains("\\") ||
             pathPart.contains('\u0000') ||
+            pathPart.split('/').any { it == "." || it == ".." } ||
+            lowerPath.contains("%25") ||
             lowerPath.contains("%2e") ||
             lowerPath.contains("%2f") ||
             lowerPath.contains("%5c") ||
@@ -165,13 +171,16 @@ object CashDriveGatePolicy {
         if (!isValidEntryId(entryId) || sourceOrigin != virtualOriginFor(entryId)) {
             return RpcValidation(false, errorCode = "ORIGIN_MISMATCH")
         }
+        if (rawJson.length > MAX_RPC_PAYLOAD_BYTES) {
+            return RpcValidation(false, errorCode = "PAYLOAD_TOO_LARGE")
+        }
         val bytes = rawJson.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_RPC_PAYLOAD_BYTES) {
             return RpcValidation(false, errorCode = "PAYLOAD_TOO_LARGE")
         }
         val obj = try {
             CashDriveJson.parseObject(rawJson)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             return RpcValidation(false, errorCode = "INVALID_JSON")
         }
         val method = (obj["method"] as? String)?.trim().orEmpty()
@@ -180,8 +189,18 @@ object CashDriveGatePolicy {
         }
         if (method.startsWith("kv.")) {
             val key = (obj["key"] as? String).orEmpty()
-            if (key.isEmpty() || key.length > 64 || !Regex("^[A-Za-z0-9_.:-]{1,64}$").matches(key)) {
+            if (key.isEmpty() || key.length > 64 || !RPC_KEY_REGEX.matches(key)) {
                 return RpcValidation(false, errorCode = "INVALID_KEY")
+            }
+            if (method == "kv.put") {
+                val rawVal = obj["value"]
+                if (rawVal != null && rawVal !is String) {
+                    return RpcValidation(false, errorCode = "INVALID_VALUE")
+                }
+                val strVal = rawVal.orEmpty()
+                if (strVal.toByteArray(Charsets.UTF_8).size > MAX_RPC_PAYLOAD_BYTES) {
+                    return RpcValidation(false, errorCode = "PAYLOAD_TOO_LARGE")
+                }
             }
             return RpcValidation(true, method = method, key = key)
         }
@@ -222,7 +241,11 @@ object CashDriveGatePolicy {
         val avgSec = (safeSurvivalMs / m.launchCount) / 1000L
         val avgLabel = if (avgSec >= 60) "${avgSec / 60}分${avgSec % 60}秒" else "${avgSec}秒"
         val peakMb = m.peakRssKb.coerceAtLeast(0L) / 1024L
-        val cause = m.lastExitReason.ifBlank { "正常終了" }
+        val cause = m.lastExitReason
+            .filter { it.code >= 0x20 && it.code != 0x7F }
+            .trim()
+            .take(64)
+            .ifBlank { "正常終了" }
         return "起動 ${m.launchCount}回 / 平均稼働 $avgLabel / 最期: $cause / ピークRSS ${peakMb}MB / 隔離歴 ${m.quarantineCount.coerceAtLeast(0)}回"
     }
 }

@@ -55,6 +55,8 @@ class SsManganWebViewHost(
     private var activeProfileName: String? = null
     private var leakageState = SsManganGatePolicy.LeakageBudgetState()
     @Volatile
+    private var destroyed: Boolean = false
+    @Volatile
     private var jsEnabled: Boolean = initialJavaScriptEnabled
     @Volatile
     private var lastKnownMainUrl: String = ""
@@ -70,7 +72,7 @@ class SsManganWebViewHost(
                 .addProxyRule("http://127.0.0.1:$localProxyPort")
                 .build()
             ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor, onApplied)
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             onUnsupported()
         }
     }
@@ -81,9 +83,10 @@ class SsManganWebViewHost(
             val swCtrl = ServiceWorkerControllerCompat.getInstance()
             swCtrl.setServiceWorkerClient(object : ServiceWorkerClientCompat() {
                 override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                    if (destroyed) return blockedEmptyResponse()
                     val url = request.url?.toString().orEmpty()
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) return blockedEmptyResponse()
-                    val verdict = SsManganNativeBridge.checkRequest(url, url, "other")
+                    val verdict = SsManganNativeBridge.checkRequest(url, lastKnownMainUrl.ifEmpty { url }, "other")
                     if (SsManganNativeBridge.isAvailable && verdict == null) {
                         return blockedEmptyResponse()
                     }
@@ -99,6 +102,7 @@ class SsManganWebViewHost(
 
     @SuppressLint("SetJavaScriptEnabled")
     fun createOrRotateView(urlToLoad: String): WebView {
+        destroyed = false
         destroyViewOnly()
         val wv = WebView(context)
         webView = wv
@@ -150,7 +154,8 @@ class SsManganWebViewHost(
                     wv,
                     "ssManganTelemetry",
                     setOf("*"),
-                ) { _, message, _, _, _ ->
+                ) { _, message, _, isMainFrame, _ ->
+                    if (destroyed || !isMainFrame) return@addWebMessageListener
                     // Accept ONLY single-digit numeric category codes ("1".."4"); discard everything else.
                     val code = message.data?.trim()?.toIntOrNull()
                     if (code != null && code in 1..4) {
@@ -173,6 +178,15 @@ class SsManganWebViewHost(
                     callback?.invoke(origin, false, false)
                 }
 
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: android.webkit.ValueCallback<Array<android.net.Uri>>?,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    runCatching { filePathCallback?.onReceiveValue(null) }
+                    return true
+                }
+
                 override fun onCreateWindow(
                     view: WebView?,
                     isDialog: Boolean,
@@ -180,8 +194,41 @@ class SsManganWebViewHost(
                     resultMsg: android.os.Message?,
                 ): Boolean = false
 
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: android.webkit.JsResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: android.webkit.JsPromptResult?,
+                ): Boolean {
+                    result?.cancel()
+                    return true
+                }
+
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    onNavigationChanged(view?.url.orEmpty(), title.orEmpty())
+                    if (!destroyed) {
+                        onNavigationChanged(view?.url.orEmpty(), title.orEmpty())
+                    }
                 }
             }
 
@@ -195,7 +242,17 @@ class SsManganWebViewHost(
                     handler?.cancel()
                 }
 
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView?,
+                    handler: android.webkit.HttpAuthHandler?,
+                    host: String?,
+                    realm: String?,
+                ) {
+                    handler?.cancel()
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (destroyed) return true
                     val target = request.url?.toString().orEmpty()
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(target)) {
                         // Block http://, intent://, tel:, file://, javascript:, local IPs
@@ -237,16 +294,18 @@ class SsManganWebViewHost(
                 }
 
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (destroyed) return blockedEmptyResponse()
                     val reqUrl = request.url?.toString().orEmpty()
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(reqUrl)) {
                         return blockedEmptyResponse()
                     }
                     // Block automatic favicon tracking requests (Q15:A)
-                    if (request.url?.path?.endsWith("favicon.ico", ignoreCase = true) == true) {
+                    val lowerPath = request.url?.path?.lowercase(java.util.Locale.ROOT).orEmpty()
+                    if (lowerPath.endsWith("/favicon.ico") || lowerPath == "favicon.ico") {
                         return blockedEmptyResponse()
                     }
                     val reqType = if (request.isForMainFrame) "document" else "script"
-                    val verdict = SsManganNativeBridge.checkRequest(reqUrl, "", reqType)
+                    val verdict = SsManganNativeBridge.checkRequest(reqUrl, lastKnownMainUrl, reqType)
                     if (SsManganNativeBridge.isAvailable && verdict == null) {
                         return blockedEmptyResponse()
                     }
@@ -264,6 +323,7 @@ class SsManganWebViewHost(
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (destroyed) return
                     val u = url.orEmpty()
                     if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(u)) {
                         lastKnownMainUrl = u
@@ -289,6 +349,16 @@ class SsManganWebViewHost(
             destroyViewOnly()
             throw t
         }
+    }
+
+    fun onPause() {
+        webView?.onPause()
+        webView?.pauseTimers()
+    }
+
+    fun onResume() {
+        webView?.resumeTimers()
+        webView?.onResume()
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -320,6 +390,7 @@ class SsManganWebViewHost(
         blockedTrackerDelta: Int = 0,
         reloadUrl: String,
     ) {
+        if (destroyed) return
         val transition = synchronized(leakageLock) {
             val tr = SsManganGatePolicy.onLeakageSignal(
                 leakageState,
@@ -351,8 +422,14 @@ class SsManganWebViewHost(
         val wv = webView
         webView = null
         if (wv != null) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                runCatching { WebViewCompat.removeWebMessageListener(wv, "ssManganTelemetry") }
+            }
+            runCatching { wv.webChromeClient = null }
+            runCatching { wv.webViewClient = WebViewClient() }
             runCatching { wv.stopLoading() }
             runCatching { wv.loadUrl("about:blank") }
+            runCatching { wv.clearFormData() }
             runCatching { wv.clearHistory() }
             runCatching { wv.clearCache(true) }
             runCatching { (wv.parent as? android.view.ViewGroup)?.removeView(wv) }
@@ -370,8 +447,12 @@ class SsManganWebViewHost(
     }
 
     fun destroyAll() {
+        destroyed = true
         destroyViewOnly()
         lastKnownMainUrl = ""
+        synchronized(leakageLock) {
+            leakageState = SsManganGatePolicy.LeakageBudgetState()
+        }
         runCatching { WebStorage.getInstance().deleteAllData() }
         runCatching { CookieManager.getInstance().removeAllCookies(null) }
         runCatching { CookieManager.getInstance().flush() }
@@ -379,6 +460,7 @@ class SsManganWebViewHost(
 
     private fun wipeSingleProfile(wv: WebView) {
         runCatching { wv.clearCache(true) }
+        runCatching { wv.clearFormData() }
         runCatching { wv.clearHistory() }
         runCatching { WebStorage.getInstance().deleteAllData() }
         runCatching { CookieManager.getInstance().removeAllCookies(null) }

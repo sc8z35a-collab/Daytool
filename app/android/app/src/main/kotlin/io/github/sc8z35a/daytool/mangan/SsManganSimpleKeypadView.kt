@@ -42,7 +42,7 @@ class SsManganSimpleKeypadView(
                 gravity = Gravity.CENTER
             }
             for (ch in row) {
-                val display = if (uppercase) ch.uppercase() else ch
+                val display = if (uppercase) ch.uppercase(java.util.Locale.ROOT) else ch
                 rowLayout.addView(
                     Button(context).apply {
                         text = display
@@ -52,6 +52,9 @@ class SsManganSimpleKeypadView(
                         minimumWidth = 0
                         minHeight = dp(38)
                         minimumHeight = dp(38)
+                        isSoundEffectsEnabled = false
+                        isHapticFeedbackEnabled = false
+                        filterTouchesWhenObscured = true
                         setOnClickListener { onAppendChar(display) }
                     },
                     LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -100,6 +103,9 @@ class SsManganSimpleKeypadView(
             textSize = 12f
             minHeight = dp(38)
             minimumHeight = dp(38)
+            isSoundEffectsEnabled = false
+            isHapticFeedbackEnabled = false
+            filterTouchesWhenObscured = true
             setOnClickListener { action() }
         }
 
