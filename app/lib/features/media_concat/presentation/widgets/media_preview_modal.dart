@@ -91,6 +91,8 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
 
   bool _polling = false;
   bool _seeking = false;
+  int _seekSeq = 0;
+  int? _scrubPositionMs;
 
   /// Native session opened for this modal; released in [dispose] even when the
   /// modal closes while playback is still being set up.
@@ -147,10 +149,12 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
       await player.play(session.textureId);
       if (!mounted) return;
 
+      final clampedStart =
+          effectiveDur > 0 ? trimStartMs.clamp(0, effectiveDur) : trimStartMs;
       setState(() {
         _videoSession = session;
         _durationMs = effectiveDur;
-        _positionMs = trimStartMs;
+        _positionMs = clampedStart;
         _isPlaying = true;
         _loading = false;
       });
@@ -177,18 +181,24 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
   /// preview shows exactly what will be exported.
   Future<void> _poll() async {
     final s = _videoSession;
-    if (s == null || !mounted || _polling || _seeking) return;
+    if (s == null || !mounted || _polling || _seeking || _scrubPositionMs != null) return;
     _polling = true;
     try {
       final st = await _player.getStatus(s.textureId);
-      if (!mounted || _seeking) return;
+      if (!mounted || _seeking || _scrubPositionMs != null) return;
+      final trimStart = _trimStartMs;
       final trimEnd = _trimEndMs;
-      final trimmed = trimEnd > 0 && (_durationMs <= 0 || trimEnd < _durationMs - 60);
-      if (st.isPlaying && trimmed && st.positionMs >= trimEnd) {
-        await _player.seekTo(s.textureId, _trimStartMs);
+      final trimmedEnd = trimEnd > 0 && (_durationMs <= 0 || trimEnd < _durationMs - 60);
+      final hitEnd = st.isPlaying && trimmedEnd && st.positionMs >= trimEnd;
+      final wrappedBeforeStart = st.isPlaying &&
+          trimStart > 0 &&
+          (_durationMs <= 0 || trimStart < _durationMs) &&
+          st.positionMs < trimStart - 150;
+      if (hitEnd || wrappedBeforeStart) {
+        await _player.seekTo(s.textureId, trimStart);
         if (!mounted) return;
         setState(() {
-          _positionMs = _trimStartMs;
+          _positionMs = trimStart;
           _isPlaying = true;
         });
         return;
@@ -261,15 +271,16 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
     final s = _videoSession;
     if (s == null) return;
     final clampedMs = _durationMs > 0 ? ms.clamp(0, _durationMs) : (ms < 0 ? 0 : ms);
+    final seq = ++_seekSeq;
     _seeking = true;
     try {
       await _player.seekTo(s.textureId, clampedMs);
     } catch (_) {
       return;
     } finally {
-      _seeking = false;
+      if (seq == _seekSeq) _seeking = false;
     }
-    if (mounted) setState(() => _positionMs = clampedMs);
+    if (mounted && seq == _seekSeq) setState(() => _positionMs = clampedMs);
   }
 
   String _fmtMs(int ms) {
@@ -430,10 +441,19 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                       Slider(
                         min: 0,
                         max: (_durationMs > 0 ? _durationMs : 1).toDouble(),
-                        value: _positionMs
+                        value: (_scrubPositionMs ?? _positionMs)
                             .clamp(0, _durationMs > 0 ? _durationMs : 1)
                             .toDouble(),
-                        onChanged: (v) => _seekTo(v.round()),
+                        onChangeStart: (v) => setState(() => _scrubPositionMs = v.round()),
+                        onChanged: (v) => setState(() => _scrubPositionMs = v.round()),
+                        onChangeEnd: (v) {
+                          final target = v.round();
+                          setState(() {
+                            _positionMs = target;
+                            _scrubPositionMs = null;
+                          });
+                          unawaited(_seekTo(target));
+                        },
                       ),
                       Row(
                         children: [
@@ -457,7 +477,7 @@ class _MediaPreviewModalState extends ConsumerState<MediaPreviewModal> {
                           ),
                           Expanded(
                             child: Text(
-                              '${_fmtMs(_positionMs)} / ${_fmtMs(_durationMs)}',
+                              '${_fmtMs(_scrubPositionMs ?? _positionMs)} / ${_fmtMs(_durationMs)}',
                               textAlign: TextAlign.right,
                               style: DaytoolTheme.monoNumeric.copyWith(
                                 fontSize: 11,

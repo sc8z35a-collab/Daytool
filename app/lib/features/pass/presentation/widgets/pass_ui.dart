@@ -242,7 +242,7 @@ class _PassKeypadPromptSheetState extends ConsumerState<_PassKeypadPromptSheet> 
                 final copy = _buffer.takeCopy();
                 _buffer.clear();
                 final nav = Navigator.of(context);
-                if (nav.canPop()) {
+                if ((ModalRoute.of(context)?.isCurrent ?? false) && nav.canPop()) {
                   nav.pop(copy);
                 } else {
                   copy.fillRange(0, copy.length, 0);

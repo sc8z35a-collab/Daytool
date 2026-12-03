@@ -27,6 +27,7 @@ class FileLocalPrefsStore implements LocalPrefsStore {
 
   static const _envelopeVersion = 2;
   static const _macDomain = 'daytool-local-prefs-v2:';
+  static const int maxPrefsBytes = 65536;
   static final Map<String, Future<void>> _writeQueues = {};
   static int _tmpCounter = 0;
 
@@ -88,7 +89,10 @@ class FileLocalPrefsStore implements LocalPrefsStore {
     try {
       final f = await _file();
       return await _serializePath(f.path, () async {
+        if (FileSystemEntity.isLinkSync(f.path)) return failClosedDefaults;
         if (!await f.exists()) return const <String, Object?>{};
+        final len = await f.length();
+        if (len > maxPrefsBytes) return failClosedDefaults;
         final decoded = jsonDecode(await f.readAsString());
         if (decoded is! Map<String, Object?>) return failClosedDefaults;
 
@@ -133,7 +137,9 @@ class FileLocalPrefsStore implements LocalPrefsStore {
           if (decoded[CloudSyncPreference.key] != false) {
             return failClosedDefaults;
           }
-          await _writeUnlocked(f, decoded);
+          try {
+            await _writeUnlocked(f, decoded);
+          } catch (_) {}
         }
         return Map<String, Object?>.of(decoded);
       });
@@ -144,10 +150,8 @@ class FileLocalPrefsStore implements LocalPrefsStore {
 
   @override
   Future<void> write(Map<String, Object?> values) async {
-    try {
-      final f = await _file();
-      await _serializePath(f.path, () => _writeUnlocked(f, values));
-    } catch (_) {}
+    final f = await _file();
+    await _serializePath(f.path, () => _writeUnlocked(f, values));
   }
 
   static const int _maxSeq = 0x7ffffffffffffffe;
@@ -155,15 +159,20 @@ class FileLocalPrefsStore implements LocalPrefsStore {
   Future<void> _writeUnlocked(File f, Map<String, Object?> values) async {
     File? tmp;
     try {
+      if (FileSystemEntity.isLinkSync(f.path)) {
+        throw FileSystemException('Refusing to write local prefs through symbolic link', f.path);
+      }
       await f.parent.create(recursive: true);
       var nextSeq = 1;
       if (await f.exists()) {
         try {
-          final prev = jsonDecode(await f.readAsString());
-          if (prev is Map<String, Object?> && prev['seq'] is int) {
-            final prevSeq = prev['seq'] as int;
-            if (prevSeq >= 1) {
-              nextSeq = prevSeq < _maxSeq ? prevSeq + 1 : _maxSeq;
+          if (await f.length() <= maxPrefsBytes) {
+            final prev = jsonDecode(await f.readAsString());
+            if (prev is Map<String, Object?> && prev['seq'] is int) {
+              final prevSeq = prev['seq'] as int;
+              if (prevSeq >= 1) {
+                nextSeq = prevSeq < _maxSeq ? prevSeq + 1 : _maxSeq;
+              }
             }
           }
         } catch (_) {}
@@ -174,8 +183,8 @@ class FileLocalPrefsStore implements LocalPrefsStore {
       if (channel != null) {
         final mac = await channel.computeIntegrityHmac(_canonicalPayload(values, nextSeq));
         if (mac == null || mac.isEmpty) {
-          // Do not downgrade an existing sealed prefs file to plaintext if Keystore is unavailable.
-          return;
+          // Do not downgrade an existing sealed prefs file to plaintext or silently succeed.
+          throw StateError('Unable to compute hardware HMAC for local prefs (Fail-Close).');
         }
         encoded = jsonEncode({
           'v': _envelopeVersion,
@@ -190,6 +199,9 @@ class FileLocalPrefsStore implements LocalPrefsStore {
       final nonce = ++_tmpCounter;
       tmp = File('${f.path}.${DateTime.now().microsecondsSinceEpoch}.$nonce.tmp');
       await tmp.writeAsString(encoded, flush: true);
+      if (FileSystemEntity.isLinkSync(f.path)) {
+        throw FileSystemException('Refusing to replace symbolic link', f.path);
+      }
       await tmp.rename(f.path);
     } catch (_) {
       if (tmp != null) {
@@ -197,6 +209,7 @@ class FileLocalPrefsStore implements LocalPrefsStore {
           if (await tmp.exists()) await tmp.delete();
         } catch (_) {}
       }
+      rethrow;
     }
   }
 }
@@ -261,8 +274,9 @@ class CloudSyncPreference extends Notifier<bool> {
       final values = await store.read();
       if (!ref.mounted) return false;
       final v = values[key];
-      if (!_hasLocalOverride && v is bool && v != state) {
-        state = v;
+      final loaded = v is bool ? v : true;
+      if (!_hasLocalOverride && loaded != state) {
+        state = loaded;
       }
       return state;
     } catch (_) {
@@ -277,6 +291,7 @@ class CloudSyncPreference extends Notifier<bool> {
 
   Future<void> setEnabled(bool enabled) async {
     if (!ref.mounted) return;
+    final prevState = state;
     _hasLocalOverride = true;
     state = enabled;
     final store = ref.read(localPrefsStoreProvider);
@@ -291,7 +306,16 @@ class CloudSyncPreference extends Notifier<bool> {
       await store.write(values);
     });
     _writeChain = nextWrite;
-    await nextWrite;
+    try {
+      await nextWrite;
+    } catch (_) {
+      // Fail-closed: if turning sync ON failed to persist, roll back; if turning sync OFF
+      // failed to persist, keep in-memory false while surfacing the persistence error.
+      if (ref.mounted && enabled) {
+        state = prevState;
+      }
+      rethrow;
+    }
   }
 }
 

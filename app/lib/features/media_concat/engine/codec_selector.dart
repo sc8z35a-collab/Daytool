@@ -46,6 +46,17 @@ class CodecSelector {
     'prores': 'prores_ks',
   };
 
+  static String _inferResolutionId(OutputDimensions dims) {
+    final shortSide = dims.width <= dims.height ? dims.width : dims.height;
+    if (shortSide >= 4000) return ResolutionPreset.p4320.id;
+    if (shortSide >= 2000) return ResolutionPreset.p2160.id;
+    if (shortSide >= 1300) return ResolutionPreset.p1440.id;
+    if (shortSide >= 900) return ResolutionPreset.p1080.id;
+    if (shortSide >= 600) return ResolutionPreset.p720.id;
+    if (shortSide >= 320) return ResolutionPreset.p360.id;
+    return ResolutionPreset.p240.id;
+  }
+
   /// Selects Android hardware MediaCodec encoder when BOTH:
   ///   1) Probed DeviceSpec reports a true HW encoder supporting requested WxH/FPS/bitrate
   ///   2) The bundled FFmpeg binary exposes the corresponding `*_mediacodec` encoder
@@ -58,6 +69,7 @@ class CodecSelector {
     required DeviceSpec? deviceSpec,
     Set<String>? availableFfmpegEncoders,
     bool forceSoftware = false,
+    String? resolutionId,
   }) {
     final swName = _swEncoderByCodec[format.videoCodec] ?? 'libx264';
 
@@ -112,6 +124,19 @@ class CodecSelector {
         ffmpegEncoderName: swName,
         supportsCbr: true,
         fallbackReason: '要求品質が端末 HW 上限を超過したため SW へフォールバック',
+      );
+    }
+
+    final effectiveResId = resolutionId ?? _inferResolutionId(dimensions);
+    final perResFps = cap.fpsRangeForResolutionId(effectiveResId);
+    if (perResFps != null &&
+        (fps > perResFps.maxFps || fps < perResFps.minFps)) {
+      return SelectedEncoder(
+        backend: EncoderBackend.swFfmpeg,
+        ffmpegEncoderName: swName,
+        supportsCbr: true,
+        fallbackReason:
+            '要求 FPS (${fps}fps) が解像度 $effectiveResId の端末 HW 上限 (${perResFps.minFps}〜${perResFps.maxFps}fps) を超過したため SW へフォールバック',
       );
     }
 

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -24,7 +26,7 @@ final appDatabaseProvider = Provider<AppDatabase>((ref) {
       ),
     ),
   );
-  ref.onDispose(db.close);
+  ref.onDispose(() => unawaited(db.close().catchError((_) {})));
   return db;
 });
 
@@ -48,25 +50,28 @@ final sessionStoreProvider = Provider<SessionStore>((ref) {
 });
 
 final apiClientProvider = Provider<ApiClient>((ref) {
+  final securityChannel = ref.watch(securityChannelProvider);
   final client = ApiClient(
-    isCloudBlockedBySecurity: () =>
-        ref.read(securityControllerProvider).cloudSyncBlocked,
-    clientIntegrityHeader: () =>
-        ref.read(securityControllerProvider).level.id,
-    deviceBindingPublicKey: () =>
-        ref.read(securityChannelProvider).getDeviceBindingPublicKey(),
-    signDeviceProof: (message) =>
-        ref.read(securityChannelProvider).signDeviceProof(message),
+    isCloudBlockedBySecurity: () {
+      if (!ref.mounted) return true;
+      return ref.read(securityControllerProvider).cloudSyncBlocked;
+    },
+    clientIntegrityHeader: () {
+      if (!ref.mounted) return SecurityThreatLevel.critical.id;
+      return ref.read(securityControllerProvider).level.id;
+    },
+    deviceBindingPublicKey: () => securityChannel.getDeviceBindingPublicKey(),
+    signDeviceProof: (message) => securityChannel.signDeviceProof(message),
     signDpopProof: ({required htm, required htu, ath}) =>
-        ref.read(securityChannelProvider).signDpopProof(
+        securityChannel.signDpopProof(
           htm: htm,
           htu: htu,
           ath: ath,
         ),
     exportAttestationChain: (challenge) =>
-        ref.read(securityChannelProvider).exportAttestationChain(challenge),
+        securityChannel.exportAttestationChain(challenge),
     requestPlayIntegrityToken: (requestHash) =>
-        ref.read(securityChannelProvider).requestPlayIntegrityToken(requestHash),
+        securityChannel.requestPlayIntegrityToken(requestHash),
   );
   ref.onDispose(client.dispose);
   return client;
@@ -118,17 +123,37 @@ final syncServiceProvider = Provider<SyncService>((ref) {
     apiClient: ref.watch(apiClientProvider),
     connectivity: Connectivity(),
     deviceProfileProvider: ref.watch(deviceProfileProviderCallback),
-    isSyncBlockedBySecurity: () =>
-        ref.read(securityControllerProvider).cloudSyncBlocked,
-    isSyncDisabledByUser: () async =>
-        !(await ref.read(cloudSyncEnabledProvider.notifier).ensureLoaded()),
+    isSyncBlockedBySecurity: () {
+      if (!ref.mounted) return true;
+      return ref.read(securityControllerProvider).cloudSyncBlocked;
+    },
+    isSyncDisabledByUser: () async {
+      if (!ref.mounted) return true;
+      return !(await ref.read(cloudSyncEnabledProvider.notifier).ensureLoaded());
+    },
   );
-  ref.onDispose(service.dispose);
+  ref.onDispose(() => unawaited(service.dispose().catchError((_) {})));
   return service;
 });
 
-final syncStatusProvider = StreamProvider<SyncStatusState>((ref) async* {
+final syncStatusProvider = StreamProvider<SyncStatusState>((ref) {
   final service = ref.watch(syncServiceProvider);
-  yield service.state;
-  yield* service.stream;
+  final controller = StreamController<SyncStatusState>();
+  final sub = service.stream.listen(
+    controller.add,
+    onError: controller.addError,
+    onDone: () {
+      if (!controller.isClosed) {
+        unawaited(controller.close());
+      }
+    },
+  );
+  controller.add(service.state);
+  ref.onDispose(() {
+    unawaited(sub.cancel().catchError((_) {}));
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  });
+  return controller.stream;
 });
