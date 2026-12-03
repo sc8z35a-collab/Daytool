@@ -22,15 +22,26 @@ class PassLockScreen extends ConsumerStatefulWidget {
 
 class _PassLockScreenState extends ConsumerState<PassLockScreen> {
   final _buffer = PassSecureBuffer();
+  late final PassController _ctrl;
   bool _recoveryMode = false;
 
   @override
+  void initState() {
+    super.initState();
+    _ctrl = ref.read(passControllerProvider.notifier);
+    _ctrl.registerWiper(_buffer.clear);
+  }
+
+  @override
   void dispose() {
+    _ctrl.unregisterWiper(_buffer.clear);
     _buffer.dispose();
     super.dispose();
   }
 
   Future<void> _submit() async {
+    if (ref.read(passControllerProvider).busy) return;
+    if (_buffer.charLength < (_recoveryMode ? 25 : 12)) return;
     final ctrl = ref.read(passControllerProvider.notifier);
     final bytes = _buffer.takeCopy();
     _buffer.clear();
@@ -58,7 +69,15 @@ class _PassLockScreenState extends ConsumerState<PassLockScreen> {
           Padding(
             padding: const EdgeInsets.only(right: 12),
             child: Center(
-              child: Text(st.protectionLevel, style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted)),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 120),
+                child: Text(
+                  st.protectionLevel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted),
+                ),
+              ),
             ),
           ),
         ],
@@ -116,6 +135,7 @@ class _PassLockScreenState extends ConsumerState<PassLockScreen> {
                   ? null
                   : () {
                       _buffer.clear();
+                      ref.read(passControllerProvider.notifier).clearMessage();
                       setState(() => _recoveryMode = !_recoveryMode);
                     },
               child: Text(_recoveryMode ? 'マスターパスワードで解除する' : 'パスワードを忘れた場合（リカバリーコード）'),
@@ -148,27 +168,34 @@ class PassLockoutView extends StatelessWidget {
     return Scaffold(
       backgroundColor: DaytoolColors.background,
       body: SafeArea(
-        child: Center(
-          child: Padding(
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
             padding: const EdgeInsets.all(28),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.timer_outlined, size: 34),
-                const SizedBox(height: 14),
-                const Text('ロックアウト中', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 10),
-                Text('$mm:$ss', key: const ValueKey('pass_lockout_remaining'), style: DaytoolTheme.monoNumeric.copyWith(fontSize: 34)),
-                const SizedBox(height: 10),
-                const Text(
-                  '3回続けて認証に失敗しました。再起動・日時の変更・アプリの強制終了では短くなりません'
-                  '（端末の起動からの経過時間で数えています）。ほかの DAYTOOL ツールはそのまま使えます。',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12, height: 1.55, color: DaytoolColors.inkSecondary),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: (constraints.maxHeight - 56).clamp(0.0, double.infinity),
+              ),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.timer_outlined, size: 34),
+                    const SizedBox(height: 14),
+                    const Text('ロックアウト中', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 10),
+                    Text('$mm:$ss', key: const ValueKey('pass_lockout_remaining'), style: DaytoolTheme.monoNumeric.copyWith(fontSize: 34)),
+                    const SizedBox(height: 10),
+                    const Text(
+                      '3回続けて認証に失敗しました。再起動・日時の変更・アプリの強制終了では短くなりません'
+                      '（端末の起動からの経過時間で数えています）。ほかの DAYTOOL ツールはそのまま使えます。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12, height: 1.55, color: DaytoolColors.inkSecondary),
+                    ),
+                    const SizedBox(height: 18),
+                    FilledButton(onPressed: onExit, child: const Text('ほかのツールを使う')),
+                  ],
                 ),
-                const SizedBox(height: 18),
-                FilledButton(onPressed: onExit, child: const Text('ほかのツールを使う')),
-              ],
+              ),
             ),
           ),
         ),
@@ -188,9 +215,18 @@ class PassTamperView extends ConsumerStatefulWidget {
 
 class _PassTamperViewState extends ConsumerState<PassTamperView> {
   final _buffer = PassSecureBuffer();
+  late final PassController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = ref.read(passControllerProvider.notifier);
+    _ctrl.registerWiper(_buffer.clear);
+  }
 
   @override
   void dispose() {
+    _ctrl.unregisterWiper(_buffer.clear);
     _buffer.dispose();
     super.dispose();
   }
@@ -236,6 +272,7 @@ class _PassTamperViewState extends ConsumerState<PassTamperView> {
                   submitLabel: 'リカバリーコードで解除',
                   submitEnabled: _buffer.charLength >= 25,
                   onSubmit: () async {
+                    if (ref.read(passControllerProvider).busy || _buffer.charLength < 25) return;
                     final bytes = _buffer.takeCopy();
                     _buffer.clear();
                     try {
@@ -265,21 +302,31 @@ class PassRecoveryFollowUpView extends ConsumerStatefulWidget {
 
 class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpView> {
   final _buffer = PassSecureBuffer();
+  late final PassController _ctrl;
   PassJudgeWatcher? _watcher;
   PassJudgeResult? _judge;
   bool _saving = false;
+  bool _generating = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    _ctrl = ref.read(passControllerProvider.notifier);
+    _ctrl.registerWiper(_wipe);
     _watcher = PassJudgeWatcher(ref: ref, buffer: _buffer, onResult: (r) {
       if (mounted) setState(() => _judge = r);
     });
   }
 
+  void _wipe() {
+    _buffer.clear();
+    if (mounted) setState(() => _judge = null);
+  }
+
   @override
   void dispose() {
+    _ctrl.unregisterWiper(_wipe);
     _watcher?.dispose();
     _buffer.dispose();
     super.dispose();
@@ -313,12 +360,20 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
             const SizedBox(height: 8),
             PassStrengthMeter(
               result: _judge,
+              generating: _generating || _saving,
               onGenerate: () async {
+                if (_generating || _saving) return;
+                setState(() {
+                  _generating = true;
+                  _error = null;
+                });
                 try {
                   final pw = await ref.read(passChannelProvider).generatePassword();
-                  if (mounted) _buffer.setText(pw);
+                  if (mounted && pw.isNotEmpty) _buffer.setText(pw);
                 } catch (e) {
                   if (mounted) setState(() => _error = passErrorMessage(e));
+                } finally {
+                  if (mounted) setState(() => _generating = false);
                 }
               },
             ),
@@ -334,7 +389,7 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
                 submitLabel: '設定する',
                 submitEnabled: !_saving && (_judge?.canRegister ?? false),
                 onSubmit: () async {
-                  if (_saving) return;
+                  if (_saving || !(_judge?.canRegister ?? false)) return;
                   setState(() {
                     _saving = true;
                     _error = null;
@@ -372,8 +427,29 @@ class PassRecoveryCodeView extends StatefulWidget {
   State<PassRecoveryCodeView> createState() => _PassRecoveryCodeViewState();
 }
 
-class _PassRecoveryCodeViewState extends State<PassRecoveryCodeView> {
+class _PassRecoveryCodeViewState extends State<PassRecoveryCodeView> with WidgetsBindingObserver {
   bool _written = false;
+  bool _obscured = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final hide = state != AppLifecycleState.resumed;
+    if (hide != _obscured && mounted) {
+      setState(() => _obscured = hide);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -393,11 +469,13 @@ class _PassRecoveryCodeViewState extends State<PassRecoveryCodeView> {
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(color: DaytoolColors.borderStrong),
               ),
-              child: Text(
-                widget.code,
-                key: const ValueKey('pass_recovery_code'),
-                textAlign: TextAlign.center,
-                style: DaytoolTheme.monoNumeric.copyWith(fontSize: 19, letterSpacing: 1.2),
+              child: ExcludeSemantics(
+                child: Text(
+                  _obscured ? '•••••-•••••-•••••-•••••-•••••' : widget.code,
+                  key: const ValueKey('pass_recovery_code'),
+                  textAlign: TextAlign.center,
+                  style: DaytoolTheme.monoNumeric.copyWith(fontSize: 19, letterSpacing: 1.2),
+                ),
               ),
             ),
             const SizedBox(height: 10),

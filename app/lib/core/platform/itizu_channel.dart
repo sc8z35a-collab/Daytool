@@ -8,11 +8,10 @@ class ItizuChannel {
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/itizu_events');
 
   static final Stream<Map<String, dynamic>> _eventsStream =
-      _events.receiveBroadcastStream().map((dynamic raw) {
+      _events.receiveBroadcastStream().asyncExpand<Map<String, dynamic>>((dynamic raw) async* {
         if (raw is Map) {
-          return raw.map((k, v) => MapEntry(k.toString(), v));
+          yield raw.map((k, v) => MapEntry(k.toString(), v));
         }
-        return <String, dynamic>{};
       });
 
   Stream<Map<String, dynamic>> events() => _eventsStream;

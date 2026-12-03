@@ -48,18 +48,24 @@ class PassImeGuard(private val context: Context) {
         } catch (_: Throwable) {
             ""
         }
-        val pkg = id.substringBefore('/')
-        if (pkg.isEmpty()) {
+        val slash = id.indexOf('/')
+        val pkg = if (slash > 0) id.substring(0, slash) else ""
+        if (pkg.isEmpty() || slash == id.length - 1) {
             return ImeStatus(id, "", "不明", false, false, false, false, "使用中のキーボードを確認できません")
         }
         val pm = context.packageManager
-        val label = try {
+        val imi = try {
             val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.enabledInputMethodList?.firstOrNull { it.id == id }?.loadLabel(pm)?.toString()
+            imm?.enabledInputMethodList?.firstOrNull { it.id == id }
+        } catch (_: Throwable) {
+            null
+        }
+        val label = try {
+            imi?.loadLabel(pm)?.toString()?.takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
             null
         } ?: pkg
-        val appInfo = try {
+        val appInfo = imi?.serviceInfo?.applicationInfo ?: try {
             pm.getApplicationInfo(pkg, 0)
         } catch (_: Throwable) {
             null
@@ -67,18 +73,21 @@ class PassImeGuard(private val context: Context) {
         val flags = appInfo?.flags ?: 0
         val system = (flags and ApplicationInfo.FLAG_SYSTEM) != 0
         val updated = (flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        val debuggable = (flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         val platform = try {
             pm.checkSignatures("android", pkg) == PackageManager.SIGNATURE_MATCH
         } catch (_: Throwable) {
             false
         }
+        val allowed = imi != null && !debuggable && (system || updated)
         val verification = when {
+            !allowed && debuggable -> "デバッグ可能なキーボードは使用できません"
+            !allowed -> "サードパーティ製キーボードのため使用できません"
             platform -> "OS と同じ署名のプリインストールキーボード"
-            system && updated -> "プリインストール（メーカー署名・ストア更新済み）"
-            system -> "プリインストール（メーカー署名）"
-            else -> "サードパーティ製キーボードのため使用できません"
+            updated -> "プリインストール（メーカー署名・ストア更新済み）"
+            else -> "プリインストール（メーカー署名）"
         }
-        return ImeStatus(id, pkg, label, system, updated, platform, system, verification)
+        return ImeStatus(id, pkg, label, system || updated, updated, platform, allowed, verification)
     }
 
     /** Opens the system keyboard picker (the user switches to a pre-installed IME). */

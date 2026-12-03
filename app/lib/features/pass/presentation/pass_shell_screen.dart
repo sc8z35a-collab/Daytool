@@ -48,6 +48,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
   /// Read once in initState: `ref` must not be used in dispose (Riverpod 3 throws), and the
   /// lock in dispose is the one that must never be skipped.
   late final PassController _ctrl;
+  bool _keepSecure = false;
 
   /// Window during which a second back press leaves PASS.
   static const doubleBackWindow = Duration(milliseconds: 1000);
@@ -56,6 +57,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
   void initState() {
     super.initState();
     _ctrl = ref.read(passControllerProvider.notifier);
+    _keepSecure = ref.read(securityControllerProvider).screenProtected;
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_ctrl.enter());
@@ -68,8 +70,8 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
     _ring.dispose();
     if (!_leaving) {
       // Route removed without going through _exitToHub (e.g. the app lockdown closed
-      // every screen): still lock and wipe.
-      unawaited(_ctrl.leave('closed'));
+      // every screen): still lock and wipe while preserving global screen protection.
+      unawaited(_ctrl.leave('closed', keepSecure: _keepSecure));
     }
     super.dispose();
   }
@@ -86,9 +88,14 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
     if (_leaving) return;
     _leaving = true;
     final keepSecure = ref.read(securityControllerProvider).screenProtected;
+    _keepSecure = keepSecure;
     await _ctrl.leave(reason, keepSecure: keepSecure);
     if (mounted) {
+      final shellRoute = ModalRoute.of(context);
       final nav = Navigator.of(context);
+      if (shellRoute != null) {
+        nav.popUntil((r) => identical(r, shellRoute));
+      }
       if (nav.canPop()) nav.pop();
     }
   }
@@ -99,9 +106,12 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
       override();
       return;
     }
-    final phase = ref.read(passControllerProvider).phase;
+    final st = ref.read(passControllerProvider);
+    if (st.phase == PassPhase.unlocked && st.pendingRecoveryCode != null) {
+      return;
+    }
     final nested = _nestedKey.currentState;
-    if (phase == PassPhase.unlocked && nested != null && nested.canPop()) {
+    if (st.phase == PassPhase.unlocked && nested != null && nested.canPop()) {
       // maybePop: an inner screen may refuse (unsaved text, a one-time recovery code).
       unawaited(nested.maybePop());
       return;
@@ -116,6 +126,7 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
 
   @override
   Widget build(BuildContext context) {
+    _keepSecure = ref.watch(securityControllerProvider.select((s) => s.screenProtected));
     ref.listen<int>(passControllerProvider.select((s) => s.lockGeneration), (prev, next) {
       if (prev != null && next > prev && !_leaving) {
         // Locked natively (pause, focus loss, idle, screen off...): back to the hub.
@@ -134,10 +145,13 @@ class _PassShellScreenState extends ConsumerState<PassShellScreen> with WidgetsB
           children: [
             Positioned.fill(child: _body(st)),
             Positioned(
-              left: 0,
-              right: 0,
+              left: 16,
+              right: 16,
               bottom: 24,
-              child: IgnorePointer(child: _BackCountdown(animation: _ring)),
+              child: SafeArea(
+                top: false,
+                child: IgnorePointer(child: _BackCountdown(animation: _ring)),
+              ),
             ),
           ],
         ),
@@ -219,9 +233,11 @@ class _BackCountdown extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  const Text(
-                    'もう一度戻るとハブへ戻り、PASS をロックします',
-                    style: TextStyle(color: DaytoolColors.background, fontSize: 12),
+                  const Flexible(
+                    child: Text(
+                      'もう一度戻るとハブへ戻り、PASS をロックします',
+                      style: TextStyle(color: DaytoolColors.background, fontSize: 12),
+                    ),
                   ),
                 ],
               ),
@@ -247,22 +263,29 @@ class _PassCenteredMessage extends StatelessWidget {
     return Scaffold(
       backgroundColor: DaytoolColors.background,
       body: SafeArea(
-        child: Center(
-          child: Padding(
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
             padding: const EdgeInsets.all(28),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (busy)
-                  const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink))
-                else
-                  Icon(icon ?? Icons.lock_outline_rounded, size: 34, color: DaytoolColors.ink),
-                const SizedBox(height: 16),
-                Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 8),
-                Text(body, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12.5, height: 1.5, color: DaytoolColors.inkSecondary)),
-                if (action != null) ...[const SizedBox(height: 18), action!],
-              ],
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minHeight: (constraints.maxHeight - 56).clamp(0.0, double.infinity),
+              ),
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (busy)
+                      const SizedBox(width: 26, height: 26, child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink))
+                    else
+                      Icon(icon ?? Icons.lock_outline_rounded, size: 34, color: DaytoolColors.ink),
+                    const SizedBox(height: 16),
+                    Text(title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 8),
+                    Text(body, textAlign: TextAlign.center, style: const TextStyle(fontSize: 12.5, height: 1.5, color: DaytoolColors.inkSecondary)),
+                    if (action != null) ...[const SizedBox(height: 18), action!],
+                  ],
+                ),
+              ),
             ),
           ),
         ),

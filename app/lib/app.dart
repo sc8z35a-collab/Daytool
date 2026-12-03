@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'core/motion/daytool_motion.dart';
+import 'core/platform/diagnostics_channel.dart';
 import 'core/providers.dart';
 import 'core/security/security_controller.dart';
 import 'core/theme/daytool_theme.dart';
@@ -68,6 +69,14 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
       securityControllerProvider.select((s) => s.lockedDown),
       (previous, next) {
         if (next && previous != true) {
+          _navigatorKey.currentState?.popUntil((route) => route.isFirst);
+        }
+      },
+    );
+    ref.listen<AuthStatus>(
+      authControllerProvider.select((s) => s.status),
+      (previous, next) {
+        if (previous == AuthStatus.authenticated && next != AuthStatus.authenticated) {
           _navigatorKey.currentState?.popUntil((route) => route.isFirst);
         }
       },
@@ -229,15 +238,31 @@ class _DoubleBackExitGuard extends ConsumerStatefulWidget {
 
 class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
   Stopwatch? _lastBackStopwatch;
+  bool _exiting = false;
+
+  @override
+  void dispose() {
+    _lastBackStopwatch?.stop();
+    _lastBackStopwatch = null;
+    super.dispose();
+  }
 
   Future<void> _handleRootBack() async {
-    final isExporting = ref.read(exportJobControllerProvider).running;
-    final isRadioActive = ref.read(radioControllerProvider).isActiveBackgroundSession;
-    final isItizuLocked = ref.read(itizuControllerProvider).isLocked;
+    if (_exiting || !mounted) return;
+    final isExporting =
+        ref.read(exportJobControllerProvider.exists) &&
+        ref.read(exportJobControllerProvider).running;
+    final isRadioActive =
+        ref.read(radioControllerProvider.exists) &&
+        ref.read(radioControllerProvider).isActiveBackgroundSession;
+    final isItizuLocked =
+        ref.read(itizuControllerProvider.exists) &&
+        ref.read(itizuControllerProvider).isLocked;
     final keepInBackground = isExporting || isRadioActive || isItizuLocked;
 
     final sw = _lastBackStopwatch;
     if (sw == null || sw.elapsed > const Duration(seconds: 2)) {
+      sw?.stop();
       _lastBackStopwatch = Stopwatch()..start();
       HapticFeedback.selectionClick();
       if (!mounted) return;
@@ -260,13 +285,20 @@ class _DoubleBackExitGuardState extends ConsumerState<_DoubleBackExitGuard> {
       return;
     }
 
+    sw.stop();
     _lastBackStopwatch = null;
-    final exportService = ref.read(exportServiceChannelProvider);
-    if (keepInBackground) {
-      // Keep Activity + Foreground Services alive in background
-      await exportService.moveTaskToBack();
-    } else {
-      await exportService.finishActivity();
+    _exiting = true;
+    try {
+      final exportService = ref.read(exportServiceChannelProvider);
+      if (keepInBackground) {
+        // Keep Activity + Foreground Services alive in background
+        await exportService.moveTaskToBack();
+      } else {
+        await exportService.finishActivity();
+      }
+    } catch (_) {
+    } finally {
+      _exiting = false;
     }
   }
 
@@ -350,8 +382,13 @@ class _DaytoolLifecycleAndCrashHostState
 
     final channel = ref.read(diagnosticsChannelProvider);
     final securityChannel = ref.read(securityChannelProvider);
-    final report = await channel.getDiagnostics();
-    if (!mounted || !report.hasUnreadCrash || report.lastCrashText.isEmpty) {
+    final DiagnosticsReport report;
+    try {
+      report = await channel.getDiagnostics();
+    } catch (_) {
+      return;
+    }
+    if (!mounted || !report.hasUnreadCrash || report.lastCrashText.trim().isEmpty) {
       return;
     }
 
@@ -362,9 +399,12 @@ class _DaytoolLifecycleAndCrashHostState
       barrierDismissible: false,
       builder: (dlgCtx) {
         // Fits landscape phones (shorter than the old fixed 300-340 px box)
+        final viewportHeight = MediaQuery.sizeOf(dlgCtx).height;
+        final safeViewport =
+            viewportHeight.isFinite && viewportHeight > 0 ? viewportHeight : 640.0;
         final boxHeight = math.min(
           report.looksLikeHardwareEncoderCrash ? 340.0 : 300.0,
-          math.max(160.0, MediaQuery.sizeOf(dlgCtx).height * 0.5),
+          math.max(120.0, safeViewport * 0.5),
         );
         return AlertDialog(
         // Landscape phones are shorter than this dialog: scroll instead of overflowing
@@ -437,32 +477,47 @@ class _DaytoolLifecycleAndCrashHostState
             ],
           ),
         ),
+        actionsOverflowButtonSpacing: 8,
         actions: [
           OutlinedButton.icon(
             onPressed: () async {
-              await securityChannel.copyDiagnosticText(copyText);
-              if (dlgCtx.mounted) {
-                ScaffoldMessenger.maybeOf(dlgCtx)?.showSnackBar(
-                  const SnackBar(content: Text('クラッシュログをコピーしました')),
-                );
+              try {
+                await securityChannel.copyDiagnosticText(copyText);
+                if (dlgCtx.mounted) {
+                  ScaffoldMessenger.maybeOf(dlgCtx)?.showSnackBar(
+                    const SnackBar(content: Text('クラッシュログをコピーしました')),
+                  );
+                }
+              } catch (_) {
+                if (dlgCtx.mounted) {
+                  ScaffoldMessenger.maybeOf(dlgCtx)?.showSnackBar(
+                    const SnackBar(content: Text('クラッシュログのコピーに失敗しました')),
+                  );
+                }
               }
             },
             icon: const Icon(Icons.copy_rounded, size: 15),
-            label: const Text('コピー'),
+            label: const Text('コピー', overflow: TextOverflow.ellipsis),
           ),
           FilledButton(
             onPressed: () async {
               if (closing) return;
               closing = true;
-              await channel.markCrashRead();
-              if (mounted) {
-                ref.invalidate(diagnosticsReportProvider);
-              }
-              if (dlgCtx.mounted && (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
-                Navigator.of(dlgCtx).pop();
+              try {
+                try {
+                  await channel.markCrashRead();
+                } catch (_) {}
+                if (mounted) {
+                  ref.invalidate(diagnosticsReportProvider);
+                }
+                if (dlgCtx.mounted && (ModalRoute.of(dlgCtx)?.isCurrent ?? false)) {
+                  Navigator.of(dlgCtx).pop();
+                }
+              } finally {
+                closing = false;
               }
             },
-            child: const Text('閉じる'),
+            child: const Text('閉じる', overflow: TextOverflow.ellipsis),
           ),
         ],
       );

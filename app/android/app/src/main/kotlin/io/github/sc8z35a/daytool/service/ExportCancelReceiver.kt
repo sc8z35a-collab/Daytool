@@ -14,7 +14,7 @@ import android.content.Intent
 class ExportCancelReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action == ExportForegroundService.ACTION_CANCEL_REQUESTED) {
-            ExportForegroundService.dispatchCancelRequested(context.applicationContext)
+            ExportForegroundService.dispatchCancelRequested(context.applicationContext ?: context)
         }
     }
 }

@@ -42,7 +42,9 @@ class _FastReorderDragStartListener extends ReorderableDragStartListener {
 /// Bounded in-memory thumbnail cache on Dart side to complement native LRU cache.
 class _DartThumbCache {
   static const int _maxEntries = 180;
+  static const int _maxTotalBytes = 24 * 1024 * 1024;
   final LinkedHashMap<String, Uint8List> _map = LinkedHashMap();
+  int _totalBytes = 0;
 
   Uint8List? get(String key) {
     final val = _map.remove(key);
@@ -53,10 +55,19 @@ class _DartThumbCache {
   }
 
   void put(String key, Uint8List bytes) {
-    _map.remove(key);
+    if (bytes.isEmpty || bytes.length > _maxTotalBytes) return;
+    final prev = _map.remove(key);
+    if (prev != null) {
+      _totalBytes -= prev.length;
+    }
     _map[key] = bytes;
-    while (_map.length > _maxEntries) {
-      _map.remove(_map.keys.first);
+    _totalBytes += bytes.length;
+    while (_map.length > _maxEntries || _totalBytes > _maxTotalBytes) {
+      final oldestKey = _map.keys.first;
+      final evicted = _map.remove(oldestKey);
+      if (evicted != null) {
+        _totalBytes -= evicted.length;
+      }
     }
   }
 }
@@ -227,8 +238,9 @@ class _AutoSaveResumeCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeEpoch = summary.updatedAtMs.clamp(0, 8640000000000000);
     final ts = DateFormat('MM/dd HH:mm').format(
-      DateTime.fromMillisecondsSinceEpoch(summary.updatedAtMs),
+      DateTime.fromMillisecondsSinceEpoch(safeEpoch),
     );
     return ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 360),
@@ -246,15 +258,19 @@ class _AutoSaveResumeCard extends StatelessWidget {
               children: [
                 const Icon(Icons.restore_rounded, size: 16, color: DaytoolColors.ink),
                 const SizedBox(width: 6),
-                const Text(
-                  '前回の自動保存があります',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                    color: DaytoolColors.ink,
+                const Expanded(
+                  child: Text(
+                    '前回の自動保存があります',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: DaytoolColors.ink,
+                    ),
                   ),
                 ),
-                const Spacer(),
+                const SizedBox(width: 8),
                 Text(
                   ts,
                   style: DaytoolTheme.monoNumeric.copyWith(
@@ -284,7 +300,12 @@ class _AutoSaveResumeCard extends StatelessWidget {
                       minimumSize: const Size(0, 38),
                     ),
                     icon: const Icon(Icons.play_arrow_rounded, size: 16),
-                    label: const Text('途中から再開', style: TextStyle(fontSize: 12)),
+                    label: const Text(
+                      '途中から再開',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12),
+                    ),
                   ),
                 ),
                 if (totalHistoryCount > 1 && onOpenHistory != null) ...[
@@ -297,6 +318,8 @@ class _AutoSaveResumeCard extends StatelessWidget {
                     ),
                     child: Text(
                       '履歴 ($totalHistoryCount)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 11.5),
                     ),
                   ),
@@ -711,7 +734,7 @@ class _AsyncClipThumbnailState extends ConsumerState<AsyncClipThumbnail> {
         _thumbCache.put(key, bytes); // cached under the key it was requested for
       }
       if (!mounted || generation != _generation) return;
-      setState(() => _bytes = bytes);
+      setState(() => _bytes = (bytes != null && bytes.isNotEmpty) ? bytes : null);
     } catch (_) {
       // Placeholder stays; a later rebuild with a new key retries.
     }

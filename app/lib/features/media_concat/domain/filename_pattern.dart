@@ -166,9 +166,19 @@ class FilenamePatternEditor {
     String token, {
     int? cursor,
   }) {
-    final pos = (cursor == null || cursor < 0 || cursor > pattern.length)
+    var pos = (cursor == null || cursor < 0 || cursor > pattern.length)
         ? pattern.length
         : cursor;
+    if (pos > 0 && pos < pattern.length) {
+      final prev = pattern.codeUnitAt(pos - 1);
+      final curr = pattern.codeUnitAt(pos);
+      if (prev >= 0xD800 && prev <= 0xDBFF && curr >= 0xDC00 && curr <= 0xDFFF) {
+        pos += 1;
+      }
+    }
+    if (token.isEmpty) {
+      return (pattern: pattern, cursor: pos);
+    }
     final before = pattern.substring(0, pos);
     final after = pattern.substring(pos);
     final sepBefore = before.isNotEmpty && !before.endsWith('_') ? '_' : '';

@@ -13,6 +13,7 @@ import java.security.PrivateKey
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -57,7 +58,6 @@ class DeviceBindingKeys {
 
     private fun generateKeyInternal(attestationChallenge: ByteArray?): Boolean {
         synchronized(keyLock) {
-            val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
             val attempts = buildList {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     add(Triple(true, true, attestationChallenge))
@@ -68,6 +68,8 @@ class DeviceBindingKeys {
             }
             for ((strongBox, requireUnlocked, challenge) in attempts) {
                 try {
+                    // Fresh KeyPairGenerator per tier avoids dirty KeyMint state after StrongBox failures.
+                    val generator = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE)
                     generator.initialize(
                         buildSpec(
                             strongBox = strongBox,
@@ -88,7 +90,17 @@ class DeviceBindingKeys {
     private fun ensureKey() {
         synchronized(keyLock) {
             val ks = keyStore()
-            if (ks.containsAlias(ALIAS)) return
+            if (ks.containsAlias(ALIAS)) {
+                val intact = try {
+                    val priv = ks.getKey(ALIAS, null) as? PrivateKey
+                    val pub = ks.getCertificate(ALIAS)?.publicKey as? ECPublicKey
+                    priv != null && pub != null && pub.encoded != null
+                } catch (_: Throwable) {
+                    false
+                }
+                if (intact) return
+                runCatching { ks.deleteEntry(ALIAS) }
+            }
             if (!generateKeyInternal(attestationChallenge = null)) {
                 error("unable to generate device binding key")
             }
@@ -100,7 +112,8 @@ class DeviceBindingKeys {
         try {
             ensureKey()
             val cert = keyStore().getCertificate(ALIAS) ?: error("no certificate")
-            Base64.encodeToString(cert.publicKey.encoded, Base64.NO_WRAP)
+            val spki = cert.publicKey?.encoded ?: error("no public key encoding")
+            Base64.encodeToString(spki, Base64.NO_WRAP)
         } catch (_: Throwable) {
             null
         }
@@ -115,15 +128,24 @@ class DeviceBindingKeys {
      * was minted inside verified Android hardware for this app.
      */
     fun generateAttestedKeyAndExportChain(challenge: ByteArray): List<String>? = synchronized(keyLock) {
+        val localChallenge = challenge.copyOf()
         try {
-            require(challenge.size in 8..128) { "invalid attestation challenge length" }
+            require(localChallenge.size in 8..128) { "invalid attestation challenge length" }
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
-            if (!generateKeyInternal(attestationChallenge = challenge)) return null
+            if (!generateKeyInternal(attestationChallenge = localChallenge)) return null
             val chain = keyStore().getCertificateChain(ALIAS) ?: return null
             if (chain.size < 2) return null
-            chain.map { cert -> Base64.encodeToString(cert.encoded, Base64.NO_WRAP) }
+            val encodedChain = ArrayList<String>(chain.size)
+            for (cert in chain) {
+                val der = cert?.encoded ?: return null
+                if (der.isEmpty()) return null
+                encodedChain.add(Base64.encodeToString(der, Base64.NO_WRAP))
+            }
+            encodedChain
         } catch (_: Throwable) {
             null
+        } finally {
+            localChallenge.fill(0)
         }
     }
 
@@ -177,10 +199,11 @@ class DeviceBindingKeys {
                 put("alg", "ES256")
                 put("jwk", jwkJson)
             }
+            val canonicalHtu = TeppekiCrypto.canonicalizeDpopHtu(htu)
             val payload = JSONObject().apply {
                 put("jti", UUID.randomUUID().toString())
-                put("htm", htm.trim().uppercase())
-                put("htu", htu.trim())
+                put("htm", htm.trim().uppercase(Locale.ROOT))
+                put("htu", canonicalHtu)
                 put("iat", System.currentTimeMillis() / 1000L)
                 if (!ath.isNullOrEmpty()) {
                     put("ath", ath)
@@ -215,7 +238,9 @@ class DeviceBindingKeys {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     when (info.securityLevel) {
                         KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox HSM"
-                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE ハードウェア保護"
+                        KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT,
+                        KeyProperties.SECURITY_LEVEL_UNKNOWN_SECURE,
+                        -> "TEE ハードウェア保護"
                         else -> "ソフトウェア"
                     }
                 } else {

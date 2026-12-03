@@ -33,23 +33,41 @@ class NativeMediaItem {
   final bool requiresImagePredecode;
   final bool metadataProbed;
 
+  static int _safeInt(Object? raw, int fallback, {int? min}) {
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is double && raw.isFinite) {
+      parsed = raw.toInt();
+    } else {
+      parsed = null;
+    }
+    if (parsed == null) return fallback;
+    if (min != null && parsed < min) return min;
+    return parsed;
+  }
+
+  static String _safeString(Object? raw, String fallback) =>
+      raw is String ? raw : fallback;
+
   factory NativeMediaItem.fromMap(Map<Object?, Object?> raw) {
-    final mediaType = (raw['mediaType'] as String?) ?? 'image';
+    final mediaType = _safeString(raw['mediaType'], 'image');
+    final rawHasAudio = raw['hasAudio'];
     return NativeMediaItem(
-      uri: (raw['uri'] as String?) ?? '',
-      displayName: (raw['displayName'] as String?) ?? 'media',
-      mimeType: (raw['mimeType'] as String?) ?? 'application/octet-stream',
+      uri: _safeString(raw['uri'], ''),
+      displayName: _safeString(raw['displayName'], 'media'),
+      mimeType: _safeString(raw['mimeType'], 'application/octet-stream'),
       isVideo: mediaType == 'video',
-      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
-      width: (raw['width'] as num?)?.toInt() ?? 0,
-      height: (raw['height'] as num?)?.toInt() ?? 0,
-      durationMs: (raw['durationMs'] as num?)?.toInt() ?? 0,
-      hasAudio: (raw['hasAudio'] as bool?) ?? (mediaType == 'video'),
-      rotationDegrees: (raw['rotationDegrees'] as num?)?.toInt() ?? 0,
-      exifOrientation: (raw['exifOrientation'] as num?)?.toInt() ?? 1,
-      isHdr: (raw['isHdr'] as bool?) ?? false,
-      requiresImagePredecode: (raw['requiresImagePredecode'] as bool?) ?? false,
-      metadataProbed: (raw['metadataProbed'] as bool?) ?? false,
+      sizeBytes: _safeInt(raw['sizeBytes'], 0, min: 0),
+      width: _safeInt(raw['width'], 0, min: 0),
+      height: _safeInt(raw['height'], 0, min: 0),
+      durationMs: _safeInt(raw['durationMs'], 0, min: 0),
+      hasAudio: rawHasAudio is bool ? rawHasAudio : (mediaType == 'video'),
+      rotationDegrees: _safeInt(raw['rotationDegrees'], 0),
+      exifOrientation: _safeInt(raw['exifOrientation'], 1, min: 1),
+      isHdr: raw['isHdr'] == true,
+      requiresImagePredecode: raw['requiresImagePredecode'] == true,
+      metadataProbed: raw['metadataProbed'] == true,
     );
   }
 }
@@ -67,9 +85,9 @@ class MediaBucket {
 
   factory MediaBucket.fromMap(Map<Object?, Object?> raw) {
     return MediaBucket(
-      bucketId: (raw['bucketId'] as String?) ?? '__ALL__',
-      name: (raw['name'] as String?) ?? 'すべて',
-      count: (raw['count'] as num?)?.toInt() ?? 0,
+      bucketId: NativeMediaItem._safeString(raw['bucketId'], '__ALL__'),
+      name: NativeMediaItem._safeString(raw['name'], 'すべて'),
+      count: NativeMediaItem._safeInt(raw['count'], 0, min: 0),
     );
   }
 }
@@ -124,13 +142,14 @@ class MediaPickerChannel {
   const MediaPickerChannel();
 
   static const _channel = MethodChannel('io.github.sc8z35a.daytool/media_picker');
+  static const int _maxDrainPages = 2000;
 
   Future<MediaImportSession?> pickDocuments() async {
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>('pickDocuments');
     if (raw == null) return null;
     return MediaImportSession(
-      sessionId: (raw['sessionId'] as String?) ?? '',
-      totalCount: (raw['totalCount'] as num?)?.toInt() ?? 0,
+      sessionId: NativeMediaItem._safeString(raw['sessionId'], ''),
+      totalCount: NativeMediaItem._safeInt(raw['totalCount'], 0, min: 0),
     );
   }
 
@@ -138,8 +157,8 @@ class MediaPickerChannel {
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>('pickFolderTree');
     if (raw == null) return null;
     return MediaImportSession(
-      sessionId: (raw['sessionId'] as String?) ?? '',
-      totalCount: (raw['totalCount'] as num?)?.toInt() ?? 0,
+      sessionId: NativeMediaItem._safeString(raw['sessionId'], ''),
+      totalCount: NativeMediaItem._safeInt(raw['totalCount'], 0, min: 0),
     );
   }
 
@@ -148,9 +167,11 @@ class MediaPickerChannel {
     required int offset,
     int limit = 200,
   }) async {
+    final safeOffset = offset < 0 ? 0 : offset;
+    final safeLimit = limit < 1 ? 1 : limit;
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
       'readImportSessionPage',
-      {'sessionId': sessionId, 'offset': offset, 'limit': limit},
+      {'sessionId': sessionId, 'offset': safeOffset, 'limit': safeLimit},
     );
     return _parsePage(raw);
   }
@@ -164,11 +185,12 @@ class MediaPickerChannel {
     MediaImportSession session, {
     int pageSize = 200,
   }) async {
+    if (session.sessionId.isEmpty) return const [];
     final safePageSize = pageSize < 1 ? 200 : pageSize;
     final collected = <NativeMediaItem>[];
     var offset = 0;
     try {
-      while (true) {
+      for (var pageIdx = 0; pageIdx < _maxDrainPages; pageIdx++) {
         final page = await readImportSessionPage(
           sessionId: session.sessionId,
           offset: offset,
@@ -206,13 +228,15 @@ class MediaPickerChannel {
     required int offset,
     int limit = 120,
   }) async {
+    final safeOffset = offset < 0 ? 0 : offset;
+    final safeLimit = limit < 1 ? 1 : limit;
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
       'queryMediaStorePage',
       {
         'bucketId': bucketId,
         'mediaFilter': mediaFilter,
-        'offset': offset,
-        'limit': limit,
+        'offset': safeOffset,
+        'limit': safeLimit,
       },
     );
     return _parsePage(raw);
@@ -241,12 +265,14 @@ class MediaPickerChannel {
     required String targetPath,
     int? maxDimension,
   }) async {
+    final safeMaxDim =
+        maxDimension == null ? null : (maxDimension < 1 ? 1 : maxDimension);
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
       'predecodeImage',
       {
         'uri': uri,
         'targetPath': targetPath,
-        'maxDimension': maxDimension,
+        'maxDimension': safeMaxDim,
       },
     );
     if (raw == null) {
@@ -255,10 +281,12 @@ class MediaPickerChannel {
         message: '画像デコードに失敗しました。',
       );
     }
+    final rawPath = raw['path'];
+    final resolvedPath = rawPath is String && rawPath.isNotEmpty ? rawPath : targetPath;
     return PredecodedImageInfo(
-      path: (raw['path'] as String?) ?? targetPath,
-      width: (raw['width'] as num?)?.toInt() ?? 0,
-      height: (raw['height'] as num?)?.toInt() ?? 0,
+      path: resolvedPath,
+      width: NativeMediaItem._safeInt(raw['width'], 0, min: 0),
+      height: NativeMediaItem._safeInt(raw['height'], 0, min: 0),
     );
   }
 
@@ -292,7 +320,7 @@ class MediaPickerChannel {
         message: '入力ファイルの準備に失敗しました。',
       );
     }
-    final resolvedPath = (raw['path'] as String?) ?? '';
+    final resolvedPath = NativeMediaItem._safeString(raw['path'], '');
     if (resolvedPath.isEmpty) {
       throw PlatformException(
         code: 'PREPARE_INPUT_PATH_EMPTY',
@@ -301,8 +329,8 @@ class MediaPickerChannel {
     }
     return PreparedExportInput(
       path: resolvedPath,
-      isTempCopy: (raw['isTempCopy'] as bool?) ?? false,
-      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
+      isTempCopy: raw['isTempCopy'] == true,
+      sizeBytes: NativeMediaItem._safeInt(raw['sizeBytes'], 0, min: 0),
     );
   }
 
@@ -311,9 +339,10 @@ class MediaPickerChannel {
     required bool isVideo,
     int sizePx = 160,
   }) async {
+    final safeSizePx = sizePx.clamp(16, 2048);
     return _channel.invokeMethod<Uint8List>(
       'loadThumbnail',
-      {'uri': uri, 'isVideo': isVideo, 'sizePx': sizePx},
+      {'uri': uri, 'isVideo': isVideo, 'sizePx': safeSizePx},
     );
   }
 
@@ -325,14 +354,17 @@ class MediaPickerChannel {
     if (raw == null) {
       return const MediaPageResult(items: [], totalCount: 0, hasMore: false);
     }
-    final items = (raw['items'] as List<Object?>? ?? const [])
-        .whereType<Map<Object?, Object?>>()
-        .map(NativeMediaItem.fromMap)
-        .toList();
+    final rawItems = raw['items'];
+    final items = rawItems is List<Object?>
+        ? rawItems
+            .whereType<Map<Object?, Object?>>()
+            .map(NativeMediaItem.fromMap)
+            .toList()
+        : <NativeMediaItem>[];
     return MediaPageResult(
       items: items,
-      totalCount: (raw['totalCount'] as num?)?.toInt() ?? items.length,
-      hasMore: (raw['hasMore'] as bool?) ?? false,
+      totalCount: NativeMediaItem._safeInt(raw['totalCount'], items.length, min: 0),
+      hasMore: raw['hasMore'] == true,
     );
   }
 }

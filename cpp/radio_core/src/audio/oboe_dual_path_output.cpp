@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <mutex>
 
 #if defined(__ANDROID__) && defined(RADIO_ENABLE_OBOE)
@@ -14,6 +16,7 @@ namespace daytool::radio {
 namespace {
 constexpr float kHalfPi = 1.5707963267948966f;
 constexpr uint32_t kCrossfadeMs = 300;
+constexpr uint32_t kMaxAutoRecoveries = 8;
 } // namespace
 #endif
 
@@ -33,14 +36,19 @@ public:
                       RenderCallbackFn cb,
                       void* user_data) {
         std::lock_guard<std::mutex> lock(stream_mutex_);
-        sample_rate_hz_ = (sample_rate_hz == 0) ? 48000U : sample_rate_hz;
+        // Stop & close any active stream BEFORE mutating callback/config fields read on RT thread.
+        closeStreamLocked();
+
+        sample_rate_hz_ = (sample_rate_hz == 0)
+            ? 48000U
+            : std::clamp(sample_rate_hz, 8000U, 384000U);
         prefer_offload_ = prefer_offload;
         recording_active_ = recording_active;
-        quality_ = quality;
+        quality_ = (quality == RADIO_QUALITY_ULTRA) ? RADIO_QUALITY_ULTRA : RADIO_QUALITY_STANDARD;
         render_cb_ = cb;
         user_data_ = user_data;
-
-        closeStreamLocked();
+        fade_in_total_frames_.store(0U, std::memory_order_relaxed);
+        fade_in_cursor_.store(0U, std::memory_order_release);
 
         const bool want_offload = prefer_offload_ && !recording_active_;
         if (want_offload && tryOpenStreamLocked(true)) {
@@ -67,16 +75,19 @@ public:
     // using Oboe 1.11.2 flushFromFrame() + 300 ms equal-power crossfade envelope.
     bool reconfigureForRecording(bool recording_active, RadioQualityTier quality) {
         std::lock_guard<std::mutex> lock(stream_mutex_);
+        const RadioQualityTier safe_quality = (quality == RADIO_QUALITY_ULTRA)
+            ? RADIO_QUALITY_ULTRA
+            : RADIO_QUALITY_STANDARD;
         if (!stream_ || !owner_->running_.load(std::memory_order_acquire)) {
             recording_active_ = recording_active;
-            quality_ = quality;
+            quality_ = safe_quality;
             return true;
         }
 
         const bool was_offload = (owner_->currentOutputMode() == RADIO_OUTPUT_OFFLOAD);
         const bool want_offload = prefer_offload_ && !recording_active;
         recording_active_ = recording_active;
-        quality_ = quality;
+        quality_ = safe_quality;
 
         if (was_offload == want_offload) {
             const RadioOutputMode mode = want_offload
@@ -87,13 +98,18 @@ public:
         }
 
         // Trigger smooth fade-in on reopened stream and flush offload tail cleanly.
-        fade_in_total_frames_.store((sample_rate_hz_ * kCrossfadeMs) / 1000U, std::memory_order_relaxed);
+        const uint64_t fade_frames = (static_cast<uint64_t>(sample_rate_hz_) * kCrossfadeMs) / 1000ULL;
+        fade_in_total_frames_.store(
+            static_cast<uint32_t>(std::min<uint64_t>(fade_frames, std::numeric_limits<uint32_t>::max())),
+            std::memory_order_relaxed);
         fade_in_cursor_.store(0U, std::memory_order_release);
 
         if (was_offload && stream_) {
             // Request immediate flush of already-buffered offload frames before switching to direct stream.
             const int64_t cur_pos = stream_->getFramesRead();
-            (void)stream_->flushFromFrame(oboe::FlushFromAccuracy::Undefined, cur_pos);
+            if (cur_pos >= 0) {
+                (void)stream_->flushFromFrame(oboe::FlushFromAccuracy::Undefined, cur_pos);
+            }
         }
 
         closeStreamLocked();
@@ -116,6 +132,7 @@ public:
     void closeStream() {
         std::lock_guard<std::mutex> lock(stream_mutex_);
         closeStreamLocked();
+        consecutive_recoveries_.store(0U, std::memory_order_relaxed);
         owner_->output_mode_.store(static_cast<uint8_t>(RADIO_OUTPUT_IDLE), std::memory_order_release);
         owner_->running_.store(false, std::memory_order_release);
     }
@@ -126,20 +143,28 @@ public:
         if (audio_data == nullptr || num_frames <= 0) {
             return oboe::DataCallbackResult::Continue;
         }
+        const uint32_t uframes = static_cast<uint32_t>(num_frames);
+        if (static_cast<std::size_t>(uframes) > (std::numeric_limits<std::size_t>::max() / (2U * sizeof(float)))) {
+            return oboe::DataCallbackResult::Stop;
+        }
         auto* out = static_cast<float*>(audio_data);
         if (render_cb_ != nullptr) {
-            render_cb_(user_data_, out, static_cast<uint32_t>(num_frames));
+            render_cb_(user_data_, out, uframes);
+        } else {
+            std::memset(out, 0, static_cast<std::size_t>(uframes) * 2U * sizeof(float));
         }
+        consecutive_recoveries_.store(0U, std::memory_order_relaxed);
 
         // Apply 300ms equal-power sin(t * pi/2) fade-in after path switch (zero clicks).
         const uint32_t total_fade = fade_in_total_frames_.load(std::memory_order_relaxed);
         uint32_t cursor = fade_in_cursor_.load(std::memory_order_relaxed);
         if (total_fade > 0 && cursor < total_fade) {
             const float inv = 1.0f / static_cast<float>(total_fade);
-            for (int32_t i = 0; i < num_frames && cursor < total_fade; ++i, ++cursor) {
+            for (uint32_t i = 0; i < uframes && cursor < total_fade; ++i, ++cursor) {
                 const float g = std::sin(static_cast<float>(cursor) * inv * kHalfPi);
-                out[i * 2]     *= g;
-                out[i * 2 + 1] *= g;
+                const std::size_t idx = static_cast<std::size_t>(i) * 2U;
+                out[idx]      *= g;
+                out[idx + 1U] *= g;
             }
             fade_in_cursor_.store(cursor, std::memory_order_relaxed);
         }
@@ -155,7 +180,14 @@ public:
     }
 
     void onErrorAfterClose(oboe::AudioStream*, oboe::Result) override {
-        // Auto-recover seamlessly on Bluetooth / USB-DAC route changes under stream_mutex_.
+        // Auto-recover seamlessly on Bluetooth / USB-DAC route changes with bounded retry cap.
+        const uint32_t attempts = consecutive_recoveries_.fetch_add(1U, std::memory_order_acq_rel);
+        if (attempts >= kMaxAutoRecoveries) {
+            owner_->output_mode_.store(static_cast<uint8_t>(RADIO_OUTPUT_IDLE), std::memory_order_release);
+            owner_->running_.store(false, std::memory_order_release);
+            return;
+        }
+
         uint32_t sr = 48000U;
         bool prefer_offload = true;
         bool rec = false;
@@ -256,6 +288,7 @@ private:
     void* user_data_{nullptr};
     std::atomic<uint32_t> fade_in_total_frames_{0};
     std::atomic<uint32_t> fade_in_cursor_{0};
+    std::atomic<uint32_t> consecutive_recoveries_{0};
 };
 
 #else
@@ -270,6 +303,7 @@ public:
                       RadioQualityTier,
                       RenderCallbackFn,
                       void*) {
+        if (owner_ == nullptr) return false;
         std::lock_guard<std::mutex> lock(state_mutex_);
         prefer_offload_ = prefer_offload;
         const RadioOutputMode mode = recording_active
@@ -281,6 +315,7 @@ public:
     }
 
     bool reconfigureForRecording(bool recording_active, RadioQualityTier) {
+        if (owner_ == nullptr) return false;
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (!owner_->running_.load(std::memory_order_acquire)) return true;
         const RadioOutputMode mode = recording_active
@@ -291,6 +326,7 @@ public:
     }
 
     void closeStream() {
+        if (owner_ == nullptr) return;
         std::lock_guard<std::mutex> lock(state_mutex_);
         owner_->output_mode_.store(static_cast<uint8_t>(RADIO_OUTPUT_IDLE), std::memory_order_release);
         owner_->running_.store(false, std::memory_order_release);
@@ -319,10 +355,12 @@ bool OboeDualPathOutput::start(uint32_t sample_rate_hz,
                                RadioQualityTier quality,
                                RenderCallbackFn render_cb,
                                void* user_data) {
+    if (impl_ == nullptr) return false;
     return impl_->openAndStart(sample_rate_hz, prefer_pcm_offload, recording_active, quality, render_cb, user_data);
 }
 
 bool OboeDualPathOutput::reconfigureForRecording(bool recording_active, RadioQualityTier quality) {
+    if (impl_ == nullptr) return false;
     return impl_->reconfigureForRecording(recording_active, quality);
 }
 

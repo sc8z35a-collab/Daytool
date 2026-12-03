@@ -35,6 +35,9 @@
 -keep class io.github.sc8z35a.daytool.radio.jni.RadioNativeBridge {
     native <methods>;
 }
+# Secua Z2 L13 2-tier isolated media worker services
+-keep class io.github.sc8z35a.daytool.media.MediaIsolatedWorkerService { *; }
+-keep class io.github.sc8z35a.daytool.media.MediaHwWorkerService { *; }
 # Cash Drive APP v1.0 (:cash_drive isolated runner, main broker & zero-privilege isolatedProcess quarantine)
 -keep class io.github.sc8z35a.daytool.cashdrive.CashDriveRunnerActivity { *; }
 -keep class io.github.sc8z35a.daytool.cashdrive.CashDriveBrokerService { *; }
@@ -44,6 +47,14 @@
 -keep class io.github.sc8z35a.daytool.mangan.SsManganBrokerService { *; }
 -keep class io.github.sc8z35a.daytool.mangan.SsManganQuarantineService { *; }
 -keep class io.github.sc8z35a.daytool.mangan.SsManganNativeBridge {
+    native <methods>;
+}
+# SimBench v1.0 (:sim_worker isolated physics runner, main broker, quarantine, export FGS & libsimbench_core.so JNI)
+-keep class io.github.sc8z35a.daytool.simbench.SimBenchActivity { *; }
+-keep class io.github.sc8z35a.daytool.simbench.SimBenchBrokerService { *; }
+-keep class io.github.sc8z35a.daytool.simbench.SimQuarantineService { *; }
+-keep class io.github.sc8z35a.daytool.simbench.SimExportForegroundService { *; }
+-keep class io.github.sc8z35a.daytool.simbench.SimNativeBridge {
     native <methods>;
 }
 -dontwarn androidx.webkit.**

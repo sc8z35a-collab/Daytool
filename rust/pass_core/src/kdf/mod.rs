@@ -52,10 +52,20 @@ impl KdfParams {
     }
 }
 
+struct ZeroizeBlocksGuard(Vec<Block>);
+
+impl Drop for ZeroizeBlocksGuard {
+    fn drop(&mut self) {
+        for b in self.0.iter_mut() {
+            b.zeroize();
+        }
+    }
+}
+
 /// Derives `out_len` bytes with Argon2id(password, salt, secret = pepper).
 ///
-/// The working memory is allocated here and zeroized before returning, on success and on
-/// error alike.
+/// The working memory is allocated here and zeroized before returning, on success, error,
+/// and panic unwind alike.
 pub fn argon2id(
     password: &[u8],
     pepper: &[u8],
@@ -63,7 +73,21 @@ pub fn argon2id(
     params: KdfParams,
     out_len: usize,
 ) -> Result<SecureBuf> {
+    const MAX_PASSWORD_BYTES: usize = 64 * 1024;
+    const MAX_PEPPER_BYTES: usize = 1024;
+    const MAX_OUT_LEN: usize = 1024;
     params.validate()?;
+    if out_len == 0 || out_len > MAX_OUT_LEN {
+        return Err(PassError::InvalidInput(
+            "argon2 output length out of range".into(),
+        ));
+    }
+    if salt.len() < 8 {
+        return Err(PassError::InvalidInput("argon2 salt too short".into()));
+    }
+    if password.len() > MAX_PASSWORD_BYTES || pepper.len() > MAX_PEPPER_BYTES {
+        return Err(PassError::InvalidInput("argon2 input too large".into()));
+    }
     let p = Params::new(params.m_kib, params.t_cost, params.p_lanes, Some(out_len))
         .map_err(|_| PassError::InvalidInput("argon2 params".into()))?;
     let ctx = if pepper.is_empty() {
@@ -78,14 +102,15 @@ pub fn argon2id(
         .try_reserve_exact(block_count)
         .map_err(|_| PassError::InvalidInput("argon2 memory allocation failed".into()))?;
     blocks.resize(block_count, Block::default());
+    let mut blocks_guard = ZeroizeBlocksGuard(blocks);
     let mut out = SecureBuf::zeroed(out_len);
-    let res =
-        ctx.hash_password_into_with_memory(password, salt, out.as_mut_slice(), &mut blocks[..]);
-    // Working memory holds password-derived state: wipe it before it is released.
-    for b in blocks.iter_mut() {
-        b.zeroize();
-    }
-    drop(blocks);
+    let res = ctx.hash_password_into_with_memory(
+        password,
+        salt,
+        out.as_mut_slice(),
+        &mut blocks_guard.0[..],
+    );
+    drop(blocks_guard);
     res.map_err(|_| PassError::Crypto("argon2"))?;
     Ok(out)
 }
@@ -124,14 +149,19 @@ pub fn calibrate(
     let target_min_ms = target_min_ms.clamp(100, 60_000);
     let target_max_ms = target_max_ms.clamp(target_min_ms.saturating_add(100), 120_000);
     let target_mid = target_min_ms + (target_max_ms - target_min_ms) / 2;
-    let mut m_kib = max_m_kib.clamp(
-        KdfParams::MIN_M_KIB.min(max_m_kib.max(8 * lanes)),
+    let effective_max = if max_m_kib == 0 {
+        KdfParams::MIN_M_KIB
+    } else {
+        max_m_kib
+    };
+    let mut m_kib = effective_max.clamp(
+        KdfParams::MIN_M_KIB.min(effective_max.max(8 * lanes)),
         KdfParams::RECOMMENDED.m_kib,
     );
     let probe_pw = b"calibration-probe";
     let probe_salt = [0x5au8; 32];
 
-    loop {
+    for _ in 0..32 {
         let one = KdfParams {
             m_kib,
             t_cost: 1,
@@ -162,6 +192,7 @@ pub fn calibrate(
             slow_device: estimated > target_max_ms,
         });
     }
+    Err(PassError::Crypto("calibration did not converge"))
 }
 
 #[cfg(test)]

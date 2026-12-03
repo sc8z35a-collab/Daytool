@@ -7,6 +7,7 @@ import android.media.MediaCodecList
 import android.os.Build
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Probes real device hardware specs and Android MediaCodec encoder capabilities.
@@ -16,6 +17,8 @@ class DeviceSpecProber(private val context: Context) {
 
     companion object {
         private const val UNAVAILABLE = "取得不可"
+        private const val MAX_CPUINFO_LINES = 512
+        private const val MAX_SAFE_SCORE_DIM = 65_536L
 
         private val TARGET_CODECS = listOf(
             "h264" to "video/avc",
@@ -36,6 +39,44 @@ class DeviceSpecProber(private val context: Context) {
         )
 
         private val STANDARD_FPS = listOf(24, 30, 60, 120, 240)
+
+        private val SOFTWARE_PREFIXES = listOf(
+            "omx.google.",
+            "c2.android.",
+            "omx.ffmpeg.",
+            "omx.sec.avc.sw.",
+            "c2.google.",
+        )
+
+        /** Pure helper for exact Hardware key extraction from /proc/cpuinfo lines. */
+        internal fun parseCpuInfoHardware(lines: Sequence<String>): String? {
+            for (line in lines.take(MAX_CPUINFO_LINES)) {
+                val colonIdx = line.indexOf(':')
+                if (colonIdx <= 0) continue
+                val key = line.substring(0, colonIdx).trim()
+                if (!key.equals("Hardware", ignoreCase = true)) continue
+                val value = line.substring(colonIdx + 1).trim()
+                if (value.isNotEmpty() && !value.equals("unknown", ignoreCase = true)) {
+                    return value
+                }
+            }
+            return null
+        }
+
+        /** Overflow-safe encoder scoring preventing Int.MAX_VALUE * Int.MAX_VALUE Long wraparound. */
+        internal fun computeEncoderScore(maxWidth: Int, maxHeight: Int, maxBitrateBps: Int): Long {
+            if (maxWidth <= 0 || maxHeight <= 0) return 0L
+            val w = maxWidth.toLong().coerceIn(0L, MAX_SAFE_SCORE_DIM)
+            val h = maxHeight.toLong().coerceIn(0L, MAX_SAFE_SCORE_DIM)
+            val bitrateBonus = maxBitrateBps.toLong().coerceAtLeast(0L) / 1000L
+            return (w * h) + bitrateBonus
+        }
+
+        /** Locale-safe software encoder name check (safe on Turkish tr_TR locale). */
+        internal fun isHardwareEncoderName(rawName: String): Boolean {
+            val name = rawName.lowercase(Locale.ROOT)
+            return SOFTWARE_PREFIXES.none { name.startsWith(it) } && !name.contains("software")
+        }
     }
 
     fun probe(): Map<String, Any> {
@@ -44,9 +85,14 @@ class DeviceSpecProber(private val context: Context) {
         var totalRam = 0L
         var availRam = 0L
         if (am != null) {
-            am.getMemoryInfo(memInfo)
-            totalRam = memInfo.totalMem
-            availRam = memInfo.availMem
+            try {
+                am.getMemoryInfo(memInfo)
+                totalRam = memInfo.totalMem.coerceAtLeast(0L)
+                availRam = memInfo.availMem.coerceAtLeast(0L)
+            } catch (_: Throwable) {
+                totalRam = 0L
+                availRam = 0L
+            }
         }
 
         val manufacturer = Build.MANUFACTURER?.takeIf { it.isNotBlank() } ?: UNAVAILABLE
@@ -56,7 +102,7 @@ class DeviceSpecProber(private val context: Context) {
         val androidVersion = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() } ?: UNAVAILABLE
         val sdkInt = Build.VERSION.SDK_INT
         val abis = Build.SUPPORTED_ABIS?.toList() ?: emptyList()
-        val cpuCores = Runtime.getRuntime().availableProcessors()
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
         val codecs = probeCodecs()
 
@@ -113,13 +159,10 @@ class DeviceSpecProber(private val context: Context) {
         try {
             val cpuInfo = File("/proc/cpuinfo")
             if (cpuInfo.canRead()) {
-                val hwLine = cpuInfo.useLines { lines ->
-                    lines.firstOrNull { it.startsWith("Hardware", ignoreCase = true) }
-                }
-                val parsed = hwLine?.substringAfter(':')?.trim()
+                val parsed = cpuInfo.useLines { lines -> parseCpuInfoHardware(lines) }
                 if (!parsed.isNullOrBlank()) return parsed
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Ignore unreadable /proc/cpuinfo on hardened SELinux devices
         }
 
@@ -150,7 +193,13 @@ class DeviceSpecProber(private val context: Context) {
 
     private fun probeCodecs(): Map<String, Map<String, Any?>> {
         val allEncoders = try {
-            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.filter { it.isEncoder }
+            MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.filter { info ->
+                try {
+                    info.isEncoder
+                } catch (_: Throwable) {
+                    false
+                }
+            }
         } catch (_: Throwable) {
             emptyList()
         }
@@ -158,7 +207,11 @@ class DeviceSpecProber(private val context: Context) {
 
         for ((codecKey, mime) in TARGET_CODECS) {
             val matching = allEncoders.mapNotNull { info ->
-                val exactMime = info.supportedTypes.firstOrNull { it.equals(mime, ignoreCase = true) }
+                val exactMime = try {
+                    info.supportedTypes.firstOrNull { it != null && it.equals(mime, ignoreCase = true) }
+                } catch (_: Throwable) {
+                    null
+                }
                 if (exactMime != null) info to exactMime else null
             }
 
@@ -167,10 +220,11 @@ class DeviceSpecProber(private val context: Context) {
                 continue
             }
 
-            // Prefer true hardware encoders over software encoders, but fall back to software
-            // encoders if all hardware encoders fail capability probing on quirky OEM HALs.
+            // Prefer true non-alias hardware encoders, then hardware aliases, then software encoders.
             val (hwEncoders, swEncoders) = matching.partition { isHardwareEncoder(it.first) }
-            val orderedGroups = if (hwEncoders.isNotEmpty()) listOf(hwEncoders, swEncoders) else listOf(swEncoders)
+            val (hwPrimary, hwAlias) = hwEncoders.partition { !isAliasEncoder(it.first) }
+            val (swPrimary, swAlias) = swEncoders.partition { !isAliasEncoder(it.first) }
+            val orderedGroups = listOf(hwPrimary, hwAlias, swPrimary, swAlias).filter { it.isNotEmpty() }
 
             var bestInfo: MediaCodecInfo? = null
             var bestCaps: MediaCodecInfo.CodecCapabilities? = null
@@ -184,9 +238,15 @@ class DeviceSpecProber(private val context: Context) {
                         null
                     } ?: continue
                     val vCaps = caps.videoCapabilities ?: continue
-                    val area = vCaps.supportedWidths.upper.toLong() * vCaps.supportedHeights.upper.toLong()
-                    val bitrate = vCaps.bitrateRange.upper.toLong()
-                    val score = area + (bitrate / 1000L)
+                    val score = try {
+                        computeEncoderScore(
+                            maxWidth = vCaps.supportedWidths.upper,
+                            maxHeight = vCaps.supportedHeights.upper,
+                            maxBitrateBps = vCaps.bitrateRange.upper,
+                        )
+                    } catch (_: Throwable) {
+                        0L
+                    }
                     if (score > bestScore) {
                         bestScore = score
                         bestInfo = info
@@ -204,8 +264,18 @@ class DeviceSpecProber(private val context: Context) {
             val vCaps = bestCaps.videoCapabilities!!
             val eCaps = bestCaps.encoderCapabilities
             val isHw = isHardwareEncoder(bestInfo)
-            val codecMinFps = vCaps.supportedFrameRates.lower.coerceIn(1, 1000)
-            val codecMaxFps = vCaps.supportedFrameRates.upper.coerceIn(codecMinFps, 1000)
+            val rawMinFps = try {
+                vCaps.supportedFrameRates.lower
+            } catch (_: Throwable) {
+                1
+            }
+            val rawMaxFps = try {
+                vCaps.supportedFrameRates.upper
+            } catch (_: Throwable) {
+                60
+            }
+            val codecMinFps = rawMinFps.coerceIn(1, 1000)
+            val codecMaxFps = rawMaxFps.coerceIn(codecMinFps, 1000)
 
             val matrix = LinkedHashMap<String, List<Int>>()
             val fpsRanges = LinkedHashMap<String, List<Int>>()
@@ -214,7 +284,7 @@ class DeviceSpecProber(private val context: Context) {
                 val supportedFpsList = STANDARD_FPS.filter { fps ->
                     try {
                         vCaps.areSizeAndRateSupported(w, h, fps.toDouble())
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         false
                     }
                 }
@@ -224,13 +294,54 @@ class DeviceSpecProber(private val context: Context) {
                         val range = vCaps.getSupportedFrameRatesFor(w, h)
                         val lowerVal = range.lower
                         val upperVal = range.upper
-                        if (lowerVal.isFinite() && upperVal.isFinite()) {
+                        if (lowerVal.isFinite() && upperVal.isFinite() && upperVal > 0.0) {
                             val minR = lowerVal.toInt().coerceIn(1, 1000)
                             val maxR = upperVal.toInt().coerceIn(minR, 1000)
                             fpsRanges[label] = listOf(minR, maxR)
                         }
                     }
-                } catch (_: Exception) {}
+                } catch (_: Throwable) {}
+            }
+
+            val maxWidth = try {
+                vCaps.supportedWidths.upper.coerceAtLeast(0)
+            } catch (_: Throwable) {
+                0
+            }
+            val maxHeight = try {
+                vCaps.supportedHeights.upper.coerceAtLeast(0)
+            } catch (_: Throwable) {
+                0
+            }
+            val widthAlignment = try {
+                vCaps.widthAlignment.coerceAtLeast(1)
+            } catch (_: Throwable) {
+                2
+            }
+            val heightAlignment = try {
+                vCaps.heightAlignment.coerceAtLeast(1)
+            } catch (_: Throwable) {
+                2
+            }
+            val minBitrate = try {
+                vCaps.bitrateRange.lower.coerceAtLeast(0)
+            } catch (_: Throwable) {
+                0
+            }
+            val maxBitrate = try {
+                vCaps.bitrateRange.upper.coerceAtLeast(minBitrate)
+            } catch (_: Throwable) {
+                minBitrate
+            }
+            val supportsCbr = try {
+                eCaps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) ?: false
+            } catch (_: Throwable) {
+                false
+            }
+            val supportsVbr = try {
+                eCaps?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) ?: false
+            } catch (_: Throwable) {
+                false
             }
 
             result[codecKey] = mapOf(
@@ -239,20 +350,16 @@ class DeviceSpecProber(private val context: Context) {
                 "hardwareAccelerated" to isHw,
                 "available" to true,
                 "encoderName" to bestInfo.name,
-                "maxWidth" to vCaps.supportedWidths.upper,
-                "maxHeight" to vCaps.supportedHeights.upper,
-                "widthAlignment" to vCaps.widthAlignment,
-                "heightAlignment" to vCaps.heightAlignment,
+                "maxWidth" to maxWidth,
+                "maxHeight" to maxHeight,
+                "widthAlignment" to widthAlignment,
+                "heightAlignment" to heightAlignment,
                 "minFrameRate" to codecMinFps,
                 "maxFrameRate" to codecMaxFps,
-                "minBitrateBps" to vCaps.bitrateRange.lower,
-                "maxBitrateBps" to vCaps.bitrateRange.upper,
-                "supportsCbr" to (eCaps?.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
-                ) ?: false),
-                "supportsVbr" to (eCaps?.isBitrateModeSupported(
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-                ) ?: false),
+                "minBitrateBps" to minBitrate,
+                "maxBitrateBps" to maxBitrate,
+                "supportsCbr" to supportsCbr,
+                "supportsVbr" to supportsVbr,
                 "supportedMatrix" to matrix,
                 "fpsRangeByResolution" to fpsRanges,
             )
@@ -261,23 +368,31 @@ class DeviceSpecProber(private val context: Context) {
         return result
     }
 
+    private fun isAliasEncoder(info: MediaCodecInfo): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                info.isAlias
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     private fun isHardwareEncoder(info: MediaCodecInfo): Boolean {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            return info.isHardwareAccelerated && !info.isSoftwareOnly && !info.isAlias
+            return try {
+                info.isHardwareAccelerated && !info.isSoftwareOnly
+            } catch (_: Throwable) {
+                isHardwareEncoderName(info.name)
+            }
         }
-        val name = info.name.lowercase()
-        val softwarePrefixes = listOf(
-            "omx.google.",
-            "c2.android.",
-            "omx.ffmpeg.",
-            "omx.sec.avc.sw.",
-            "c2.google.",
-        )
-        return softwarePrefixes.none { name.startsWith(it) } && !name.contains("software")
+        return isHardwareEncoderName(info.name)
     }
 
     private fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
+        return digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
     }
 }

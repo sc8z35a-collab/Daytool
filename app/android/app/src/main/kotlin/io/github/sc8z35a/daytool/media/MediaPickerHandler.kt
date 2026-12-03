@@ -23,8 +23,10 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Handles all 3 media import pathways without hitting Android's 1MB Binder IPC limit:
@@ -48,6 +50,8 @@ class MediaPickerHandler(private val context: Context) {
         private const val MAX_TREE_SCAN_ITEMS = 50_000
         private const val MAX_TREE_SESSIONS = 16
         private const val MAX_EXPORT_COPY_BYTES = 32L * 1024L * 1024L * 1024L
+        private const val MAX_PREDECODE_DIMENSION = 8192
+        private const val MAX_STAGE_BASENAME_CHARS = 80
 
         private val IMAGE_EXTENSIONS = setOf(
             "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif",
@@ -60,23 +64,50 @@ class MediaPickerHandler(private val context: Context) {
         private val PREDECODE_PREFERRED_EXTENSIONS = setOf(
             "heic", "heif", "avif", "dng", "raw", "webp", "tif", "tiff", "bmp", "ico",
         )
+
+        internal fun classifyMediaKindStatic(mimeType: String, fileName: String): String? {
+            val lowerMime = mimeType.lowercase(Locale.ROOT)
+            if (lowerMime.startsWith("image/")) return "image"
+            if (lowerMime.startsWith("video/")) return "video"
+            val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            if (ext in IMAGE_EXTENSIONS) return "image"
+            if (ext in VIDEO_EXTENSIONS) return "video"
+            return null
+        }
+
+        internal fun computeRequiredMegabytesCeil(requiredBytes: Long): Long {
+            val clamped = requiredBytes.coerceAtLeast(0L)
+            val mib = 1024L * 1024L
+            return (clamped / mib) + if (clamped % mib > 0L) 1L else 0L
+        }
+
+        internal fun computeHasMore(offset: Int, returnedCount: Int, totalCount: Int): Boolean {
+            return offset.coerceAtLeast(0).toLong() + returnedCount.coerceAtLeast(0).toLong() <
+                totalCount.coerceAtLeast(0).toLong()
+        }
+
+        internal fun normalizeRotation(raw: Int): Int = ((raw % 360) + 360) % 360
     }
 
     private data class TreeScanSession(
         val items: List<Map<String, Any?>>,
-        val createdAtMs: Long = System.currentTimeMillis(),
+        val seq: Long,
     )
 
+    private val sessionLock = Any()
+    private val sessionSeq = AtomicLong(0L)
     private val treeSessions = ConcurrentHashMap<String, TreeScanSession>()
 
     private fun storeImportSession(items: List<Map<String, Any?>>): String {
-        if (treeSessions.size >= MAX_TREE_SESSIONS) {
-            val oldest = treeSessions.entries.minByOrNull { it.value.createdAtMs }?.key
-            if (oldest != null) treeSessions.remove(oldest)
+        synchronized(sessionLock) {
+            while (treeSessions.size >= MAX_TREE_SESSIONS) {
+                val oldest = treeSessions.entries.minByOrNull { it.value.seq }?.key ?: break
+                treeSessions.remove(oldest)
+            }
+            val sessionId = UUID.randomUUID().toString()
+            treeSessions[sessionId] = TreeScanSession(items, sessionSeq.incrementAndGet())
+            return sessionId
         }
-        val sessionId = UUID.randomUUID().toString()
-        treeSessions[sessionId] = TreeScanSession(items)
-        return sessionId
     }
 
     fun buildOpenDocumentsIntent(): Intent {
@@ -140,7 +171,11 @@ class MediaPickerHandler(private val context: Context) {
         val treeUri = data.data ?: return null
         tryPersistReadPermission(treeUri)
 
-        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Throwable) {
+            return null
+        }
         val collected = ArrayList<Map<String, Any?>>()
         val stack = ArrayDeque<String>()
         val visitedDirs = HashSet<String>()
@@ -170,7 +205,7 @@ class MediaPickerHandler(private val context: Context) {
                         if (docId.isNullOrEmpty()) continue
                         val name = if (nameIdx >= 0 && !cursor.isNull(nameIdx)) cursor.getString(nameIdx) ?: "media" else "media"
                         val mime = if (mimeIdx >= 0 && !cursor.isNull(mimeIdx)) cursor.getString(mimeIdx) ?: "" else ""
-                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                             if (visitedDirs.size < MAX_TREE_SCAN_ITEMS && visitedDirs.add(docId)) {
@@ -207,7 +242,7 @@ class MediaPickerHandler(private val context: Context) {
         }
 
         // Deterministic sort by display name so numbered image sequences stay ordered
-        collected.sortBy { (it["displayName"] as? String)?.lowercase() ?: "" }
+        collected.sortBy { (it["displayName"] as? String)?.lowercase(Locale.ROOT) ?: "" }
 
         val sessionId = storeImportSession(collected)
         return mapOf(
@@ -221,8 +256,9 @@ class MediaPickerHandler(private val context: Context) {
             ?: return mapOf("items" to emptyList<Map<String, Any?>>(), "hasMore" to false, "totalCount" to 0)
         val total = session.items.size
         val safeOffset = offset.coerceIn(0, total)
-        val safeEnd = (safeOffset + limit.coerceIn(1, 500)).coerceAtMost(total)
-        val slice = session.items.subList(safeOffset, safeEnd)
+        val safeLimit = limit.coerceIn(1, 500)
+        val safeEnd = (safeOffset.toLong() + safeLimit.toLong()).coerceAtMost(total.toLong()).toInt()
+        val slice = ArrayList(session.items.subList(safeOffset, safeEnd))
         return mapOf(
             "items" to slice,
             "hasMore" to (safeEnd < total),
@@ -231,7 +267,9 @@ class MediaPickerHandler(private val context: Context) {
     }
 
     fun closeImportSession(sessionId: String) {
-        treeSessions.remove(sessionId)
+        synchronized(sessionLock) {
+            treeSessions.remove(sessionId)
+        }
     }
 
     /**
@@ -340,7 +378,7 @@ class MediaPickerHandler(private val context: Context) {
         var totalCount = 0
 
         resolver.query(filesUri, projection, selection, whereArgs.toTypedArray(), sortOrder)?.use { cursor ->
-            totalCount = cursor.count
+            totalCount = cursor.count.coerceAtLeast(0)
             if (safeOffset < totalCount && cursor.moveToPosition(safeOffset)) {
                 val idIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
                 val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
@@ -374,11 +412,11 @@ class MediaPickerHandler(private val context: Context) {
                         } else {
                             guessMimeFromName(name)
                         }
-                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
-                        var w = if (widthIdx >= 0 && !cursor.isNull(widthIdx)) cursor.getInt(widthIdx) else 0
-                        var h = if (heightIdx >= 0 && !cursor.isNull(heightIdx)) cursor.getInt(heightIdx) else 0
-                        val durMs = if (isVideo && durIdx >= 0 && !cursor.isNull(durIdx)) cursor.getLong(durIdx) else 0L
-                        val rot = if (orientIdx >= 0 && !cursor.isNull(orientIdx)) cursor.getInt(orientIdx) else 0
+                        val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                        var w = if (widthIdx >= 0 && !cursor.isNull(widthIdx)) cursor.getInt(widthIdx).coerceAtLeast(0) else 0
+                        var h = if (heightIdx >= 0 && !cursor.isNull(heightIdx)) cursor.getInt(heightIdx).coerceAtLeast(0) else 0
+                        val durMs = if (isVideo && durIdx >= 0 && !cursor.isNull(durIdx)) cursor.getLong(durIdx).coerceAtLeast(0L) else 0L
+                        val rot = if (orientIdx >= 0 && !cursor.isNull(orientIdx)) normalizeRotation(cursor.getInt(orientIdx)) else 0
 
                         if ((rot == 90 || rot == 270) && w > 0 && h > 0) {
                             val tmp = w
@@ -420,7 +458,7 @@ class MediaPickerHandler(private val context: Context) {
         return mapOf(
             "items" to items,
             "totalCount" to totalCount,
-            "hasMore" to (safeOffset + items.size < totalCount),
+            "hasMore" to computeHasMore(safeOffset, items.size, totalCount),
         )
     }
 
@@ -457,7 +495,7 @@ class MediaPickerHandler(private val context: Context) {
                             displayName = cursor.getString(nameIdx)
                         }
                         if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
-                            sizeBytes = cursor.getLong(sizeIdx)
+                            sizeBytes = cursor.getLong(sizeIdx).coerceAtLeast(0L)
                         }
                     }
                 }
@@ -466,7 +504,7 @@ class MediaPickerHandler(private val context: Context) {
             val file = requireSafeLocalInputUri(uriString, uri)
             if (file.exists()) {
                 displayName = file.name
-                sizeBytes = file.length()
+                sizeBytes = file.length().coerceAtLeast(0L)
             }
         }
 
@@ -606,12 +644,15 @@ class MediaPickerHandler(private val context: Context) {
         if (mimeType.isBlank()) {
             mimeType = guessMimeFromName(resolvedDisplayName)
         }
+        if (expectedSize > MAX_EXPORT_COPY_BYTES) {
+            throw IllegalStateException("入力ファイルサイズが上限を超えました: $resolvedDisplayName")
+        }
 
         val targetDir = requireSafeStagingTarget(targetDirPath)
         targetDir.mkdirs()
 
         // Verify sufficient free disk space (expectedSize + 64MB safety margin, overflow-safe)
-        val clampedExpected = expectedSize.coerceIn(0L, Long.MAX_VALUE - MIN_FREE_STORAGE_MARGIN_BYTES)
+        val clampedExpected = expectedSize.coerceIn(0L, MAX_EXPORT_COPY_BYTES)
         val requiredBytes = clampedExpected + MIN_FREE_STORAGE_MARGIN_BYTES
         val availableBytes = try {
             StatFs(targetDir.absolutePath).availableBytes
@@ -619,17 +660,21 @@ class MediaPickerHandler(private val context: Context) {
             Long.MAX_VALUE
         }
         if (availableBytes < requiredBytes) {
-            val reqMb = (requiredBytes + (1024L * 1024L - 1L)) / (1024L * 1024L)
-            val availMb = availableBytes / (1024L * 1024L)
+            val reqMb = computeRequiredMegabytesCeil(requiredBytes)
+            val availMb = availableBytes.coerceAtLeast(0L) / (1024L * 1024L)
             throw IllegalStateException(
                 "ストレージの空き容量が不足しています（必要: 約${reqMb}MB / 空き: 約${availMb}MB）。不要なファイルを整理してから再試行してください。",
             )
         }
 
-        val safeBase = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "in_clip" }
+        val safeBase = baseName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(MAX_STAGE_BASENAME_CHARS).ifBlank { "in_clip" }
         val safeExt = resolveSafeExtension(resolvedDisplayName, mimeType, isVideo)
         val outFile = MediaPathPolicy.requireContainedWithin(
             target = File(targetDir, "$safeBase.$safeExt"),
+            allowedRoots = approvedStagingRoots(),
+        )
+        val tmpPart = MediaPathPolicy.requireContainedWithin(
+            target = File(targetDir, "$safeBase.${System.nanoTime()}.part"),
             allowedRoots = approvedStagingRoots(),
         )
 
@@ -638,7 +683,7 @@ class MediaPickerHandler(private val context: Context) {
             val inputStream = openInputStream(uriString, uri, isContentUri)
                 ?: throw IllegalStateException("入力ファイルを開けませんでした: $resolvedDisplayName")
             inputStream.use { input ->
-                FileOutputStream(outFile).use { output ->
+                FileOutputStream(tmpPart, false).use { output ->
                     val buffer = ByteArray(EXPORT_COPY_BUFFER_BYTES)
                     while (true) {
                         val read = input.read(buffer)
@@ -655,10 +700,15 @@ class MediaPickerHandler(private val context: Context) {
             if (copiedBytes <= 0L) {
                 throw IllegalStateException("入力ファイルが空のため読み込めませんでした: $resolvedDisplayName")
             }
+            if (!tmpPart.renameTo(outFile)) {
+                outFile.delete()
+                if (!tmpPart.renameTo(outFile)) {
+                    throw IllegalStateException("ステージング一時ファイルの反映に失敗しました: $resolvedDisplayName")
+                }
+            }
         } catch (t: Throwable) {
-            try {
-                if (outFile.exists()) outFile.delete()
-            } catch (_: Throwable) {}
+            runCatching { if (tmpPart.exists()) tmpPart.delete() }
+            runCatching { if (outFile.exists()) outFile.delete() }
             throw t
         }
 
@@ -710,17 +760,17 @@ class MediaPickerHandler(private val context: Context) {
         val rawFromName = displayName
             ?.takeIf { it.contains('.') }
             ?.substringAfterLast('.', "")
-            ?.lowercase()
+            ?.lowercase(Locale.ROOT)
             ?.replace(Regex("[^a-z0-9]"), "")
             ?.takeIf { it.length in 1..8 }
         if (rawFromName != null && (rawFromName in IMAGE_EXTENSIONS || rawFromName in VIDEO_EXTENSIONS)) {
             return rawFromName
         }
 
-        val lowerMime = mimeType?.lowercase()?.substringBefore(';')?.trim() ?: ""
+        val lowerMime = mimeType?.lowercase(Locale.ROOT)?.substringBefore(';')?.trim() ?: ""
         val fromMimeMap = MimeTypeMap.getSingleton()
             .getExtensionFromMimeType(lowerMime)
-            ?.lowercase()
+            ?.lowercase(Locale.ROOT)
             ?.replace(Regex("[^a-z0-9]"), "")
             ?.takeIf { it.length in 1..8 }
         if (fromMimeMap != null) {
@@ -754,10 +804,13 @@ class MediaPickerHandler(private val context: Context) {
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
         val outFile = requireSafeStagingTarget(targetPath)
         outFile.parentFile?.mkdirs()
+        val effectiveCap = (maxDimension?.takeIf { it > 0 } ?: MAX_PREDECODE_DIMENSION)
+            .coerceIn(2, MAX_PREDECODE_DIMENSION)
 
         // Secua Z2 L13 (Tier-1): attempt zero-privilege isolatedProcess pre-decode over read-only/write-only FDs first.
         val isoTmp = File(outFile.parentFile, "${outFile.name}.${System.nanoTime()}.iso.tmp")
         try {
+            var isolatedResult: android.os.Bundle? = null
             openReadOnlyPfd(uriString, uri, isContentUri)?.use { inPfd ->
                 ParcelFileDescriptor.open(
                     isoTmp,
@@ -765,22 +818,24 @@ class MediaPickerHandler(private val context: Context) {
                         ParcelFileDescriptor.MODE_TRUNCATE or
                         ParcelFileDescriptor.MODE_WRITE_ONLY,
                 ).use { outPfd ->
-                    val isolated = MediaIsolationCoordinator.runIsolatedJob(
+                    isolatedResult = MediaIsolationCoordinator.runIsolatedJob(
                         context = context,
                         what = MediaIsolatedWorkerService.MSG_PREDECODE_IMAGE,
                         inputFd = inPfd,
                         outputFd = outPfd,
-                        maxDimension = maxDimension,
+                        maxDimension = effectiveCap,
                     )
-                    if (isolated != null && isoTmp.exists() && isoTmp.length() > 0L) {
-                        if (isoTmp.renameTo(outFile) || (outFile.delete() && isoTmp.renameTo(outFile))) {
-                            return mapOf(
-                                "path" to outFile.absolutePath,
-                                "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
-                                "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
-                            )
-                        }
-                    }
+                }
+            }
+            // Check size and rename only AFTER outPfd is closed so FUSE/sdcardfs metadata is flushed.
+            val isolated = isolatedResult
+            if (isolated != null && isoTmp.exists() && isoTmp.length() > 0L) {
+                if (isoTmp.renameTo(outFile) || (outFile.delete() && isoTmp.renameTo(outFile))) {
+                    return mapOf(
+                        "path" to outFile.absolutePath,
+                        "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
+                        "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
+                    )
                 }
             }
         } catch (_: Throwable) {
@@ -798,22 +853,19 @@ class MediaPickerHandler(private val context: Context) {
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-                if (maxDimension != null && maxDimension > 0) {
-                    val w = info.size.width
-                    val h = info.size.height
-                    val longest = maxOf(w, h)
-                    if (longest > maxDimension) {
-                        val scale = maxDimension.toFloat() / longest.toFloat()
-                        decoder.setTargetSize(
-                            (w * scale).toInt().coerceAtLeast(2),
-                            (h * scale).toInt().coerceAtLeast(2),
-                        )
-                    }
+                val w = info.size.width
+                val h = info.size.height
+                val longest = maxOf(w, h)
+                if (w > 0 && h > 0 && longest > effectiveCap) {
+                    val scale = effectiveCap.toDouble() / longest.toDouble()
+                    decoder.setTargetSize(
+                        (w * scale).toInt().coerceAtLeast(2),
+                        (h * scale).toInt().coerceAtLeast(2),
+                    )
                 }
             }
         } else {
             val decodeOpts = BitmapFactory.Options()
-            val effectiveCap = maxDimension?.takeIf { it > 0 } ?: 8192
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             openInputStream(uriString, uri, isContentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth > 0 && bounds.outHeight > 0) {
@@ -846,9 +898,10 @@ class MediaPickerHandler(private val context: Context) {
                 if (!raw.isRecycled) raw.recycle()
                 throw t
             }
-            if (maxDimension != null && maxDimension > 0 && maxOf(rotated.width, rotated.height) > maxDimension) {
+            val rotLongest = maxOf(rotated.width, rotated.height)
+            if (rotLongest > effectiveCap) {
                 try {
-                    val scale = maxDimension.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
+                    val scale = effectiveCap.toDouble() / rotLongest.toDouble()
                     val scaled = Bitmap.createScaledBitmap(
                         rotated,
                         (rotated.width * scale).toInt().coerceAtLeast(2),
@@ -891,7 +944,7 @@ class MediaPickerHandler(private val context: Context) {
             runCatching { tmpOut.delete() }
             throw t
         } finally {
-            bitmap.recycle()
+            if (!bitmap.isRecycled) bitmap.recycle()
         }
     }
 
@@ -930,7 +983,7 @@ class MediaPickerHandler(private val context: Context) {
                     val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val si = c.getColumnIndex(OpenableColumns.SIZE)
                     if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni)
-                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si).coerceAtLeast(0L)
                 }
             }
         } catch (_: Exception) {}
@@ -1010,10 +1063,10 @@ class MediaPickerHandler(private val context: Context) {
             } else {
                 retriever.setDataSource(requireSafeLocalInputUri(uriString, uri).absolutePath)
             }
-            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-            durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            width = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0).coerceAtLeast(0)
+            height = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0).coerceAtLeast(0)
+            durationMs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
+            rotation = normalizeRotation(retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0)
             val audioMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
             hasAudio = audioMeta != null && audioMeta.equals("yes", ignoreCase = true)
 
@@ -1027,12 +1080,12 @@ class MediaPickerHandler(private val context: Context) {
                     isHdr = true
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Leave defaults when retriever cannot parse exotic containers (FFmpeg handles them)
         } finally {
             try {
                 retriever.release()
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
         }
 
         // Normalize display dimensions according to rotation metadata
@@ -1117,7 +1170,7 @@ class MediaPickerHandler(private val context: Context) {
             openInputStream(uriString, uri, isContentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             width = bounds.outWidth.coerceAtLeast(0)
             height = bounds.outHeight.coerceAtLeast(0)
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
 
         try {
             openInputStream(uriString, uri, isContentUri)?.use { stream ->
@@ -1126,7 +1179,7 @@ class MediaPickerHandler(private val context: Context) {
                     ExifInterface.ORIENTATION_NORMAL,
                 )
             }
-        } catch (_: Exception) {}
+        } catch (_: Throwable) {}
 
         // If BitmapFactory failed to read dimensions (e.g. HEIC/AVIF), read header via ImageDecoder
         var decodeFallbackNeeded = shouldPredecodeImage(displayName, mimeType, exifOrientation)
@@ -1139,12 +1192,17 @@ class MediaPickerHandler(private val context: Context) {
                     ImageDecoder.createSource(requireSafeLocalInputUri(uriString, uri))
                 }
                 val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
-                    width = info.size.width
-                    height = info.size.height
-                    decoder.setTargetSampleSize(16)
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    width = info.size.width.coerceAtLeast(0)
+                    height = info.size.height.coerceAtLeast(0)
+                    decoder.setTargetSize(1, 1)
                 }
-                bmp.recycle()
-            } catch (_: Exception) {}
+                try {
+                    // Header dimensions captured in callback above.
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+            } catch (_: Throwable) {}
         } else if (exifOrientation == ExifInterface.ORIENTATION_ROTATE_90 ||
             exifOrientation == ExifInterface.ORIENTATION_ROTATE_270 ||
             exifOrientation == ExifInterface.ORIENTATION_TRANSPOSE ||
@@ -1156,9 +1214,9 @@ class MediaPickerHandler(private val context: Context) {
         }
 
         val rotationDegrees = when (exifOrientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
+            ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
+            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
             else -> 0
         }
 
@@ -1186,7 +1244,7 @@ class MediaPickerHandler(private val context: Context) {
         ) {
             return true
         }
-        val lowerMime = mimeType.lowercase()
+        val lowerMime = mimeType.lowercase(Locale.ROOT)
         if (lowerMime.contains("heic") ||
             lowerMime.contains("heif") ||
             lowerMime.contains("avif") ||
@@ -1196,7 +1254,7 @@ class MediaPickerHandler(private val context: Context) {
         ) {
             return true
         }
-        val ext = displayName.substringAfterLast('.', "").lowercase()
+        val ext = displayName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return ext in PREDECODE_PREFERRED_EXTENSIONS
     }
 
@@ -1241,18 +1299,11 @@ class MediaPickerHandler(private val context: Context) {
         }
     }
 
-    private fun classifyMediaKind(mimeType: String, fileName: String): String? {
-        val lowerMime = mimeType.lowercase()
-        if (lowerMime.startsWith("image/")) return "image"
-        if (lowerMime.startsWith("video/")) return "video"
-        val ext = fileName.substringAfterLast('.', "").lowercase()
-        if (ext in IMAGE_EXTENSIONS) return "image"
-        if (ext in VIDEO_EXTENSIONS) return "video"
-        return null
-    }
+    private fun classifyMediaKind(mimeType: String, fileName: String): String? =
+        classifyMediaKindStatic(mimeType, fileName)
 
     private fun guessMimeFromName(fileName: String): String {
-        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
     }
 }

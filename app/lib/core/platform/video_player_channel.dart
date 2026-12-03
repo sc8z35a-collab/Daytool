@@ -36,6 +36,20 @@ class VideoPlayerChannel {
 
   static const _channel = MethodChannel('io.github.sc8z35a.daytool/video_player');
 
+  static int _safeInt(Object? raw, int fallback, {int? min}) {
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is double && raw.isFinite) {
+      parsed = raw.toInt();
+    } else {
+      parsed = null;
+    }
+    if (parsed == null) return fallback;
+    if (min != null && parsed < min) return min;
+    return parsed;
+  }
+
   Future<NativeVideoSession> open(String uri) async {
     final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
       'open',
@@ -47,7 +61,7 @@ class VideoPlayerChannel {
         message: '動画プレイヤーを初期化できませんでした。',
       );
     }
-    final textureId = (raw['textureId'] as num?)?.toInt() ?? -1;
+    final textureId = _safeInt(raw['textureId'], -1);
     if (textureId < 0) {
       throw PlatformException(
         code: 'VIDEO_OPEN_INVALID_TEXTURE',
@@ -56,9 +70,9 @@ class VideoPlayerChannel {
     }
     return NativeVideoSession(
       textureId: textureId,
-      width: (raw['width'] as num?)?.toInt() ?? 0,
-      height: (raw['height'] as num?)?.toInt() ?? 0,
-      durationMs: (raw['durationMs'] as num?)?.toInt() ?? 0,
+      width: _safeInt(raw['width'], 0, min: 0),
+      height: _safeInt(raw['height'], 0, min: 0),
+      durationMs: _safeInt(raw['durationMs'], 0, min: 0),
     );
   }
 
@@ -71,9 +85,10 @@ class VideoPlayerChannel {
   }
 
   Future<void> seekTo(int textureId, int positionMs) async {
+    final safePositionMs = positionMs < 0 ? 0 : positionMs;
     await _channel.invokeMethod<void>('seekTo', {
       'textureId': textureId,
-      'positionMs': positionMs,
+      'positionMs': safePositionMs,
     });
   }
 
@@ -98,9 +113,9 @@ class VideoPlayerChannel {
       {'textureId': textureId},
     );
     return NativeVideoStatus(
-      positionMs: (raw?['positionMs'] as num?)?.toInt() ?? 0,
-      durationMs: (raw?['durationMs'] as num?)?.toInt() ?? 0,
-      isPlaying: (raw?['isPlaying'] as bool?) ?? false,
+      positionMs: _safeInt(raw?['positionMs'], 0, min: 0),
+      durationMs: _safeInt(raw?['durationMs'], 0, min: 0),
+      isPlaying: raw?['isPlaying'] == true,
     );
   }
 

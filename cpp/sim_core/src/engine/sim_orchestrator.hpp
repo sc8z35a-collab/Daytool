@@ -58,6 +58,9 @@ public:
     MemoryBudgetTracker& MemoryBudget() { return mem_budget_; }
 
 private:
+    struct EmptyTag {};
+    SimOrchestrator(EmptyTag, SimQualityTier initial_tier, uint32_t sample_rate_hz);
+
     void ApplyBlueprintLocked(const SceneBlueprint& bp);
     TierProfile EffectiveProfileLocked(bool* out_downgraded) const;
     void RefreshMemoryAccountingLocked();

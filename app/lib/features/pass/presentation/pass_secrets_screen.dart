@@ -36,6 +36,11 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
   String? _revealed;
   Timer? _hideTimer;
   bool _loading = true;
+  bool _copying = false;
+  bool _importing = false;
+  bool _disposing = false;
+  int _reloadSeq = 0;
+  int _revealSeq = 0;
   String? _error;
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
 
@@ -48,15 +53,20 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
   }
 
   void _wipe() {
+    _revealSeq++;
+    _reloadSeq++;
     _hideTimer?.cancel();
+    _hideTimer = null;
     _revealed = null;
     _revealedId = null;
     _items = const [];
     _search.clear();
+    if (!_disposing && mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _disposing = true;
     _ctrl.unregisterWiper(_wipe);
     _wipe();
     _search.dispose();
@@ -64,9 +74,10 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
   }
 
   Future<void> _reload() async {
+    final seq = ++_reloadSeq;
     try {
       final list = await ref.read(passChannelProvider).secretsList();
-      if (mounted) {
+      if (mounted && seq == _reloadSeq) {
         setState(() {
           _items = list;
           _loading = false;
@@ -74,7 +85,7 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _reloadSeq) {
         setState(() {
           _error = passErrorMessage(e);
           _loading = false;
@@ -97,22 +108,26 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
 
   Future<void> _reveal(PassSecretSummary s) async {
     if (_revealedId == s.id) {
+      _revealSeq++;
+      _hideTimer?.cancel();
+      _hideTimer = null;
       setState(() {
         _revealedId = null;
         _revealed = null;
       });
       return;
     }
+    final seq = ++_revealSeq;
     try {
       final v = await ref.read(passChannelProvider).secretReveal(s.id);
+      if (!mounted || seq != _revealSeq) return;
       _hideTimer?.cancel();
-      if (!mounted) return;
       setState(() {
         _revealedId = s.id;
         _revealed = v;
       });
       _hideTimer = Timer(const Duration(seconds: 10), () {
-        if (mounted) {
+        if (mounted && seq == _revealSeq) {
           setState(() {
             _revealedId = null;
             _revealed = null;
@@ -120,11 +135,13 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
         }
       });
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && seq == _revealSeq) showPassSnack(context, passErrorMessage(e));
     }
   }
 
   Future<void> _copy(PassSecretSummary s) async {
+    if (_copying) return;
+    _copying = true;
     final channel = ref.read(passChannelProvider);
     try {
       final settings = await channel.settingsGet();
@@ -145,6 +162,8 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
       if (mounted) showPassSnack(context, 'コピーしました（30 秒後に自動消去）');
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      _copying = false;
     }
   }
 
@@ -169,13 +188,20 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
     }
   }
 
+  String _safeFileName(String path) {
+    final parts = path.split(RegExp(r'[/\\]')).where((p) => p.isNotEmpty).toList();
+    return parts.isEmpty ? 'import.txt' : parts.last;
+  }
+
   Future<void> _import() async {
-    final path = await Navigator.of(context).push<String>(
-      DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'text', 'json'}, title: 'TXT / JSON を選択')),
-    );
-    if (path == null || !mounted) return;
+    if (_importing) return;
+    _importing = true;
     Uint8List? bytes;
     try {
+      final path = await Navigator.of(context).push<String>(
+        DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'text', 'json'}, title: 'TXT / JSON を選択')),
+      );
+      if (path == null || !mounted) return;
       bytes = await ref.read(passChannelProvider).readImportFile(path);
       final text = utf8.decode(bytes, allowMalformed: false);
       bytes.fillRange(0, bytes.length, 0);
@@ -183,13 +209,14 @@ class _PassSecretsScreenState extends ConsumerState<PassSecretsScreen> {
       final preview = parsePassImport(path, text);
       if (!mounted) return;
       final done = await Navigator.of(context).push<bool>(
-        DaytoolPageRoute(builder: (_) => PassImportPreviewScreen(preview: preview, fileName: path.split('/').last)),
+        DaytoolPageRoute(builder: (_) => PassImportPreviewScreen(preview: preview, fileName: _safeFileName(path))),
       );
       if (done == true && mounted) await _reload();
     } catch (e) {
       if (mounted) showPassSnack(context, e is FormatException ? 'ファイルを読み取れません（${e.message}）' : passErrorMessage(e));
     } finally {
       bytes?.fillRange(0, bytes.length, 0);
+      _importing = false;
     }
   }
 
@@ -329,6 +356,9 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
   bool _useIme = false;
   bool _saving = false;
+  bool _loadingExisting = false;
+  bool _disposing = false;
+  int _loadSeq = 0;
   String? _error;
 
   @override
@@ -338,17 +368,35 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
     _value.addListener(_rebuild);
     final existing = widget.existing;
     if (existing != null) {
+      _loadingExisting = true;
+      final seq = ++_loadSeq;
       unawaited(ref.read(passChannelProvider).secretReveal(existing.id).then((v) {
-        if (mounted) _value.setText(v);
-      }).catchError((_) {}));
+        if (!mounted || seq != _loadSeq) return;
+        if (_value.isEmpty && _imeValue.text.isEmpty) {
+          if (_useIme) {
+            _imeValue.text = v;
+          } else {
+            _value.setText(v);
+          }
+        }
+        setState(() => _loadingExisting = false);
+      }).catchError((Object e) {
+        if (!mounted || seq != _loadSeq) return;
+        setState(() {
+          _loadingExisting = false;
+          _error = passErrorMessage(e);
+        });
+      }));
     }
   }
 
   void _wipe() {
+    _loadSeq++;
     for (final c in [_title, _user, _url, _notes, _tags, _imeValue]) {
       c.clear();
     }
     _value.clear(notify: false);
+    if (!_disposing && mounted) setState(() => _loadingExisting = false);
   }
 
   void _rebuild() {
@@ -357,6 +405,7 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
 
   @override
   void dispose() {
+    _disposing = true;
     _ctrl.unregisterWiper(_wipe);
     for (final c in [_title, _user, _url, _notes, _tags, _imeValue]) {
       c.clear();
@@ -381,11 +430,14 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
   }
 
   Future<void> _save() async {
-    if (_saving) return;
-    if (_useIme) _value.setText(_imeValue.text);
-    final value = _value.reveal();
-    if (value.isEmpty || value.runes.length > kPassMaxSecretChars || value.contains('\n')) {
+    if (_saving || _loadingExisting) return;
+    final value = _useIme ? _imeValue.text : _value.reveal();
+    if (value.isEmpty || value.runes.length > kPassMaxSecretChars || value.contains('\n') || value.contains('\r')) {
       setState(() => _error = '保護する文字列は1〜$kPassMaxSecretChars文字・改行なしです');
+      return;
+    }
+    if (_useIme && !_value.setText(value)) {
+      setState(() => _error = '保護する文字列が上限を超えています');
       return;
     }
     setState(() {
@@ -437,8 +489,10 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
             const SizedBox(height: 14),
             Row(
               children: [
-                const Text('保護する文字列', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                const Spacer(),
+                const Expanded(
+                  child: Text('保護する文字列', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                ),
+                const SizedBox(width: 8),
                 Text('$chars/$kPassMaxSecretChars', style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: chars > kPassMaxSecretChars ? DaytoolColors.danger : DaytoolColors.inkMuted)),
               ],
             ),
@@ -451,7 +505,7 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
                 onChanged: (_) => setState(() {}),
               )
             else ...[
-              PassSecretDisplay(buffer: _value, hint: 'PASS キーパッドで入力（端末のキーボードは使いません）', maxChars: kPassMaxSecretChars),
+              PassSecretDisplay(buffer: _value, hint: _loadingExisting ? '読み込み中…' : 'PASS キーパッドで入力（端末のキーボードは使いません）', maxChars: kPassMaxSecretChars),
               const SizedBox(height: 8),
               PassSecureKeypad(buffer: _value, maxChars: kPassMaxSecretChars, allowSpace: true),
               Align(
@@ -466,7 +520,7 @@ class _PassSecretEditorSheetState extends ConsumerState<PassSecretEditorSheet> {
             const SizedBox(height: 12),
             FilledButton(
               key: const ValueKey('pass_edit_save'),
-              onPressed: _saving || chars == 0 ? null : _save,
+              onPressed: _saving || _loadingExisting || chars == 0 ? null : _save,
               child: Text(_saving ? '保存中…' : '暗号化して保存'),
             ),
           ],
@@ -490,33 +544,66 @@ class PassImportPreviewScreen extends ConsumerStatefulWidget {
 }
 
 class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScreen> {
+  late final PassController _ctrl = ref.read(passControllerProvider.notifier);
   bool _busy = false;
   bool _overflowSaved = false;
   String? _result;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl.registerWiper(_wipe);
+  }
+
+  void _wipe() {
+    if (mounted) {
+      setState(() {
+        _result = null;
+        _error = null;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.unregisterWiper(_wipe);
+    super.dispose();
+  }
 
   Future<void> _importAccepted() async {
-    setState(() => _busy = true);
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
     try {
       final (imported, skipped) = await ref.read(passChannelProvider).secretsImport([for (final r in widget.preview.accepted) r.toInput()]);
       if (mounted) setState(() => _result = '$imported 件を取り込みました${skipped > 0 ? '（$skipped 件はスキップ）' : ''}');
     } catch (e) {
-      if (mounted) setState(() => _result = passErrorMessage(e));
+      if (mounted) setState(() => _error = passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _saveOverflow() async {
-    setState(() => _busy = true);
+    if (_busy || _overflowSaved) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    Uint8List? bytes;
     try {
       final now = DateTime.now();
       final stamp = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
-      final bytes = Uint8List.fromList(utf8.encode(widget.preview.tooLongAsText()));
+      bytes = utf8.encode(widget.preview.tooLongAsText());
       await ref.read(passChannelProvider).mediaAddText('取り込み超過_$stamp.txt', bytes);
       if (mounted) setState(() => _overflowSaved = true);
     } catch (e) {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
+      bytes?.fillRange(0, bytes.length, 0);
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -540,6 +627,7 @@ class _PassImportPreviewScreenState extends ConsumerState<PassImportPreviewScree
                   key: const ValueKey('pass_import_summary'),
                   style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
+                if (_error != null) ...[const SizedBox(height: 8), PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger)],
                 if (_result != null) ...[const SizedBox(height: 8), PassBanner(icon: Icons.check_circle_outline, text: _result!, color: DaytoolColors.success)],
               ],
             ),

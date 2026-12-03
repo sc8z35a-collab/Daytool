@@ -611,3 +611,145 @@ fn cycle_4_security_regressions() {
     assert!(odoh_encapsulate_query(&[1, 2], &pk, &[0u8; 11]).is_err());
     assert!(ohttp_gateway_roundtrip(1, &sk_bytes, &[0u8; 45], b"x").is_err());
 }
+
+#[test]
+fn fix1200_agent_a_cycle02_mangan_regressions() {
+    // [A-101] Empty userinfo rejected
+    assert!(normalize_and_validate_url("https://@example.com/path", true).is_err());
+    // [A-103] IANA special ranges (AS112, AMT, EID) rejected
+    assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(192, 175, 48, 1))));
+    assert!(is_forbidden_ip(IpAddr::V4(Ipv4Addr::new(192, 31, 196, 1))));
+    assert!(is_forbidden_ip(IpAddr::V6("2001:3::1".parse().unwrap())));
+    assert!(is_forbidden_ip(IpAddr::V6(
+        "2001:4:112::1".parse().unwrap()
+    )));
+    // [A-104] Expanded multi-part public suffixes
+    assert_eq!(
+        approximate_registrable_domain("www.news.example.co.nz"),
+        "example.co.nz"
+    );
+    assert_eq!(
+        approximate_registrable_domain("docs.example.com.sg"),
+        "example.com.sg"
+    );
+
+    // [A-105][A-106] DNS response qdcount==0 rejected and duplicate IPs deduplicated
+    let mut bad_qd = vec![0u8; 12];
+    bad_qd[2] = 0x81; // QR=1
+    assert!(parse_dns_response_ips(&bad_qd).is_err());
+
+    let mut dup_resp = build_dns_query("example.com", DNS_TYPE_A).unwrap();
+    dup_resp[2] = 0x81;
+    dup_resp[3] = 0x80;
+    dup_resp[7] = 2; // ANCOUNT=2
+    for _ in 0..2 {
+        dup_resp.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184, 216,
+            34,
+        ]);
+    }
+    let ips = parse_dns_response_ips(&dup_resp).unwrap();
+    assert_eq!(ips.len(), 1);
+
+    // [A-115][A-116][A-117] Airlock empty first title skipped, quoted '>' handled, single-quoted href & hex entities decoded
+    let html = r#"<html><head><title></title><title data-x="a>b">Real &#x26; Clean</title></head><body><A HREF='https://example.com/a'>Go</A></body></html>"#;
+    let doc = sanitize_for_airlock("https://example.com/", html).unwrap();
+    assert_eq!(doc.title, "Real & Clean");
+    assert_eq!(doc.links.len(), 1);
+    assert_eq!(doc.links[0].url, "https://example.com/a");
+
+    // [A-118] Adblock rejects control chars
+    let ab_eng = ManganAdblockEngine::new(None).unwrap();
+    assert!(ab_eng
+        .check_network(
+            "https://example.com/\r\n",
+            "https://example.com/",
+            "document"
+        )
+        .is_err());
+    assert!(ManganAdblockEngine::new(Some("||bad.example^\x07")).is_err());
+
+    // [A-119][A-120][A-121] Reranker path boundary (/blog != /blogger), uppercase scheme, control char stripping
+    let rr = rerank_results(
+        &[
+            RawSearchResult {
+                title: "Blog\x07Post".into(),
+                url: "https://example.com/blog/post".into(),
+                snippet: "s\x01n".into(),
+                engine: "br\x02ave".into(),
+                rank_index: 1,
+            },
+            RawSearchResult {
+                title: "Blogger".into(),
+                url: "https://example.com/blogger".into(),
+                snippet: "ok".into(),
+                engine: "brave".into(),
+                rank_index: 2,
+            },
+        ],
+        "HTTPS://example.com/blog\n",
+        true,
+    );
+    assert_eq!(rr.hidden_count, 1);
+    assert_eq!(rr.results.len(), 1);
+    assert_eq!(rr.results[0].url, "https://example.com/blogger");
+
+    // [A-122][A-123] ThreatHash rejects unparseable URL, strips default :443, and rejects "+a" hex prefix
+    let mut store = LocalThreatHashStore::new();
+    assert!(store.insert_url("not a url").is_err());
+    assert!(store
+        .load_feed_lines("sha256p:+a000000000000000000000000000000")
+        .is_err());
+    store
+        .load_feed_lines("URL:HTTPS://evil.example:443/phish")
+        .unwrap();
+    assert!(
+        store
+            .check("evil.example", Some("https://evil.example/phish"))
+            .blocked
+    );
+
+    // [A-124][A-125][A-126] Oblivious invalid BHTTP status, CRLF header, zero PK, redacted Debug
+    assert!(encode_bhttp_response(&BhttpResponse {
+        status: 99,
+        headers: vec![],
+        body: vec![],
+    })
+    .is_err());
+    assert!(mangan_core::oblivious::hpke_setup_base_sender(&[0u8; 32], b"info").is_err());
+    let sk_bytes = [0x44u8; 32];
+    let sk = StaticSecret::from(sk_bytes);
+    let pk = *PublicKey::from(&sk).as_bytes();
+    let (_, st) = ohttp_encapsulate_request(1, &pk, b"hello").unwrap();
+    assert!(format!("{st:?}").contains("redacted"));
+
+    // [A-109][A-111] Self-proxy loopback target fails closed & tab in request line rejected
+    let ab = Arc::new(RwLock::new(ManganAdblockEngine::new(None).unwrap()));
+    let th = Arc::new(RwLock::new(LocalThreatHashStore::new()));
+    let mut proxy = LoopbackConnectProxy::start(ab, th, UpstreamMode::FailClosed).unwrap();
+    let self_port = proxy.port();
+    proxy.set_upstream_mode(UpstreamMode::HttpConnectProxy {
+        host: "127.0.0.1".into(),
+        port: self_port,
+    });
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", self_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"CONNECT\texample.com:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap_or(0);
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("400 Bad Request"));
+    }
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", self_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = s.read(&mut buf).unwrap_or(0);
+        // Self-proxy mode must have been downgraded to FailClosed -> 503
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("503 Service Unavailable"));
+    }
+    proxy.stop();
+}

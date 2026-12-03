@@ -140,7 +140,9 @@ class ExportServiceChannel {
     try {
       await _methodChannel.invokeMethod<void>('finishActivity');
     } catch (_) {
-      await SystemNavigator.pop();
+      try {
+        await SystemNavigator.pop();
+      } catch (_) {}
     }
   }
 
@@ -163,11 +165,17 @@ class ExportServiceChannel {
         message: 'MediaStore への保存結果が取得できませんでした。',
       );
     }
+    final rawUri = raw['uri'];
+    final rawDisplay = raw['displayName'];
+    final rawRelPath = raw['relativePath'];
+    final rawSize = raw['sizeBytes'];
+    final parsedSize = rawSize is num && rawSize.isFinite ? rawSize.toInt() : 0;
     return SavedVideoResult(
-      uri: (raw['uri'] as String?) ?? '',
-      displayName: (raw['displayName'] as String?) ?? displayName,
-      relativePath: (raw['relativePath'] as String?) ?? 'Movies/DAYTOOL/$displayName',
-      sizeBytes: (raw['sizeBytes'] as num?)?.toInt() ?? 0,
+      uri: rawUri is String ? rawUri : '',
+      displayName: rawDisplay is String && rawDisplay.isNotEmpty ? rawDisplay : displayName,
+      relativePath:
+          rawRelPath is String && rawRelPath.isNotEmpty ? rawRelPath : 'Movies/DAYTOOL/$displayName',
+      sizeBytes: parsedSize < 0 ? 0 : parsedSize,
     );
   }
 }

@@ -149,7 +149,7 @@ class FileSizePredictor {
     required double totalDurationSec,
     required int totalFrames,
   }) {
-    if (totalDurationSec <= 0 || totalFrames <= 0) {
+    if (!totalDurationSec.isFinite || totalDurationSec <= 0 || totalFrames <= 0) {
       return PredictedFileSize(
         totalBytes: 0,
         videoPayloadBytes: 0,
@@ -199,7 +199,16 @@ class FileSizePredictor {
     SelectedEncoder? encoder,
     SizeCalibrationProfile calibration = SizeCalibrationProfile.uncalibrated,
   }) {
-    if (totalDurationSec <= 0 || totalFrames <= 0 || clips.isEmpty) {
+    final safeCalFactor =
+        calibration.factor.isFinite && calibration.factor > 0
+            ? calibration.factor.clamp(0.1, 10.0)
+            : 1.0;
+    final safeCalSamples = math.max(0, calibration.sampleCount);
+
+    if (!totalDurationSec.isFinite ||
+        totalDurationSec <= 0 ||
+        totalFrames <= 0 ||
+        clips.isEmpty) {
       return PredictedFileSize(
         totalBytes: 0,
         videoPayloadBytes: 0,
@@ -207,13 +216,13 @@ class FileSizePredictor {
         containerOverheadBytes: 0,
         effectiveVideoBitrateBps: settings.effectiveVideoBitrateBps(dimensions),
         effectiveAudioBitrateBps: settings.effectiveAudioBitrateBps(dimensions),
-        calibrationFactor: calibration.factor,
-        calibrationSamples: calibration.sampleCount,
+        calibrationFactor: safeCalFactor,
+        calibrationSamples: safeCalSamples,
       );
     }
 
-    final targetVideoBps = settings.effectiveVideoBitrateBps(dimensions);
-    final targetAudioBps = settings.effectiveAudioBitrateBps(dimensions);
+    final targetVideoBps = math.max(1, settings.effectiveVideoBitrateBps(dimensions));
+    final targetAudioBps = math.max(0, settings.effectiveAudioBitrateBps(dimensions));
     final overhead =
         _overheads[settings.format.container] ?? _overheads['mp4']!;
 
@@ -266,7 +275,9 @@ class FileSizePredictor {
       // and saturates on high BPP targets.
       final pixelsPerSec = math.max(
         1.0,
-        dimensions.width * dimensions.height * settings.fps.toDouble(),
+        math.max(1, dimensions.width).toDouble() *
+            math.max(1, dimensions.height).toDouble() *
+            math.max(1, settings.fps).toDouble(),
       );
       final bpp = targetVideoBps / pixelsPerSec;
       // High-BPP saturation damper (> 0.25 bpp on H.264/HEVC rarely uses 100% of requested ceiling)
@@ -318,12 +329,12 @@ class FileSizePredictor {
     final uncalibratedTotal = math.max(1, scaledPayload + indexBytes);
     final calibratedTotal = math.max(
       1,
-      (uncalibratedTotal * calibration.factor).round(),
+      (uncalibratedTotal * safeCalFactor).round(),
     );
 
     final videoBytes = math.max(
       0,
-      (rawVideoBytes * calibration.factor).floor(),
+      (rawVideoBytes * safeCalFactor).floor(),
     );
     final audioBytes = math.max(0, rawAudioBytes.floor());
     final overheadBytes = math.max(
@@ -332,20 +343,21 @@ class FileSizePredictor {
     );
 
     // Narrow uncertainty band as device-specific calibration samples grow
-    final tunedUncertainty = calibration.sampleCount > 0
+    final tunedUncertainty = safeCalSamples > 0
         ? (uncertaintyPct *
-              (1.0 -
-                  (calibration.sampleCount / (calibration.sampleCount + 6.0)) *
-                      0.45))
+              (1.0 - (safeCalSamples / (safeCalSamples + 6.0)) * 0.45))
         : uncertaintyPct;
     final minRange = (calibratedTotal * (1.0 - tunedUncertainty)).round().clamp(
       1,
       calibratedTotal,
     );
-    final maxRange = (calibratedTotal * (1.0 + tunedUncertainty)).round();
+    final maxRange = math.max(
+      calibratedTotal,
+      (calibratedTotal * (1.0 + tunedUncertainty)).round(),
+    );
 
-    final confidenceLabel = calibration.sampleCount > 0
-        ? '端末学習補正済 (${calibration.sampleCount}件)'
+    final confidenceLabel = safeCalSamples > 0
+        ? '端末学習補正済 ($safeCalSamples件)'
         : (isStrictSwCbr ? '高精度 CBR モデル' : 'エンコーダ特性モデル');
 
     return PredictedFileSize(
@@ -359,8 +371,8 @@ class FileSizePredictor {
       effectiveAudioBitrateBps: effectiveAudioBps,
       minRangeBytes: minRange,
       maxRangeBytes: maxRange,
-      calibrationFactor: calibration.factor,
-      calibrationSamples: calibration.sampleCount,
+      calibrationFactor: safeCalFactor,
+      calibrationSamples: safeCalSamples,
       confidenceLabel: confidenceLabel,
     );
   }

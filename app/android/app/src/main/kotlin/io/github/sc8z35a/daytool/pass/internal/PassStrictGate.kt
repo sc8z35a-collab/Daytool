@@ -117,7 +117,7 @@ object PassStrictGate {
             reasons += "ハードウェア証明の検証に失敗しました" +
                 (f.attestationTrustDetail.takeIf { it.isNotBlank() }?.let { "（$it）" } ?: "")
         }
-        if (f.attestationAvailable && f.attestedBootState != "VERIFIED" && f.attestedBootState != "UNKNOWN") {
+        if (f.attestationAvailable && f.attestedBootState != "VERIFIED") {
             reasons += "ハードウェアが検証済みでない OS 起動を報告しています（${f.attestedBootState}）"
         }
         if (f.attestationRevoked) {

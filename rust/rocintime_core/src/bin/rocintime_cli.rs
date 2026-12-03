@@ -31,6 +31,17 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_CLI_WASM_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CLI_JSON_BYTES: u64 = 1024 * 1024;
 const MAX_CLI_RECOVERY_BYTES: u64 = 64 * 1024;
+const MAX_CLI_COPY_INPUTS: usize = 32;
+
+struct ZeroizingSheet([String; 4]);
+
+impl Drop for ZeroizingSheet {
+    fn drop(&mut self) {
+        for s in &mut self.0 {
+            s.zeroize();
+        }
+    }
+}
 
 fn usage() {
     eprintln!(
@@ -48,13 +59,27 @@ fn usage() {
 }
 
 fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    use std::io::Read as _;
+
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
     if meta.len() > max_bytes {
         return Err(format!(
             "{label} exceeds maximum allowed size ({max_bytes} bytes)"
         ));
     }
-    fs::read(path).map_err(|e| e.to_string())
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    if (out.len() as u64) > max_bytes {
+        return Err(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        ));
+    }
+    Ok(out)
 }
 
 fn read_bounded_string(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
@@ -304,8 +329,8 @@ fn cmd_scrub(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    if inputs.is_empty() {
-        return Err("at least one --in required".into());
+    if inputs.is_empty() || inputs.len() > MAX_CLI_COPY_INPUTS {
+        return Err("number of --in paths out of bounds (1..=32)".into());
     }
     let out_p = out_path.ok_or("missing --out")?;
     let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
@@ -371,8 +396,8 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    if inputs.is_empty() {
-        return Err("missing --in".into());
+    if inputs.is_empty() || inputs.len() > MAX_CLI_COPY_INPUTS {
+        return Err("number of --in paths out of bounds (1..=32)".into());
     }
     if passphrase.is_some() && recovery_file.is_some() {
         return Err("cannot combine --passphrase and --recovery-file".into());
@@ -383,7 +408,7 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
         .map_err(|_| "--sig-hex must decode to 48 bytes")?;
     let out_d = out_dir.ok_or("missing --out-dir")?;
 
-    let mut sheet_lines: Option<[String; 4]> = if let Some(rf) = recovery_file {
+    let sheet_lines: Option<ZeroizingSheet> = if let Some(rf) = recovery_file {
         let text = Zeroizing::new(read_bounded_string(
             &rf,
             MAX_CLI_RECOVERY_BYTES,
@@ -401,12 +426,12 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
             }
             return Err("recovery file must contain exactly 4 lines".into());
         }
-        let arr = [
+        let arr = ZeroizingSheet([
             lines[0].clone(),
             lines[1].clone(),
             lines[2].clone(),
             lines[3].clone(),
-        ];
+        ]);
         for l in &mut lines {
             l.zeroize();
         }
@@ -416,7 +441,7 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
     };
 
     let secret = if let Some(ref lines) = sheet_lines {
-        UnlockSecret::RecoverySheet(lines)
+        UnlockSecret::RecoverySheet(&lines.0)
     } else if let Some(ref pw) = passphrase {
         UnlockSecret::Passphrase(pw.as_bytes())
     } else {
@@ -424,7 +449,7 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
     };
 
     let refs: Vec<&Path> = inputs.iter().map(PathBuf::as_path).collect();
-    let unlock_res = unlock_files_streaming(
+    let unlocked = unlock_files_streaming(
         &refs,
         &sig_bytes,
         secret,
@@ -432,13 +457,8 @@ fn cmd_unlock(args: &[String]) -> Result<(), String> {
         pk_override,
         &out_d,
         None,
-    );
-    if let Some(ref mut arr) = sheet_lines {
-        for s in arr.iter_mut() {
-            s.zeroize();
-        }
-    }
-    let unlocked = unlock_res.map_err(|e| e.to_string())?;
+    )
+    .map_err(|e| e.to_string())?;
 
     println!(
         "{}",
@@ -538,11 +558,7 @@ fn cmd_sign_wasm(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let sp = seed_path.ok_or("missing --seed")?;
-    let seed_meta = fs::metadata(&sp).map_err(|e| e.to_string())?;
-    if seed_meta.len() != DUAL_PQ_PACKED_SEED_LEN as u64 {
-        return Err("seed file must be exactly 80 bytes".into());
-    }
-    let raw_seed = Zeroizing::new(fs::read(&sp).map_err(|e| e.to_string())?);
+    let raw_seed = Zeroizing::new(read_bounded(&sp, DUAL_PQ_PACKED_SEED_LEN as u64, "--seed")?);
     if raw_seed.len() != DUAL_PQ_PACKED_SEED_LEN {
         return Err("seed file must be exactly 80 bytes".into());
     }
@@ -627,8 +643,16 @@ fn cmd_verify_wasm(args: &[String]) -> Result<(), String> {
     let expected_sha = sig_val["wasm_sha512_hex"]
         .as_str()
         .ok_or("missing wasm_sha512_hex")?;
+    if expected_sha.len() != 128 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid wasm_sha512_hex".into());
+    }
+    let expected_sha_lower = expected_sha.to_ascii_lowercase();
     let actual_sha: [u8; 64] = Sha512::digest(&wasm).into();
-    if hex_encode(&actual_sha) != expected_sha {
+    let actual_sha_hex = hex_encode(&actual_sha);
+    if !daytool_crypto_common::secure::ct_eq(
+        actual_sha_hex.as_bytes(),
+        expected_sha_lower.as_bytes(),
+    ) {
         return Err("WASM SHA-512 mismatch".into());
     }
 

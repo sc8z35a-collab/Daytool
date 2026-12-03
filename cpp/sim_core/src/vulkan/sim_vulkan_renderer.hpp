@@ -20,6 +20,7 @@ public:
 
     bool LoadPipelineCacheBytes(const uint8_t* bytes, size_t len);
     std::vector<uint8_t> ExportPipelineCacheBytes() const;
+    uint64_t EstimatedMemoryBytes() const { return pipeline_cache_blob_.capacity(); }
 
     void NotifyDeviceLostAndRecover();
     uint32_t DeviceLostRecoveries() const { return device_lost_recoveries_; }

@@ -28,7 +28,7 @@ String? formatLoggedAudio(String? codecId, int audioBitrateBps) {
   final codec = TargetAudioCodec.fromId(codecId);
   if (codec == null) return null;
   if (!codec.hasAudioTrack) return '音声なし';
-  if (codec.isLossless) return codec.label;
+  if (codec.isLossless || audioBitrateBps <= 0) return codec.label;
   return '${codec.label} ${(audioBitrateBps / 1000).round()}k';
 }
 
@@ -57,9 +57,12 @@ class ExportLogsScreen extends ConsumerWidget {
     final body = logsAsync.when(
       loading: () => const Center(child: CircularProgressIndicator(strokeWidth: 1.5)),
       error: (err, _) => Center(
-        child: Text(
-          '読み込みエラー: $err',
-          style: const TextStyle(color: DaytoolColors.danger, fontSize: 13),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            '読み込みエラー: $err',
+            style: const TextStyle(color: DaytoolColors.danger, fontSize: 13),
+          ),
         ),
       ),
       data: (logs) {
@@ -87,7 +90,7 @@ class ExportLogsScreen extends ConsumerWidget {
 
     return Scaffold(
       appBar: AppBar(title: const Text('書き出しログ')),
-      body: body,
+      body: SafeArea(child: body),
     );
   }
 }
@@ -95,7 +98,19 @@ class ExportLogsScreen extends ConsumerWidget {
 class _ExportLogTile extends ConsumerWidget {
   const _ExportLogTile({super.key, required this.log});
 
+  static const int _maxEpochMs = 8640000000000000;
+  static final DateFormat _dateFmt = DateFormat('MM/dd HH:mm');
+
   final ExportLogsTableData log;
+
+  static String _formatStartedAt(int epochMs) {
+    if (epochMs < -_maxEpochMs || epochMs > _maxEpochMs) return '—';
+    try {
+      return _dateFmt.format(DateTime.fromMillisecondsSinceEpoch(epochMs));
+    } catch (_) {
+      return '—';
+    }
+  }
 
   /// The trash icon deleted at once (also from the other devices, via sync) with a
   /// 24 px target and no way back; a database error became a false crash report.
@@ -145,15 +160,24 @@ class _ExportLogTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final dateFmt = DateFormat('MM/dd HH:mm');
-    final started = DateTime.fromMillisecondsSinceEpoch(log.startedAt);
+    final startedLabel = _formatStartedAt(log.startedAt);
+    final safeElapsedMs = log.elapsedMs < 0 ? 0 : log.elapsedMs;
+    final rawName = log.outputDisplayName?.trim();
+    final title = (rawName != null && rawName.isNotEmpty)
+        ? rawName
+        : '${log.videoCodec.toUpperCase()} (${log.container.toUpperCase()})';
 
     String? diffLabel;
-    if (log.actualSizeBytes != null && log.predictedSizeBytes > 0) {
-      final diffPct =
+    if (log.actualSizeBytes != null &&
+        log.actualSizeBytes! >= 0 &&
+        log.predictedSizeBytes > 0) {
+      var diffPct =
           ((log.actualSizeBytes! - log.predictedSizeBytes) / log.predictedSizeBytes) * 100;
-      final sign = diffPct >= 0 ? '+' : '';
-      diffLabel = '$sign${diffPct.toStringAsFixed(1)}%';
+      if (diffPct.isFinite) {
+        if (diffPct.abs() < 0.05) diffPct = 0.0;
+        final sign = diffPct >= 0 ? '+' : '';
+        diffLabel = '$sign${diffPct.toStringAsFixed(1)}%';
+      }
     }
 
     final statusIcon = switch (log.status) {
@@ -183,14 +207,15 @@ class _ExportLogTile extends ConsumerWidget {
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  log.outputDisplayName ?? '${log.videoCodec.toUpperCase()} (${log.container.toUpperCase()})',
+                  title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
               ),
+              const SizedBox(width: 6),
               Text(
-                dateFmt.format(started),
+                startedLabel,
                 style: DaytoolTheme.monoNumeric.copyWith(
                   fontSize: 11,
                   color: DaytoolColors.inkMuted,
@@ -220,11 +245,13 @@ class _ExportLogTile extends ConsumerWidget {
               _MetricChip(log.encoderBackend == 'hw_mediacodec' ? 'HW' : 'SW'),
               if (formatLoggedAudio(log.audioCodec, log.audioBitrateBps) case final audio?)
                 _MetricChip(audio),
-              _MetricChip('${(log.elapsedMs / 1000).toStringAsFixed(1)}s処理'),
+              _MetricChip('${(safeElapsedMs / 1000).toStringAsFixed(1)}s処理'),
             ],
           ),
           const SizedBox(height: 8),
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 4,
             children: [
               Text(
                 '予測 ${formatBytesCompact(log.predictedSizeBytes)}',
@@ -233,7 +260,6 @@ class _ExportLogTile extends ConsumerWidget {
                   color: DaytoolColors.inkSecondary,
                 ),
               ),
-              const SizedBox(width: 10),
               Text(
                 '実測 ${log.actualSizeBytes != null ? formatBytesCompact(log.actualSizeBytes!) : '—'}',
                 style: DaytoolTheme.monoNumeric.copyWith(
@@ -241,8 +267,7 @@ class _ExportLogTile extends ConsumerWidget {
                   color: DaytoolColors.ink,
                 ),
               ),
-              if (diffLabel != null) ...[
-                const SizedBox(width: 8),
+              if (diffLabel != null)
                 Text(
                   '($diffLabel)',
                   style: DaytoolTheme.monoNumeric.copyWith(
@@ -250,7 +275,6 @@ class _ExportLogTile extends ConsumerWidget {
                     color: DaytoolColors.inkSecondary,
                   ),
                 ),
-              ],
             ],
           ),
           if (log.errorMessage != null && log.errorMessage!.isNotEmpty) ...[

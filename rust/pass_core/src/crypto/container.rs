@@ -122,6 +122,13 @@ fn aad(uuid: &[u8; 16], idx: u64, is_final: bool, stored_len: u32) -> [u8; 39] {
     a
 }
 
+fn validate_root_dek(root_dek: &[u8]) -> Result<()> {
+    if root_dek.len() < 32 || root_dek.iter().all(|&b| b == 0) {
+        return Err(PassError::InvalidInput("invalid container root key".into()));
+    }
+    Ok(())
+}
+
 /// Streaming encryptor. Feed plaintext with [`write`](Self::write); [`finish`](Self::finish)
 /// writes the final (padded) record.
 pub struct ContainerWriter<W: Write> {
@@ -136,6 +143,7 @@ pub struct ContainerWriter<W: Write> {
 impl<W: Write> ContainerWriter<W> {
     /// Writes the header of a new container.
     pub fn create(mut w: W, root_dek: &[u8], item_uuid: [u8; 16]) -> Result<Self> {
+        validate_root_dek(root_dek)?;
         let header = ContainerHeader::new(item_uuid)?;
         w.write_all(&header.to_bytes())?;
         Ok(Self::with_header(w, root_dek, header, 0))
@@ -182,14 +190,22 @@ impl<W: Write> ContainerWriter<W> {
                 self.flush_chunk(false)?;
             }
             let take = (CHUNK - self.pending.len()).min(data.len());
+            let new_plain = self
+                .plain_written
+                .checked_add(take as u64)
+                .ok_or(PassError::Crypto("container plaintext length overflow"))?;
             self.pending.extend_from_slice(&data[..take]);
-            self.plain_written = self.plain_written.saturating_add(take as u64);
+            self.plain_written = new_plain;
             data = &data[take..];
         }
         Ok(())
     }
 
     fn flush_chunk(&mut self, is_final: bool) -> Result<()> {
+        let next_after = self
+            .next_idx
+            .checked_add(1)
+            .ok_or(PassError::Crypto("chunk index overflow"))?;
         let real_len = self.pending.len();
         let stored_len = if is_final {
             (real_len + 4).div_ceil(PAGE).max(1) * PAGE
@@ -201,13 +217,13 @@ impl<W: Write> ContainerWriter<W> {
             self.pending.resize(stored_len - 4, 0);
             self.pending
                 .extend_from_slice(&(real_len as u32).to_be_bytes());
-            let chunk_salt: [u8; 16] = random_array()?;
+            let chunk_salt = Zeroizing::new(random_array::<16>()?);
             let idx = self.next_idx;
             let key = chunk_key(&self.item_key, &chunk_salt, idx);
             let a = aad(&self.header.item_uuid, idx, is_final, stored_len as u32);
             key.seal_in_place(idx, &a, &mut self.pending)?;
             let mut rec_hdr = [0u8; REC_HDR];
-            rec_hdr[..16].copy_from_slice(&chunk_salt);
+            rec_hdr[..16].copy_from_slice(chunk_salt.as_slice());
             rec_hdr[16] = is_final as u8;
             rec_hdr[17..21].copy_from_slice(&(stored_len as u32).to_be_bytes());
             self.w.write_all(&rec_hdr)?;
@@ -216,10 +232,7 @@ impl<W: Write> ContainerWriter<W> {
         })();
         self.pending.zeroize();
         res?;
-        self.next_idx = self
-            .next_idx
-            .checked_add(1)
-            .ok_or(PassError::Crypto("chunk index overflow"))?;
+        self.next_idx = next_after;
         Ok(())
     }
 
@@ -260,6 +273,7 @@ pub struct ContainerReader<R: Read + Seek> {
 
 impl<R: Read + Seek> ContainerReader<R> {
     pub fn open(mut r: R, root_dek: &[u8]) -> Result<Self> {
+        validate_root_dek(root_dek)?;
         let file_len = r.seek(SeekFrom::End(0))?;
         if file_len < HEADER_LEN + MIN_FINAL_REC {
             return Err(PassError::Tampered("container too short".into()));
@@ -287,8 +301,17 @@ impl<R: Read + Seek> ContainerReader<R> {
             let mut rh = [0u8; REC_HDR];
             r.read_exact(&mut rh)?;
             let stored = u32::from_be_bytes([rh[17], rh[18], rh[19], rh[20]]) as u64;
-            if rh[16] == 1 && stored + (REC_HDR + DUAL_OVERHEAD) as u64 == rem {
-                found = Some(full_before + 1);
+            let aligned_final = stored % (PAGE as u64) == 0
+                && (PAGE as u64..=MAX_FINAL_STORED as u64).contains(&stored);
+            let total_matches = stored
+                .checked_add((REC_HDR + DUAL_OVERHEAD) as u64)
+                .is_some_and(|t| t == rem);
+            if rh[16] == 1 && aligned_final && total_matches {
+                found = Some(
+                    full_before
+                        .checked_add(1)
+                        .ok_or_else(|| PassError::Tampered("chunk count overflow".into()))?,
+                );
                 break;
             }
         }
@@ -351,7 +374,7 @@ impl<R: Read + Seek> ContainerReader<R> {
         if bad_len {
             return Err(PassError::Tampered(format!("chunk {idx} length")));
         }
-        let mut chunk_salt = [0u8; 16];
+        let mut chunk_salt = Zeroizing::new([0u8; 16]);
         chunk_salt.copy_from_slice(&rh[..16]);
         let mut buf = Zeroizing::new(vec![0u8; stored + DUAL_OVERHEAD]);
         self.r.read_exact(&mut buf)?;
@@ -444,6 +467,7 @@ pub fn open_bytes(
     bytes: &[u8],
     expected_uuid: Option<[u8; 16]>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_INLINE_BYTES: usize = 128 * 1024 * 1024;
     let mut reader = ContainerReader::open(std::io::Cursor::new(bytes), root_dek)?;
     if let Some(u) = expected_uuid {
         if reader.header().item_uuid != u {
@@ -452,7 +476,16 @@ pub fn open_bytes(
             ));
         }
     }
-    let mut out = Zeroizing::new(Vec::with_capacity(reader.plaintext_len() as usize));
+    let plain_len = usize::try_from(reader.plaintext_len())
+        .map_err(|_| PassError::Format("inline container too large".into()))?;
+    if plain_len > MAX_INLINE_BYTES {
+        return Err(PassError::Format(
+            "inline container exceeds memory cap".into(),
+        ));
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    out.try_reserve_exact(plain_len)
+        .map_err(|_| PassError::Format("inline container allocation failed".into()))?;
     reader.for_each_chunk(|c| {
         out.extend_from_slice(c);
         Ok(())

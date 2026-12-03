@@ -17,6 +17,7 @@ import io.github.sc8z35a.daytool.MainActivity
 import io.github.sc8z35a.daytool.R
 import io.github.sc8z35a.daytool.diagnostics.CrashRecorder
 import io.github.sc8z35a.daytool.rocintime.jni.RocinTimeNativeBridge
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android 16/17 (`targetSdk = 36`) compliant `mediaProcessing` Foreground Service for long-running
@@ -37,6 +38,10 @@ class RocinTimeForegroundService : Service() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_PROGRESS = "progress"
+        private const val EXTRA_GENERATION = "session_generation"
+
+        private val sessionGeneration = AtomicLong(0L)
+        private val notificationLock = Any()
 
         @Volatile
         var isForegroundActive: Boolean = false
@@ -99,6 +104,7 @@ class RocinTimeForegroundService : Service() {
             progress: Int,
         ): Notification {
             val launchIntent = Intent(context, MainActivity::class.java).apply {
+                setPackage(context.packageName)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             }
             val contentPi = PendingIntent.getActivity(
@@ -134,40 +140,51 @@ class RocinTimeForegroundService : Service() {
         fun startSafely(context: Context, title: String, subtitle: String): Boolean {
             return try {
                 ensureChannel(context)
+                val gen = sessionGeneration.incrementAndGet()
                 val intent = Intent(context, RocinTimeForegroundService::class.java).apply {
                     action = ACTION_START
                     putExtra(EXTRA_TITLE, title)
                     putExtra(EXTRA_SUBTITLE, subtitle)
                     putExtra(EXTRA_PROGRESS, 0)
+                    putExtra(EXTRA_GENERATION, gen)
                 }
                 val started = context.startService(intent) != null
                 if (!started) {
-                    isForegroundActive = false
+                    synchronized(notificationLock) {
+                        isForegroundActive = false
+                    }
                 }
                 started
             } catch (t: Throwable) {
-                isForegroundActive = false
+                synchronized(notificationLock) {
+                    isForegroundActive = false
+                }
                 CrashRecorder.recordNonFatal(context, "rocintime_fgs_start_fallback", t)
                 false
             }
         }
 
         fun updateProgressSafely(context: Context, title: String, subtitle: String, progress: Int) {
-            if (!isForegroundActive) return
-            runCatching {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                    ?: return
-                nm.notify(NOTIFICATION_ID, buildNotification(context, title, subtitle, progress))
+            synchronized(notificationLock) {
+                if (!isForegroundActive) return
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        ?: return
+                    nm.notify(NOTIFICATION_ID, buildNotification(context, title, subtitle, progress))
+                }
             }
         }
 
         fun stopSafely(context: Context) {
-            isForegroundActive = false
-            runCatching { context.stopService(Intent(context, RocinTimeForegroundService::class.java)) }
-            runCatching {
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                nm?.cancel(NOTIFICATION_ID)
+            sessionGeneration.incrementAndGet()
+            synchronized(notificationLock) {
+                isForegroundActive = false
+                runCatching {
+                    val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIFICATION_ID)
+                }
             }
+            runCatching { context.stopService(Intent(context, RocinTimeForegroundService::class.java)) }
         }
     }
 
@@ -181,70 +198,104 @@ class RocinTimeForegroundService : Service() {
             if (!isForegroundActive) stopSelf(startId)
             return START_NOT_STICKY
         }
+        val intentGen = intent.getLongExtra(EXTRA_GENERATION, -1L)
+        if (intentGen != sessionGeneration.get()) {
+            if (!isForegroundActive) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val title = intent.getStringExtra(EXTRA_TITLE) ?: "Rocin'Time 処理中"
         val subtitle = intent.getStringExtra(EXTRA_SUBTITLE) ?: "暗号化ストリーム実行中..."
         val progress = intent.getIntExtra(EXTRA_PROGRESS, 0)
         ensureChannel(this)
         val notification = buildNotification(this, title, subtitle, progress)
-        val promoted = try {
-            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        val promoted = synchronized(notificationLock) {
+            if (intentGen != sessionGeneration.get()) {
+                false
             } else {
-                0
+                try {
+                    val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+                    } else {
+                        0
+                    }
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                    isForegroundActive = true
+                    true
+                } catch (t: Throwable) {
+                    isForegroundActive = false
+                    CrashRecorder.recordNonFatal(this, "rocintime_fgs_promote_failed", t)
+                    false
+                }
             }
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
-            isForegroundActive = true
-            true
-        } catch (t: Throwable) {
-            isForegroundActive = false
-            CrashRecorder.recordNonFatal(this, "rocintime_fgs_promote_failed", t)
-            false
         }
         if (!promoted) {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        acquireWakeLock()
+        acquireWakeLock(intentGen)
         return START_NOT_STICKY
+    }
+
+    private fun handleTimeout(startId: Int, fgsType: Int) {
+        sessionGeneration.incrementAndGet()
+        try {
+            if (RocinTimeNativeBridge.isLoaded) {
+                runCatching { RocinTimeNativeBridge.nativeRequestCancel() }
+            }
+            runCatching { onTimeoutCallback?.invoke(fgsType) }
+        } finally {
+            synchronized(notificationLock) {
+                isForegroundActive = false
+                runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                runCatching {
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                    nm?.cancel(NOTIFICATION_ID)
+                }
+            }
+            releaseWakeLock()
+            runCatching { stopSelf(startId) }
+        }
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleTimeout(startId, 0)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15/16/17 mandatory mediaProcessing timeout handler: cooperatively cancel native
         // work and terminate foreground service within the OS grace window.
-        try {
-            if (RocinTimeNativeBridge.isAvailable) {
-                runCatching { RocinTimeNativeBridge.nativeRequestCancel() }
-            }
-            runCatching { onTimeoutCallback?.invoke(fgsType) }
-        } finally {
-            isForegroundActive = false
-            releaseWakeLock()
-            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
-            runCatching { stopSelf() }
-        }
+        handleTimeout(startId, fgsType)
     }
 
     override fun onDestroy() {
-        isForegroundActive = false
+        synchronized(notificationLock) {
+            isForegroundActive = false
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            runCatching {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(NOTIFICATION_ID)
+            }
+        }
         releaseWakeLock()
-        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 
-    private fun acquireWakeLock() = synchronized(wakeLockLock) {
-        runCatching {
+    private fun acquireWakeLock(expectedGen: Long) = synchronized(wakeLockLock) {
+        if (!isForegroundActive || expectedGen != sessionGeneration.get()) return@synchronized
+        try {
             val existing = wakeLock
             if (existing != null) {
                 existing.acquire(6L * 60L * 60L * 1000L)
                 return@synchronized
             }
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return@synchronized
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:RocinTimeWakeLock").apply {
+            val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DAYTOOL:RocinTimeWakeLock").apply {
                 setReferenceCounted(false)
-                acquire(6L * 60L * 60L * 1000L)
             }
+            wl.acquire(6L * 60L * 60L * 1000L)
+            wakeLock = wl
+        } catch (_: Throwable) {
+            releaseWakeLock()
         }
     }
 

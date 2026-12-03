@@ -37,16 +37,38 @@ class SecurityCheckStep {
   final SecurityThreatLevel severity;
   final String detail;
 
+  static int _safeInt(Object? raw, int fallback, {int min = 0}) {
+    final int? parsed;
+    if (raw is int) {
+      parsed = raw;
+    } else if (raw is double && raw.isFinite) {
+      parsed = raw.toInt();
+    } else {
+      parsed = null;
+    }
+    if (parsed == null) return fallback;
+    return parsed < min ? min : parsed;
+  }
+
+  static String _safeString(Object? raw, String fallback) =>
+      raw is String ? raw : fallback;
+
+  static int _safePositiveOrFallback(Object? raw, int fallback) {
+    final parsed = _safeInt(raw, -1, min: -1);
+    return parsed > 0 ? parsed : fallback;
+  }
+
   factory SecurityCheckStep.fromMap(Map<Object?, Object?> raw) {
+    final rawSeverity = raw['severity'];
     return SecurityCheckStep(
-      index: (raw['index'] as num?)?.toInt() ?? 0,
-      total: (raw['total'] as num?)?.toInt() ?? SecuaZ1.layerCount,
-      id: (raw['id'] as String?) ?? '',
-      layer: (raw['layer'] as String?) ?? '',
-      labelJa: (raw['labelJa'] as String?) ?? '',
-      passed: (raw['passed'] as bool?) ?? false,
-      severity: SecurityThreatLevel.fromId(raw['severity'] as String?),
-      detail: (raw['detail'] as String?) ?? '',
+      index: _safeInt(raw['index'], 0),
+      total: _safePositiveOrFallback(raw['total'], SecuaZ1.layerCount),
+      id: _safeString(raw['id'], ''),
+      layer: _safeString(raw['layer'], ''),
+      labelJa: _safeString(raw['labelJa'], ''),
+      passed: raw['passed'] == true,
+      severity: SecurityThreatLevel.fromId(rawSeverity is String ? rawSeverity : null),
+      detail: _safeString(raw['detail'], ''),
     );
   }
 }
@@ -71,15 +93,17 @@ class SecurityAuditProgressEvent {
   final SecurityThreatLevel? severity;
 
   factory SecurityAuditProgressEvent.fromMap(Map<Object?, Object?> raw) {
+    final rawPassed = raw['passed'];
+    final rawSeverity = raw['severity'];
     return SecurityAuditProgressEvent(
-      type: (raw['type'] as String?) ?? 'step_started',
-      index: (raw['index'] as num?)?.toInt() ?? 0,
-      total: (raw['total'] as num?)?.toInt() ?? SecuaZ1.layerCount,
-      id: (raw['id'] as String?) ?? '',
-      labelJa: (raw['labelJa'] as String?) ?? '',
-      passed: raw['passed'] as bool?,
-      severity: raw['severity'] != null
-          ? SecurityThreatLevel.fromId(raw['severity'] as String?)
+      type: SecurityCheckStep._safeString(raw['type'], 'step_started'),
+      index: SecurityCheckStep._safeInt(raw['index'], 0),
+      total: SecurityCheckStep._safePositiveOrFallback(raw['total'], SecuaZ1.layerCount),
+      id: SecurityCheckStep._safeString(raw['id'], ''),
+      labelJa: SecurityCheckStep._safeString(raw['labelJa'], ''),
+      passed: rawPassed is bool ? rawPassed : null,
+      severity: rawSeverity != null
+          ? SecurityThreatLevel.fromId(rawSeverity is String ? rawSeverity : null)
           : null,
     );
   }
@@ -128,24 +152,32 @@ class SecurityAuditReport {
       steps.where((s) => !s.passed).toList(growable: false);
 
   factory SecurityAuditReport.fromMap(Map<Object?, Object?> raw) {
-    final rawSteps = (raw['steps'] as List<Object?>?) ?? const [];
-    final overall = SecurityThreatLevel.fromId(raw['overallStatus'] as String?);
+    final rawStepsObj = raw['steps'];
+    final rawSteps = rawStepsObj is List<Object?> ? rawStepsObj : const <Object?>[];
+    final rawOverall = raw['overallStatus'];
+    final overall = SecurityThreatLevel.fromId(rawOverall is String ? rawOverall : null);
     final defaultTier = overall == SecurityThreatLevel.critical ? 'tier_d' : 'tier_c';
+    final rawCleartext = raw['cleartextBlocked'];
     return SecurityAuditReport(
       overallStatus: overall,
-      trustTier: (raw['trustTier'] as String?) ?? defaultTier,
-      isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
-      totalChecks: (raw['totalChecks'] as num?)?.toInt() ?? rawSteps.length,
-      passedChecks: (raw['passedChecks'] as num?)?.toInt() ?? 0,
-      elapsedMs: (raw['elapsedMs'] as num?)?.toInt() ?? 0,
-      checkedAtMs: (raw['checkedAtMs'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch,
-      distributionChannel: (raw['distributionChannel'] as String?) ?? 'owner_direct',
-      installerPackage: (raw['installerPackage'] as String?) ?? '',
-      signingFingerprintShort: (raw['signingFingerprintShort'] as String?) ?? '—',
-      keystoreHardwareLevel: (raw['keystoreHardwareLevel'] as String?) ?? 'AndroidKeyStore',
-      cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
-      playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
+      trustTier: SecurityCheckStep._safeString(raw['trustTier'], defaultTier),
+      isDebugBuild: raw['isDebugBuild'] == true,
+      totalChecks: SecurityCheckStep._safeInt(raw['totalChecks'], rawSteps.length),
+      passedChecks: SecurityCheckStep._safeInt(raw['passedChecks'], 0),
+      elapsedMs: SecurityCheckStep._safeInt(raw['elapsedMs'], 0),
+      checkedAtMs: SecurityCheckStep._safeInt(
+        raw['checkedAtMs'],
+        DateTime.now().millisecondsSinceEpoch,
+      ),
+      distributionChannel:
+          SecurityCheckStep._safeString(raw['distributionChannel'], 'owner_direct'),
+      installerPackage: SecurityCheckStep._safeString(raw['installerPackage'], ''),
+      signingFingerprintShort:
+          SecurityCheckStep._safeString(raw['signingFingerprintShort'], '—'),
+      keystoreHardwareLevel:
+          SecurityCheckStep._safeString(raw['keystoreHardwareLevel'], 'AndroidKeyStore'),
+      cleartextBlocked: rawCleartext is bool ? rawCleartext : true,
+      playIntegrityConfigured: raw['playIntegrityConfigured'] == true,
       steps: rawSteps
           .whereType<Map<Object?, Object?>>()
           .map(SecurityCheckStep.fromMap)
@@ -219,25 +251,35 @@ class SecurityPostureSummary {
   );
 
   factory SecurityPostureSummary.fromMap(Map<Object?, Object?> raw) {
+    final rawCleartext = raw['cleartextBlocked'];
     return SecurityPostureSummary(
-      isDebugBuild: (raw['isDebugBuild'] as bool?) ?? false,
-      packageName: (raw['packageName'] as String?) ?? 'io.github.sc8z35a.daytool',
-      distributionChannel: (raw['distributionChannel'] as String?) ?? 'owner_direct',
-      installerPackage: (raw['installerPackage'] as String?) ?? '',
-      signingFingerprintShort: (raw['signingFingerprintShort'] as String?) ?? '—',
-      signingPinConfigured: (raw['signingPinConfigured'] as bool?) ?? false,
-      signingPinMatched: (raw['signingPinMatched'] as bool?) ?? false,
-      keystoreHardwareLevel: (raw['keystoreHardwareLevel'] as String?) ?? 'AndroidKeyStore',
-      cleartextBlocked: (raw['cleartextBlocked'] as bool?) ?? true,
-      deviceLockSecured: (raw['deviceLockSecured'] as bool?) ?? false,
-      playIntegrityConfigured: (raw['playIntegrityConfigured'] as bool?) ?? false,
-      masvsLevel: (raw['masvsLevel'] as String?) ?? 'OWASP MASVS v2.1 L2+R+P',
-      totalCheckpoints:
-          (raw['totalCheckpoints'] as num?)?.toInt() ?? SecuaZ1.checkpointCount,
-      trustTier: (raw['trustTier'] as String?) ?? 'tier_c',
-      systemName: (raw['systemName'] as String?) ?? SecuaZ1.systemName,
-      defenseName: (raw['defenseName'] as String?) ?? SecuaZ1.defenseName,
-      totalLayers: (raw['totalLayers'] as num?)?.toInt() ?? SecuaZ1.layerCount,
+      isDebugBuild: raw['isDebugBuild'] == true,
+      packageName:
+          SecurityCheckStep._safeString(raw['packageName'], 'io.github.sc8z35a.daytool'),
+      distributionChannel:
+          SecurityCheckStep._safeString(raw['distributionChannel'], 'owner_direct'),
+      installerPackage: SecurityCheckStep._safeString(raw['installerPackage'], ''),
+      signingFingerprintShort:
+          SecurityCheckStep._safeString(raw['signingFingerprintShort'], '—'),
+      signingPinConfigured: raw['signingPinConfigured'] == true,
+      signingPinMatched: raw['signingPinMatched'] == true,
+      keystoreHardwareLevel:
+          SecurityCheckStep._safeString(raw['keystoreHardwareLevel'], 'AndroidKeyStore'),
+      cleartextBlocked: rawCleartext is bool ? rawCleartext : true,
+      deviceLockSecured: raw['deviceLockSecured'] == true,
+      playIntegrityConfigured: raw['playIntegrityConfigured'] == true,
+      masvsLevel: SecurityCheckStep._safeString(
+        raw['masvsLevel'],
+        'OWASP MASVS v2.1 L2+R+P',
+      ),
+      totalCheckpoints: SecurityCheckStep._safeInt(
+        raw['totalCheckpoints'],
+        SecuaZ1.checkpointCount,
+      ),
+      trustTier: SecurityCheckStep._safeString(raw['trustTier'], 'tier_c'),
+      systemName: SecurityCheckStep._safeString(raw['systemName'], SecuaZ1.systemName),
+      defenseName: SecurityCheckStep._safeString(raw['defenseName'], SecuaZ1.defenseName),
+      totalLayers: SecurityCheckStep._safeInt(raw['totalLayers'], SecuaZ1.layerCount, min: 1),
     );
   }
 }
@@ -270,10 +312,11 @@ class SecurityChannel {
     int stepDelayMs = 45,
     AuditSessionFacts session = AuditSessionFacts.none,
   }) async {
+    final safeDelayMs = stepDelayMs.clamp(0, 5000);
     try {
       final raw = await _methodChannel.invokeMethod<Map<Object?, Object?>>(
         'runFullAudit',
-        {'stepDelayMs': stepDelayMs, ..._clientFacts(session)},
+        {'stepDelayMs': safeDelayMs, ..._clientFacts(session)},
       );
       if (raw == null) {
         return _fallbackFailClosedReport('ネイティブ監査チャネルが空応答を返しました');
@@ -357,7 +400,9 @@ class SecurityChannel {
   /// copy is not available (tests, a missing clipboard service).
   Future<void> copyDiagnosticText(String text) async {
     if (await copySensitiveText(text)) return;
-    await Clipboard.setData(ClipboardData(text: text));
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {}
   }
 
   Future<void> setScreenProtection(bool enabled) async {
@@ -501,7 +546,7 @@ class SecurityChannel {
   /// L15 (build-time plugin manifest pin), L17 (device-bound sign-in), and L19 (TLS pinning).
   static Map<String, Object> _clientFacts(AuditSessionFacts session) => {
         'dartObfuscated': AppConfig.dartObfuscated,
-        'tlsPinning': AppConfig.tlsCertPins.isNotEmpty,
+        'tlsPinning': AppConfig.hasValidTlsCertPins,
         'signedIn': session.signedIn,
         'sessionDeviceBound': session.deviceBound,
         'encryptedDbActive': true,

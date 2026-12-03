@@ -1,5 +1,7 @@
 #include "audio/sim_oboe_output.hpp"
 
+#include <algorithm>
+
 #if defined(SIM_HAS_OBOE)
 #include <oboe/Oboe.h>
 #endif
@@ -17,8 +19,12 @@ struct OboeAudioOutput::Impl : public oboe::AudioStreamDataCallback {
         void* audioData,
         int32_t numFrames
     ) override {
+        if (audioData == nullptr || numFrames <= 0) {
+            return oboe::DataCallbackResult::Continue;
+        }
         auto* out = static_cast<float*>(audioData);
-        if (synth == nullptr || synth_mutex == nullptr || numFrames <= 0) {
+        if (synth == nullptr || synth_mutex == nullptr) {
+            std::fill(out, out + static_cast<size_t>(numFrames) * 2u, 0.0f);
             return oboe::DataCallbackResult::Continue;
         }
         std::unique_lock<std::mutex> lock(*synth_mutex, std::try_to_lock);
@@ -37,11 +43,13 @@ OboeAudioOutput::~OboeAudioOutput() {
 }
 
 bool OboeAudioOutput::Start(ModalAudioSynth* synth, std::mutex* synth_mutex, uint32_t sample_rate_hz) {
-    Stop();
-#if defined(SIM_HAS_OBOE)
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    StopLocked();
     if (synth == nullptr || synth_mutex == nullptr) {
         return false;
     }
+    const uint32_t clamped_sr = std::clamp(sample_rate_hz, 24000u, 96000u);
+#if defined(SIM_HAS_OBOE)
     impl_ = new Impl();
     impl_->synth = synth;
     impl_->synth_mutex = synth_mutex;
@@ -52,7 +60,7 @@ bool OboeAudioOutput::Start(ModalAudioSynth* synth, std::mutex* synth_mutex, uin
         ->setSharingMode(oboe::SharingMode::Shared)
         ->setFormat(oboe::AudioFormat::Float)
         ->setChannelCount(oboe::ChannelCount::Stereo)
-        ->setSampleRate(static_cast<int32_t>(sample_rate_hz))
+        ->setSampleRate(static_cast<int32_t>(clamped_sr))
         ->setUsage(oboe::Usage::Game)
         ->setContentType(oboe::ContentType::Sonification)
         ->setDataCallback(impl_);
@@ -69,18 +77,16 @@ bool OboeAudioOutput::Start(ModalAudioSynth* synth, std::mutex* synth_mutex, uin
         impl_ = nullptr;
         return false;
     }
-    running_ = true;
+    running_.store(true, std::memory_order_release);
     return true;
 #else
-    (void)synth;
-    (void)synth_mutex;
-    (void)sample_rate_hz;
-    running_ = true;
+    (void)clamped_sr;
+    running_.store(true, std::memory_order_release);
     return true;
 #endif
 }
 
-void OboeAudioOutput::Stop() {
+void OboeAudioOutput::StopLocked() {
 #if defined(SIM_HAS_OBOE)
     if (impl_ != nullptr) {
         if (impl_->stream) {
@@ -91,7 +97,12 @@ void OboeAudioOutput::Stop() {
         impl_ = nullptr;
     }
 #endif
-    running_ = false;
+    running_.store(false, std::memory_order_release);
+}
+
+void OboeAudioOutput::Stop() {
+    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+    StopLocked();
 }
 
 }  // namespace simbench

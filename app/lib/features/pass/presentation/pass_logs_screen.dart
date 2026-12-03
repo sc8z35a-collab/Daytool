@@ -41,7 +41,11 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   int _total = 0;
   bool _loading = true;
   bool _loadingMore = false;
+  bool _noMore = false;
+  bool _disposing = false;
   int _querySeq = 0;
+  int _verifySeq = 0;
+  int _archivesSeq = 0;
   String? _error;
   Timer? _debounce;
 
@@ -51,6 +55,8 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   String? _verifyError;
 
   List<PassArchive>? _archives;
+  bool _archivesLoading = false;
+  String? _archivesError;
   bool _showArchives = false;
 
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
@@ -67,15 +73,25 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
 
   void _wipe() {
     _querySeq++;
+    _verifySeq++;
+    _archivesSeq++;
     _debounce?.cancel();
     _query.clear();
     _entries.clear();
     _archives = null;
+    _quick = null;
+    _full = null;
+    _archivesLoading = false;
+    _archivesError = null;
+    if (!_disposing && mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    _disposing = true;
     _querySeq++;
+    _verifySeq++;
+    _archivesSeq++;
     _ctrl.unregisterWiper(_wipe);
     _debounce?.cancel();
     _query.dispose();
@@ -87,6 +103,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
     setState(() {
       _loading = true;
       _loadingMore = false;
+      _noMore = false;
       _error = null;
     });
     try {
@@ -102,6 +119,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
           ..clear()
           ..addAll(page.entries);
         _total = page.total;
+        _noMore = page.entries.isEmpty || _entries.length >= page.total;
         _loading = false;
       });
     } catch (e) {
@@ -115,7 +133,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Future<void> _loadMore() async {
-    if (_loading || _loadingMore || _entries.length >= _total) return;
+    if (_loading || _loadingMore || _noMore || _entries.length >= _total) return;
     final seq = _querySeq;
     setState(() => _loadingMore = true);
     try {
@@ -126,7 +144,16 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
             types: _types.toList(),
             archiveId: widget.archive?.id,
           );
-      if (mounted && seq == _querySeq) setState(() => _entries.addAll(page.entries));
+      if (mounted && seq == _querySeq) {
+        setState(() {
+          if (page.entries.isEmpty) {
+            _noMore = true;
+          } else {
+            _entries.addAll(page.entries);
+            if (_entries.length >= page.total) _noMore = true;
+          }
+        });
+      }
     } catch (e) {
       if (mounted && seq == _querySeq) showPassSnack(context, passErrorMessage(e));
     } finally {
@@ -135,6 +162,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Future<void> _verify() async {
+    final seq = ++_verifySeq;
     final ch = ref.read(passChannelProvider);
     setState(() {
       _verifyError = null;
@@ -143,27 +171,43 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
     try {
       if (_isArchive) {
         final r = await ch.archiveVerify(widget.archive!.id);
-        if (mounted) setState(() => _full = r);
+        if (mounted && seq == _verifySeq) setState(() => _full = r);
       } else {
         final quick = await ch.logsVerify();
-        if (!mounted) return;
+        if (!mounted || seq != _verifySeq) return;
         setState(() => _quick = quick);
         final full = await ch.logsVerify(full: true);
-        if (mounted) setState(() => _full = full);
+        if (mounted && seq == _verifySeq) setState(() => _full = full);
       }
     } catch (e) {
-      if (mounted) setState(() => _verifyError = passErrorMessage(e));
+      if (mounted && seq == _verifySeq) setState(() => _verifyError = passErrorMessage(e));
     } finally {
-      if (mounted) setState(() => _fullRunning = false);
+      if (mounted && seq == _verifySeq) setState(() => _fullRunning = false);
     }
   }
 
   Future<void> _loadArchives() async {
+    if (_archivesLoading) return;
+    final seq = ++_archivesSeq;
+    setState(() {
+      _archivesLoading = true;
+      _archivesError = null;
+    });
     try {
       final a = await ref.read(passChannelProvider).archivesList();
-      if (mounted) setState(() => _archives = a);
+      if (mounted && seq == _archivesSeq) {
+        setState(() {
+          _archives = a;
+          _archivesLoading = false;
+        });
+      }
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && seq == _archivesSeq) {
+        setState(() {
+          _archivesError = passErrorMessage(e);
+          _archivesLoading = false;
+        });
+      }
     }
   }
 
@@ -207,8 +251,10 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   void _showEntry(PassLogEntry e) {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
       builder: (sheet) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -273,7 +319,9 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   Widget _logList() {
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
-        if (n.metrics.pixels > n.metrics.maxScrollExtent - 300) unawaited(_loadMore());
+        if (n.metrics.axis == Axis.vertical && n.metrics.pixels > n.metrics.maxScrollExtent - 300) {
+          unawaited(_loadMore());
+        }
         return false;
       },
       child: ListView(
@@ -304,6 +352,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
                       label: Text(t.labelJa, style: const TextStyle(fontSize: 11.5)),
                       selected: _types.contains(t),
                       onSelected: (v) {
+                        _debounce?.cancel();
                         setState(() => v ? _types.add(t) : _types.remove(t));
                         unawaited(_reload());
                       },
@@ -335,8 +384,20 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Widget _archiveList() {
-    final archives = _archives;
-    if (archives == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink));
+    if (_archivesLoading && _archives == null) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink));
+    }
+    if (_archivesError != null && _archives == null) {
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          PassBanner(icon: Icons.error_outline, text: _archivesError!, color: DaytoolColors.danger),
+          const SizedBox(height: 12),
+          OutlinedButton(onPressed: _loadArchives, child: const Text('再試行')),
+        ],
+      );
+    }
+    final archives = _archives ?? const <PassArchive>[];
     return ListView(
       padding: const EdgeInsets.all(12),
       children: [
@@ -375,7 +436,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
             icon: Icon(_showArchives ? Icons.receipt_long_outlined : Icons.inventory_2_outlined, size: 20),
             onPressed: () {
               setState(() => _showArchives = !_showArchives);
-              if (_showArchives && _archives == null) unawaited(_loadArchives());
+              if (_showArchives && _archives == null && !_archivesLoading) unawaited(_loadArchives());
             },
           ),
         IconButton(

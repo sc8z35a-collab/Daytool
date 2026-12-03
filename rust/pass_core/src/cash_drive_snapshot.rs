@@ -10,7 +10,7 @@
 
 use daytool_crypto_common::dual::{DualKey, DUAL_OVERHEAD};
 use getrandom::fill as os_random;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{PassError, Result};
 use crate::kdf::{argon2id, KdfParams};
@@ -23,6 +23,7 @@ pub const MAX_ENTRY_ID_LEN: usize = 64;
 pub const MAX_SNAPSHOT_PLAINTEXT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 pub const MAX_OPEN_M_KIB: u32 = 512 * 1024; // 512 MiB cap against DoS headers
 pub const MIN_PASSPHRASE_BYTES: usize = 8;
+pub const MAX_PASSPHRASE_BYTES: usize = 1024;
 
 const KDF_INFO: &[u8] = b"daytool.cash_drive.snapshot.v1";
 
@@ -64,9 +65,9 @@ pub fn seal_snapshot_with_params(
     params: KdfParams,
 ) -> Result<Vec<u8>> {
     validate_entry_id(entry_id)?;
-    if passphrase.len() < MIN_PASSPHRASE_BYTES {
+    if passphrase.len() < MIN_PASSPHRASE_BYTES || passphrase.len() > MAX_PASSPHRASE_BYTES {
         return Err(PassError::InvalidInput(
-            "snapshot passphrase must be at least 8 bytes".into(),
+            "snapshot passphrase length out of range".into(),
         ));
     }
     if plaintext.len() > MAX_SNAPSHOT_PLAINTEXT_BYTES {
@@ -81,8 +82,8 @@ pub fn seal_snapshot_with_params(
         ));
     }
 
-    let mut salt = [0u8; SALT_LEN];
-    os_random(&mut salt).map_err(|_| PassError::Crypto("os_rng"))?;
+    let mut salt = Zeroizing::new([0u8; SALT_LEN]);
+    os_random(salt.as_mut()).map_err(|_| PassError::Crypto("os_rng"))?;
 
     let entry_bytes = entry_id.as_bytes();
     let mut header = Vec::with_capacity(HEADER_FIXED_LEN + entry_bytes.len());
@@ -91,14 +92,14 @@ pub fn seal_snapshot_with_params(
     header.extend_from_slice(&params.m_kib.to_be_bytes());
     header.extend_from_slice(&params.t_cost.to_be_bytes());
     header.extend_from_slice(&params.p_lanes.to_be_bytes());
-    header.extend_from_slice(&salt);
+    header.extend_from_slice(salt.as_slice());
     header.extend_from_slice(&(entry_bytes.len() as u16).to_be_bytes());
     header.extend_from_slice(entry_bytes);
 
-    let derived = argon2id(passphrase, &[], &salt, params, 32)?;
-    let dual = DualKey::derive(derived.as_slice(), &salt, KDF_INFO);
+    let derived = argon2id(passphrase, &[], salt.as_slice(), params, 32)?;
+    let dual = DualKey::derive(derived.as_slice(), salt.as_slice(), KDF_INFO);
 
-    let mut body = zeroize::Zeroizing::new(Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD));
+    let mut body = Zeroizing::new(Vec::with_capacity(plaintext.len() + DUAL_OVERHEAD));
     body.extend_from_slice(plaintext);
     dual.seal_in_place(0, &header, &mut body)
         .map_err(|_| PassError::Crypto("snapshot_seal"))?;
@@ -106,7 +107,6 @@ pub fn seal_snapshot_with_params(
     let mut out = Vec::with_capacity(header.len() + body.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(&body);
-    salt.zeroize();
     Ok(out)
 }
 
@@ -160,13 +160,22 @@ pub fn parse_header(container: &[u8]) -> Result<SnapshotHeader> {
             "snapshot entry_id length invalid".into(),
         ));
     }
-    let header_len = HEADER_FIXED_LEN + entry_id_len;
-    if container.len() < header_len + DUAL_OVERHEAD {
+    let header_len = HEADER_FIXED_LEN
+        .checked_add(entry_id_len)
+        .ok_or_else(|| PassError::InvalidInput("snapshot header overflow".into()))?;
+    let min_total = header_len
+        .checked_add(DUAL_OVERHEAD)
+        .ok_or_else(|| PassError::InvalidInput("snapshot size overflow".into()))?;
+    if container.len() < min_total {
         return Err(PassError::InvalidInput(
             "snapshot container truncated at body".into(),
         ));
     }
-    if container.len() - header_len - DUAL_OVERHEAD > MAX_SNAPSHOT_PLAINTEXT_BYTES {
+    let payload_len = container
+        .len()
+        .checked_sub(min_total)
+        .ok_or_else(|| PassError::InvalidInput("snapshot size underflow".into()))?;
+    if payload_len > MAX_SNAPSHOT_PLAINTEXT_BYTES {
         return Err(PassError::InvalidInput(
             "snapshot payload exceeds 64 MiB cap".into(),
         ));
@@ -195,21 +204,26 @@ pub fn open_snapshot(
     passphrase: &[u8],
     container: &[u8],
 ) -> Result<(String, Vec<u8>)> {
-    if passphrase.is_empty() {
-        return Err(PassError::InvalidInput("empty passphrase".into()));
+    if passphrase.is_empty() || passphrase.len() > MAX_PASSPHRASE_BYTES {
+        return Err(PassError::InvalidInput(
+            "snapshot passphrase length invalid".into(),
+        ));
+    }
+    if !expected_entry_id.is_empty() {
+        validate_entry_id(expected_entry_id)?;
     }
     let mut hdr = parse_header(container)?;
+    let salt = Zeroizing::new(hdr.salt);
+    hdr.salt.zeroize();
     if !expected_entry_id.is_empty() && hdr.entry_id != expected_entry_id {
-        hdr.salt.zeroize();
         return Err(PassError::InvalidInput("snapshot entry_id mismatch".into()));
     }
 
-    let derived = argon2id(passphrase, &[], &hdr.salt, hdr.params, 32)?;
-    let dual = DualKey::derive(derived.as_slice(), &hdr.salt, KDF_INFO);
-    hdr.salt.zeroize();
+    let derived = argon2id(passphrase, &[], salt.as_slice(), hdr.params, 32)?;
+    let dual = DualKey::derive(derived.as_slice(), salt.as_slice(), KDF_INFO);
 
     let aad = &container[..hdr.header_len];
-    let mut body = zeroize::Zeroizing::new(container[hdr.header_len..].to_vec());
+    let mut body = Zeroizing::new(container[hdr.header_len..].to_vec());
     dual.open_in_place(0, aad, &mut body)
         .map_err(|_| PassError::Tampered("snapshot authentication failed".into()))?;
 

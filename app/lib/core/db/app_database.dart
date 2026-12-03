@@ -310,13 +310,21 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
+  static int? _safeFiniteInt(Object? raw) {
+    if (raw is int) return raw;
+    if (raw is double && raw.isFinite) return raw.toInt();
+    return null;
+  }
+
   Future<int> getLastSyncedAt() async {
     final raw = await getMeta('last_synced_at');
-    return int.tryParse(raw ?? '0') ?? 0;
+    final parsed = int.tryParse(raw ?? '0') ?? 0;
+    return parsed < 0 ? 0 : parsed;
   }
 
   Future<void> setLastSyncedAt(int epochMs) async {
-    await setMeta('last_synced_at', epochMs.toString());
+    final safe = epochMs < 0 ? 0 : epochMs;
+    await setMeta('last_synced_at', safe.toString());
   }
 
   /// Binds local sync state to [userId] (the signed-in account).
@@ -351,16 +359,26 @@ class AppDatabase extends _$AppDatabase {
     String jsonValue, {
     int? nowMs,
   }) async {
-    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    await into(userSettingsTable).insertOnConflictUpdate(
-      UserSettingsTableCompanion.insert(
-        settingKey: key,
-        settingValue: jsonValue,
-        updatedAt: ts,
-        deletedAt: const Value(null),
-        syncStatus: const Value(SyncFlag.pendingUpsert),
-      ),
-    );
+    await transaction(() async {
+      var ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      if (nowMs == null) {
+        final existing = await (select(userSettingsTable)
+              ..where((t) => t.settingKey.equals(key)))
+            .getSingleOrNull();
+        if (existing != null && ts <= existing.updatedAt) {
+          ts = existing.updatedAt + 1;
+        }
+      }
+      await into(userSettingsTable).insertOnConflictUpdate(
+        UserSettingsTableCompanion.insert(
+          settingKey: key,
+          settingValue: jsonValue,
+          updatedAt: ts,
+          deletedAt: const Value(null),
+          syncStatus: const Value(SyncFlag.pendingUpsert),
+        ),
+      );
+    });
   }
 
   Future<UserSettingsTableData?> getSetting(String key) async {
@@ -372,6 +390,9 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<List<UserSettingsTableData>> getPendingSettings({int? limit}) {
+    if (limit != null && limit <= 0) {
+      return Future<List<UserSettingsTableData>>.value(const []);
+    }
     final query = select(userSettingsTable)
       ..where((t) => t.syncStatus.isNotValue(SyncFlag.synced))
       ..orderBy([(t) => OrderingTerm.asc(t.updatedAt)]);
@@ -387,12 +408,24 @@ class AppDatabase extends _$AppDatabase {
   ) async {
     await batch((b) {
       for (final item in remoteSettings) {
-        final remoteUpdatedAt = (item['updatedAt'] as num).toInt();
+        final settingKey = item['settingKey'];
+        final settingValue = item['settingValue'];
+        final remoteUpdatedAt = _safeFiniteInt(item['updatedAt']);
+        if (settingKey is! String ||
+            settingKey.isEmpty ||
+            settingValue is! String ||
+            remoteUpdatedAt == null ||
+            remoteUpdatedAt < 0) {
+          continue;
+        }
+        final rawDeletedAt = item['deletedAt'];
+        final deletedAt = rawDeletedAt == null ? null : _safeFiniteInt(rawDeletedAt);
+        if (rawDeletedAt != null && deletedAt == null) continue;
         final row = UserSettingsTableCompanion.insert(
-          settingKey: item['settingKey'] as String,
-          settingValue: item['settingValue'] as String,
+          settingKey: settingKey,
+          settingValue: settingValue,
           updatedAt: remoteUpdatedAt,
-          deletedAt: Value((item['deletedAt'] as num?)?.toInt()),
+          deletedAt: Value(deletedAt),
           syncStatus: const Value(SyncFlag.synced),
         );
         b.insert(
@@ -452,6 +485,9 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<List<ExportLogsTableData>> getPendingExportLogs({int? limit}) {
+    if (limit != null && limit <= 0) {
+      return Future<List<ExportLogsTableData>>.value(const []);
+    }
     final query = select(exportLogsTable)
       ..where((t) => t.syncStatus.isNotValue(SyncFlag.synced))
       ..orderBy([(t) => OrderingTerm.asc(t.updatedAt)]);
@@ -460,14 +496,24 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<void> softDeleteExportLog(String id, {int? nowMs}) async {
-    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    await (update(exportLogsTable)..where((t) => t.id.equals(id))).write(
-      ExportLogsTableCompanion(
-        deletedAt: Value(ts),
-        updatedAt: Value(ts),
-        syncStatus: const Value(SyncFlag.pendingDelete),
-      ),
-    );
+    await transaction(() async {
+      var ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+      if (nowMs == null) {
+        final existing = await (select(exportLogsTable)
+              ..where((t) => t.id.equals(id)))
+            .getSingleOrNull();
+        if (existing != null && ts <= existing.updatedAt) {
+          ts = existing.updatedAt + 1;
+        }
+      }
+      await (update(exportLogsTable)..where((t) => t.id.equals(id))).write(
+        ExportLogsTableCompanion(
+          deletedAt: Value(ts),
+          updatedAt: Value(ts),
+          syncStatus: const Value(SyncFlag.pendingDelete),
+        ),
+      );
+    });
   }
 
   /// Compare-and-set on `updatedAt`, see [markSettingsSynced].
@@ -497,38 +543,96 @@ class AppDatabase extends _$AppDatabase {
   ) async {
     await batch((b) {
       for (final log in remoteLogs) {
-        final remoteUpdatedAt = (log['updatedAt'] as num).toInt();
+        final id = log['id'];
+        final deviceId = log['deviceId'];
+        final startedAt = _safeFiniteInt(log['startedAt']);
+        final finishedAt = _safeFiniteInt(log['finishedAt']);
+        final elapsedMs = _safeFiniteInt(log['elapsedMs']);
+        final itemCount = _safeFiniteInt(log['itemCount']);
+        final totalDurationMs = _safeFiniteInt(log['totalDurationMs']);
+        final aspectRatioLabel = log['aspectRatioLabel'];
+        final width = _safeFiniteInt(log['width']);
+        final height = _safeFiniteInt(log['height']);
+        final fps = _safeFiniteInt(log['fps']);
+        final fitMode = log['fitMode'];
+        final container = log['container'];
+        final videoCodec = log['videoCodec'];
+        final encoderBackend = log['encoderBackend'];
+        final encoderName = log['encoderName'];
+        final videoBitrateBps = _safeFiniteInt(log['videoBitrateBps']);
+        final audioBitrateBps = _safeFiniteInt(log['audioBitrateBps']);
+        final predictedSizeBytes = _safeFiniteInt(log['predictedSizeBytes']);
+        final status = log['status'];
+        final createdAt = _safeFiniteInt(log['createdAt']);
+        final remoteUpdatedAt = _safeFiniteInt(log['updatedAt']);
+        if (id is! String ||
+            id.isEmpty ||
+            deviceId is! String ||
+            startedAt == null ||
+            finishedAt == null ||
+            elapsedMs == null ||
+            itemCount == null ||
+            totalDurationMs == null ||
+            aspectRatioLabel is! String ||
+            width == null ||
+            height == null ||
+            fps == null ||
+            fitMode is! String ||
+            container is! String ||
+            videoCodec is! String ||
+            encoderBackend is! String ||
+            encoderName is! String ||
+            videoBitrateBps == null ||
+            audioBitrateBps == null ||
+            predictedSizeBytes == null ||
+            status is! String ||
+            createdAt == null ||
+            remoteUpdatedAt == null ||
+            remoteUpdatedAt < 0) {
+          continue;
+        }
+        final rawActual = log['actualSizeBytes'];
+        final actualSizeBytes = rawActual == null ? null : _safeFiniteInt(rawActual);
+        final rawDeletedAt = log['deletedAt'];
+        final deletedAt = rawDeletedAt == null ? null : _safeFiniteInt(rawDeletedAt);
+        if ((rawActual != null && actualSizeBytes == null) ||
+            (rawDeletedAt != null && deletedAt == null)) {
+          continue;
+        }
+        final rawToolId = log['toolId'];
+        final rawErrMsg = log['errorMessage'];
+        final rawOutputName = log['outputDisplayName'];
         final row = ExportLogsTableCompanion.insert(
-          id: log['id'] as String,
-          deviceId: log['deviceId'] as String,
-          toolId: Value((log['toolId'] as String?) ?? 'media_concat'),
-          startedAt: (log['startedAt'] as num).toInt(),
-          finishedAt: (log['finishedAt'] as num).toInt(),
-          elapsedMs: (log['elapsedMs'] as num).toInt(),
-          itemCount: (log['itemCount'] as num).toInt(),
-          totalDurationMs: (log['totalDurationMs'] as num).toInt(),
-          aspectRatioLabel: log['aspectRatioLabel'] as String,
-          width: (log['width'] as num).toInt(),
-          height: (log['height'] as num).toInt(),
-          fps: (log['fps'] as num).toInt(),
-          fitMode: log['fitMode'] as String,
-          container: log['container'] as String,
-          videoCodec: log['videoCodec'] as String,
-          encoderBackend: log['encoderBackend'] as String,
-          encoderName: log['encoderName'] as String,
-          videoBitrateBps: (log['videoBitrateBps'] as num).toInt(),
-          audioBitrateBps: (log['audioBitrateBps'] as num).toInt(),
+          id: id,
+          deviceId: deviceId,
+          toolId: Value(rawToolId is String && rawToolId.isNotEmpty ? rawToolId : 'media_concat'),
+          startedAt: startedAt,
+          finishedAt: finishedAt,
+          elapsedMs: elapsedMs,
+          itemCount: itemCount,
+          totalDurationMs: totalDurationMs,
+          aspectRatioLabel: aspectRatioLabel,
+          width: width,
+          height: height,
+          fps: fps,
+          fitMode: fitMode,
+          container: container,
+          videoCodec: videoCodec,
+          encoderBackend: encoderBackend,
+          encoderName: encoderName,
+          videoBitrateBps: videoBitrateBps,
+          audioBitrateBps: audioBitrateBps,
           audioCodec: log['audioCodec'] is String
               ? Value(log['audioCodec'] as String)
               : const Value.absent(),
-          predictedSizeBytes: (log['predictedSizeBytes'] as num).toInt(),
-          actualSizeBytes: Value((log['actualSizeBytes'] as num?)?.toInt()),
-          status: log['status'] as String,
-          errorMessage: Value(log['errorMessage'] as String?),
-          outputDisplayName: Value(log['outputDisplayName'] as String?),
-          createdAt: (log['createdAt'] as num).toInt(),
+          predictedSizeBytes: predictedSizeBytes,
+          actualSizeBytes: Value(actualSizeBytes),
+          status: status,
+          errorMessage: Value(rawErrMsg is String ? rawErrMsg : null),
+          outputDisplayName: Value(rawOutputName is String ? rawOutputName : null),
+          createdAt: createdAt,
           updatedAt: remoteUpdatedAt,
-          deletedAt: Value((log['deletedAt'] as num?)?.toInt()),
+          deletedAt: Value(deletedAt),
           syncStatus: const Value(SyncFlag.synced),
         );
         b.insert(
@@ -628,6 +732,9 @@ class AppDatabase extends _$AppDatabase {
   }
 
   Future<List<TimelineDraftsTableData>> listTimelineDrafts({int limit = 10}) {
+    if (limit <= 0) {
+      return Future<List<TimelineDraftsTableData>>.value(const []);
+    }
     return (select(timelineDraftsTable)
           ..orderBy([(t) => OrderingTerm.desc(t.updatedAt)])
           ..limit(limit))

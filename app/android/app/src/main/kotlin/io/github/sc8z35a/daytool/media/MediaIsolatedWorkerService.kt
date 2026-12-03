@@ -54,21 +54,32 @@ class MediaIsolatedWorkerService : Service() {
         const val RESULT_ROTATION = "rotation"
         const val RESULT_EXIF_ORIENTATION = "exif_orientation"
         const val RESULT_IS_HDR = "is_hdr"
+        private const val MAX_PREDECODE_DIMENSION = 8192
+        private const val MAX_ISOLATED_IMAGE_BYTES = 128 * 1024 * 1024
+
+        internal fun normalizeRotationDegrees(raw: Int): Int = ((raw % 360) + 360) % 360
     }
 
     private lateinit var workerThread: HandlerThread
+    private lateinit var incomingHandler: IncomingHandler
     private lateinit var messenger: Messenger
 
     override fun onCreate() {
         super.onCreate()
         workerThread = HandlerThread("daytool-isolated-media").apply { start() }
-        messenger = Messenger(IncomingHandler(workerThread.looper))
+        incomingHandler = IncomingHandler(workerThread.looper)
+        messenger = Messenger(incomingHandler)
     }
 
     override fun onBind(intent: android.content.Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
-        workerThread.quitSafely()
+        if (::incomingHandler.isInitialized) {
+            incomingHandler.removeCallbacksAndMessages(null)
+        }
+        if (::workerThread.isInitialized) {
+            workerThread.quitSafely()
+        }
         super.onDestroy()
     }
 
@@ -84,8 +95,14 @@ class MediaIsolatedWorkerService : Service() {
             val response = Bundle()
             try {
                 when (msg.what) {
-                    MSG_PROBE_VIDEO -> handleProbeVideo(data, response)
-                    MSG_PROBE_IMAGE -> handleProbeImage(data, response)
+                    MSG_PROBE_VIDEO -> {
+                        closeQuietly(getFd(data, EXTRA_OUTPUT_FD))
+                        handleProbeVideo(data, response)
+                    }
+                    MSG_PROBE_IMAGE -> {
+                        closeQuietly(getFd(data, EXTRA_OUTPUT_FD))
+                        handleProbeImage(data, response)
+                    }
                     MSG_PREDECODE_IMAGE -> handlePredecodeImage(data, response)
                     else -> {
                         closeQuietly(getFd(data, EXTRA_INPUT_FD))
@@ -125,14 +142,16 @@ class MediaIsolatedWorkerService : Service() {
                 val retriever = MediaMetadataRetriever()
                 try {
                     retriever.setDataSource(fd.fileDescriptor)
-                    val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                        ?.toIntOrNull() ?: 0
-                    val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                        ?.toIntOrNull() ?: 0
-                    val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                        ?.toIntOrNull() ?: 0
-                    val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        ?.toLongOrNull() ?: 0L
+                    val rawW = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                        ?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                    val rawH = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                        ?.toIntOrNull() ?: 0).coerceAtLeast(0)
+                    val rot = normalizeRotationDegrees(
+                        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                            ?.toIntOrNull() ?: 0,
+                    )
+                    val durMs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L).coerceAtLeast(0L)
                     val audioMeta = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
                     val hasAudio = audioMeta != null && audioMeta.equals("yes", ignoreCase = true)
                     var isHdr = false
@@ -150,7 +169,7 @@ class MediaIsolatedWorkerService : Service() {
                             isHdr = true
                         }
                     }
-                    val (w, h) = if (rot == 90 || rot == 270) rawH to rawW else rawW to rawH
+                    val (w, h) = if ((rot == 90 || rot == 270) && rawW > 0 && rawH > 0) rawH to rawW else rawW to rawH
                     out.putBoolean(RESULT_OK, true)
                     out.putInt(RESULT_WIDTH, w)
                     out.putInt(RESULT_HEIGHT, h)
@@ -199,13 +218,42 @@ class MediaIsolatedWorkerService : Service() {
 
                 var w = opts.outWidth.coerceAtLeast(0)
                 var h = opts.outHeight.coerceAtLeast(0)
+                var decodedViaImageDecoder = false
+
+                // Keep HEIC/AVIF header probing inside the isolated sandbox on API 28+ instead of
+                // forcing MediaPickerHandler to fall back to in-process ImageDecoder.
+                if ((w == 0 || h == 0) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    try {
+                        val bytes = ParcelFileDescriptor.dup(fd.fileDescriptor).use { dup ->
+                            FileInputStream(dup.fileDescriptor).use { fis ->
+                                try {
+                                    fis.channel.position(0L)
+                                } catch (_: Throwable) {}
+                                readBounded(fis, MAX_ISOLATED_IMAGE_BYTES)
+                            }
+                        }
+                        val src = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
+                        val bmp = ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
+                            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                            w = info.size.width.coerceAtLeast(0)
+                            h = info.size.height.coerceAtLeast(0)
+                            decoder.setTargetSize(1, 1)
+                        }
+                        try {
+                            decodedViaImageDecoder = w > 0 && h > 0
+                        } finally {
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                    } catch (_: Throwable) {}
+                }
+
                 val rot = when (orientation) {
                     ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
                     ExifInterface.ORIENTATION_ROTATE_180, ExifInterface.ORIENTATION_FLIP_VERTICAL -> 180
                     ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
                     else -> 0
                 }
-                if ((rot == 90 || rot == 270) && w > 0 && h > 0) {
+                if (!decodedViaImageDecoder && (rot == 90 || rot == 270) && w > 0 && h > 0) {
                     val tmp = w
                     w = h
                     h = tmp
@@ -229,10 +277,10 @@ class MediaIsolatedWorkerService : Service() {
             while (true) {
                 val n = fis.read(buf)
                 if (n <= 0) break
-                total += n
-                if (total > maxBytes) {
+                if (n > maxBytes - total) {
                     throw IllegalArgumentException("isolated image input exceeds ${maxBytes / (1024 * 1024)} MiB cap")
                 }
+                total += n
                 out.write(buf, 0, n)
             }
             return out.toByteArray()
@@ -246,39 +294,41 @@ class MediaIsolatedWorkerService : Service() {
                 closeQuietly(outPfd)
                 throw IllegalArgumentException(if (inPfd == null) "missing input_fd" else "missing output_fd")
             }
-            val maxDim = data.getInt(EXTRA_MAX_DIMENSION, 0).takeIf { it > 0 }
+            val requestedCap = data.getInt(EXTRA_MAX_DIMENSION, 0).takeIf { it > 0 }
+            val effectiveCap = (requestedCap ?: MAX_PREDECODE_DIMENSION).coerceIn(2, MAX_PREDECODE_DIMENSION)
 
             inPfd.use { inputFd ->
                 outPfd.use { outputFd ->
-                    val bytes = FileInputStream(inputFd.fileDescriptor).use { fis ->
-                        try {
-                            fis.channel.position(0L)
-                        } catch (_: Throwable) {}
-                        readBounded(fis, 128 * 1024 * 1024)
+                    // Dup the PFD before wrapping in FileInputStream so closing the stream never
+                    // triggers Android 11+ fdsan double-close SIGABRT on inputFd.
+                    val bytes = ParcelFileDescriptor.dup(inputFd.fileDescriptor).use { dupIn ->
+                        FileInputStream(dupIn.fileDescriptor).use { fis ->
+                            try {
+                                fis.channel.position(0L)
+                            } catch (_: Throwable) {}
+                            readBounded(fis, MAX_ISOLATED_IMAGE_BYTES)
+                        }
                     }
                     val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         val source = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(bytes))
                         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
-                            if (maxDim != null) {
-                                val w = info.size.width
-                                val h = info.size.height
-                                val longest = maxOf(w, h)
-                                if (longest > maxDim) {
-                                    val scale = maxDim.toFloat() / longest.toFloat()
-                                    decoder.setTargetSize(
-                                        (w * scale).toInt().coerceAtLeast(2),
-                                        (h * scale).toInt().coerceAtLeast(2),
-                                    )
-                                }
+                            val w = info.size.width
+                            val h = info.size.height
+                            val longest = maxOf(w, h)
+                            if (w > 0 && h > 0 && longest > effectiveCap) {
+                                val scale = effectiveCap.toDouble() / longest.toDouble()
+                                decoder.setTargetSize(
+                                    (w * scale).toInt().coerceAtLeast(2),
+                                    (h * scale).toInt().coerceAtLeast(2),
+                                )
                             }
                         }
                     } else {
                         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                         val decodeOpts = BitmapFactory.Options()
-                        val effectiveCap = maxDim ?: 8192
                         if (bounds.outWidth > 0 && bounds.outHeight > 0) {
                             var sample = 1
                             var longest = maxOf(bounds.outWidth, bounds.outHeight)
@@ -303,12 +353,13 @@ class MediaIsolatedWorkerService : Service() {
                                 if (it !== raw) raw.recycle()
                             }
                         } catch (t: Throwable) {
-                            raw.recycle()
+                            if (!raw.isRecycled) raw.recycle()
                             throw t
                         }
-                        if (maxDim != null && maxOf(rotated.width, rotated.height) > maxDim) {
+                        val rotLongest = maxOf(rotated.width, rotated.height)
+                        if (rotLongest > effectiveCap) {
                             try {
-                                val scale = maxDim.toFloat() / maxOf(rotated.width, rotated.height).toFloat()
+                                val scale = effectiveCap.toDouble() / rotLongest.toDouble()
                                 val scaled = Bitmap.createScaledBitmap(
                                     rotated,
                                     (rotated.width * scale).toInt().coerceAtLeast(2),
@@ -318,7 +369,7 @@ class MediaIsolatedWorkerService : Service() {
                                 if (scaled !== rotated) rotated.recycle()
                                 scaled
                             } catch (t: Throwable) {
-                                rotated.recycle()
+                                if (!rotated.isRecycled) rotated.recycle()
                                 throw t
                             }
                         } else {
@@ -326,10 +377,15 @@ class MediaIsolatedWorkerService : Service() {
                         }
                     }
                     try {
-                        val compressed = FileOutputStream(outputFd.fileDescriptor).use { fos ->
-                            val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                            fos.flush()
-                            ok
+                        val compressed = ParcelFileDescriptor.dup(outputFd.fileDescriptor).use { dupOut ->
+                            FileOutputStream(dupOut.fileDescriptor).use { fos ->
+                                val ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                                fos.flush()
+                                try {
+                                    fos.fd.sync()
+                                } catch (_: Throwable) {}
+                                ok
+                            }
                         }
                         if (!compressed) {
                             throw IllegalStateException("isolated PNG compression failed")
@@ -338,7 +394,7 @@ class MediaIsolatedWorkerService : Service() {
                         out.putInt(RESULT_WIDTH, bitmap.width)
                         out.putInt(RESULT_HEIGHT, bitmap.height)
                     } finally {
-                        bitmap.recycle()
+                        if (!bitmap.isRecycled) bitmap.recycle()
                     }
                 }
             }

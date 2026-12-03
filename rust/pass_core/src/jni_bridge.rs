@@ -21,7 +21,21 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
     match res {
         Ok(Ok(v)) => {
             let v = Zeroizing::new(v);
-            out.reserve(v.len() + 1);
+            let total = match v.len().checked_add(1) {
+                Some(n) => n,
+                None => {
+                    out.push(1);
+                    out.extend_from_slice(
+                        br#"{"code":"invalid_input","message":"response too large"}"#,
+                    );
+                    return out;
+                }
+            };
+            if out.try_reserve_exact(total).is_err() {
+                out.push(1);
+                out.extend_from_slice(br#"{"code":"oom","message":"allocation failed"}"#);
+                return out;
+            }
             out.push(0);
             out.extend_from_slice(&v);
         }
@@ -38,6 +52,7 @@ fn frame(res: std::thread::Result<Result<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
 }
 
 const MAX_JNI_BYTES: usize = 128 * 1024 * 1024 + 1024 * 1024;
+const MAX_JNI_STR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_JNI_ARRAY_LEN: usize = 1024;
 const MAX_MEDIA_RANGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -48,6 +63,7 @@ fn clear_exception(env: &mut JNIEnv) {
 }
 
 fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
+    clear_exception(env);
     match env.byte_array_from_slice(bytes) {
         Ok(a) => a.into_raw(),
         Err(_) => {
@@ -58,6 +74,7 @@ fn to_java(env: &mut JNIEnv, bytes: &[u8]) -> jbyteArray {
 }
 
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
+    clear_exception(env);
     match env.new_string(s) {
         Ok(js) => js.into_raw(),
         Err(_) => {
@@ -67,48 +84,39 @@ fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     }
 }
 
-fn jstr(env: &mut JNIEnv, s: &JString) -> String {
+fn jstr_bounded(env: &mut JNIEnv, s: &JString, max_bytes: usize) -> Result<String> {
     if s.is_null() {
-        return String::new();
+        return Ok(String::new());
     }
     match env.get_string(s) {
-        Ok(j) => j.into(),
+        Ok(j) => {
+            let bytes = j.to_bytes();
+            if bytes.len() > max_bytes {
+                return Err(PassError::InvalidInput("jni string exceeds limit".into()));
+            }
+            let out: String = j.into();
+            if out.len() > max_bytes {
+                return Err(PassError::InvalidInput("jni string exceeds limit".into()));
+            }
+            Ok(out)
+        }
         Err(_) => {
             clear_exception(env);
-            String::new()
+            Err(PassError::InvalidInput("jni string read failed".into()))
         }
     }
 }
 
-/// Copies a Java byte array and overwrites the Java copy with zeros in bounded chunks.
-fn take_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Zeroizing<Vec<u8>> {
-    if arr.is_null() {
-        return Zeroizing::new(Vec::new());
-    }
-    let len = match env.get_array_length(arr) {
-        Ok(n) if n > 0 => n as usize,
-        Ok(_) => return Zeroizing::new(Vec::new()),
-        Err(_) => {
-            clear_exception(env);
-            return Zeroizing::new(Vec::new());
-        }
-    };
-    if len > MAX_JNI_BYTES {
-        return Zeroizing::new(Vec::new());
-    }
-    let v = match env.convert_byte_array(arr) {
-        Ok(bytes) => Zeroizing::new(bytes),
-        Err(_) => {
-            clear_exception(env);
-            return Zeroizing::new(Vec::new());
-        }
-    };
+fn wipe_java_bytes(env: &mut JNIEnv, arr: &JByteArray, len: usize) {
     let zeros = [0i8; 4096];
     let mut off = 0usize;
-    while off < v.len() {
-        let chunk = (v.len() - off).min(zeros.len());
+    while off < len {
+        let chunk = (len - off).min(zeros.len());
+        let Ok(off_i32) = jint::try_from(off) else {
+            break;
+        };
         if env
-            .set_byte_array_region(arr, off as jint, &zeros[..chunk])
+            .set_byte_array_region(arr, off_i32, &zeros[..chunk])
             .is_err()
         {
             clear_exception(env);
@@ -116,48 +124,116 @@ fn take_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Zeroizing<Vec<u8>> {
         }
         off += chunk;
     }
-    v
 }
 
-fn take_array(env: &mut JNIEnv, arr: &JObjectArray) -> Vec<Zeroizing<Vec<u8>>> {
+/// Copies a Java byte array and ALWAYS overwrites the Java copy with zeros in bounded chunks,
+/// even when the length exceeds [`MAX_JNI_BYTES`] or conversion fails.
+fn take_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Result<Zeroizing<Vec<u8>>> {
     if arr.is_null() {
-        return Vec::new();
+        return Ok(Zeroizing::new(Vec::new()));
     }
-    let n = match env.get_array_length(arr) {
-        Ok(len) if len > 0 => (len as usize).min(MAX_JNI_ARRAY_LEN),
-        Ok(_) => return Vec::new(),
+    let len = match env.get_array_length(arr) {
+        Ok(n) if n > 0 => n as usize,
+        Ok(_) => return Ok(Zeroizing::new(Vec::new())),
         Err(_) => {
             clear_exception(env);
-            return Vec::new();
+            return Err(PassError::InvalidInput("jni array length failed".into()));
         }
     };
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let obj = match env.get_object_array_element(arr, i as jint) {
+    if len > MAX_JNI_BYTES {
+        wipe_java_bytes(env, arr, len);
+        return Err(PassError::InvalidInput(
+            "jni byte array exceeds limit".into(),
+        ));
+    }
+    let v = match env.convert_byte_array(arr) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(_) => {
+            clear_exception(env);
+            wipe_java_bytes(env, arr, len);
+            return Err(PassError::InvalidInput("jni byte array read failed".into()));
+        }
+    };
+    wipe_java_bytes(env, arr, v.len());
+    Ok(v)
+}
+
+fn take_array(env: &mut JNIEnv, arr: &JObjectArray) -> Result<Vec<Zeroizing<Vec<u8>>>> {
+    if arr.is_null() {
+        return Ok(Vec::new());
+    }
+    let raw_len = match env.get_array_length(arr) {
+        Ok(len) if len > 0 => len as usize,
+        Ok(_) => return Ok(Vec::new()),
+        Err(_) => {
+            clear_exception(env);
+            return Err(PassError::InvalidInput(
+                "jni object array length failed".into(),
+            ));
+        }
+    };
+    let too_many = raw_len > MAX_JNI_ARRAY_LEN;
+    let mut out = if too_many {
+        Vec::new()
+    } else {
+        Vec::with_capacity(raw_len)
+    };
+    let mut first_err: Option<PassError> = if too_many {
+        Some(PassError::InvalidInput(
+            "jni object array exceeds limit".into(),
+        ))
+    } else {
+        None
+    };
+
+    for i in 0..raw_len {
+        let Ok(idx) = jint::try_from(i) else {
+            break;
+        };
+        let obj = match env.get_object_array_element(arr, idx) {
             Ok(o) => o,
             Err(_) => {
                 clear_exception(env);
+                if first_err.is_none() {
+                    first_err = Some(PassError::InvalidInput(
+                        "jni object array element failed".into(),
+                    ));
+                }
                 JObject::null()
             }
         };
         let ba = JByteArray::from(obj);
-        out.push(take_bytes(env, &ba));
+        if first_err.is_some() {
+            if !ba.is_null() {
+                if let Ok(blen) = env.get_array_length(&ba) {
+                    if blen > 0 {
+                        wipe_java_bytes(env, &ba, blen as usize);
+                    }
+                } else {
+                    clear_exception(env);
+                }
+            }
+        } else {
+            match take_bytes(env, &ba) {
+                Ok(bytes) => out.push(bytes),
+                Err(e) => {
+                    first_err = Some(e);
+                }
+            }
+        }
         if env.delete_local_ref(ba).is_err() {
             clear_exception(env);
         }
     }
-    out
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(out)
 }
 
-fn dispatch(
-    method: &str,
-    json: &str,
-    bins: &[Zeroizing<Vec<u8>>],
-) -> std::thread::Result<Result<Vec<u8>>> {
-    std::panic::catch_unwind(|| {
-        let refs: Vec<&[u8]> = bins.iter().map(|b| b.as_slice()).collect();
-        api::call(method, json, &refs)
-    })
+fn dispatch(method: &str, json: &str, bins: &[Zeroizing<Vec<u8>>]) -> Result<Vec<u8>> {
+    let refs: Vec<&[u8]> = bins.iter().map(|b| b.as_slice()).collect();
+    api::call(method, json, &refs)
 }
 
 #[no_mangle]
@@ -167,7 +243,10 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     mut env: JNIEnv<'l>,
     _class: JClass<'l>,
 ) -> jstring {
-    to_jstring(&mut env, crate::VERSION)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        to_jstring(&mut env, crate::VERSION)
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Generic entry: `method`, JSON arguments, binary arguments (secrets go here).
@@ -179,10 +258,14 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     json: JString<'l>,
     bins: JObjectArray<'l>,
 ) -> jbyteArray {
-    let method = jstr(&mut env, &method);
-    let json = Zeroizing::new(jstr(&mut env, &json));
-    let bins = take_array(&mut env, &bins);
-    let out = frame(dispatch(&method, &json, &bins));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let bins = take_array(&mut env, &bins)?;
+            let method = jstr_bounded(&mut env, &method, 128)?;
+            let json = Zeroizing::new(jstr_bounded(&mut env, &json, MAX_JNI_STR_BYTES)?);
+            dispatch(&method, &json, &bins)
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -208,8 +291,12 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     _class: JClass<'l>,
     password: JByteArray<'l>,
 ) -> jbyteArray {
-    let pw = take_bytes(&mut env, &password);
-    let out = frame(dispatch("evaluatePassword", "", &[pw]));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let pw = take_bytes(&mut env, &password)?;
+            dispatch("evaluatePassword", "", &[pw])
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -222,13 +309,17 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     bins: JObjectArray<'l>,
     recovery: jboolean,
 ) -> jbyteArray {
-    let bins = take_array(&mut env, &bins);
-    let method = if recovery != 0 {
-        "vaultUnlockRecovery"
-    } else {
-        "vaultUnlock"
-    };
-    let out = frame(dispatch(method, "", &bins));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let bins = take_array(&mut env, &bins)?;
+            let method = if recovery != 0 {
+                "vaultUnlockRecovery"
+            } else {
+                "vaultUnlock"
+            };
+            dispatch(method, "", &bins)
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -242,9 +333,13 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     _class: JClass<'l>,
     job_id: JString<'l>,
 ) -> jbyteArray {
-    let id = jstr(&mut env, &job_id);
-    let args = serde_json::json!({ "jobId": id }).to_string();
-    let out = frame(dispatch("importRun", &args, &[]));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let id = jstr_bounded(&mut env, &job_id, 256)?;
+            let args = serde_json::json!({ "jobId": id }).to_string();
+            dispatch("importRun", &args, &[])
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -259,9 +354,15 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     checkpoint: JByteArray<'l>,
     thumb: JByteArray<'l>,
 ) -> jbyteArray {
-    let ckp = take_bytes(&mut env, &checkpoint);
-    let th = take_bytes(&mut env, &thumb);
-    let out = frame(dispatch("resumePrepare", "", &[ckp, th]));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let ckp = take_bytes(&mut env, &checkpoint);
+            let th = take_bytes(&mut env, &thumb);
+            let ckp = ckp?;
+            let th = th?;
+            dispatch("resumePrepare", "", &[ckp, th])
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -273,9 +374,13 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     _class: JClass<'l>,
     item_id: JString<'l>,
 ) -> jbyteArray {
-    let id = jstr(&mut env, &item_id);
-    let args = serde_json::json!({ "itemId": id }).to_string();
-    let out = frame(dispatch("resumeDiscard", &args, &[]));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let id = jstr_bounded(&mut env, &item_id, 256)?;
+            let args = serde_json::json!({ "itemId": id }).to_string();
+            dispatch("resumeDiscard", &args, &[])
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -288,8 +393,8 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     _class: JClass<'l>,
     checkpoints: JObjectArray<'l>,
 ) -> jbyteArray {
-    let ckps = take_array(&mut env, &checkpoints);
-    let res = std::panic::catch_unwind(|| -> Result<Vec<u8>> {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u8>> {
+        let ckps = take_array(&mut env, &checkpoints)?;
         let mut report = Vec::new();
         for c in &ckps {
             let info: serde_json::Value = match api::call("resumeInspect", "", &[c.as_slice()]) {
@@ -316,7 +421,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
             report.push(entry);
         }
         serde_json::to_vec(&report).map_err(|_| PassError::Crypto("json"))
-    });
+    }));
     let out = frame(res);
     to_java(&mut env, &out)
 }
@@ -335,42 +440,50 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     offset: jint,
     size: jint,
 ) -> jint {
-    if handle <= 0 || position < 0 || offset < 0 || size < 0 || buffer.is_null() {
-        return -1;
-    }
-    if size == 0 {
-        return 0;
-    }
-    let len = match env.get_array_length(&buffer) {
-        Ok(n) => n,
-        Err(_) => {
-            clear_exception(&mut env);
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle <= 0 || position < 0 || offset < 0 || size < 0 || buffer.is_null() {
             return -1;
         }
-    };
-    if offset.checked_add(size).is_none_or(|e| e > len) {
-        return -1;
-    }
-    let read_size = (size as usize).min(MAX_MEDIA_RANGE_BYTES);
-    let mut tmp = Zeroizing::new(vec![0u8; read_size]);
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        api::stream_read(handle as u64, position as u64, &mut tmp)
-    }));
-    match res {
-        Ok(Ok(n)) => {
-            if n > read_size {
-                return -1;
-            }
-            // SAFETY: u8 and i8 have the same size and alignment.
-            let as_i8 = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const i8, n) };
-            if env.set_byte_array_region(&buffer, offset, as_i8).is_err() {
+        if size == 0 {
+            return 0;
+        }
+        let len = match env.get_array_length(&buffer) {
+            Ok(n) => n,
+            Err(_) => {
                 clear_exception(&mut env);
                 return -1;
             }
-            n as jint
+        };
+        if offset.checked_add(size).is_none_or(|e| e > len) {
+            return -1;
         }
-        _ => -1,
-    }
+        let read_size = (size as usize).min(MAX_MEDIA_RANGE_BYTES);
+        let mut tmp_vec = Vec::new();
+        if tmp_vec.try_reserve_exact(read_size).is_err() {
+            return -1;
+        }
+        tmp_vec.resize(read_size, 0u8);
+        let mut tmp = Zeroizing::new(tmp_vec);
+        match api::stream_read(handle as u64, position as u64, &mut tmp) {
+            Ok(n) => {
+                if n > read_size {
+                    return -1;
+                }
+                let Ok(n_i32) = jint::try_from(n) else {
+                    return -1;
+                };
+                // SAFETY: u8 and i8 have the same size and alignment.
+                let as_i8 = unsafe { std::slice::from_raw_parts(tmp.as_ptr() as *const i8, n) };
+                if env.set_byte_array_region(&buffer, offset, as_i8).is_err() {
+                    clear_exception(&mut env);
+                    return -1;
+                }
+                n_i32
+            }
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -400,13 +513,15 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     apk_path: JString<'l>,
     harden: jboolean,
 ) -> jstring {
-    let apk = jstr(&mut env, &apk_path);
-    let args = serde_json::json!({ "apkPath": apk, "harden": harden != 0 }).to_string();
-    let res = std::panic::catch_unwind(|| api::call("antiTamper", &args, &[]))
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|v| String::from_utf8_lossy(&v).into_owned())
-        .unwrap_or_else(|| "{\"errors\":[\"native check failed\"]}".into());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<String> {
+        let apk = jstr_bounded(&mut env, &apk_path, 4096)?;
+        let args = serde_json::json!({ "apkPath": apk, "harden": harden != 0 }).to_string();
+        let v = api::call("antiTamper", &args, &[])?;
+        Ok(String::from_utf8_lossy(&v).into_owned())
+    }))
+    .ok()
+    .and_then(|r| r.ok())
+    .unwrap_or_else(|| "{\"errors\":[\"native check failed\"]}".into());
     to_jstring(&mut env, &res)
 }
 
@@ -439,24 +554,23 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     boot_state: JString<'l>,
     domain: JString<'l>,
 ) -> jbyteArray {
-    let ikm_bytes = take_bytes(&mut env, &ikm);
-    let pin = jstr(&mut env, &signing_pin);
-    let boot = jstr(&mut env, &boot_state);
-    let dom = jstr(&mut env, &domain);
-    let res = std::panic::catch_unwind(|| {
-        let ctx = crate::integrity_kdf::PersistentIntegrityContext {
-            signing_pin_hex: pin,
-            device_locked: device_locked != 0,
-            boot_state: boot,
-        };
-        crate::integrity_kdf::derive_persistent_key(&ikm_bytes, &ctx, &dom)
-            .map(|buf| buf.as_slice().to_vec())
-    });
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || -> Result<Zeroizing<Vec<u8>>> {
+            let ikm_bytes = take_bytes(&mut env, &ikm)?;
+            let pin = jstr_bounded(&mut env, &signing_pin, 512)?;
+            let boot = jstr_bounded(&mut env, &boot_state, 128)?;
+            let dom = jstr_bounded(&mut env, &domain, 256)?;
+            let ctx = crate::integrity_kdf::PersistentIntegrityContext {
+                signing_pin_hex: pin,
+                device_locked: device_locked != 0,
+                boot_state: boot,
+            };
+            crate::integrity_kdf::derive_persistent_key(&ikm_bytes, &ctx, &dom)
+                .map(|buf| Zeroizing::new(buf.as_slice().to_vec()))
+        },
+    ));
     match res {
-        Ok(Ok(bytes)) => {
-            let z = Zeroizing::new(bytes);
-            to_java(&mut env, &z)
-        }
+        Ok(Ok(z)) => to_java(&mut env, &z),
         _ => std::ptr::null_mut(),
     }
 }
@@ -474,19 +588,21 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     nonce: JString<'l>,
     payload: JByteArray<'l>,
 ) -> jbyteArray {
-    let ikm_bytes = take_bytes(&mut env, &ikm);
-    let payload_bytes = take_bytes(&mut env, &payload);
-    let apk = jstr(&mut env, &apk_hash);
-    let boot = jstr(&mut env, &boot_hash);
-    let n = jstr(&mut env, &nonce);
-    let res = std::panic::catch_unwind(|| {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<[u8; 32]> {
+        let ikm_res = take_bytes(&mut env, &ikm);
+        let payload_res = take_bytes(&mut env, &payload);
+        let ikm_bytes = ikm_res?;
+        let payload_bytes = payload_res?;
+        let apk = jstr_bounded(&mut env, &apk_hash, 512)?;
+        let boot = jstr_bounded(&mut env, &boot_hash, 512)?;
+        let n = jstr_bounded(&mut env, &nonce, 512)?;
         let ctx = crate::integrity_kdf::RuntimeIntegrityContext {
             apk_binary_hash_hex: apk,
             verified_boot_hash_hex: boot,
             session_nonce_hex: n,
         };
         crate::integrity_kdf::compute_runtime_verdict_mac(&ikm_bytes, &ctx, &payload_bytes)
-    });
+    }));
     match res {
         Ok(Ok(mac)) => to_java(&mut env, &mac),
         _ => std::ptr::null_mut(),
@@ -508,25 +624,30 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     payload: JByteArray<'l>,
     expected_mac: JByteArray<'l>,
 ) -> jboolean {
-    let ikm_bytes = take_bytes(&mut env, &ikm);
-    let payload_bytes = take_bytes(&mut env, &payload);
-    let mac_bytes = take_bytes(&mut env, &expected_mac);
-    let apk = jstr(&mut env, &apk_hash);
-    let boot = jstr(&mut env, &boot_hash);
-    let n = jstr(&mut env, &nonce);
-    let ok = std::panic::catch_unwind(|| {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool> {
+        let ikm_res = take_bytes(&mut env, &ikm);
+        let payload_res = take_bytes(&mut env, &payload);
+        let mac_res = take_bytes(&mut env, &expected_mac);
+        let ikm_bytes = ikm_res?;
+        let payload_bytes = payload_res?;
+        let mac_bytes = mac_res?;
+        let apk = jstr_bounded(&mut env, &apk_hash, 512)?;
+        let boot = jstr_bounded(&mut env, &boot_hash, 512)?;
+        let n = jstr_bounded(&mut env, &nonce, 512)?;
         let ctx = crate::integrity_kdf::RuntimeIntegrityContext {
             apk_binary_hash_hex: apk,
             verified_boot_hash_hex: boot,
             session_nonce_hex: n,
         };
-        crate::integrity_kdf::verify_runtime_verdict_mac(
+        Ok(crate::integrity_kdf::verify_runtime_verdict_mac(
             &ikm_bytes,
             &ctx,
             &payload_bytes,
             &mac_bytes,
-        )
-    })
+        ))
+    }))
+    .ok()
+    .and_then(|r| r.ok())
     .unwrap_or(false);
     if ok {
         1
@@ -553,31 +674,34 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     detail: JString<'l>,
     pass_anchor: JString<'l>,
 ) -> jstring {
-    let p = jstr(&mut env, &path);
-    let key = take_bytes(&mut env, &hmac_key);
-    let code = jstr(&mut env, &event_code);
-    let sev = jstr(&mut env, &severity);
-    let lyr = jstr(&mut env, &layer);
-    let det = jstr(&mut env, &detail);
-    let anchor = jstr(&mut env, &pass_anchor);
-    let json = std::panic::catch_unwind(|| {
-        match crate::audit_log::append_entry(
-            std::path::Path::new(&p),
-            &key,
-            wall_ms,
-            mono_ms,
-            &code,
-            &sev,
-            &lyr,
-            &det,
-            &anchor,
-        ) {
+    let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let res = (|| -> Result<crate::audit_log::SecuaAuditEntry> {
+            let key = take_bytes(&mut env, &hmac_key)?;
+            let p = jstr_bounded(&mut env, &path, 4096)?;
+            let code = jstr_bounded(&mut env, &event_code, 128)?;
+            let sev = jstr_bounded(&mut env, &severity, 128)?;
+            let lyr = jstr_bounded(&mut env, &layer, 128)?;
+            let det = jstr_bounded(&mut env, &detail, 4096)?;
+            let anchor = jstr_bounded(&mut env, &pass_anchor, 512)?;
+            crate::audit_log::append_entry(
+                std::path::Path::new(&p),
+                &key,
+                wall_ms,
+                mono_ms,
+                &code,
+                &sev,
+                &lyr,
+                &det,
+                &anchor,
+            )
+        })();
+        match res {
             Ok(entry) => serde_json::to_string(&entry).unwrap_or_else(|_| "{}".into()),
             Err(e) => {
                 serde_json::json!({ "error": e.code(), "message": e.to_string() }).to_string()
             }
         }
-    })
+    }))
     .unwrap_or_else(|_| "{\"error\":\"panic\"}".into());
     to_jstring(&mut env, &json)
 }
@@ -594,10 +718,21 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     min_seq: jlong,
     expected_pass_anchor: JString<'l>,
 ) -> jstring {
-    let p = jstr(&mut env, &path);
-    let key = take_bytes(&mut env, &hmac_key);
-    let anchor = jstr(&mut env, &expected_pass_anchor);
-    let json = std::panic::catch_unwind(|| {
+    let json = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let key = match take_bytes(&mut env, &hmac_key) {
+            Ok(k) => k,
+            Err(_) => {
+                return "{\"ok\":false,\"breakReason\":\"invalid_hmac_key\"}".to_string();
+            }
+        };
+        let p = match jstr_bounded(&mut env, &path, 4096) {
+            Ok(v) => v,
+            Err(_) => return "{\"ok\":false,\"breakReason\":\"invalid_path\"}".to_string(),
+        };
+        let anchor = match jstr_bounded(&mut env, &expected_pass_anchor, 512) {
+            Ok(v) => v,
+            Err(_) => return "{\"ok\":false,\"breakReason\":\"invalid_anchor\"}".to_string(),
+        };
         let min_opt = if min_seq > 0 {
             Some(min_seq as u64)
         } else {
@@ -611,7 +746,7 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
         let report =
             crate::audit_log::verify_chain(std::path::Path::new(&p), &key, min_opt, anchor_opt);
         serde_json::to_string(&report).unwrap_or_else(|_| "{\"ok\":false}".into())
-    })
+    }))
     .unwrap_or_else(|_| "{\"ok\":false,\"breakReason\":\"panic\"}".into());
     to_jstring(&mut env, &json)
 }
@@ -628,12 +763,16 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     passphrase: JByteArray<'l>,
     plaintext: JByteArray<'l>,
 ) -> jbyteArray {
-    let id = jstr(&mut env, &entry_id);
-    let pw = take_bytes(&mut env, &passphrase);
-    let pt = take_bytes(&mut env, &plaintext);
-    let out = frame(std::panic::catch_unwind(|| {
-        crate::cash_drive_snapshot::seal_snapshot(&id, &pw, &pt)
-    }));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let pw_res = take_bytes(&mut env, &passphrase);
+            let pt_res = take_bytes(&mut env, &plaintext);
+            let pw = pw_res?;
+            let pt = pt_res?;
+            let id = jstr_bounded(&mut env, &entry_id, 256)?;
+            crate::cash_drive_snapshot::seal_snapshot(&id, &pw, &pt)
+        },
+    )));
     to_java(&mut env, &out)
 }
 
@@ -648,12 +787,17 @@ pub extern "system" fn Java_io_github_sc8z35a_daytool_pass_jni_PassNativeBridge_
     passphrase: JByteArray<'l>,
     container: JByteArray<'l>,
 ) -> jbyteArray {
-    let expected = jstr(&mut env, &expected_entry_id);
-    let pw = take_bytes(&mut env, &passphrase);
-    let raw = take_bytes(&mut env, &container);
-    let out = frame(std::panic::catch_unwind(|| {
-        crate::cash_drive_snapshot::open_snapshot(&expected, &pw, &raw).map(|(_id, bytes)| bytes)
-    }));
+    let out = frame(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            let pw_res = take_bytes(&mut env, &passphrase);
+            let raw_res = take_bytes(&mut env, &container);
+            let pw = pw_res?;
+            let raw = raw_res?;
+            let expected = jstr_bounded(&mut env, &expected_entry_id, 256)?;
+            crate::cash_drive_snapshot::open_snapshot(&expected, &pw, &raw)
+                .map(|(_id, bytes)| bytes)
+        },
+    )));
     to_java(&mut env, &out)
 }
 

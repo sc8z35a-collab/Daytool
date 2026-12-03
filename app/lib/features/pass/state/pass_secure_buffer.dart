@@ -7,7 +7,8 @@ import 'package:flutter/foundation.dart';
 /// it with zeros, and [takeCopy] hands a separate copy to the platform channel (which is
 /// zeroed after the call). Text never goes through an IME when the PASS keypad is used.
 class PassSecureBuffer extends ChangeNotifier {
-  PassSecureBuffer({this.capacity = 512}) : _bytes = Uint8List(capacity);
+  PassSecureBuffer({this.capacity = 512})
+      : _bytes = Uint8List(RangeError.checkNotNegative(capacity, 'capacity'));
 
   final int capacity;
   Uint8List _bytes;
@@ -61,10 +62,12 @@ class PassSecureBuffer extends ChangeNotifier {
   /// Constant-time-ish comparison with another buffer (both stay in memory only).
   bool sameAs(PassSecureBuffer other) {
     if (_disposed || other._disposed) return false;
-    if (other._length != _length) return false;
-    var diff = 0;
-    for (var i = 0; i < _length; i++) {
-      diff |= _bytes[i] ^ other._bytes[i];
+    var diff = _length ^ other._length;
+    final maxLen = _length > other._length ? _length : other._length;
+    for (var i = 0; i < maxLen; i++) {
+      final a = i < _length ? _bytes[i] : 0;
+      final b = i < other._length ? other._bytes[i] : 0;
+      diff |= a ^ b;
     }
     return diff == 0;
   }
@@ -74,12 +77,22 @@ class PassSecureBuffer extends ChangeNotifier {
       _disposed ? '' : utf8.decode(Uint8List.sublistView(_bytes, 0, _length), allowMalformed: true);
 
   /// Replaces the content (IME fallback field for Japanese protected values).
-  void setText(String text) {
-    if (_disposed) return;
+  bool setText(String text) {
+    if (_disposed) return false;
     final hadContent = _length > 0;
-    clear(notify: false);
-    if (!add(text) && hadContent) {
+    final enc = utf8.encode(text);
+    try {
+      clear(notify: false);
+      if (enc.length > capacity) {
+        if (hadContent) notifyListeners();
+        return false;
+      }
+      _bytes.setRange(0, enc.length, enc);
+      _length = enc.length;
       notifyListeners();
+      return true;
+    } finally {
+      enc.fillRange(0, enc.length, 0);
     }
   }
 
@@ -92,12 +105,11 @@ class PassSecureBuffer extends ChangeNotifier {
 
   @override
   void dispose() {
-    if (!_disposed) {
-      _disposed = true;
-      _bytes.fillRange(0, _bytes.length, 0);
-      _length = 0;
-      _bytes = Uint8List(0);
-    }
+    if (_disposed) return;
+    _disposed = true;
+    _bytes.fillRange(0, _bytes.length, 0);
+    _length = 0;
+    _bytes = Uint8List(0);
     super.dispose();
   }
 }

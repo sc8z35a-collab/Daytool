@@ -69,8 +69,18 @@ class PassSecureKeypad extends StatefulWidget {
 }
 
 class PassSecureKeypadState extends State<PassSecureKeypad> {
-  late PassKeypadMode _mode = widget.initialMode;
+  late PassKeypadMode _mode = widget.modes.contains(widget.initialMode)
+      ? widget.initialMode
+      : (widget.modes.isNotEmpty ? widget.modes.first : widget.initialMode);
   late final PassKeypadShift shift = PassKeypadShift.random(widget.random ?? math.Random.secure());
+
+  @override
+  void didUpdateWidget(covariant PassSecureKeypad oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.modes.isNotEmpty && !widget.modes.contains(_mode)) {
+      _mode = widget.modes.contains(widget.initialMode) ? widget.initialMode : widget.modes.first;
+    }
+  }
 
   List<String> get _rows => switch (_mode) {
         PassKeypadMode.lower => PassSecureKeypad.lowerRows,
@@ -109,7 +119,8 @@ class PassSecureKeypadState extends State<PassSecureKeypad> {
               borderRadius: BorderRadius.circular(7),
               onTap: onTap,
               child: Container(
-                height: 42,
+                constraints: const BoxConstraints(minHeight: 42),
+                padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(7),
@@ -117,13 +128,17 @@ class PassSecureKeypadState extends State<PassSecureKeypad> {
                 ),
                 child: icon != null
                     ? Icon(icon, size: 18, color: dark ? DaytoolColors.background : DaytoolColors.ink)
-                    : Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: label.length > 1 ? 12.5 : 17,
-                          fontWeight: FontWeight.w500,
-                          color: dark ? DaytoolColors.background : DaytoolColors.ink,
-                          fontFamily: label.length == 1 ? 'monospace' : null,
+                    : FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: label.length > 1 ? 12.5 : 17,
+                            fontWeight: FontWeight.w500,
+                            color: dark ? DaytoolColors.background : DaytoolColors.ink,
+                            fontFamily: label.length == 1 ? 'monospace' : null,
+                          ),
                         ),
                       ),
               ),
@@ -139,57 +154,63 @@ class PassSecureKeypadState extends State<PassSecureKeypad> {
     final rows = _rows;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final width = constraints.maxWidth * shift.widthScale;
-        return Transform.translate(
-          offset: Offset(shift.dx, shift.dy),
-          child: Align(
-            alignment: Alignment.center,
-            child: Container(
-              key: const ValueKey('pass_secure_keypad'),
-              width: width,
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: DaytoolColors.surface,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: DaytoolColors.border, width: 0.75),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  for (final row in rows)
+        final availWidth = constraints.maxWidth.isFinite ? constraints.maxWidth : MediaQuery.sizeOf(context).width;
+        final width = (availWidth * shift.widthScale).clamp(0.0, availWidth);
+        final maxDx = ((availWidth - width) / 2).clamp(0.0, double.infinity);
+        final clampedDx = shift.dx.clamp(-maxDx, maxDx);
+        return Padding(
+          padding: EdgeInsets.symmetric(vertical: shift.dy.abs()),
+          child: Transform.translate(
+            offset: Offset(clampedDx, shift.dy),
+            child: Align(
+              alignment: Alignment.center,
+              child: Container(
+                key: const ValueKey('pass_secure_keypad'),
+                width: width,
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: DaytoolColors.surface,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: DaytoolColors.border, width: 0.75),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final row in rows)
+                      Row(
+                        children: [
+                          for (final ch in row.split(''))
+                            _key(ch, () => _press(ch), key: ValueKey('pass_key_$ch')),
+                        ],
+                      ),
                     Row(
                       children: [
-                        for (final ch in row.split(''))
-                          _key(ch, () => _press(ch), key: ValueKey('pass_key_$ch')),
+                        for (final m in widget.modes)
+                          _key(
+                            _modeLabel(m),
+                            () => setState(() => _mode = m),
+                            key: ValueKey('pass_key_mode_${m.name}'),
+                            dark: m == _mode,
+                            semantics: '${_modeLabel(m)} に切り替え',
+                          ),
+                        if (widget.allowSpace)
+                          _key('空白', () => _press(' '), key: const ValueKey('pass_key_space'), flex: 1.4),
+                        _key('', widget.buffer.backspace, key: const ValueKey('pass_key_backspace'), icon: Icons.backspace_outlined, semantics: '1文字削除'),
                       ],
                     ),
-                  Row(
-                    children: [
-                      for (final m in widget.modes)
-                        _key(
-                          _modeLabel(m),
-                          () => setState(() => _mode = m),
-                          key: ValueKey('pass_key_mode_${m.name}'),
-                          dark: m == _mode,
-                          semantics: '${_modeLabel(m)} に切り替え',
-                        ),
-                      if (widget.allowSpace)
-                        _key('空白', () => _press(' '), key: const ValueKey('pass_key_space'), flex: 1.4),
-                      _key('', widget.buffer.backspace, key: const ValueKey('pass_key_backspace'), icon: Icons.backspace_outlined, semantics: '1文字削除'),
-                    ],
-                  ),
-                  if (widget.onSubmit != null)
-                    Row(
-                      children: [
-                        _key(
-                          widget.submitLabel,
-                          widget.submitEnabled ? widget.onSubmit : null,
-                          key: const ValueKey('pass_key_submit'),
-                          dark: widget.submitEnabled,
-                        ),
-                      ],
-                    ),
-                ],
+                    if (widget.onSubmit != null)
+                      Row(
+                        children: [
+                          _key(
+                            widget.submitLabel,
+                            widget.submitEnabled ? widget.onSubmit : null,
+                            key: const ValueKey('pass_key_submit'),
+                            dark: widget.submitEnabled,
+                          ),
+                        ],
+                      ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -211,8 +232,45 @@ class PassSecretDisplay extends StatefulWidget {
   State<PassSecretDisplay> createState() => _PassSecretDisplayState();
 }
 
-class _PassSecretDisplayState extends State<PassSecretDisplay> {
+class _PassSecretDisplayState extends State<PassSecretDisplay> with WidgetsBindingObserver {
   bool _peek = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.buffer.addListener(_onBufferChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant PassSecretDisplay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.buffer != widget.buffer) {
+      oldWidget.buffer.removeListener(_onBufferChanged);
+      widget.buffer.addListener(_onBufferChanged);
+      _peek = false;
+    }
+  }
+
+  void _onBufferChanged() {
+    if (_peek && widget.buffer.isEmpty && mounted) {
+      setState(() => _peek = false);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && _peek && mounted) {
+      setState(() => _peek = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.buffer.removeListener(_onBufferChanged);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -220,7 +278,8 @@ class _PassSecretDisplayState extends State<PassSecretDisplay> {
       listenable: widget.buffer,
       builder: (context, _) {
         final n = widget.buffer.charLength;
-        final text = n == 0 ? widget.hint : (_peek ? widget.buffer.reveal() : '•' * n);
+        final peeking = _peek && n > 0;
+        final text = n == 0 ? widget.hint : (peeking ? widget.buffer.reveal() : '•' * n);
         return Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
@@ -231,15 +290,17 @@ class _PassSecretDisplayState extends State<PassSecretDisplay> {
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  text,
-                  key: const ValueKey('pass_secret_display'),
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: DaytoolTheme.monoNumeric.copyWith(
-                    fontSize: 15,
-                    letterSpacing: _peek ? 0.5 : 2,
-                    color: n == 0 ? DaytoolColors.inkMuted : DaytoolColors.ink,
+                child: ExcludeSemantics(
+                  child: Text(
+                    text,
+                    key: const ValueKey('pass_secret_display'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: DaytoolTheme.monoNumeric.copyWith(
+                      fontSize: 15,
+                      letterSpacing: peeking ? 0.5 : 2,
+                      color: n == 0 ? DaytoolColors.inkMuted : DaytoolColors.ink,
+                    ),
                   ),
                 ),
               ),
@@ -247,12 +308,18 @@ class _PassSecretDisplayState extends State<PassSecretDisplay> {
                 Text('$n/${widget.maxChars}', style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: DaytoolColors.inkMuted)),
               const SizedBox(width: 6),
               GestureDetector(
-                onTapDown: (_) => setState(() => _peek = true),
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (_) {
+                  if (widget.buffer.isNotEmpty) setState(() => _peek = true);
+                },
                 onTapUp: (_) => setState(() => _peek = false),
                 onTapCancel: () => setState(() => _peek = false),
-                child: Tooltip(
-                  message: '押している間だけ表示',
-                  child: Icon(_peek ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18, color: DaytoolColors.inkSecondary),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Tooltip(
+                    message: '押している間だけ表示',
+                    child: Icon(peeking ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18, color: DaytoolColors.inkSecondary),
+                  ),
                 ),
               ),
             ],

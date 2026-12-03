@@ -2,6 +2,7 @@
 #include "../composer/music_types.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +20,7 @@ namespace daytool::radio {
 namespace {
 
 constexpr double kTwoPi = 6.28318530717958647692;
+constexpr std::size_t kMaxPackFiles = 256;
 
 bool addOverflowU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a > std::numeric_limits<uint64_t>::max() - b) return true;
@@ -30,6 +32,11 @@ bool mulOverflowU64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
     if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return true;
     out = a * b;
     return false;
+}
+
+uint32_t clampKbU32(uint64_t bytes) noexcept {
+    const uint64_t kb = bytes / 1024ULL;
+    return static_cast<uint32_t>(std::min<uint64_t>(kb, std::numeric_limits<uint32_t>::max()));
 }
 
 bool isValidPathComponent(const std::filesystem::path& p) {
@@ -48,7 +55,8 @@ inline int32_t unpackSigned24LE(const uint8_t* p) noexcept {
 }
 
 inline void packSigned24LE(uint8_t* p, float sample) noexcept {
-    const float clamped = std::clamp(sample, -1.0f, 1.0f);
+    const float safe = std::isfinite(sample) ? sample : 0.0f;
+    const float clamped = std::clamp(safe, -1.0f, 1.0f);
     const int32_t v = static_cast<int32_t>(std::lrintf(clamped * 8388607.0f));
     p[0] = static_cast<uint8_t>(v & 0xFF);
     p[1] = static_cast<uint8_t>((v >> 8) & 0xFF);
@@ -64,9 +72,12 @@ void synthesizeInstrumentWave(const CanonicalInstrumentSpec& spec,
                               uint32_t total_frames,
                               RdpkSampleFormat fmt,
                               uint8_t* out_bytes) {
+    const uint32_t bpf = bytesPerStereoFrame(fmt);
+    if (out_bytes == nullptr || total_frames == 0U || sample_rate_hz == 0U || bpf == 0U) {
+        return;
+    }
     const double base_freq = 440.0 * std::pow(2.0, (static_cast<double>(root_midi_note) - 69.0) / 12.0);
     const double inv_sr = 1.0 / static_cast<double>(sample_rate_hz);
-    const uint32_t bpf = bytesPerStereoFrame(fmt);
 
     // Deterministic slight stereo detuning / harmonic decay per instrument category
     const int max_harmonics = (spec.category == InstrumentCategory::Bass) ? 7
@@ -212,6 +223,10 @@ MappedPackFile::MappedPackFile(MappedPackFile&& other) noexcept
     other.fd = -1;
     other.mmap_base = nullptr;
     other.mmap_length = 0;
+    other.body_offset = 0;
+    other.body_size = 0;
+    other.station_id = 0;
+    other.format = RdpkSampleFormat::Pcm16Stereo;
 }
 
 MappedPackFile& MappedPackFile::operator=(MappedPackFile&& other) noexcept {
@@ -227,6 +242,10 @@ MappedPackFile& MappedPackFile::operator=(MappedPackFile&& other) noexcept {
         other.fd = -1;
         other.mmap_base = nullptr;
         other.mmap_length = 0;
+        other.body_offset = 0;
+        other.body_size = 0;
+        other.station_id = 0;
+        other.format = RdpkSampleFormat::Pcm16Stereo;
     }
     return *this;
 }
@@ -246,6 +265,10 @@ void MappedPackFile::closeMapping() noexcept {
 #endif
     mmap_base = nullptr;
     mmap_length = 0;
+    body_offset = 0;
+    body_size = 0;
+    station_id = 0;
+    format = RdpkSampleFormat::Pcm16Stereo;
     fd = -1;
 }
 
@@ -264,26 +287,39 @@ const RuntimeRegion* RdpkBank::findRegion(uint16_t instrument_id,
     const uint32_t begin = inst.first_region;
     const uint32_t end = static_cast<uint32_t>(end64);
 
-    // 1st pass: exact key + velocity + articulation match with round-robin selection.
+    // 1st pass: prefer exact key + velocity + articulation match, with articulation==0 fallback
+    // kept separate so fallback regions never crowd out exact articulation matches.
     const RuntimeRegion* best = nullptr;
-    uint32_t match_count = 0;
+    uint32_t exact_count = 0;
+    uint32_t fallback_count = 0;
     const RuntimeRegion* exact_matches[8]{};
+    const RuntimeRegion* fallback_matches[8]{};
 
     for (uint32_t i = begin; i < end; ++i) {
         const RuntimeRegion& r = regions_[i];
         if (midi_note >= r.desc.lokey && midi_note <= r.desc.hikey &&
-            velocity >= r.desc.lovel && velocity <= r.desc.hivel &&
-            (r.desc.articulation == articulation || r.desc.articulation == 0)) {
-            if (match_count < 8) {
-                exact_matches[match_count] = &r;
+            velocity >= r.desc.lovel && velocity <= r.desc.hivel) {
+            if (r.desc.articulation == articulation) {
+                if (exact_count < 8U) {
+                    exact_matches[exact_count] = &r;
+                }
+                ++exact_count;
+            } else if (r.desc.articulation == 0U) {
+                if (fallback_count < 8U) {
+                    fallback_matches[fallback_count] = &r;
+                }
+                ++fallback_count;
             }
-            ++match_count;
         }
     }
 
-    if (match_count > 0) {
-        const uint32_t capped = std::min<uint32_t>(match_count, 8U);
+    if (exact_count > 0U) {
+        const uint32_t capped = std::min<uint32_t>(exact_count, 8U);
         return exact_matches[rr_counter % capped];
+    }
+    if (fallback_count > 0U) {
+        const uint32_t capped = std::min<uint32_t>(fallback_count, 8U);
+        return fallback_matches[rr_counter % capped];
     }
 
     // 2nd pass: nearest pitch_keycenter fallback so notes never drop silently.
@@ -321,6 +357,7 @@ void RdpkBank::readStereoFrame(const RuntimeRegion& region,
     if (frame_index < region.desc.hot_head_frames) {
         const uint64_t off64 = static_cast<uint64_t>(frame_index) * static_cast<uint64_t>(bpf);
         if (region.hot_head_ptr == nullptr ||
+            off64 > UINT64_MAX - bpf ||
             off64 + bpf > static_cast<uint64_t>(region.hot_head_byte_len)) {
             out_left = 0.0f;
             out_right = 0.0f;
@@ -331,6 +368,7 @@ void RdpkBank::readStereoFrame(const RuntimeRegion& region,
         const uint32_t body_frame = frame_index - region.desc.hot_head_frames;
         const uint64_t off64 = static_cast<uint64_t>(body_frame) * static_cast<uint64_t>(bpf);
         if (region.body_ptr == nullptr ||
+            off64 > UINT64_MAX - bpf ||
             off64 + bpf > static_cast<uint64_t>(region.body_byte_len)) {
             out_left = 0.0f;
             out_right = 0.0f;
@@ -375,16 +413,36 @@ void RdpkBank::advisePrefetchInstrument(uint16_t instrument_id) const noexcept {
     if (!from_disk_pack_ || instrument_id >= kRdpkMaxInstruments) return;
     const RuntimeInstrument& inst = instruments_[instrument_id];
     if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
+    if (inst.mapped_file_index < 0 ||
+        static_cast<std::size_t>(inst.mapped_file_index) >= mapped_files_.size()) {
+        return;
+    }
+    const MappedPackFile& mf = mapped_files_[static_cast<std::size_t>(inst.mapped_file_index)];
+    if (mf.mmap_base == nullptr || mf.mmap_length == 0) return;
 
     const long page_size_l = ::sysconf(_SC_PAGESIZE);
     if (page_size_l <= 0) return;
     const uintptr_t page_size = static_cast<uintptr_t>(page_size_l);
     if ((page_size & (page_size - 1U)) != 0U) return;
-    const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
-    const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
-    if (inst.body_byte_span > std::numeric_limits<std::size_t>::max() - delta) return;
-    const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
-    ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_WILLNEED);
+
+    const uintptr_t map_start = reinterpret_cast<uintptr_t>(mf.mmap_base);
+    if (map_start > std::numeric_limits<uintptr_t>::max() - mf.mmap_length) return;
+    const uintptr_t map_end = map_start + mf.mmap_length;
+
+    const uintptr_t raw_start = static_cast<uintptr_t>(inst.body_start_addr);
+    if (raw_start < map_start || raw_start >= map_end) return;
+    if (inst.body_byte_span > static_cast<uint64_t>(map_end - raw_start)) return;
+    const uintptr_t raw_end = raw_start + static_cast<std::size_t>(inst.body_byte_span);
+
+    uintptr_t aligned_addr = raw_start & ~(page_size - 1U);
+    if (aligned_addr < map_start) {
+        aligned_addr = map_start;
+    }
+    if (aligned_addr >= raw_end || (aligned_addr & (page_size - 1U)) != 0U) return;
+    const std::size_t len = static_cast<std::size_t>(std::min(raw_end, map_end) - aligned_addr);
+    if (len > 0U) {
+        ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_WILLNEED);
+    }
 #else
     (void)instrument_id;
 #endif
@@ -395,16 +453,37 @@ void RdpkBank::adviseEvictInstrument(uint16_t instrument_id) const noexcept {
     if (!from_disk_pack_ || instrument_id >= kRdpkMaxInstruments) return;
     const RuntimeInstrument& inst = instruments_[instrument_id];
     if (!inst.ready || inst.body_start_addr == 0 || inst.body_byte_span == 0) return;
+    if (inst.mapped_file_index < 0 ||
+        static_cast<std::size_t>(inst.mapped_file_index) >= mapped_files_.size()) {
+        return;
+    }
+    const MappedPackFile& mf = mapped_files_[static_cast<std::size_t>(inst.mapped_file_index)];
+    if (mf.mmap_base == nullptr || mf.mmap_length == 0) return;
 
     const long page_size_l = ::sysconf(_SC_PAGESIZE);
     if (page_size_l <= 0) return;
     const uintptr_t page_size = static_cast<uintptr_t>(page_size_l);
     if ((page_size & (page_size - 1U)) != 0U) return;
-    const uintptr_t aligned_addr = static_cast<uintptr_t>(inst.body_start_addr) & ~(page_size - 1U);
-    const std::size_t delta = static_cast<uintptr_t>(inst.body_start_addr) - aligned_addr;
-    if (inst.body_byte_span > std::numeric_limits<std::size_t>::max() - delta) return;
-    const std::size_t len = static_cast<std::size_t>(inst.body_byte_span) + delta;
-    ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_DONTNEED);
+
+    const uintptr_t map_start = reinterpret_cast<uintptr_t>(mf.mmap_base);
+    if (map_start > std::numeric_limits<uintptr_t>::max() - mf.mmap_length) return;
+    const uintptr_t map_end = map_start + mf.mmap_length;
+
+    const uintptr_t raw_start = static_cast<uintptr_t>(inst.body_start_addr);
+    if (raw_start < map_start || raw_start >= map_end) return;
+    if (inst.body_byte_span > static_cast<uint64_t>(map_end - raw_start)) return;
+    const uintptr_t raw_end = raw_start + static_cast<std::size_t>(inst.body_byte_span);
+
+    // Round start UP to page boundary so MADV_DONTNEED never evicts adjacent hot headers or another instrument.
+    const uintptr_t mask = page_size - 1U;
+    if (raw_start > std::numeric_limits<uintptr_t>::max() - mask) return;
+    const uintptr_t aligned_addr = (raw_start + mask) & ~mask;
+    const uintptr_t clamped_end = std::min(raw_end, map_end) & ~mask;
+    if (aligned_addr < map_start || aligned_addr >= clamped_end) return;
+    const std::size_t len = static_cast<std::size_t>(clamped_end - aligned_addr);
+    if (len > 0U) {
+        ::madvise(reinterpret_cast<void*>(aligned_addr), len, MADV_DONTNEED);
+    }
 #else
     (void)instrument_id;
 #endif
@@ -419,21 +498,49 @@ uint32_t RdpkBank::measureResidentMmapKb() const noexcept {
     if (page_size_l <= 0) return body_mapped_kb_;
     const std::size_t page_size = static_cast<std::size_t>(page_size_l);
 
+    constexpr std::size_t kChunkPages = 4096U;
+    unsigned char vec[kChunkPages];
     uint64_t resident_bytes = 0;
-    std::vector<unsigned char> vec;
+
     for (const auto& mf : mapped_files_) {
         if (mf.mmap_base == nullptr || mf.mmap_length == 0) continue;
-        const std::size_t num_pages = (mf.mmap_length + page_size - 1) / page_size;
-        vec.assign(num_pages, 0);
-        if (::mincore(mf.mmap_base, mf.mmap_length, vec.data()) == 0) {
-            for (unsigned char b : vec) {
-                if (b & 1U) resident_bytes += page_size;
+        std::size_t offset = 0;
+        bool failed = false;
+        while (offset < mf.mmap_length) {
+            const std::size_t remaining = mf.mmap_length - offset;
+            const std::size_t max_chunk_bytes =
+                (kChunkPages <= std::numeric_limits<std::size_t>::max() / page_size)
+                    ? (kChunkPages * page_size)
+                    : remaining;
+            const std::size_t chunk_bytes = std::min(remaining, max_chunk_bytes);
+            const std::size_t num_pages = (chunk_bytes / page_size) + ((chunk_bytes % page_size) != 0U ? 1U : 0U);
+            if (num_pages == 0U || num_pages > kChunkPages) {
+                failed = true;
+                break;
             }
-        } else {
-            resident_bytes += mf.body_size;
+            if (::mincore(mf.mmap_base + offset, chunk_bytes, vec) == 0) {
+                for (std::size_t p = 0; p < num_pages; ++p) {
+                    if (vec[p] & 1U) {
+                        uint64_t next_res = 0;
+                        resident_bytes = addOverflowU64(resident_bytes, page_size, next_res)
+                            ? std::numeric_limits<uint64_t>::max()
+                            : next_res;
+                    }
+                }
+            } else {
+                failed = true;
+                break;
+            }
+            offset += chunk_bytes;
+        }
+        if (failed) {
+            uint64_t next_res = 0;
+            resident_bytes = addOverflowU64(resident_bytes, mf.body_size, next_res)
+                ? std::numeric_limits<uint64_t>::max()
+                : next_res;
         }
     }
-    return static_cast<uint32_t>(resident_bytes / 1024ULL);
+    return clampKbU32(resident_bytes);
 #else
     return body_mapped_kb_;
 #endif
@@ -441,188 +548,226 @@ uint32_t RdpkBank::measureResidentMmapKb() const noexcept {
 
 RdpkValidationResult RdpkLoader::validateBuffer(const uint8_t* data, std::size_t size) noexcept {
     RdpkValidationResult res;
-    if (data == nullptr || size < sizeof(RdpkHeader)) {
-        res.error = "file_too_small_for_header";
-        return res;
-    }
-
-    RdpkHeader hdr{};
-    std::memcpy(&hdr, data, sizeof(RdpkHeader));
-
-    if (std::memcmp(hdr.magic, kRdpkMagic, sizeof(kRdpkMagic)) != 0) {
-        res.error = "invalid_magic";
-        return res;
-    }
-    if (hdr.version != kRdpkFormatVersion) {
-        res.error = "unsupported_version";
-        return res;
-    }
-    if (hdr.flags != 0U) {
-        res.error = "unsupported_flags";
-        return res;
-    }
-    if (hdr.sample_rate_hz != 48000U) {
-        res.error = "unsupported_sample_rate";
-        return res;
-    }
-    const auto fmt = static_cast<RdpkSampleFormat>(hdr.sample_format);
-    const uint32_t bpf = bytesPerStereoFrame(fmt);
-    if (bpf == 0) {
-        res.error = "invalid_sample_format";
-        return res;
-    }
-    if (hdr.instrument_count == 0 || hdr.instrument_count > kRdpkMaxInstruments) {
-        res.error = "invalid_instrument_count";
-        return res;
-    }
-    if (hdr.region_count == 0 || hdr.region_count > kRdpkMaxRegions) {
-        res.error = "invalid_region_count";
-        return res;
-    }
-    if (hdr.total_file_size != static_cast<uint64_t>(size)) {
-        res.error = "total_file_size_mismatch";
-        return res;
-    }
-    if ((hdr.hot_head_offset % kRdpkPageAlign) != 0 || (hdr.body_offset % kRdpkPageAlign) != 0) {
-        res.error = "section_not_16kb_aligned";
-        return res;
-    }
-
-    uint64_t inst_bytes = 0;
-    uint64_t inst_end = 0;
-    if (mulOverflowU64(hdr.instrument_count, sizeof(RdpkInstrumentDesc), inst_bytes) ||
-        addOverflowU64(hdr.instruments_offset, inst_bytes, inst_end) ||
-        hdr.instruments_offset < sizeof(RdpkHeader) ||
-        inst_end > hdr.total_file_size) {
-        res.error = "instrument_table_out_of_bounds";
-        return res;
-    }
-
-    uint64_t reg_bytes = 0;
-    uint64_t reg_end = 0;
-    if (mulOverflowU64(hdr.region_count, sizeof(RdpkRegionDesc), reg_bytes) ||
-        addOverflowU64(hdr.regions_offset, reg_bytes, reg_end) ||
-        hdr.regions_offset < inst_end ||
-        reg_end > hdr.total_file_size) {
-        res.error = "region_table_out_of_bounds";
-        return res;
-    }
-
-    uint64_t hot_end = 0;
-    if (addOverflowU64(hdr.hot_head_offset, hdr.hot_head_size, hot_end) ||
-        hdr.hot_head_offset < reg_end ||
-        hot_end > hdr.total_file_size) {
-        res.error = "hot_head_out_of_bounds";
-        return res;
-    }
-
-    uint64_t body_end = 0;
-    if (addOverflowU64(hdr.body_offset, hdr.body_size, body_end) ||
-        hdr.body_offset < hot_end ||
-        body_end > hdr.total_file_size) {
-        res.error = "body_out_of_bounds";
-        return res;
-    }
-
-    std::array<bool, kRdpkMaxInstruments> seen_inst{};
-    for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
-        RdpkInstrumentDesc inst{};
-        std::memcpy(&inst, data + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(inst), sizeof(inst));
-        if (inst.instrument_id >= kRdpkMaxInstruments) {
-            res.error = "instrument_id_out_of_range";
+    try {
+        if (data == nullptr || size < sizeof(RdpkHeader)) {
+            res.error = "file_too_small_for_header";
             return res;
         }
-        if (seen_inst[inst.instrument_id]) {
-            res.error = "duplicate_instrument_id";
+
+        RdpkHeader hdr{};
+        std::memcpy(&hdr, data, sizeof(RdpkHeader));
+
+        if (std::memcmp(hdr.magic, kRdpkMagic, sizeof(kRdpkMagic)) != 0) {
+            res.error = "invalid_magic";
             return res;
         }
-        seen_inst[inst.instrument_id] = true;
-        if (inst.min_note > inst.max_note || inst.max_note > 127) {
-            res.error = "instrument_note_range_invalid";
+        if (hdr.version != kRdpkFormatVersion) {
+            res.error = "unsupported_version";
             return res;
         }
-        if (!std::isfinite(inst.gain_db) || inst.gain_db < -60.0f || inst.gain_db > 24.0f) {
-            res.error = "instrument_gain_invalid";
+        if (hdr.flags != 0U) {
+            res.error = "unsupported_flags";
             return res;
         }
-        uint64_t r_end = 0;
-        if (addOverflowU64(inst.first_region_index, inst.region_count, r_end) ||
-            r_end > hdr.region_count) {
-            res.error = "instrument_region_slice_out_of_bounds";
+        if (hdr.sample_rate_hz != 48000U) {
+            res.error = "unsupported_sample_rate";
             return res;
         }
-        for (uint32_t r = 0; r < inst.region_count; ++r) {
+        const auto fmt = static_cast<RdpkSampleFormat>(hdr.sample_format);
+        const uint32_t bpf = bytesPerStereoFrame(fmt);
+        if (bpf == 0) {
+            res.error = "invalid_sample_format";
+            return res;
+        }
+        if (hdr.instrument_count == 0 || hdr.instrument_count > kRdpkMaxInstruments) {
+            res.error = "invalid_instrument_count";
+            return res;
+        }
+        if (hdr.region_count == 0 || hdr.region_count > kRdpkMaxRegions) {
+            res.error = "invalid_region_count";
+            return res;
+        }
+        if (hdr.total_file_size != static_cast<uint64_t>(size)) {
+            res.error = "total_file_size_mismatch";
+            return res;
+        }
+        if ((hdr.hot_head_offset % kRdpkPageAlign) != 0 || (hdr.body_offset % kRdpkPageAlign) != 0) {
+            res.error = "section_not_16kb_aligned";
+            return res;
+        }
+        if ((hdr.hot_head_size % bpf) != 0 || (hdr.body_size % bpf) != 0) {
+            res.error = "section_size_not_frame_aligned";
+            return res;
+        }
+
+        uint64_t inst_bytes = 0;
+        uint64_t inst_end = 0;
+        if (mulOverflowU64(hdr.instrument_count, sizeof(RdpkInstrumentDesc), inst_bytes) ||
+            addOverflowU64(hdr.instruments_offset, inst_bytes, inst_end) ||
+            hdr.instruments_offset < sizeof(RdpkHeader) ||
+            inst_end > hdr.total_file_size) {
+            res.error = "instrument_table_out_of_bounds";
+            return res;
+        }
+
+        uint64_t reg_bytes = 0;
+        uint64_t reg_end = 0;
+        if (mulOverflowU64(hdr.region_count, sizeof(RdpkRegionDesc), reg_bytes) ||
+            addOverflowU64(hdr.regions_offset, reg_bytes, reg_end) ||
+            hdr.regions_offset < inst_end ||
+            reg_end > hdr.total_file_size) {
+            res.error = "region_table_out_of_bounds";
+            return res;
+        }
+
+        uint64_t hot_end = 0;
+        if (addOverflowU64(hdr.hot_head_offset, hdr.hot_head_size, hot_end) ||
+            hdr.hot_head_offset < reg_end ||
+            hot_end > hdr.total_file_size) {
+            res.error = "hot_head_out_of_bounds";
+            return res;
+        }
+
+        uint64_t body_end = 0;
+        if (addOverflowU64(hdr.body_offset, hdr.body_size, body_end) ||
+            hdr.body_offset < hot_end ||
+            body_end > hdr.total_file_size) {
+            res.error = "body_out_of_bounds";
+            return res;
+        }
+
+        std::array<bool, kRdpkMaxInstruments> seen_inst{};
+        std::vector<uint8_t> region_claimed(hdr.region_count, 0U);
+        for (uint16_t i = 0; i < hdr.instrument_count; ++i) {
+            RdpkInstrumentDesc inst{};
+            std::memcpy(&inst, data + hdr.instruments_offset + static_cast<std::size_t>(i) * sizeof(inst), sizeof(inst));
+            if (inst.instrument_id >= kRdpkMaxInstruments) {
+                res.error = "instrument_id_out_of_range";
+                return res;
+            }
+            if (seen_inst[inst.instrument_id]) {
+                res.error = "duplicate_instrument_id";
+                return res;
+            }
+            seen_inst[inst.instrument_id] = true;
+            if (inst.category > static_cast<uint8_t>(InstrumentCategory::PadTexture) ||
+                inst.gm_program > 127U ||
+                inst.default_pan > 127U ||
+                inst.default_reverb_send > 127U) {
+                res.error = "instrument_metadata_out_of_range";
+                return res;
+            }
+            if (inst.min_note > inst.max_note || inst.max_note > 127) {
+                res.error = "instrument_note_range_invalid";
+                return res;
+            }
+            if (!std::isfinite(inst.gain_db) || inst.gain_db < -60.0f || inst.gain_db > 24.0f) {
+                res.error = "instrument_gain_invalid";
+                return res;
+            }
+            if (inst.region_count == 0U) {
+                res.error = "instrument_empty_region_slice";
+                return res;
+            }
+            uint64_t r_end = 0;
+            if (addOverflowU64(inst.first_region_index, inst.region_count, r_end) ||
+                r_end > hdr.region_count) {
+                res.error = "instrument_region_slice_out_of_bounds";
+                return res;
+            }
+            for (uint32_t r = 0; r < inst.region_count; ++r) {
+                const uint32_t reg_idx = inst.first_region_index + r;
+                if (region_claimed[reg_idx] != 0U) {
+                    res.error = "overlapping_instrument_region_slice";
+                    return res;
+                }
+                region_claimed[reg_idx] = 1U;
+                RdpkRegionDesc reg{};
+                std::memcpy(
+                    &reg,
+                    data + hdr.regions_offset +
+                        static_cast<std::size_t>(reg_idx) * sizeof(reg),
+                    sizeof(reg));
+                if (reg.instrument_id != inst.instrument_id) {
+                    res.error = "region_instrument_id_mismatch";
+                    return res;
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < hdr.region_count; ++i) {
             RdpkRegionDesc reg{};
-            std::memcpy(
-                &reg,
-                data + hdr.regions_offset +
-                    static_cast<std::size_t>(inst.first_region_index + r) * sizeof(reg),
-                sizeof(reg));
-            if (reg.instrument_id != inst.instrument_id) {
-                res.error = "region_instrument_id_mismatch";
+            std::memcpy(&reg, data + hdr.regions_offset + static_cast<std::size_t>(i) * sizeof(reg), sizeof(reg));
+            if (reg.instrument_id >= kRdpkMaxInstruments ||
+                !seen_inst[reg.instrument_id] ||
+                reg.lokey > reg.hikey || reg.hikey > 127 ||
+                reg.lovel > reg.hivel || reg.hivel > 127 ||
+                reg.pitch_keycenter > 127 ||
+                reg.rr_count == 0 || reg.rr_index >= reg.rr_count ||
+                reg.articulation > 3U ||
+                reg.loop_mode > 1U ||
+                reg.reserved0 != 0U ||
+                reg.reserved1 != 0U ||
+                reg.tune_cents < -2400 || reg.tune_cents > 2400) {
+                res.error = "region_midi_or_rr_invalid";
+                return res;
+            }
+            if (reg.total_frames == 0 || reg.hot_head_frames > reg.total_frames) {
+                res.error = "region_frame_counts_invalid";
+                return res;
+            }
+            if (reg.loop_mode != 0 &&
+                (reg.loop_end_frame > reg.total_frames ||
+                 reg.loop_start_frame >= reg.loop_end_frame ||
+                 (reg.loop_end_frame - reg.loop_start_frame) <= 4U)) {
+                res.error = "region_loop_bounds_invalid";
+                return res;
+            }
+            if ((reg.hot_head_byte_offset % bpf) != 0 || (reg.body_byte_offset % bpf) != 0) {
+                res.error = "region_pcm_offset_not_frame_aligned";
+                return res;
+            }
+            uint64_t hh_bytes = 0;
+            uint64_t hh_end = 0;
+            if (mulOverflowU64(reg.hot_head_frames, bpf, hh_bytes) ||
+                hh_bytes > std::numeric_limits<uint32_t>::max() ||
+                addOverflowU64(reg.hot_head_byte_offset, hh_bytes, hh_end) ||
+                hh_end > hdr.hot_head_size) {
+                res.error = "region_hot_head_slice_out_of_bounds";
+                return res;
+            }
+            const uint32_t body_frames = reg.total_frames - reg.hot_head_frames;
+            uint64_t b_bytes = 0;
+            uint64_t b_end = 0;
+            if (mulOverflowU64(body_frames, bpf, b_bytes) ||
+                b_bytes > std::numeric_limits<uint32_t>::max() ||
+                addOverflowU64(reg.body_byte_offset, b_bytes, b_end) ||
+                b_end > hdr.body_size) {
+                res.error = "region_body_slice_out_of_bounds";
+                return res;
+            }
+            if (!std::isfinite(reg.attack_sec) || reg.attack_sec < 0.0f || reg.attack_sec > 30.0f ||
+                !std::isfinite(reg.hold_sec) || reg.hold_sec < 0.0f || reg.hold_sec > 30.0f ||
+                !std::isfinite(reg.decay_sec) || reg.decay_sec < 0.0f || reg.decay_sec > 60.0f ||
+                !std::isfinite(reg.release_sec) || reg.release_sec < 0.001f || reg.release_sec > 30.0f ||
+                !std::isfinite(reg.sustain_level) || reg.sustain_level < 0.0f || reg.sustain_level > 1.0f ||
+                !std::isfinite(reg.filter_cutoff_hz) || reg.filter_cutoff_hz < 80.0f || reg.filter_cutoff_hz > 24000.0f ||
+                !std::isfinite(reg.region_gain_linear) || reg.region_gain_linear <= 0.0f || reg.region_gain_linear > 8.0f) {
+                res.error = "region_dsp_params_invalid";
                 return res;
             }
         }
-    }
 
-    for (uint32_t i = 0; i < hdr.region_count; ++i) {
-        RdpkRegionDesc reg{};
-        std::memcpy(&reg, data + hdr.regions_offset + static_cast<std::size_t>(i) * sizeof(reg), sizeof(reg));
-        if (reg.instrument_id >= kRdpkMaxInstruments ||
-            reg.lokey > reg.hikey || reg.hikey > 127 ||
-            reg.lovel > reg.hivel || reg.hivel > 127 ||
-            reg.pitch_keycenter > 127 ||
-            reg.rr_count == 0 || reg.rr_index >= reg.rr_count ||
-            reg.loop_mode > 1U) {
-            res.error = "region_midi_or_rr_invalid";
-            return res;
-        }
-        if (reg.total_frames == 0 || reg.hot_head_frames > reg.total_frames) {
-            res.error = "region_frame_counts_invalid";
-            return res;
-        }
-        if (reg.loop_mode != 0 &&
-            (reg.loop_start_frame >= reg.loop_end_frame || reg.loop_end_frame > reg.total_frames)) {
-            res.error = "region_loop_bounds_invalid";
-            return res;
-        }
-        uint64_t hh_bytes = 0;
-        uint64_t hh_end = 0;
-        if (mulOverflowU64(reg.hot_head_frames, bpf, hh_bytes) ||
-            hh_bytes > std::numeric_limits<uint32_t>::max() ||
-            addOverflowU64(reg.hot_head_byte_offset, hh_bytes, hh_end) ||
-            hh_end > hdr.hot_head_size) {
-            res.error = "region_hot_head_slice_out_of_bounds";
-            return res;
-        }
-        const uint32_t body_frames = reg.total_frames - reg.hot_head_frames;
-        uint64_t b_bytes = 0;
-        uint64_t b_end = 0;
-        if (mulOverflowU64(body_frames, bpf, b_bytes) ||
-            b_bytes > std::numeric_limits<uint32_t>::max() ||
-            addOverflowU64(reg.body_byte_offset, b_bytes, b_end) ||
-            b_end > hdr.body_size) {
-            res.error = "region_body_slice_out_of_bounds";
-            return res;
-        }
-        if (!std::isfinite(reg.attack_sec) || reg.attack_sec < 0.0f || reg.attack_sec > 30.0f ||
-            !std::isfinite(reg.hold_sec) || reg.hold_sec < 0.0f || reg.hold_sec > 30.0f ||
-            !std::isfinite(reg.decay_sec) || reg.decay_sec < 0.0f || reg.decay_sec > 60.0f ||
-            !std::isfinite(reg.release_sec) || reg.release_sec < 0.001f || reg.release_sec > 30.0f ||
-            !std::isfinite(reg.sustain_level) || reg.sustain_level < 0.0f || reg.sustain_level > 1.0f ||
-            !std::isfinite(reg.filter_cutoff_hz) || reg.filter_cutoff_hz < 80.0f || reg.filter_cutoff_hz > 24000.0f ||
-            !std::isfinite(reg.region_gain_linear) || reg.region_gain_linear <= 0.0f || reg.region_gain_linear > 8.0f) {
-            res.error = "region_dsp_params_invalid";
-            return res;
-        }
+        res.ok = true;
+        res.instrument_count = hdr.instrument_count;
+        res.region_count = hdr.region_count;
+        res.hot_head_bytes = hdr.hot_head_size;
+        res.body_bytes = hdr.body_size;
+        return res;
+    } catch (...) {
+        res.ok = false;
+        return res;
     }
-
-    res.ok = true;
-    res.instrument_count = hdr.instrument_count;
-    res.region_count = hdr.region_count;
-    res.hot_head_bytes = hdr.hot_head_size;
-    res.body_bytes = hdr.body_size;
-    return res;
 }
 
 std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
@@ -688,9 +833,10 @@ std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
             const uint8_t lo = (z == 0)
                 ? 0
                 : static_cast<uint8_t>(std::min(127, static_cast<int>(spec.min_note) + static_cast<int>(z) * step));
-            const uint8_t hi = (z + 1 == kZonesPerInst)
+            const uint8_t raw_hi = (z + 1 == kZonesPerInst)
                 ? 127
                 : static_cast<uint8_t>(std::min(127, static_cast<int>(spec.min_note) + static_cast<int>(z + 1) * step - 1));
+            const uint8_t hi = std::max(lo, raw_hi);
             const uint8_t root = static_cast<uint8_t>(std::clamp(
                 static_cast<int>(spec.min_note) + static_cast<int>(z) * step + step / 2,
                 static_cast<int>(spec.min_note),
@@ -764,8 +910,11 @@ std::unique_ptr<RdpkBank> RdpkLoader::buildBuiltinBank(uint32_t sample_rate_hz,
         }
     }
 
-    bank->anon_pool_kb_ = static_cast<uint32_t>(
-        (bank->hot_head_pool_.size() + bank->builtin_body_.size()) / 1024ULL);
+    uint64_t anon_bytes = 0;
+    if (addOverflowU64(bank->hot_head_pool_.size(), bank->builtin_body_.size(), anon_bytes)) {
+        anon_bytes = std::numeric_limits<uint64_t>::max();
+    }
+    bank->anon_pool_kb_ = clampKbU32(anon_bytes);
     bank->body_mapped_kb_ = 0;
     return bank;
 }
@@ -774,7 +923,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
                                                              uint32_t sample_rate_hz,
                                                              uint32_t max_anon_mb,
                                                              bool high_quality_24bit) {
-    if (pack_root_dir.empty()) {
+    if (pack_root_dir.empty() || pack_root_dir.find('\0') != std::string::npos) {
         return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
     }
 
@@ -788,6 +937,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
     std::vector<std::filesystem::path> pack_files;
     for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
         if (ec) break;
+        if (pack_files.size() >= kMaxPackFiles) break;
         if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
         if (entry.path().extension() == ".rdpk" && isValidPathComponent(entry.path())) {
             pack_files.push_back(entry.path());
@@ -838,7 +988,10 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
     std::vector<PendingPack> valid_packs;
 
     for (const auto& path : pack_files) {
-        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        int fd = -1;
+        do {
+            fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        } while (fd < 0 && errno == EINTR);
         if (fd < 0) continue;
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -881,8 +1034,11 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
             continue;
         }
         uint64_t next_hot_bytes = 0;
+        uint64_t next_body_bytes = 0;
         if (addOverflowU64(total_hot_bytes, val.hot_head_bytes, next_hot_bytes) ||
-            next_hot_bytes > max_hot_head_bytes) {
+            next_hot_bytes > max_hot_head_bytes ||
+            next_hot_bytes > static_cast<uint64_t>(std::numeric_limits<std::size_t>::max()) ||
+            addOverflowU64(total_body_bytes, hdr.body_size, next_body_bytes)) {
             ::munmap(mapped, file_size);
             ::close(fd);
             continue;
@@ -898,7 +1054,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
         mf.format = static_cast<RdpkSampleFormat>(hdr.sample_format);
 
         total_hot_bytes = next_hot_bytes;
-        total_body_bytes += hdr.body_size;
+        total_body_bytes = next_body_bytes;
         planned_mask |= pack_mask;
         valid_packs.push_back(PendingPack{std::move(mf), hdr});
     }
@@ -909,12 +1065,16 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
 
     bank->hot_head_pool_.resize(static_cast<std::size_t>(total_hot_bytes));
     std::size_t hot_cursor = 0;
+    const long page_size_l = ::sysconf(_SC_PAGESIZE);
+    const uintptr_t page_size = (page_size_l > 0) ? static_cast<uintptr_t>(page_size_l) : 0U;
 
     for (auto& vp : valid_packs) {
         const uint8_t* base = vp.mf.mmap_base;
+        const std::size_t file_size = vp.mf.mmap_length;
         const RdpkHeader& hdr = vp.hdr;
         const auto fmt = static_cast<RdpkSampleFormat>(hdr.sample_format);
         const uint32_t bpf = bytesPerStereoFrame(fmt);
+        const int32_t mf_index = static_cast<int32_t>(bank->mapped_files_.size());
 
         // Pin Hot-Head attack frames into Anon pool so note-on never page-faults on flash.
         uint8_t* pack_hot_base = bank->hot_head_pool_.data() + hot_cursor;
@@ -935,6 +1095,7 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
             RuntimeInstrument& rinst = bank->instruments_[idesc.instrument_id];
             rinst.desc = idesc;
             rinst.desc.name[sizeof(rinst.desc.name) - 1] = '\0';
+            rinst.mapped_file_index = mf_index;
             rinst.first_region = static_cast<uint32_t>(bank->regions_.size());
             rinst.region_count = idesc.region_count;
 
@@ -979,19 +1140,30 @@ std::unique_ptr<RdpkBank> RdpkLoader::loadDirectoryOrBuiltin(const std::string& 
             }
         }
 
-        // Release initial sequential read-ahead pages from the Hot-Head region in page cache.
-        if (hdr.hot_head_size > 0) {
-            ::madvise(const_cast<uint8_t*>(base + hdr.hot_head_offset),
-                      static_cast<std::size_t>(hdr.hot_head_size),
-                      MADV_DONTNEED);
+        // Release initial sequential read-ahead pages strictly inside the page-aligned Hot-Head slice.
+        if (hdr.hot_head_size > 0 && page_size > 0U && (page_size & (page_size - 1U)) == 0U) {
+            const uintptr_t map_start = reinterpret_cast<uintptr_t>(base);
+            const uintptr_t map_end = map_start + file_size;
+            const uintptr_t hh_start = map_start + static_cast<std::size_t>(hdr.hot_head_offset);
+            const uintptr_t hh_end = hh_start + static_cast<std::size_t>(hdr.hot_head_size);
+            const uintptr_t mask = page_size - 1U;
+            if (hh_start <= std::numeric_limits<uintptr_t>::max() - mask) {
+                const uintptr_t aligned_start = (hh_start + mask) & ~mask;
+                const uintptr_t aligned_end = std::min(hh_end, map_end) & ~mask;
+                if (aligned_start >= map_start && aligned_start < aligned_end) {
+                    ::madvise(reinterpret_cast<void*>(aligned_start),
+                              static_cast<std::size_t>(aligned_end - aligned_start),
+                              MADV_DONTNEED);
+                }
+            }
         }
 
         hot_cursor += static_cast<std::size_t>(hdr.hot_head_size);
         bank->mapped_files_.push_back(std::move(vp.mf));
     }
 
-    bank->anon_pool_kb_ = static_cast<uint32_t>(total_hot_bytes / 1024ULL);
-    bank->body_mapped_kb_ = static_cast<uint32_t>(total_body_bytes / 1024ULL);
+    bank->anon_pool_kb_ = clampKbU32(total_hot_bytes);
+    bank->body_mapped_kb_ = clampKbU32(total_body_bytes);
 
     if (bank->ready_count_ == 0) {
         return buildBuiltinBank(sample_rate_hz, high_quality_24bit);
@@ -1025,8 +1197,8 @@ void RdpkLoader::runMarkovPrefetch(const RdpkBank& bank,
     for (uint8_t id : st.pad_instruments)     mark(id);
 
     // If resident mmap working set exceeds cap, advise kernel to reclaim cold instruments.
-    const uint32_t resident_kb = bank.measureResidentMmapKb();
-    const uint32_t cap_kb = std::max<uint32_t>(64U, max_mmap_ws_mb) * 1024U;
+    const uint64_t resident_kb = static_cast<uint64_t>(bank.measureResidentMmapKb());
+    const uint64_t cap_kb = static_cast<uint64_t>(std::max<uint32_t>(64U, max_mmap_ws_mb)) * 1024ULL;
     if (resident_kb > cap_kb) {
         for (uint16_t id = 0; id < kRdpkMaxInstruments; ++id) {
             if (!keep[id] && bank.isInstrumentReady(id)) {
