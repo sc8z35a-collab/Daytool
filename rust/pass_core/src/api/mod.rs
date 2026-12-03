@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::backup::{self, CapsuleKind, CreateRequest};
 use crate::crypto::container::{self, ContainerReader};
@@ -49,12 +49,13 @@ fn core() -> &'static Mutex<Core> {
 
 type Stream = Arc<Mutex<ContainerReader<File>>>;
 
-fn streams() -> &'static Mutex<HashMap<u64, Stream>> {
-    static S: OnceLock<Mutex<HashMap<u64, Stream>>> = OnceLock::new();
+fn streams() -> &'static Mutex<HashMap<u64, (u64, Stream)>> {
+    static S: OnceLock<Mutex<HashMap<u64, (u64, Stream)>>> = OnceLock::new();
     S.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct PendingJob {
+    epoch: u64,
     work: Option<ImportWork>,
     thumb: Option<Zeroizing<Vec<u8>>>,
 }
@@ -75,13 +76,61 @@ static LOCK_EPOCH: AtomicU64 = AtomicU64::new(0);
 static LOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-fn guard() -> Result<MutexGuard<'static, Core>> {
+struct CoreGuard(MutexGuard<'static, Core>);
+
+impl std::ops::Deref for CoreGuard {
+    type Target = Core;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CoreGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for CoreGuard {
+    fn drop(&mut self) {
+        if LOCK_REQUESTED.swap(false, Ordering::SeqCst) {
+            self.0.session = None;
+            self.0.pending_block = None;
+        }
+    }
+}
+
+fn guard() -> Result<CoreGuard> {
     let mut g = core().lock().unwrap_or_else(|p| p.into_inner());
     if LOCK_REQUESTED.swap(false, Ordering::SeqCst) {
         g.session = None;
         g.pending_block = None;
     }
-    Ok(g)
+    Ok(CoreGuard(g))
+}
+
+fn clear_aux_state() -> (usize, usize) {
+    let mut cancelled = 0;
+    {
+        let mut j = jobs().lock().unwrap_or_else(|p| p.into_inner());
+        for (shared, _) in j.values() {
+            shared.cancel.store(true, Ordering::SeqCst);
+            cancelled += 1;
+        }
+        // Immediately drop unstarted pending jobs (releasing meta_root keys and thumbnails).
+        j.retain(|_, (_, pending)| pending.work.is_none());
+    }
+    let closed = {
+        let mut s = streams().lock().unwrap_or_else(|p| p.into_inner());
+        let n = s.len();
+        s.clear();
+        n
+    };
+    {
+        let mut p = pending_logs().lock().unwrap_or_else(|p| p.into_inner());
+        p.clear();
+    }
+    (cancelled, closed)
 }
 
 /// True once a lock was requested while a long operation was running.
@@ -107,41 +156,26 @@ fn session(g: &mut Core) -> Result<&mut Session> {
 /// Immediate lock: cancels jobs, closes media streams, wipes the Root DEK and the index.
 pub fn lock() -> Value {
     LOCK_EPOCH.fetch_add(1, Ordering::SeqCst);
-    let mut cancelled = 0;
-    {
-        let j = jobs().lock().unwrap_or_else(|p| p.into_inner());
-        for (shared, _) in j.values() {
-            shared.cancel.store(true, Ordering::SeqCst);
-            cancelled += 1;
-        }
-    }
-    let closed = {
-        let mut s = streams().lock().unwrap_or_else(|p| p.into_inner());
-        let n = s.len();
-        s.clear();
-        n
-    };
-    let wiped_now = match core().try_lock() {
+    let (wiped_now, cancelled, closed) = match core().try_lock() {
         Ok(mut g) => {
             g.session = None;
             g.pending_block = None;
-            true
+            let (cancelled, closed) = clear_aux_state();
+            (true, cancelled, closed)
         }
         Err(std::sync::TryLockError::Poisoned(p)) => {
             let mut g = p.into_inner();
             g.session = None;
             g.pending_block = None;
-            true
+            let (cancelled, closed) = clear_aux_state();
+            (true, cancelled, closed)
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             LOCK_REQUESTED.store(true, Ordering::SeqCst);
-            false
+            let (cancelled, closed) = clear_aux_state();
+            (false, cancelled, closed)
         }
     };
-    {
-        let mut p = pending_logs().lock().unwrap_or_else(|p| p.into_inner());
-        p.clear();
-    }
     json!({"jobsCancelled": cancelled, "streamsClosed": closed, "wipedImmediately": wiped_now})
 }
 
@@ -214,25 +248,84 @@ fn ok() -> Result<Vec<u8>> {
     Ok(b"{\"ok\":true}".to_vec())
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+struct BlockWordsArgs {
+    #[serde(default)]
+    words: Vec<String>,
+    #[serde(default = "default_true")]
+    append: bool,
+}
+
+#[derive(Serialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct RecoveryResponse {
+    signed_header_hex: String,
+    recovery_code: String,
+}
+
 // ---------------------------------------------------------------------------------------
 // dispatcher
 // ---------------------------------------------------------------------------------------
 
 /// Runs `method` with JSON `json` and binary arguments `bins`; returns JSON or raw bytes.
 pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
+    // Parse block words into a zeroizing struct directly so plaintext words never sit in a Value tree.
+    if method == "setBlockWords" {
+        const MAX_BLOCK_WORDS_BATCH: usize = 512;
+        let parsed: BlockWordsArgs = if json.trim().is_empty() {
+            BlockWordsArgs {
+                words: Vec::new(),
+                append: true,
+            }
+        } else {
+            serde_json::from_str(json)
+                .map_err(|_| PassError::InvalidInput("bad JSON arguments".into()))?
+        };
+        if parsed.words.len() > MAX_BLOCK_WORDS_BATCH {
+            return Err(PassError::InvalidInput("too many block words".into()));
+        }
+        let mut g = guard()?;
+        let mut list = match g.session.as_ref().and_then(|s| s.block_list()) {
+            Some(l) if parsed.append => l,
+            _ => match &g.pending_block {
+                Some(l) if parsed.append => l.clone(),
+                _ => BlockList::new(crate::secure::random_array()?),
+            },
+        };
+        let mut added = 0;
+        for w in &parsed.words {
+            if list.add_word(w).is_ok() {
+                added += 1;
+            }
+        }
+        let total = list.hashes.len();
+        match g.session.as_mut() {
+            Some(sess) => sess.set_block_list(&list)?,
+            None => g.pending_block = Some(list),
+        }
+        return to_json(&json!({"added": added, "hashes": total}));
+    }
+
     let a = args(json)?;
     match method {
         "init" => {
             let dir = PathBuf::from(s(&a, "vaultDir")?);
             fs::create_dir_all(&dir)?;
-            let switching = {
-                let g = guard()?;
-                g.vault_dir.as_ref().is_some_and(|prev| prev != &dir)
-            };
-            if switching {
-                let _ = lock();
+            {
+                let mut g = guard()?;
+                let switching = g.vault_dir.as_ref().is_some_and(|prev| prev != &dir);
+                if switching {
+                    LOCK_EPOCH.fetch_add(1, Ordering::SeqCst);
+                    g.session = None;
+                    g.pending_block = None;
+                    let _ = clear_aux_state();
+                }
+                g.vault_dir = Some(dir);
             }
-            guard()?.vault_dir = Some(dir);
             to_json(
                 &json!({"version": crate::VERSION, "directSyscalls": crate::anti_tamper::DIRECT_SYSCALLS}),
             )
@@ -263,35 +356,6 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let mibs = crate::crypto::benchmark_throughput(usize_sat(&a, "mib", 16))?;
             to_json(&json!({"mibPerSec": mibs}))
         }
-        "setBlockWords" => {
-            const MAX_BLOCK_WORDS_BATCH: usize = 512;
-            let words: Vec<String> =
-                serde_json::from_value(a.get("words").cloned().unwrap_or(Value::Null))
-                    .unwrap_or_default();
-            if words.len() > MAX_BLOCK_WORDS_BATCH {
-                return Err(PassError::InvalidInput("too many block words".into()));
-            }
-            let mut g = guard()?;
-            let mut list = match g.session.as_ref().and_then(|s| s.block_list()) {
-                Some(l) if b(&a, "append", true) => l,
-                _ => match &g.pending_block {
-                    Some(l) if b(&a, "append", true) => l.clone(),
-                    _ => BlockList::new(crate::secure::random_array()?),
-                },
-            };
-            let mut added = 0;
-            for w in &words {
-                if list.add_word(w).is_ok() {
-                    added += 1;
-                }
-            }
-            let total = list.hashes.len();
-            match g.session.as_mut() {
-                Some(sess) => sess.set_block_list(&list)?,
-                None => g.pending_block = Some(list),
-            }
-            to_json(&json!({"added": added, "hashes": total}))
-        }
         "evaluatePassword" => {
             let pw = bin(bins, 0, "password")?;
             let g = guard()?;
@@ -311,8 +375,9 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                 .and_then(|s| s.block_list())
                 .or_else(|| g.pending_block.clone());
             drop(g);
-            let pw = password_judge::generate_green(usize_sat(&a, "length", 20), list.as_ref())?;
-            Ok(pw.as_bytes().to_vec())
+            let mut pw =
+                password_judge::generate_green(usize_sat(&a, "length", 20), list.as_ref())?;
+            Ok(std::mem::take(&mut *pw).into_bytes())
         }
 
         // --- vault lifecycle ---------------------------------------------------------
@@ -325,8 +390,14 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let mut g = guard()?;
             let sess = session(&mut g)?;
             let signer = MlDsaKeypair::from_seed(bin(bins, 0, "ml-dsa seed")?)?;
+            let next_genesis = arr32(bin(bins, 1, "genesis")?, "genesis")?;
+            if crate::secure::ct_eq(&next_genesis, &[0u8; 32]) {
+                return Err(PassError::InvalidInput(
+                    "attestation genesis cannot be all zeros".into(),
+                ));
+            }
             let mut next_hdr = sess.header.clone();
-            next_hdr.attestation_genesis_hash = arr32(bin(bins, 1, "genesis")?, "genesis")?;
+            next_hdr.attestation_genesis_hash = next_genesis;
             let signed = next_hdr.sign(&signer)?;
             sess.header = next_hdr;
             to_json(&json!({"signedHeaderHex": hex(&signed)}))
@@ -343,8 +414,8 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
         }
         "secretReveal" => {
             let mut g = guard()?;
-            let v = session(&mut g)?.reveal_secret(s(&a, "id")?)?;
-            Ok(v.as_bytes().to_vec())
+            let mut v = session(&mut g)?.reveal_secret(s(&a, "id")?)?;
+            Ok(std::mem::take(&mut *v).into_bytes())
         }
         "secretUpsert" => {
             let input: SecretInput = serde_json::from_slice(bin(bins, 0, "record")?)
@@ -373,11 +444,13 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
         }
         "mediaRead" => {
             let mut g = guard()?;
-            Ok(session(&mut g)?.read_media(s(&a, "id")?)?.to_vec())
+            let mut buf = session(&mut g)?.read_media(s(&a, "id")?)?;
+            Ok(std::mem::take(&mut *buf))
         }
         "mediaThumb" => {
             let mut g = guard()?;
-            Ok(session(&mut g)?.read_thumb(s(&a, "id")?)?.to_vec())
+            let mut buf = session(&mut g)?.read_thumb(s(&a, "id")?)?;
+            Ok(std::mem::take(&mut *buf))
         }
         "mediaAddText" => {
             let mut g = guard()?;
@@ -410,18 +483,22 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
         }
         "streamOpen" => {
             const MAX_STREAMS: usize = 32;
+            let epoch = LOCK_EPOCH.load(Ordering::SeqCst);
             let mut g = guard()?;
             let sess = session(&mut g)?;
             let id = s(&a, "id")?;
             let rec = sess.media(id)?.clone();
+            let reader = sess.open_blob(id)?;
+            let size = reader.plaintext_len();
             let mut st_map = streams().lock().map_err(|_| PassError::Busy)?;
+            if LOCK_EPOCH.load(Ordering::SeqCst) != epoch || LOCK_REQUESTED.load(Ordering::SeqCst) {
+                return Err(PassError::Locked);
+            }
             if st_map.len() >= MAX_STREAMS {
                 return Err(PassError::Busy);
             }
-            let reader = sess.open_blob(id)?;
-            let size = reader.plaintext_len();
             let h = NEXT_HANDLE.fetch_add(1, Ordering::SeqCst);
-            st_map.insert(h, Arc::new(Mutex::new(reader)));
+            st_map.insert(h, (epoch, Arc::new(Mutex::new(reader))));
             to_json(&json!({"handle": h, "size": size, "mime": rec.mime}))
         }
         "streamClose" => {
@@ -484,6 +561,24 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
             let dir = current_vault_dir()?;
             let store = LogStore::new(&dir);
             if !store.exists() {
+                if store.has_any_files() {
+                    return to_json(&log_chain::VerifyReport {
+                        ok: false,
+                        entries: 0,
+                        checkpoints: 0,
+                        signatures_checked: 0,
+                        full: true,
+                        breaks: vec![log_chain::Break {
+                            seq_no: 0,
+                            reason: "log_chain.db missing while checkpoint file exists".into(),
+                        }],
+                        head: log_chain::Head {
+                            seq_no: 0,
+                            last_hash_hex: hex(&[0u8; 64]),
+                            checkpoints: 0,
+                        },
+                    });
+                }
                 return to_json(
                     &json!({"ok": true, "entries": 0, "checkpoints": 0, "signaturesChecked": 0, "full": true, "breaks": [], "head": store.head()?}),
                 );
@@ -570,8 +665,11 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
                     obj.insert(k.clone(), v.clone());
                 }
             }
-            let next_settings = serde_json::from_value(cur)
+            let next_settings: session::VaultSettings = serde_json::from_value(cur)
                 .map_err(|_| PassError::InvalidInput("settings".into()))?;
+            if !matches!(next_settings.resume_ttl.as_str(), "24h" | "7d" | "manual") {
+                return Err(PassError::InvalidInput("invalid resumeTtl".into()));
+            }
             let prev_settings = std::mem::replace(&mut sess.index.settings, next_settings);
             if let Err(e) = sess.save_index() {
                 sess.index.settings = prev_settings;
@@ -582,7 +680,10 @@ pub fn call(method: &str, json: &str, bins: &[&[u8]]) -> Result<Vec<u8>> {
 
         // --- anti-tamper -------------------------------------------------------------
         "antiTamper" => {
-            let apk = opt_s(&a, "apkPath").map(PathBuf::from);
+            let apk = opt_s(&a, "apkPath")
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             to_json(&crate::anti_tamper::run(
                 apk.as_deref(),
                 b(&a, "harden", false),
@@ -622,11 +723,11 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let hw_salt = arr32(bin(bins, 2, "hw salt")?, "hw salt")?;
     let signer = MlDsaKeypair::from_seed(bin(bins, 3, "ml-dsa seed")?)?;
     let genesis = arr32(bin(bins, 4, "genesis")?, "genesis")?;
-    let allow_weak = b(a, "allowWeakKdfForTests", false);
+    let allow_weak = cfg!(test) && b(a, "allowWeakKdfForTests", false);
     let kdf = kdf_of(a, "kdf", KdfParams::RECOMMENDED)?;
-    if kdf.m_kib < KdfParams::MIN_M_KIB && !allow_weak {
+    if (kdf.m_kib < KdfParams::MIN_M_KIB || kdf.t_cost < KdfParams::MIN_T) && !allow_weak {
         return Err(PassError::InvalidInput(
-            "Argon2id memory below the 64 MiB floor".into(),
+            "Argon2id parameters below the security floor (64 MiB, t>=2)".into(),
         ));
     }
     let recovery_kdf = kdf_of(
@@ -638,17 +739,22 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
             p_lanes: 4,
         },
     )?;
-    if recovery_kdf.m_kib < KdfParams::MIN_M_KIB && !allow_weak {
+    if (recovery_kdf.m_kib < KdfParams::MIN_M_KIB || recovery_kdf.t_cost < KdfParams::MIN_T)
+        && !allow_weak
+    {
         return Err(PassError::InvalidInput(
-            "Recovery Argon2id memory below the 64 MiB floor".into(),
+            "Recovery Argon2id parameters below the security floor (64 MiB, t>=2)".into(),
         ));
     }
+    let overwrite = b(a, "overwrite", false);
     let dir = current_vault_dir()?;
-    if dir.join(session::HEADER_FILE).exists() && !b(a, "overwrite", false) {
+    if (dir.join(session::HEADER_FILE).exists() || dir.join(session::INDEX_FILE).exists())
+        && !overwrite
+    {
         return Err(PassError::InvalidInput("vault already exists".into()));
     }
     let epoch = LOCK_EPOCH.load(Ordering::SeqCst);
-    let (hdr, dek, code) = header::create_header(&NewVault {
+    let (hdr, dek, mut code) = header::create_header(&NewVault {
         password,
         pepper,
         hw_salt,
@@ -661,13 +767,24 @@ fn vault_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     })?;
     let signed = hdr.sign(&signer)?;
     let mut g = guard()?;
-    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch {
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch
+        || LOCK_REQUESTED.load(Ordering::SeqCst)
+        || g.vault_dir.as_deref() != Some(dir.as_path())
+    {
         return Err(PassError::Cancelled);
+    }
+    if (dir.join(session::HEADER_FILE).exists() || dir.join(session::INDEX_FILE).exists())
+        && !overwrite
+    {
+        return Err(PassError::InvalidInput("vault already exists".into()));
     }
     let block = g.pending_block.take();
     let sess = Session::create(&dir, hdr, dek, block.as_ref())?;
     g.session = Some(sess);
-    let out = json!({"signedHeaderHex": hex(&signed), "recoveryCode": code.as_str()});
+    let out = RecoveryResponse {
+        signed_header_hex: hex(&signed),
+        recovery_code: std::mem::take(&mut *code),
+    };
     to_json(&out)
 }
 
@@ -701,7 +818,10 @@ fn vault_unlock(a: &Value, bins: &[&[u8]], recovery: bool) -> Result<Vec<u8>> {
     let adopted = adopt_pending_records(&mut sess)?;
     let info = sess.header.info();
     let mut g = guard()?;
-    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch {
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch
+        || LOCK_REQUESTED.load(Ordering::SeqCst)
+        || g.vault_dir.as_deref() != Some(dir.as_path())
+    {
         // The app left PASS while the key was being derived or before acquiring core():
         // do not keep the session.
         return Err(PassError::Cancelled);
@@ -744,10 +864,12 @@ fn vault_change_password(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let sess = session(&mut g)?;
     require_current_password(sess, bins.get(3).copied(), pepper)?;
     let kdf = kdf_of(a, "kdf", sess.header.kdf)?;
-    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
-    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+    let allow_weak = cfg!(test) && b(a, "allowWeakKdfForTests", false);
+    let min_m = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
+    let min_t = KdfParams::MIN_T.min(sess.header.kdf.t_cost);
+    if (kdf.m_kib < min_m || kdf.t_cost < min_t) && !allow_weak {
         return Err(PassError::InvalidInput(
-            "Argon2id memory below the 64 MiB floor".into(),
+            "Argon2id parameters below the security floor (64 MiB, t>=2)".into(),
         ));
     }
     let dek = sess.root_dek().duplicate();
@@ -767,22 +889,41 @@ fn vault_rotate_recovery(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let sess = session(&mut g)?;
     require_current_password(sess, bins.get(3).copied(), pepper)?;
     let kdf = kdf_of(a, "recoveryKdf", sess.header.recovery.kdf)?;
-    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.recovery.kdf.m_kib);
-    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+    let allow_weak = cfg!(test) && b(a, "allowWeakKdfForTests", false);
+    let min_m = KdfParams::MIN_M_KIB.min(sess.header.recovery.kdf.m_kib);
+    let min_t = KdfParams::MIN_T.min(sess.header.recovery.kdf.t_cost);
+    if (kdf.m_kib < min_m || kdf.t_cost < min_t) && !allow_weak {
         return Err(PassError::InvalidInput(
-            "Recovery Argon2id memory below the 64 MiB floor".into(),
+            "Recovery Argon2id parameters below the security floor (64 MiB, t>=2)".into(),
         ));
     }
-    let code = header::new_recovery_code()?;
+    let next_genesis = if let Some(g2) = bins.get(2).filter(|g2| !g2.is_empty()) {
+        let parsed = arr32(g2, "genesis")?;
+        if sess.header.attestation_genesis_hash != [0u8; 32]
+            && crate::secure::ct_eq(&parsed, &[0u8; 32])
+        {
+            return Err(PassError::InvalidInput(
+                "cannot clear active attestation genesis".into(),
+            ));
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+    let mut code = header::new_recovery_code()?;
     let dek = sess.root_dek().duplicate();
     let mut hdr = sess.header.clone();
     hdr.recovery = header::build_recovery_slot(&code, pepper, kdf, &dek, &hdr.vault_id)?;
-    if let Some(g2) = bins.get(2).filter(|g2| !g2.is_empty()) {
-        hdr.attestation_genesis_hash = arr32(g2, "genesis")?;
+    if let Some(g2) = next_genesis {
+        hdr.attestation_genesis_hash = g2;
     }
     let signed = hdr.sign(&signer)?;
     sess.header = hdr;
-    to_json(&json!({"signedHeaderHex": hex(&signed), "recoveryCode": code.as_str()}))
+    let out = RecoveryResponse {
+        signed_header_hex: hex(&signed),
+        recovery_code: std::mem::take(&mut *code),
+    };
+    to_json(&out)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -794,25 +935,32 @@ const PENDING_SUFFIX: &str = ".pending";
 /// Records of imports that finished while the vault got locked (sealed with the resume
 /// key root): added to the index at the next unlock.
 fn adopt_pending_records(sess: &mut Session) -> Result<usize> {
+    const MAX_PENDING_RECORD_BYTES: u64 = 1024 * 1024;
     let dir = sess.blobs_dir();
     let Ok(rd) = fs::read_dir(&dir) else {
         return Ok(0);
     };
     let root = media_job::meta_root(sess.root_dek());
     let mut adopted = 0;
+    let mut to_remove: Vec<PathBuf> = Vec::new();
+    let prev_media_len = sess.index.media.len();
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(id) = name.strip_suffix(PENDING_SUFFIX) else {
             continue;
         };
-        if check_id(id).is_err() {
+        let Ok(raw_id) = check_id(id) else {
             continue;
-        }
-        let bytes = fs::read(entry.path()).unwrap_or_default();
-        let rec: Option<MediaRecord> =
-            container::open_bytes(root.as_slice(), &bytes, Some(check_id(id)?))
-                .ok()
-                .and_then(|plain| serde_json::from_slice(&plain).ok());
+        };
+        let entry_path = entry.path();
+        let Ok(bytes) =
+            session::read_bounded_file(&entry_path, MAX_PENDING_RECORD_BYTES, "pending record")
+        else {
+            continue;
+        };
+        let rec: Option<MediaRecord> = container::open_bytes(root.as_slice(), &bytes, Some(raw_id))
+            .ok()
+            .and_then(|plain| serde_json::from_slice(&plain).ok());
         if let Some(rec) = rec {
             if rec.id == id
                 && sess.blob_path(id)?.exists()
@@ -822,10 +970,16 @@ fn adopt_pending_records(sess: &mut Session) -> Result<usize> {
                 adopted += 1;
             }
         }
-        let _ = fs::remove_file(entry.path());
+        to_remove.push(entry_path);
     }
     if adopted > 0 {
-        sess.save_index()?;
+        if let Err(e) = sess.save_index() {
+            sess.index.media.truncate(prev_media_len);
+            return Err(e);
+        }
+    }
+    for path in to_remove {
+        let _ = fs::remove_file(path);
     }
     Ok(adopted)
 }
@@ -844,6 +998,7 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     if jobs().lock().map_err(|_| PassError::Busy)?.len() >= MAX_ACTIVE_JOBS {
         return Err(PassError::Busy);
     }
+    let epoch = LOCK_EPOCH.load(Ordering::SeqCst);
     let mut g = guard()?;
     let sess = session(&mut g)?;
     let kind = media_job::probe_kind(&path, &name)?;
@@ -873,6 +1028,10 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         .filter(|t| !t.is_empty())
         .map(|t| Zeroizing::new(t.to_vec()));
     let mut j = jobs().lock().map_err(|_| PassError::Busy)?;
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch || LOCK_REQUESTED.load(Ordering::SeqCst) {
+        let _ = fs::remove_file(&work.resume_path);
+        return Err(PassError::Cancelled);
+    }
     if j.len() >= MAX_ACTIVE_JOBS {
         let _ = fs::remove_file(&work.resume_path);
         return Err(PassError::Busy);
@@ -882,6 +1041,7 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         (
             shared,
             PendingJob {
+                epoch,
                 work: Some(work),
                 thumb,
             },
@@ -892,15 +1052,37 @@ fn import_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     )
 }
 
+struct JobCleanupGuard<'a>(&'a str);
+
+impl Drop for JobCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut j) = jobs().lock() {
+            j.remove(self.0);
+        }
+    }
+}
+
 fn import_run(job_id: &str) -> Result<Vec<u8>> {
     let (shared, work, thumb) = {
         let mut j = jobs().lock().map_err(|_| PassError::Busy)?;
+        let stale = {
+            let (_, pending) = j
+                .get(job_id)
+                .ok_or_else(|| PassError::NotFound("job".into()))?;
+            pending.epoch != LOCK_EPOCH.load(Ordering::SeqCst)
+                || LOCK_REQUESTED.load(Ordering::SeqCst)
+        };
+        if stale {
+            j.remove(job_id);
+            return Err(PassError::Cancelled);
+        }
         let (shared, pending) = j
             .get_mut(job_id)
             .ok_or_else(|| PassError::NotFound("job".into()))?;
         let work = pending.work.take().ok_or(PassError::Busy)?;
         (shared.clone(), work, pending.thumb.take())
     };
+    let cleanup = JobCleanupGuard(job_id);
     let meta_root = work.meta_root.duplicate();
     let width = work.meta.width;
     let height = work.meta.height;
@@ -913,9 +1095,7 @@ fn import_run(job_id: &str) -> Result<Vec<u8>> {
         .map(Path::to_path_buf)
         .unwrap_or_default();
     let result = media_job::run(work, &shared);
-    if let Ok(mut j) = jobs().lock() {
-        j.remove(job_id);
-    }
+    drop(cleanup);
     let outcome = result?;
     if outcome.status == "done" {
         let kind = kind.ok_or_else(|| PassError::Format("kind".into()))?;
@@ -1005,11 +1185,21 @@ fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     if jobs().lock().map_err(|_| PassError::Busy)?.len() >= MAX_ACTIVE_JOBS {
         return Err(PassError::Busy);
     }
+    let epoch = LOCK_EPOCH.load(Ordering::SeqCst);
     let mut g = guard()?;
     let sess = session(&mut g)?;
     let root = media_job::meta_root(sess.root_dek());
     let meta = media_job::open_meta(&root, bin(bins, 0, "checkpoint")?)?;
     let item_id = meta.item_id.clone();
+    if sess.index.media.iter().any(|m| m.id == item_id) {
+        return Err(PassError::InvalidInput("item already imported".into()));
+    }
+    {
+        let j = jobs().lock().map_err(|_| PassError::Busy)?;
+        if j.values().any(|(sh, _)| sh.item_id == item_id) {
+            return Err(PassError::Busy);
+        }
+    }
     let blobs = sess.blobs_dir();
     let work = match media_job::prepare_resume(&blobs, sess.root_dek(), meta) {
         Ok(w) => w,
@@ -1028,7 +1218,10 @@ fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         .filter(|t| !t.is_empty())
         .map(|t| Zeroizing::new(t.to_vec()));
     let mut j = jobs().lock().map_err(|_| PassError::Busy)?;
-    if j.len() >= MAX_ACTIVE_JOBS {
+    if LOCK_EPOCH.load(Ordering::SeqCst) != epoch || LOCK_REQUESTED.load(Ordering::SeqCst) {
+        return Err(PassError::Cancelled);
+    }
+    if j.len() >= MAX_ACTIVE_JOBS || j.values().any(|(sh, _)| sh.item_id == item_id) {
         return Err(PassError::Busy);
     }
     j.insert(
@@ -1036,6 +1229,7 @@ fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
         (
             shared,
             PendingJob {
+                epoch,
                 work: Some(work),
                 thumb,
             },
@@ -1047,23 +1241,32 @@ fn resume_prepare(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
 
 /// Media stream read for playback: copies plaintext at `pos` into `out`.
 pub fn stream_read(handle: u64, pos: u64, out: &mut [u8]) -> Result<usize> {
-    let st = streams()
-        .lock()
-        .map_err(|_| PassError::Busy)?
-        .get(&handle)
-        .cloned();
-    let st = st.ok_or(PassError::Locked)?;
-    let mut reader = st.lock().map_err(|_| PassError::Busy)?;
-    reader.read_at(pos, out)
-}
-
-pub fn stream_size(handle: u64) -> Result<u64> {
-    let st = streams()
+    let (st_epoch, st) = streams()
         .lock()
         .map_err(|_| PassError::Busy)?
         .get(&handle)
         .cloned()
         .ok_or(PassError::Locked)?;
+    if st_epoch != LOCK_EPOCH.load(Ordering::SeqCst) || LOCK_REQUESTED.load(Ordering::SeqCst) {
+        return Err(PassError::Locked);
+    }
+    let mut reader = st.lock().map_err(|_| PassError::Busy)?;
+    if st_epoch != LOCK_EPOCH.load(Ordering::SeqCst) || LOCK_REQUESTED.load(Ordering::SeqCst) {
+        return Err(PassError::Locked);
+    }
+    reader.read_at(pos, out)
+}
+
+pub fn stream_size(handle: u64) -> Result<u64> {
+    let (st_epoch, st) = streams()
+        .lock()
+        .map_err(|_| PassError::Busy)?
+        .get(&handle)
+        .cloned()
+        .ok_or(PassError::Locked)?;
+    if st_epoch != LOCK_EPOCH.load(Ordering::SeqCst) || LOCK_REQUESTED.load(Ordering::SeqCst) {
+        return Err(PassError::Locked);
+    }
     let r = st.lock().map_err(|_| PassError::Busy)?;
     Ok(r.plaintext_len())
 }
@@ -1177,10 +1380,12 @@ fn backup_create(a: &Value, bins: &[&[u8]]) -> Result<Vec<u8>> {
     let mut g = guard()?;
     let dir = vault_dir(&g)?;
     let sess = session(&mut g)?;
-    let min_floor = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
-    if kdf.m_kib < min_floor && !b(a, "allowWeakKdfForTests", false) {
+    let allow_weak = cfg!(test) && b(a, "allowWeakKdfForTests", false);
+    let min_m = KdfParams::MIN_M_KIB.min(sess.header.kdf.m_kib);
+    let min_t = KdfParams::MIN_T.min(sess.header.kdf.t_cost);
+    if (kdf.m_kib < min_m || kdf.t_cost < min_t) && !allow_weak {
         return Err(PassError::InvalidInput(
-            "Backup Argon2id memory below the 64 MiB floor".into(),
+            "Backup Argon2id parameters below the security floor (64 MiB, t>=2)".into(),
         ));
     }
     // Bind the supplied signed header to the active unlocked vault so a foreign self-signed

@@ -280,12 +280,51 @@ fn ecdsa_verify(pk_sec1: &[u8], msg: &[u8], sig: &[u8; ECDSA_SIG_LEN]) -> bool {
     vk.verify(msg, &s).is_ok()
 }
 
+/// Identity tuple of a log file used to invalidate the in-memory tail cache even on
+/// same-length external overwrites.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FileStamp {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime_ns: i128,
+}
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let Ok(m) = fs::symlink_metadata(path) else {
+        return FileStamp::default();
+    };
+    let mtime_ns = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.dev(), m.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+    FileStamp {
+        len: m.len(),
+        dev,
+        ino,
+        mtime_ns,
+    }
+}
+
+fn keys_ct_eq(a: &LogKeys, b: &LogKeys) -> bool {
+    crate::secure::ct_eq(&a.mldsa_pk, &b.mldsa_pk) && crate::secure::ct_eq(&a.ecdsa_pk, &b.ecdsa_pk)
+}
+
 /// What appending needs from the end of the chain, cached per directory and keyed by the
-/// file lengths (only this process writes the files; `verify` always re-reads everything).
+/// file stamps (only this process writes the files; `verify` always re-reads everything).
 #[derive(Clone)]
 struct TailState {
-    log_len: u64,
-    ckp_len: u64,
+    log_stamp: FileStamp,
+    ckp_stamp: FileStamp,
     keys: LogKeys,
     last_seq: u64,
     last_hash: [u8; 64],
@@ -303,6 +342,38 @@ fn tail_cache() -> &'static Mutex<HashMap<PathBuf, TailState>> {
 fn commit_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[cfg(unix)]
+struct LogFlock(std::os::unix::io::RawFd);
+
+#[cfg(unix)]
+impl LogFlock {
+    fn lock(file: &File, op: libc::c_int) -> std::io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        loop {
+            // SAFETY: valid open file descriptor for advisory flock.
+            let rc = unsafe { libc::flock(fd, op) };
+            if rc == 0 {
+                return Ok(Self(fd));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LogFlock {
+    fn drop(&mut self) {
+        // SAFETY: fd stays open until the owning File is dropped after LogFlock.
+        unsafe {
+            libc::flock(self.0, libc::LOCK_UN);
+        }
+    }
 }
 
 /// Keys, entries, checkpoints and structural breaks of a parsed chain.
@@ -332,12 +403,26 @@ impl LogStore {
         self.log_path().exists()
     }
 
+    /// True if either the log file or the checkpoint file is present (catches orphan
+    /// `log_checkpoints.db` when `log_chain.db` was deleted).
+    pub fn has_any_files(&self) -> bool {
+        fs::symlink_metadata(self.log_path()).is_ok()
+            || fs::symlink_metadata(self.ckp_path()).is_ok()
+    }
+
     fn read_capped_file(path: &Path, limit: u64, what: &str) -> Result<Vec<u8>> {
-        let mut f = File::open(path)?;
-        if f.metadata()?.len() > limit {
+        let mut f = crate::util::open_regular_readonly(path)?;
+        #[cfg(unix)]
+        let _lk = LogFlock::lock(&f, libc::LOCK_SH)?;
+        let len = f.metadata()?.len();
+        if len > limit {
             return Err(PassError::Format(format!("{what} exceeds size limit")));
         }
         let mut data = Vec::new();
+        let cap = usize::try_from(len)
+            .map_err(|_| PassError::Format(format!("{what} exceeds size limit")))?;
+        data.try_reserve_exact(cap)
+            .map_err(|_| PassError::Format(format!("{what} allocation failed")))?;
         Read::take(&mut f, limit.saturating_add(1)).read_to_end(&mut data)?;
         if data.len() as u64 > limit {
             return Err(PassError::Format(format!("{what} exceeds size limit")));
@@ -360,20 +445,32 @@ impl LogStore {
             log_opts.mode(0o600);
         }
         let mut f = log_opts.open(self.log_path())?;
-        f.write_all(&w.buf)?;
-        f.sync_all()?;
-        let mut w = ByteWriter::new();
-        w.raw(CKP_MAGIC).u16(1);
+        if let Err(e) = f.write_all(&w.buf).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(self.log_path());
+            return Err(e.into());
+        }
+        drop(f);
+        let mut cw = ByteWriter::new();
+        cw.raw(CKP_MAGIC).u16(1);
         let mut ckp_opts = OpenOptions::new();
-        ckp_opts.write(true).create(true).truncate(true);
+        ckp_opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             ckp_opts.mode(0o600);
         }
-        let mut f = ckp_opts.open(self.ckp_path())?;
-        f.write_all(&w.buf)?;
-        f.sync_all()?;
+        let ckp_res = (|| -> std::io::Result<()> {
+            let mut cf = ckp_opts.open(self.ckp_path())?;
+            cf.write_all(&cw.buf)?;
+            cf.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = ckp_res {
+            let _ = fs::remove_file(self.log_path());
+            return Err(e.into());
+        }
+        crate::util::sync_dir(&self.dir);
         Ok(())
     }
 
@@ -426,7 +523,7 @@ impl LogStore {
             }
         }
         let mut checkpoints = Vec::new();
-        if self.ckp_path().exists() {
+        if fs::symlink_metadata(self.ckp_path()).is_ok() {
             match Self::read_capped_file(&self.ckp_path(), MAX_LOG_FILE_BYTES, "log_checkpoints.db")
             {
                 Ok(cdata) => {
@@ -481,27 +578,39 @@ impl LogStore {
         Ok((keys, entries, checkpoints, breaks))
     }
 
-    fn lengths(&self) -> (u64, u64) {
-        let l = fs::metadata(self.log_path()).map(|m| m.len()).unwrap_or(0);
-        let c = fs::metadata(self.ckp_path()).map(|m| m.len()).unwrap_or(0);
-        (l, c)
+    fn stamps(&self) -> (FileStamp, FileStamp) {
+        (file_stamp(&self.log_path()), file_stamp(&self.ckp_path()))
     }
 
     fn tail(&self) -> Result<TailState> {
-        let (log_len, ckp_len) = self.lengths();
+        let (log_stamp, ckp_stamp) = self.stamps();
         if let Ok(cache) = tail_cache().lock() {
             if let Some(t) = cache.get(&self.dir) {
-                if t.log_len == log_len && t.ckp_len == ckp_len {
+                if t.log_stamp == log_stamp && t.ckp_stamp == ckp_stamp {
                     return Ok(t.clone());
                 }
             }
         }
         let (keys, entries, ckps, breaks) = self.load()?;
+        if !breaks.is_empty() {
+            self.forget_tail();
+            return Err(PassError::Tampered(
+                "log chain has structural breaks".into(),
+            ));
+        }
         let last_seq = entries.last().map(|e| e.event.seq_no).unwrap_or(0);
-        let seg_start = ((last_seq / CHECKPOINT_INTERVAL) * CHECKPOINT_INTERVAL) as usize;
+        if entries.len() as u64 != last_seq {
+            self.forget_tail();
+            return Err(PassError::Tampered(
+                "log chain sequence does not match entry count".into(),
+            ));
+        }
+        let seg_start_u64 = (last_seq / CHECKPOINT_INTERVAL) * CHECKPOINT_INTERVAL;
+        let seg_start = usize::try_from(seg_start_u64)
+            .map_err(|_| PassError::Format("log segment start overflow".into()))?;
         let state = TailState {
-            log_len,
-            ckp_len,
+            log_stamp,
+            ckp_stamp,
             keys,
             last_seq,
             last_hash: entries.last().map(|e| e.entry_hash).unwrap_or([0u8; 64]),
@@ -513,11 +622,7 @@ impl LogStore {
             ckp_count: ckps.len() as u64,
         };
         if let Ok(mut cache) = tail_cache().lock() {
-            if breaks.is_empty() {
-                cache.insert(self.dir.clone(), state.clone());
-            } else {
-                cache.remove(&self.dir);
-            }
+            cache.insert(self.dir.clone(), state.clone());
         }
         Ok(state)
     }
@@ -530,6 +635,11 @@ impl LogStore {
 
     pub fn head(&self) -> Result<Head> {
         if !self.exists() {
+            if self.has_any_files() {
+                return Err(PassError::Tampered(
+                    "log_chain.db missing while checkpoint file exists".into(),
+                ));
+            }
             return Ok(Head {
                 seq_no: 0,
                 last_hash_hex: hex(&[0u8; 64]),
@@ -557,11 +667,15 @@ impl LogStore {
         }
         let tail = if self.exists() {
             let t = self.tail()?;
-            if t.keys != *keys_if_new {
+            if !keys_ct_eq(&t.keys, keys_if_new) {
                 // Keys rotated (Keystore reset): the chain cannot be continued safely.
                 return Err(PassError::Tampered("log signing keys changed".into()));
             }
             Some(t)
+        } else if self.has_any_files() {
+            return Err(PassError::Tampered(
+                "log_chain.db missing while checkpoint file exists".into(),
+            ));
         } else {
             None
         };
@@ -626,7 +740,7 @@ impl LogStore {
         sig_ecdsa_entry: &[u8],
         sig_ecdsa_checkpoint: Option<&[u8]>,
     ) -> Result<Head> {
-        if mldsa.public_key() != keys.mldsa_pk {
+        if !crate::secure::ct_eq(&mldsa.public_key(), &keys.mldsa_pk) {
             return Err(PassError::InvalidInput(
                 "ml-dsa key does not match the log".into(),
             ));
@@ -665,15 +779,23 @@ impl LogStore {
 
         let _commit_guard = commit_lock().lock().unwrap_or_else(|p| p.into_inner());
         if !self.exists() {
-            if entry.event.seq_no != 1 || entry.prev_hash != [0u8; 64] {
+            if self.has_any_files() {
+                return Err(PassError::Tampered(
+                    "log_chain.db missing while checkpoint file exists".into(),
+                ));
+            }
+            if entry.event.seq_no != 1 || !crate::secure::ct_eq(&entry.prev_hash, &[0u8; 64]) {
                 return Err(PassError::Busy);
             }
             self.write_headers(keys)?;
         } else {
-            // Refuse a stale prepare (another entry was appended in between).
-            let head = self.head()?;
-            if head.seq_no.checked_add(1) != Some(entry.event.seq_no)
-                || head.last_hash_hex != hex(&entry.prev_hash)
+            // Refuse a stale prepare or key mismatch (another entry was appended in between).
+            let t = self.tail()?;
+            if !keys_ct_eq(&t.keys, keys) {
+                return Err(PassError::Tampered("log signing keys changed".into()));
+            }
+            if t.last_seq.checked_add(1) != Some(entry.event.seq_no)
+                || !crate::secure::ct_eq(&t.last_hash, &entry.prev_hash)
             {
                 return Err(PassError::Busy);
             }
@@ -684,9 +806,26 @@ impl LogStore {
             .raw(&entry.entry_hash)
             .raw(&entry.sig_ecdsa)
             .raw(&entry.sig_mldsa);
-        let mut f = OpenOptions::new().append(true).open(self.log_path())?;
-        f.write_all(&rec.buf)?;
-        f.sync_all()?;
+        let mut log_opts = OpenOptions::new();
+        log_opts.append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            log_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = log_opts.open(self.log_path())?;
+        #[cfg(unix)]
+        let _log_lk = LogFlock::lock(&f, libc::LOCK_EX)?;
+        if !f.metadata()?.file_type().is_file() {
+            return Err(PassError::Tampered("log file is not a regular file".into()));
+        }
+        let prev_log_len = f.metadata()?.len();
+        if let Err(e) = f.write_all(&rec.buf).and_then(|_| f.sync_all()) {
+            let _ = f.set_len(prev_log_len);
+            let _ = f.sync_all();
+            self.forget_tail();
+            return Err(e.into());
+        }
 
         if let Some(ckp) = prepared_ckp {
             let mut w = ByteWriter::with_capacity(3700);
@@ -698,17 +837,45 @@ impl LogStore {
                 .raw(&ckp.checkpoint_hash)
                 .raw(&ckp.sig_ecdsa)
                 .raw(&ckp.sig_mldsa);
-            let mut f = OpenOptions::new().append(true).open(self.ckp_path())?;
-            f.write_all(&w.buf)?;
-            f.sync_all()?;
+            let mut ckp_opts = OpenOptions::new();
+            ckp_opts.append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                ckp_opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let ckp_res = (|| -> Result<()> {
+                let mut cf = ckp_opts.open(self.ckp_path())?;
+                #[cfg(unix)]
+                let _ckp_lk = LogFlock::lock(&cf, libc::LOCK_EX)?;
+                if !cf.metadata()?.file_type().is_file() {
+                    return Err(PassError::Tampered(
+                        "checkpoint file is not a regular file".into(),
+                    ));
+                }
+                let prev_ckp_len = cf.metadata()?.len();
+                if let Err(e) = cf.write_all(&w.buf).and_then(|_| cf.sync_all()) {
+                    let _ = cf.set_len(prev_ckp_len);
+                    let _ = cf.sync_all();
+                    return Err(e.into());
+                }
+                Ok(())
+            })();
+            if let Err(e) = ckp_res {
+                let _ = f.set_len(prev_log_len);
+                let _ = f.sync_all();
+                self.forget_tail();
+                return Err(e);
+            }
         }
+        drop(f);
         self.advance_tail(&entry);
         self.head()
     }
 
     /// Updates the cached tail after an append without re-reading the files.
     fn advance_tail(&self, entry: &StoredEntry) {
-        let (log_len, ckp_len) = self.lengths();
+        let (log_stamp, ckp_stamp) = self.stamps();
         let Ok(mut cache) = tail_cache().lock() else {
             return;
         };
@@ -719,7 +886,7 @@ impl LogStore {
             cache.remove(&self.dir);
             return;
         }
-        t.log_len = log_len;
+        t.log_stamp = log_stamp;
         t.last_seq = entry.event.seq_no;
         t.last_hash = entry.entry_hash;
         if entry.event.seq_no % CHECKPOINT_INTERVAL == 0 {
@@ -728,7 +895,7 @@ impl LogStore {
             return;
         }
         t.segment.push(entry.entry_hash);
-        t.ckp_len = ckp_len;
+        t.ckp_stamp = ckp_stamp;
     }
 
     /// Verifies the chain. `full = false`: whole hash chain + all checkpoints + signatures
@@ -809,24 +976,34 @@ impl LogStore {
         if safe_tag.is_empty() {
             return Err(PassError::InvalidInput("invalid quarantine tag".into()));
         }
-        let name = format!("log_chain.broken.{safe_tag}.db");
-        if self.log_path().exists() {
+        let _commit_guard = commit_lock().lock().unwrap_or_else(|p| p.into_inner());
+        let suffix = &crate::util::new_id()?[..8];
+        let mut name = format!("log_chain.broken.{safe_tag}.db");
+        let mut ckp_name = format!("log_checkpoints.broken.{safe_tag}.db");
+        if fs::symlink_metadata(self.dir.join(&name)).is_ok()
+            || fs::symlink_metadata(self.dir.join(&ckp_name)).is_ok()
+        {
+            name = format!("log_chain.broken.{safe_tag}.{suffix}.db");
+            ckp_name = format!("log_checkpoints.broken.{safe_tag}.{suffix}.db");
+        }
+        if fs::symlink_metadata(self.log_path()).is_ok() {
             fs::rename(self.log_path(), self.dir.join(&name))?;
         }
-        if self.ckp_path().exists() {
-            fs::rename(
-                self.ckp_path(),
-                self.dir
-                    .join(format!("log_checkpoints.broken.{safe_tag}.db")),
-            )?;
+        if fs::symlink_metadata(self.ckp_path()).is_ok() {
+            fs::rename(self.ckp_path(), self.dir.join(&ckp_name))?;
         }
+        crate::util::sync_dir(&self.dir);
         self.forget_tail();
         Ok(name)
     }
 
     /// Length of the log file (used by the hardware head seal).
     pub fn file_len(&self) -> u64 {
-        fs::metadata(self.log_path()).map(|m| m.len()).unwrap_or(0)
+        fs::symlink_metadata(self.log_path())
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     /// Truncates nothing and rewrites nothing: exposed for tests of tamper detection only.
@@ -884,13 +1061,13 @@ fn verify_loaded(
                 reason: format!("sequence gap (expected {expected_seq})"),
             });
         }
-        if e.prev_hash != prev {
+        if !crate::secure::ct_eq(&e.prev_hash, &prev) {
             breaks.push(Break {
                 seq_no: e.event.seq_no,
                 reason: "prev_hash does not link".into(),
             });
         }
-        if entry_hash(&e.canonical) != e.entry_hash {
+        if !crate::secure::ct_eq(&entry_hash(&e.canonical), &e.entry_hash) {
             breaks.push(Break {
                 seq_no: e.event.seq_no,
                 reason: "entry hash mismatch (modified)".into(),
@@ -920,20 +1097,22 @@ fn verify_loaded(
         let ok_shape = c.id == id
             && c.first_seq == (id - 1) * CHECKPOINT_INTERVAL + 1
             && c.last_seq == id * CHECKPOINT_INTERVAL;
-        if !ok_shape || c.prev_checkpoint_hash != prev_ckp {
+        if !ok_shape || !crate::secure::ct_eq(&c.prev_checkpoint_hash, &prev_ckp) {
             breaks.push(Break {
                 seq_no: c.last_seq,
                 reason: format!("checkpoint {} does not link", c.id),
             });
         }
-        if checkpoint_hash(
-            c.id,
-            c.first_seq,
-            c.last_seq,
-            &c.prev_checkpoint_hash,
-            &c.merkle_root,
-        ) != c.checkpoint_hash
-        {
+        if !crate::secure::ct_eq(
+            &checkpoint_hash(
+                c.id,
+                c.first_seq,
+                c.last_seq,
+                &c.prev_checkpoint_hash,
+                &c.merkle_root,
+            ),
+            &c.checkpoint_hash,
+        ) {
             breaks.push(Break {
                 seq_no: c.last_seq,
                 reason: format!("checkpoint {} hash mismatch", c.id),
@@ -948,7 +1127,7 @@ fn verify_loaded(
             (Some(start), Some(end)) if start <= end && end <= entries.len() => {
                 let leaves: Vec<[u8; 64]> =
                     entries[start..end].iter().map(|e| e.entry_hash).collect();
-                if merkle_root(&leaves) != c.merkle_root {
+                if !crate::secure::ct_eq(&merkle_root(&leaves), &c.merkle_root) {
                     breaks.push(Break {
                         seq_no: c.last_seq,
                         reason: format!("checkpoint {} Merkle root mismatch", c.id),
@@ -1005,10 +1184,17 @@ fn verify_loaded(
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
+        let mut out = Vec::new();
+        for h in handles {
+            match h.join() {
+                Ok(part_breaks) => out.extend(part_breaks),
+                Err(_) => out.push(Break {
+                    seq_no: 0,
+                    reason: "signature verification worker panicked".into(),
+                }),
+            }
+        }
+        out
     });
     sig_breaks.sort_by_key(|b| b.seq_no);
     breaks.extend(sig_breaks);

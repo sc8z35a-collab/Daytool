@@ -23,6 +23,16 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_RECOVERY_FILE_BYTES: u64 = 64 * 1024;
 const MAX_WASM_COPY_INPUTS: usize = 32;
 
+struct ZeroizingArgs(Vec<String>);
+
+impl Drop for ZeroizingArgs {
+    fn drop(&mut self) {
+        for a in &mut self.0 {
+            a.zeroize();
+        }
+    }
+}
+
 struct ZeroizingSheet([String; 4]);
 
 impl Drop for ZeroizingSheet {
@@ -34,8 +44,8 @@ impl Drop for ZeroizingSheet {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    match run(&args) {
+    let mut args = ZeroizingArgs(env::args().skip(1).collect());
+    match run(&mut args.0) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("rocintime_wasm error: {e}");
@@ -47,24 +57,42 @@ fn main() -> ExitCode {
 fn read_recovery_file(path: &Path) -> Result<ZeroizingSheet, String> {
     use std::io::Read as _;
 
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.file_type().is_file() {
+    let lmeta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !lmeta.file_type().is_file() {
         return Err("recovery file must be a regular file".into());
     }
-    if meta.len() > MAX_RECOVERY_FILE_BYTES {
+    if lmeta.len() > MAX_RECOVERY_FILE_BYTES {
         return Err("recovery file exceeds 64 KiB safety limit".into());
     }
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let fmeta = file.metadata().map_err(|e| e.to_string())?;
+    if !fmeta.file_type().is_file() {
+        return Err("recovery file must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+            return Err("recovery file changed concurrently while opening".into());
+        }
+    }
+    if fmeta.len() > MAX_RECOVERY_FILE_BYTES {
+        return Err("recovery file exceeds 64 KiB safety limit".into());
+    }
     let mut raw = Zeroizing::new(Vec::new());
     let mut limited = file.take(MAX_RECOVERY_FILE_BYTES.saturating_add(1));
     limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
     if (raw.len() as u64) > MAX_RECOVERY_FILE_BYTES {
         return Err("recovery file exceeds 64 KiB safety limit".into());
     }
-    let text = Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *raw))
-            .map_err(|e| format!("recovery file invalid UTF-8: {e}"))?,
-    );
+    let text = match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(s) => Zeroizing::new(s),
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            bad.zeroize();
+            return Err("recovery file invalid UTF-8".into());
+        }
+    };
     let mut lines: Vec<String> = text
         .lines()
         .map(str::trim)
@@ -89,7 +117,17 @@ fn read_recovery_file(path: &Path) -> Result<ZeroizingSheet, String> {
     Ok(arr)
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn decode_hex_exact(hex: &str, expected_bytes: usize, label: &str) -> Result<Vec<u8>, String> {
+    if hex.len() != expected_bytes * 2 {
+        return Err(format!(
+            "{label} must be exactly {} hex chars ({expected_bytes} bytes)",
+            expected_bytes * 2
+        ));
+    }
+    hex_decode(hex).map_err(|e| format!("{label}: {e}"))
+}
+
+fn run(args: &mut [String]) -> Result<(), String> {
     let mut inputs: Vec<PathBuf> = Vec::new();
     let mut out_dir: Option<PathBuf> = None;
     let mut sig_hex: Option<String> = None;
@@ -106,29 +144,44 @@ fn run(args: &[String]) -> Result<(), String> {
                 inputs.push(PathBuf::from(args.get(i).ok_or("--in requires path")?));
             }
             "--out-dir" => {
+                if out_dir.is_some() {
+                    return Err("duplicate --out-dir flag".into());
+                }
                 i += 1;
                 out_dir = Some(PathBuf::from(args.get(i).ok_or("--out-dir requires path")?));
             }
             "--sig-hex" => {
+                if sig_hex.is_some() {
+                    return Err("duplicate --sig-hex flag".into());
+                }
                 i += 1;
                 sig_hex = Some(args.get(i).ok_or("--sig-hex requires value")?.clone());
             }
             "--passphrase" => {
+                if passphrase.is_some() {
+                    return Err("duplicate --passphrase flag".into());
+                }
                 i += 1;
-                passphrase = Some(Zeroizing::new(
-                    args.get(i).ok_or("--passphrase requires value")?.clone(),
-                ));
+                let slot = args.get_mut(i).ok_or("--passphrase requires value")?;
+                let pw = std::mem::take(slot);
+                passphrase = Some(Zeroizing::new(pw));
             }
             "--recovery-file" => {
+                if recovery_file.is_some() {
+                    return Err("duplicate --recovery-file flag".into());
+                }
                 i += 1;
                 recovery_file = Some(PathBuf::from(
                     args.get(i).ok_or("--recovery-file requires path")?,
                 ));
             }
             "--pk-hex" => {
+                if pk_override.is_some() {
+                    return Err("duplicate --pk-hex flag".into());
+                }
                 i += 1;
-                let b = hex_decode(args.get(i).ok_or("--pk-hex requires 192 hex")?)
-                    .map_err(|e| e.to_string())?;
+                let hex = args.get(i).ok_or("--pk-hex requires 192 hex")?;
+                let b = decode_hex_exact(hex, 96, "--pk-hex")?;
                 pk_override = Some(b.try_into().map_err(|_| "--pk-hex must be 96 bytes")?);
             }
             "--health" => health_only = true,
@@ -162,8 +215,8 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("cannot specify both --passphrase and --recovery-file".into());
     }
 
-    let sig: [u8; 48] = hex_decode(&sig_hex.ok_or("missing --sig-hex")?)
-        .map_err(|e| e.to_string())?
+    let sig_str = sig_hex.ok_or("missing --sig-hex")?;
+    let sig: [u8; 48] = decode_hex_exact(&sig_str, 48, "--sig-hex")?
         .try_into()
         .map_err(|_| "sig must be 48 bytes")?;
     let out_d = out_dir.ok_or("missing --out-dir")?;

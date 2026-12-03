@@ -87,9 +87,18 @@ impl RuntimeIntegrityContext {
     }
 }
 
-fn validate_hex_context_field(val: &str, name: &str, max_len: usize) -> Result<()> {
+fn validate_hex_context_field(
+    val: &str,
+    name: &str,
+    max_len: usize,
+    allow_all_zero: bool,
+) -> Result<()> {
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed.len() > max_len {
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.len() % 2 != 0
+        || trimmed.contains('|')
+    {
         return Err(PassError::InvalidInput(format!(
             "invalid integrity context field: {name}"
         )));
@@ -99,29 +108,36 @@ fn validate_hex_context_field(val: &str, name: &str, max_len: usize) -> Result<(
             "non-hex integrity context field: {name}"
         )));
     }
+    if !allow_all_zero && trimmed.bytes().all(|b| b == b'0') {
+        return Err(PassError::InvalidInput(format!(
+            "all-zero integrity context field: {name}"
+        )));
+    }
     Ok(())
 }
 
-fn validate_boot_state_field(val: &str, max_len: usize) -> Result<()> {
+fn validate_boot_state_field(val: &str) -> Result<()> {
     let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed.len() > max_len {
-        return Err(PassError::InvalidInput(
-            "invalid integrity context field: boot_state".into(),
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if trimmed.contains('|') {
         return Err(PassError::InvalidInput(
             "forbidden character in integrity context field: boot_state".into(),
+        ));
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if !matches!(
+        upper.as_str(),
+        "VERIFIED" | "SELF_SIGNED" | "UNVERIFIED" | "UNKNOWN"
+    ) {
+        return Err(PassError::InvalidInput(
+            "invalid integrity context field: boot_state".into(),
         ));
     }
     Ok(())
 }
 
 fn is_valid_ikm(ikm: &[u8]) -> bool {
-    ikm.len() >= 16 && !ikm.iter().all(|&b| b == 0)
+    let acc = ikm.iter().fold(0u8, |a, &b| a | b);
+    ikm.len() >= 16 && !bool::from(acc.ct_eq(&0u8))
 }
 
 /// Derives a 32-byte persistent subkey coupled to update-invariant integrity facts.
@@ -135,12 +151,13 @@ pub fn derive_persistent_key(
     }
     if domain.is_empty()
         || domain.len() > 128
+        || domain.contains('|')
         || domain.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(PassError::InvalidInput("invalid domain".into()));
     }
-    validate_hex_context_field(&ctx.signing_pin_hex, "signing_pin_hex", 256)?;
-    validate_boot_state_field(&ctx.boot_state, 64)?;
+    validate_hex_context_field(&ctx.signing_pin_hex, "signing_pin_hex", 256, false)?;
+    validate_boot_state_field(&ctx.boot_state)?;
     let salt = zeroize::Zeroizing::new(ctx.digest());
     let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), ikm);
     let mut out = SecureBuf::zeroed(32);
@@ -158,9 +175,14 @@ pub fn compute_runtime_verdict_mac(
     if !is_valid_ikm(ikm) {
         return Err(PassError::InvalidInput("invalid ikm".into()));
     }
-    validate_hex_context_field(&ctx.apk_binary_hash_hex, "apk_binary_hash_hex", 256)?;
-    validate_hex_context_field(&ctx.verified_boot_hash_hex, "verified_boot_hash_hex", 256)?;
-    validate_hex_context_field(&ctx.session_nonce_hex, "session_nonce_hex", 256)?;
+    validate_hex_context_field(&ctx.apk_binary_hash_hex, "apk_binary_hash_hex", 256, false)?;
+    validate_hex_context_field(
+        &ctx.verified_boot_hash_hex,
+        "verified_boot_hash_hex",
+        256,
+        true,
+    )?;
+    validate_hex_context_field(&ctx.session_nonce_hex, "session_nonce_hex", 256, false)?;
     let salt = zeroize::Zeroizing::new(ctx.digest());
     let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), ikm);
     let mut mac_key = SecureBuf::zeroed(32);

@@ -38,7 +38,63 @@ mod android {
         if len_usize < min_len || len_usize > max_len {
             return None;
         }
-        env.convert_byte_array(arr).ok()
+        let mut raw_i8: Vec<i8> = Vec::new();
+        raw_i8.try_reserve_exact(len_usize).ok()?;
+        raw_i8.resize(len_usize, 0);
+        if len_usize > 0 {
+            env.get_byte_array_region(arr, 0, &mut raw_i8).ok()?;
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.try_reserve_exact(len_usize).ok()?;
+        out.extend(raw_i8.into_iter().map(|b| b as u8));
+        Some(out)
+    }
+
+    fn checked_secret_byte_array<'local>(
+        env: &mut JNIEnv<'local>,
+        arr: &JByteArray<'local>,
+        min_len: usize,
+        max_len: usize,
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        if arr.is_null() {
+            return None;
+        }
+        let len = env.get_array_length(arr).ok()?;
+        let len_usize = usize::try_from(len).ok()?;
+        if len_usize < min_len || len_usize > max_len {
+            return None;
+        }
+        let mut raw_i8 = Zeroizing::new(Vec::<i8>::new());
+        raw_i8.try_reserve_exact(len_usize).ok()?;
+        raw_i8.resize(len_usize, 0);
+        if len_usize > 0 {
+            env.get_byte_array_region(arr, 0, &mut raw_i8).ok()?;
+        }
+        let mut out = Zeroizing::new(Vec::<u8>::new());
+        out.try_reserve_exact(len_usize).ok()?;
+        out.extend(raw_i8.iter().map(|&b| b as u8));
+        Some(out)
+    }
+
+    fn check_utf_string_len<'local>(
+        env: &JNIEnv<'local>,
+        s: &JString<'local>,
+        min_len: usize,
+        max_len: usize,
+    ) -> bool {
+        if s.is_null() {
+            return false;
+        }
+        // SAFETY: `s` is verified non-null and `env` is a valid active JNIEnv pointer.
+        let raw_env = env.get_raw();
+        let len = unsafe {
+            let vtable = *raw_env;
+            let Some(get_utf_len) = (*vtable).GetStringUTFLength else {
+                return false;
+            };
+            get_utf_len(raw_env, s.as_raw())
+        };
+        usize::try_from(len).is_ok_and(|n| (min_len..=max_len).contains(&n))
     }
 
     #[no_mangle]
@@ -50,13 +106,20 @@ mod android {
         raw_json: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
+            if env.exception_check().unwrap_or(true) {
+                return None;
+            }
             let bytes = checked_byte_array(&mut env, &raw_json, 1, MAX_BLUEPRINT_JSON_BYTES)?;
             let report = quarantine_blueprint_json(&bytes).ok()?;
+            if report.sha256_hex.len() != 64 {
+                return None;
+            }
             // Prefix: [signed_verified: u8][sha256_ascii: 64B][sbir_bytes...]
             let total = 1usize
                 .checked_add(64)?
                 .checked_add(report.sbir_bytes.len())?;
-            let mut out = Vec::with_capacity(total);
+            let mut out = Vec::new();
+            out.try_reserve_exact(total).ok()?;
             out.push(u8::from(report.signed_verified));
             out.extend_from_slice(report.sha256_hex.as_bytes());
             out.extend_from_slice(&report.sbir_bytes);
@@ -81,7 +144,11 @@ mod android {
         b: JString<'local>,
     ) -> jboolean {
         let res = catch_unwind(AssertUnwindSafe(|| -> bool {
-            if a.is_null() || b.is_null() {
+            if env.exception_check().unwrap_or(true) {
+                return false;
+            }
+            if !check_utf_string_len(&env, &a, 64, 128) || !check_utf_string_len(&env, &b, 64, 128)
+            {
                 return false;
             }
             let Ok(sa) = env.get_string(&a) else {
@@ -115,6 +182,9 @@ mod android {
         rgba: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
+            if env.exception_check().unwrap_or(true) {
+                return None;
+            }
             let w = u32::try_from(width).ok()?;
             let h = u32::try_from(height).ok()?;
             if w == 0 || h == 0 || w > MAX_EXPORT_DIM || h > MAX_EXPORT_DIM {
@@ -148,7 +218,10 @@ mod android {
         raw_cache: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            let ikm_b = Zeroizing::new(checked_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?);
+            if env.exception_check().unwrap_or(true) {
+                return None;
+            }
+            let ikm_b = checked_secret_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?;
             let uuid_b = checked_byte_array(&mut env, &uuid, 16, 16)?;
             let raw_b = checked_byte_array(&mut env, &raw_cache, 1, MAX_PIPELINE_CACHE_BYTES)?;
             let uuid_arr: [u8; 16] = uuid_b.try_into().ok()?;
@@ -186,7 +259,10 @@ mod android {
         sealed: JByteArray<'local>,
     ) -> JByteArray<'local> {
         let res = catch_unwind(AssertUnwindSafe(|| -> Option<JByteArray<'local>> {
-            let ikm_b = Zeroizing::new(checked_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?);
+            if env.exception_check().unwrap_or(true) {
+                return None;
+            }
+            let ikm_b = checked_secret_byte_array(&mut env, &ikm, 32, MAX_IKM_BYTES)?;
             let uuid_b = checked_byte_array(&mut env, &uuid, 16, 16)?;
             let max_sealed = MAX_PIPELINE_CACHE_BYTES.checked_add(PCACHE_ENVELOPE_OVERHEAD)?;
             let sealed_b =

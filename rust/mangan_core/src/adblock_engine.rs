@@ -1,6 +1,8 @@
 //! Tracker, ad, telemetry, and cryptominer blocking powered by `adblock-rust` (MPL-2.0).
 
-use adblock::lists::{FilterSet, ParseOptions};
+use std::net::Ipv6Addr;
+
+use adblock::lists::{FilterSet, ParseOptions, RuleTypes};
 use adblock::request::Request;
 use adblock::Engine;
 use serde::Serialize;
@@ -88,7 +90,8 @@ pub struct FilterDecision {
 }
 
 pub struct ManganAdblockEngine {
-    engine: Engine,
+    baseline: Engine,
+    extra_engine: Option<Engine>,
     rule_lines: usize,
 }
 
@@ -105,18 +108,39 @@ fn is_comment_line(trimmed: &str) -> bool {
         && !trimmed.starts_with("#$#")
 }
 
+fn strip_trailing_dot_from_url_host(url_str: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url_str).ok()?;
+    if let Some(url::Host::Domain(d)) = parsed.host() {
+        if let Some(stripped) = d.strip_suffix('.') {
+            if !stripped.is_empty() && !stripped.ends_with('.') {
+                let owned = stripped.to_string();
+                if parsed.set_host(Some(&owned)).is_ok() {
+                    return Some(parsed.into());
+                }
+            }
+        }
+    }
+    None
+}
+
 impl ManganAdblockEngine {
-    /// Builds the engine using built-in baseline rules plus optional extra filter rules.
+    /// Builds the engine using an immutable baseline privacy engine plus an optional extra engine
+    /// so untrusted `extra_rules` (`@@`/`$badfilter`) cannot disable built-in tracker rules.
     pub fn new(extra_rules: Option<&str>) -> Result<Self> {
-        let mut filter_set = FilterSet::new(false);
+        let parse_opts = ParseOptions {
+            rule_types: RuleTypes::NetworkOnly,
+            ..ParseOptions::default()
+        };
+        let mut baseline_set = FilterSet::new(false);
         let mut count = BUILTIN_PRIVACY_RULES
             .lines()
             .map(str::trim)
             .filter(|l| !is_comment_line(l))
             .count();
-        filter_set.add_filter_list(BUILTIN_PRIVACY_RULES.to_string(), ParseOptions::default());
+        baseline_set.add_filter_list(BUILTIN_PRIVACY_RULES.to_string(), parse_opts);
+        let baseline = Engine::new_with_filter_set(baseline_set);
 
-        if let Some(extra) = extra_rules {
+        let extra_engine = if let Some(extra) = extra_rules {
             if extra.len() > MAX_FILTER_LIST_BYTES {
                 return Err(ManganError::PayloadTooLarge("filter_list_exceeds_16mib"));
             }
@@ -129,10 +153,8 @@ impl ManganAdblockEngine {
                 if line.len() > MAX_FILTER_LINE_LEN {
                     return Err(ManganError::PayloadTooLarge("filter_line_too_long"));
                 }
-                if line
-                    .bytes()
-                    .any(|b| (b < 0x20 && b != b'\t' && b != b'\r') || b == 0x7f)
-                {
+                // `str::lines()` already strips `\r\n`, so any remaining `\r` is a bare CR.
+                if line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
                     return Err(ManganError::InvalidInput("filter_list_control_chars"));
                 }
                 if !is_comment_line(line.trim()) {
@@ -143,12 +165,16 @@ impl ManganAdblockEngine {
                 }
             }
             count = count.saturating_add(extra_count);
-            filter_set.add_filter_list(extra.to_string(), ParseOptions::default());
-        }
+            let mut extra_set = FilterSet::new(false);
+            extra_set.add_filter_list(extra.to_string(), parse_opts);
+            Some(Engine::new_with_filter_set(extra_set))
+        } else {
+            None
+        };
 
-        let engine = Engine::new_with_filter_set(filter_set);
         Ok(Self {
-            engine,
+            baseline,
+            extra_engine,
             rule_lines: count,
         })
     }
@@ -177,11 +203,23 @@ impl ManganAdblockEngine {
         {
             return Err(ManganError::InvalidInput("adblock_request_control_chars"));
         }
+        let canon_url_owned = strip_trailing_dot_from_url_host(url);
+        let effective_url = canon_url_owned.as_deref().unwrap_or(url);
+        let canon_src_owned = strip_trailing_dot_from_url_host(source_url);
+        let effective_src = canon_src_owned.as_deref().unwrap_or(source_url);
+
         let norm_type = request_type.trim().to_ascii_lowercase();
-        let req = Request::new(url, source_url, &norm_type, "GET")
+        let req = Request::new(effective_url, effective_src, &norm_type, "GET")
             .map_err(|_| ManganError::InvalidInput("adblock_invalid_request"))?;
-        let res = self.engine.check_network_request(&req);
-        let blocked = res.should_block();
+        let base_res = self.baseline.check_network_request(&req);
+        let (blocked, exception) = if base_res.should_block() {
+            (true, base_res.exception.is_some())
+        } else if let Some(ref extra) = self.extra_engine {
+            let extra_res = extra.check_network_request(&req);
+            (extra_res.should_block(), extra_res.exception.is_some())
+        } else {
+            (false, base_res.exception.is_some())
+        };
         let category = if blocked {
             classify_request_type(&norm_type).to_string()
         } else {
@@ -190,16 +228,28 @@ impl ManganAdblockEngine {
         Ok(FilterDecision {
             blocked,
             category,
-            exception: res.exception.is_some(),
+            exception,
         })
     }
 
     /// Evaluates a host-only connection (used by the HTTPS CONNECT loopback proxy).
     pub fn check_host(&self, host: &str) -> Result<FilterDecision> {
-        if host.bytes().any(|b| b.is_ascii_control()) {
+        if host.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        }) {
             return Err(ManganError::InvalidInput("adblock_invalid_host"));
         }
-        let trimmed = host.trim();
+        let trimmed = host.trim_matches(' ');
         if trimmed.ends_with("..") {
             return Err(ManganError::InvalidInput("adblock_invalid_host"));
         }
@@ -217,8 +267,18 @@ impl ManganAdblockEngine {
         {
             return Err(ManganError::InvalidInput("adblock_invalid_host"));
         }
-        let formatted = if clean.contains(':') && !clean.starts_with('[') {
-            format!("[{clean}]")
+        let formatted = if clean.contains(':') || clean.contains('[') || clean.contains(']') {
+            let inner = if clean.starts_with('[') && clean.ends_with(']') {
+                &clean[1..clean.len() - 1]
+            } else if !clean.contains('[') && !clean.contains(']') {
+                clean.as_str()
+            } else {
+                return Err(ManganError::InvalidInput("adblock_invalid_host"));
+            };
+            let v6 = inner
+                .parse::<Ipv6Addr>()
+                .map_err(|_| ManganError::InvalidInput("adblock_invalid_host"))?;
+            format!("[{v6}]")
         } else {
             clean
         };

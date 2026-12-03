@@ -8,7 +8,6 @@ use daytool_crypto_common::secure::{random_array, SecureBuf};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use sha2::{Digest, Sha256, Sha512};
-use zeroize::Zeroize;
 
 use crate::error::{Result, RocinError};
 use crate::fec::{
@@ -20,8 +19,8 @@ use crate::kdf::{
     WRAPPED_USER_SLOT_LEN,
 };
 use crate::params::{
-    CapsuleGeometry, GeometryTier, LockDuration, ProtectionMode, CHUNK_RECORD_OVERHEAD,
-    DRAND_CHAIN_HASH, FORMAT_VERSION, SUPERBLOCK_MAGIC,
+    checked_quicknet_round_to_unix, CapsuleGeometry, GeometryTier, LockDuration, ProtectionMode,
+    CHUNK_RECORD_OVERHEAD, DRAND_CHAIN_HASH, FORMAT_VERSION, LOCK_ROUNDS_10Y, SUPERBLOCK_MAGIC,
 };
 use crate::tlock_ibe::{TimelockCiphertext, TIMELOCK_CT_LEN};
 
@@ -82,6 +81,8 @@ pub struct LocatedContainer {
     pub recovered_from_copy: u8,
     /// Whether inner RS(16, 16) had to repair bit-rot inside the Superblock itself.
     pub superblock_rs_repaired: bool,
+    /// True if container was located via raw byte carving rather than offset-0 fast path.
+    pub carved: bool,
 }
 
 /// Capsule-wide bit-rot health report (Idea 10).
@@ -148,9 +149,123 @@ impl Superblock {
         CapsuleGeometry::from_exact_params(self.tier, self.padded_plain_len)
     }
 
+    /// Pre-checks that the serialized Superblock body for `expected_super_stripes` will fit inside
+    /// `self.tier.max_superblock_body_capacity()` BEFORE running expensive Super-Stripe sealing.
+    pub(crate) fn check_body_capacity(&self, expected_super_stripes: u64) -> Result<()> {
+        if expected_super_stripes == 0 || expected_super_stripes > self.tier.max_super_stripes() {
+            return Err(RocinError::Format(format!(
+                "super_stripe_count {expected_super_stripes} exceeds tier {} max {}",
+                self.tier.name(),
+                self.tier.max_super_stripes()
+            )));
+        }
+        if self.timelock_slots.is_empty() || self.timelock_slots.len() > 8 {
+            return Err(RocinError::Format("invalid timelock_slots count".into()));
+        }
+        let ss_count = usize::try_from(expected_super_stripes)
+            .map_err(|_| RocinError::Format("super_stripe_count exceeds usize".into()))?;
+        // Fixed prefix: version(2) + layer(1) + outer(4) + decoy(4) + mode(1) + domain(1) +
+        // tier(1) + padded_len(8) + id(16) + salt(32) + created(8) + unlock(8) + utc(8) + slot_cnt(1) = 95 B
+        let fixed_prefix = 95usize;
+        let slots_len = self
+            .timelock_slots
+            .len()
+            .checked_mul(1 + 32 + 8 + TIMELOCK_CT_LEN)
+            .ok_or_else(|| RocinError::Format("Superblock slots size overflow".into()))?;
+        let user_slots_len = if self.user_slots.is_some() {
+            1 + 4 + 4 + 4 + 32 + 32 + WRAPPED_USER_SLOT_LEN * 2
+        } else {
+            1
+        };
+        let roots_len = ss_count
+            .checked_mul(32)
+            .ok_or_else(|| RocinError::Format("Superblock roots size overflow".into()))?;
+        // root_count(4) + roots + capsule_merkle_root(32) + sha512(64)
+        let total_body_len = fixed_prefix
+            .checked_add(slots_len)
+            .and_then(|n| n.checked_add(user_slots_len))
+            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(roots_len))
+            .and_then(|n| n.checked_add(32 + 64))
+            .ok_or_else(|| RocinError::Format("Superblock body size overflow".into()))?;
+        let cap = self.tier.max_superblock_body_capacity();
+        if total_body_len > cap {
+            return Err(RocinError::Format(format!(
+                "Superblock body ({total_body_len} B) exceeds tier {} capacity ({cap} B)",
+                self.tier.name()
+            )));
+        }
+        Ok(())
+    }
+
     /// Serializes the canonical Superblock body followed by a 64-byte SHA-512 integrity trailer.
     pub fn serialize_body(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(512 + self.super_stripe_roots.len() * 32);
+        if self.format_version != FORMAT_VERSION {
+            return Err(RocinError::UnsupportedVersion(self.format_version));
+        }
+        if self.layer_depth != 0 || self.outer_wrap_flags != 0 || self.decoy_slot_flags != 0 {
+            return Err(RocinError::Format(
+                "unsupported non-zero v1.0 Superblock extension flags".into(),
+            ));
+        }
+        if self.created_round == 0
+            || self.unlock_round <= self.created_round
+            || checked_quicknet_round_to_unix(self.unlock_round) != Some(self.unlock_utc_sec)
+        {
+            return Err(RocinError::Format(
+                "Superblock round or unlock_utc_sec inconsistent".into(),
+            ));
+        }
+        if !self.is_test_only_domain
+            && self.unlock_round.checked_sub(self.created_round) != Some(LOCK_ROUNDS_10Y)
+        {
+            return Err(RocinError::Format(
+                "production Superblock lock delta must equal fixed 10-year duration".into(),
+            ));
+        }
+        match (self.protection_mode, &self.user_slots) {
+            (ProtectionMode::TwoFactorAnd, Some(us)) => us.argon2.validate()?,
+            (ProtectionMode::TimelockOnly, None) => {}
+            _ => {
+                return Err(RocinError::Format(
+                    "Superblock protection_mode inconsistent with user_slots".into(),
+                ));
+            }
+        }
+        if self.timelock_slots.is_empty() || self.timelock_slots.len() > 8 {
+            return Err(RocinError::Format("invalid timelock_slots count".into()));
+        }
+        for slot in &self.timelock_slots {
+            if slot.slot_type != 1
+                || slot.chain_hash != DRAND_CHAIN_HASH
+                || slot.unlock_round != self.unlock_round
+            {
+                return Err(RocinError::Format(
+                    "Superblock timelock slot inconsistent with drand quicknet header".into(),
+                ));
+            }
+        }
+        let geom = self.geometry()?;
+        if self.super_stripe_roots.is_empty()
+            || self.super_stripe_roots.len() as u64 != geom.super_stripe_count
+        {
+            return Err(RocinError::Format(
+                "super_stripe_roots count mismatch with geometry".into(),
+            ));
+        }
+        self.check_body_capacity(self.super_stripe_roots.len() as u64)?;
+
+        let cap = 512usize
+            .checked_add(
+                self.super_stripe_roots
+                    .len()
+                    .checked_mul(32)
+                    .ok_or_else(|| RocinError::Format("Superblock buffer overflow".into()))?,
+            )
+            .ok_or_else(|| RocinError::Format("Superblock buffer overflow".into()))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap)
+            .map_err(|_| RocinError::Format("Superblock buffer allocation failed".into()))?;
         out.extend_from_slice(&self.format_version.to_be_bytes());
         out.push(self.layer_depth);
         out.extend_from_slice(&self.outer_wrap_flags.to_be_bytes());
@@ -165,9 +280,6 @@ impl Superblock {
         out.extend_from_slice(&self.unlock_round.to_be_bytes());
         out.extend_from_slice(&self.unlock_utc_sec.to_be_bytes());
 
-        if self.timelock_slots.is_empty() || self.timelock_slots.len() > 8 {
-            return Err(RocinError::Format("invalid timelock_slots count".into()));
-        }
         out.push(self.timelock_slots.len() as u8);
         for slot in &self.timelock_slots {
             out.push(slot.slot_type);
@@ -189,11 +301,6 @@ impl Superblock {
             out.push(0);
         }
 
-        if self.super_stripe_roots.is_empty() || self.super_stripe_roots.len() > 10_000 {
-            return Err(RocinError::Format(
-                "invalid super_stripe_roots count".into(),
-            ));
-        }
         out.extend_from_slice(&(self.super_stripe_roots.len() as u32).to_be_bytes());
         for r in &self.super_stripe_roots {
             out.extend_from_slice(r);
@@ -258,12 +365,17 @@ impl Superblock {
         let unlock_utc_sec = u64::from_be_bytes(read_exact(&mut p, 8)?.try_into().unwrap());
 
         if created_round == 0
-            || unlock_round == 0
-            || unlock_round < created_round
-            || unlock_utc_sec != crate::params::quicknet_round_to_unix(unlock_round)
+            || unlock_round <= created_round
+            || checked_quicknet_round_to_unix(unlock_round) != Some(unlock_utc_sec)
         {
             return Err(RocinError::Format(
                 "Superblock round or unlock_utc_sec inconsistent".into(),
+            ));
+        }
+        if !is_test_only_domain && unlock_round.checked_sub(created_round) != Some(LOCK_ROUNDS_10Y)
+        {
+            return Err(RocinError::Tampered(
+                "production Superblock lock delta does not equal fixed 10-year duration".into(),
             ));
         }
 
@@ -336,12 +448,15 @@ impl Superblock {
         }
 
         let root_count = u32::from_be_bytes(read_exact(&mut p, 4)?.try_into().unwrap()) as usize;
-        if root_count == 0 || root_count > 10_000 {
+        if root_count == 0 || (root_count as u64) > tier.max_super_stripes() {
             return Err(RocinError::Format(
                 "invalid super_stripe_roots count".into(),
             ));
         }
-        let mut super_stripe_roots = Vec::with_capacity(root_count);
+        let mut super_stripe_roots = Vec::new();
+        super_stripe_roots
+            .try_reserve_exact(root_count)
+            .map_err(|_| RocinError::Format("super_stripe_roots allocation failed".into()))?;
         for _ in 0..root_count {
             let mut r = [0u8; 32];
             r.copy_from_slice(read_exact(&mut p, 32)?);
@@ -399,6 +514,11 @@ impl Superblock {
         sb_offset: u64,
         rtime_total_len: u64,
     ) -> Result<Vec<u8>> {
+        if copy_index > 2 {
+            return Err(RocinError::InvalidInput(
+                "Superblock copy_index must be 0..=2".into(),
+            ));
+        }
         let sb_len = self.tier.superblock_len();
         let slice_len = (sb_len - SB_META_PREFIX_LEN) / (SB_RS_K + SB_RS_M);
         debug_assert_eq!(SB_META_PREFIX_LEN + (SB_RS_K + SB_RS_M) * slice_len, sb_len);
@@ -460,9 +580,11 @@ impl Superblock {
         Ok(out)
     }
 
-    /// Decodes a single Superblock copy at `slice`, applying inner RS(16, 16) repair if needed.
-    /// Returns `(Superblock, copy_index, sb_offset, rtime_total_len, rs_was_used)`.
-    pub fn decode_copy(slice: &[u8]) -> Result<(Self, u8, u64, u64, bool)> {
+    /// Cheap sync-header validation used before RS(16,16) + BLS G2 checks during carving.
+    /// Returns `(tier, copy_index, sb_len, sb_offset, rtime_total_len, body_len)`.
+    pub(crate) fn parse_sync_header(
+        slice: &[u8],
+    ) -> Result<(GeometryTier, u8, usize, u64, u64, usize)> {
         if slice.len() < SB_SYNC_HDR_LEN || slice[0..16] != SUPERBLOCK_MAGIC {
             return Err(RocinError::Format("missing Superblock magic".into()));
         }
@@ -478,22 +600,49 @@ impl Superblock {
         }
         let tier = GeometryTier::from_u8(slice[18])?;
         let copy_index = slice[19];
+        if copy_index > 2 {
+            return Err(RocinError::Format("invalid Superblock copy_index".into()));
+        }
         let sb_len = u32::from_be_bytes(slice[20..24].try_into().unwrap()) as usize;
         if sb_len != tier.superblock_len() || slice.len() < sb_len {
             return Err(RocinError::Format("Superblock length mismatch".into()));
         }
         let sb_offset = u64::from_be_bytes(slice[24..32].try_into().unwrap());
         let rtime_total_len = u64::from_be_bytes(slice[32..40].try_into().unwrap());
+        if sb_offset
+            .checked_add(sb_len as u64)
+            .is_none_or(|end| end > rtime_total_len)
+        {
+            return Err(RocinError::Format(
+                "Superblock offset exceeds declared container length".into(),
+            ));
+        }
         let body_len = u32::from_be_bytes(slice[40..44].try_into().unwrap()) as usize;
-        let expected_sha_prefix = &slice[44..60];
-
-        let slice_len = (sb_len - SB_META_PREFIX_LEN) / (SB_RS_K + SB_RS_M);
-        let data_capacity = SB_RS_K * slice_len;
+        let data_capacity = tier.max_superblock_body_capacity();
         if body_len < 128 || body_len > data_capacity {
             return Err(RocinError::Format(
                 "Superblock body_len out of range".into(),
             ));
         }
+        Ok((
+            tier,
+            copy_index,
+            sb_len,
+            sb_offset,
+            rtime_total_len,
+            body_len,
+        ))
+    }
+
+    /// Decodes a single Superblock copy at `slice`, applying inner RS(16, 16) repair if needed.
+    /// Returns `(Superblock, copy_index, sb_offset, rtime_total_len, rs_was_used)`.
+    pub fn decode_copy(slice: &[u8]) -> Result<(Self, u8, u64, u64, bool)> {
+        let (tier, copy_index, sb_len, sb_offset, rtime_total_len, body_len) =
+            Self::parse_sync_header(slice)?;
+        let expected_sha_prefix = &slice[44..60];
+
+        let slice_len = (sb_len - SB_META_PREFIX_LEN) / (SB_RS_K + SB_RS_M);
+        let data_capacity = SB_RS_K * slice_len;
 
         let crcs_raw = &slice[SB_SYNC_HDR_LEN..SB_META_PREFIX_LEN];
         let slices_raw = &slice[SB_META_PREFIX_LEN..sb_len];
@@ -636,7 +785,7 @@ pub(crate) fn decrypt_chunk_record(
     expected_is_final: bool,
     expected_plain_len: usize,
     shard: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let expected_plain_u32 = u32::try_from(expected_plain_len)
         .map_err(|_| RocinError::InvalidInput("expected chunk length exceeds u32::MAX".into()))?;
     let expected_shard_len = expected_plain_len
@@ -673,7 +822,7 @@ pub(crate) fn decrypt_chunk_record(
             "decrypted chunk length mismatch".into(),
         ));
     }
-    Ok(std::mem::take(&mut *buf))
+    Ok(buf)
 }
 
 /// Parameters for sealing a `capsule.rtime` container.
@@ -696,12 +845,44 @@ pub struct SealContainerParams<'a> {
 /// Seals a padded inner archive into a complete `capsule.rtime` byte buffer with
 /// triplicated RS(16,16) Superblocks and 100% RS-FEC interleaved Super-Stripes.
 pub fn seal_rtime_container(params: SealContainerParams<'_>) -> Result<(Vec<u8>, Superblock)> {
-    let geom = params.geometry;
+    let geom =
+        CapsuleGeometry::from_exact_params(params.geometry.tier, params.geometry.padded_plain_len)?;
+    if geom != params.geometry {
+        return Err(RocinError::InvalidInput(
+            "inconsistent CapsuleGeometry fields".into(),
+        ));
+    }
     if params.padded_archive.len() as u64 != geom.padded_plain_len {
         return Err(RocinError::InvalidInput(
             "padded_archive length does not match CapsuleGeometry".into(),
         ));
     }
+    let expected_unlock_round = params
+        .lock_duration
+        .compute_unlock_round(params.created_round)?;
+    if params.unlock_round != expected_unlock_round
+        || checked_quicknet_round_to_unix(params.unlock_round) != Some(params.unlock_utc_sec)
+    {
+        return Err(RocinError::InvalidInput(
+            "SealContainerParams round or unlock_utc_sec mismatch".into(),
+        ));
+    }
+    match (params.protection_mode, &params.user_slots, params.k_user) {
+        (ProtectionMode::TwoFactorAnd, Some(us), Some(_)) => us.argon2.validate()?,
+        (ProtectionMode::TimelockOnly, None, None) => {}
+        _ => {
+            return Err(RocinError::InvalidInput(
+                "SealContainerParams protection_mode inconsistent with user_slots/k_user".into(),
+            ));
+        }
+    }
+
+    let ss_cap = usize::try_from(geom.super_stripe_count)
+        .map_err(|_| RocinError::Format("super_stripe_count exceeds platform usize".into()))?;
+    let mut sb_roots = Vec::new();
+    sb_roots
+        .try_reserve_exact(ss_cap)
+        .map_err(|_| RocinError::Format("super_stripe_roots allocation failed".into()))?;
 
     let mut sb = Superblock {
         format_version: FORMAT_VERSION,
@@ -724,9 +905,11 @@ pub fn seal_rtime_container(params: SealContainerParams<'_>) -> Result<(Vec<u8>,
             ciphertext: params.timelock_ct,
         }],
         user_slots: params.user_slots,
-        super_stripe_roots: Vec::with_capacity(geom.super_stripe_count as usize),
+        super_stripe_roots: sb_roots,
         capsule_merkle_root: [0u8; 32],
     };
+    // Verify serialized Superblock will physically fit inside tier capacity BEFORE encoding stripes.
+    sb.check_body_capacity(geom.super_stripe_count)?;
 
     let header_core_hash = sb.header_core_hash();
     let root_dek: SecureBuf = derive_root_dek(
@@ -742,15 +925,28 @@ pub fn seal_rtime_container(params: SealContainerParams<'_>) -> Result<(Vec<u8>,
     let chunk_plain_len = geom.chunk_plain_len;
 
     // Parallel Dual-AEAD chunk encryption + 100% RS-FEC Super-Stripe encoding.
-    let mut encoded_stripes = Vec::with_capacity(geom.super_stripe_count as usize);
+    let mut encoded_stripes = Vec::new();
+    encoded_stripes
+        .try_reserve_exact(ss_cap)
+        .map_err(|_| RocinError::Format("encoded_stripes allocation failed".into()))?;
     let mut global_chunk_start = 0u64;
     for ss_idx in 0..geom.super_stripe_count {
         let (k, _m) = geom.super_stripe_km(ss_idx)?;
         let n_chunks = geom.interleave_stripes * k;
         let enc_chunk = |local_i: usize| -> Result<Vec<u8>> {
             let c_idx = global_chunk_start + local_i as u64;
-            let off = (c_idx as usize) * chunk_plain_len;
-            let plain = &params.padded_archive[off..off + chunk_plain_len];
+            let c_idx_usize = usize::try_from(c_idx)
+                .map_err(|_| RocinError::Format("chunk index exceeds usize".into()))?;
+            let off = c_idx_usize
+                .checked_mul(chunk_plain_len)
+                .ok_or_else(|| RocinError::Format("chunk offset overflow".into()))?;
+            let end = off
+                .checked_add(chunk_plain_len)
+                .ok_or_else(|| RocinError::Format("chunk end overflow".into()))?;
+            let plain = params
+                .padded_archive
+                .get(off..end)
+                .ok_or_else(|| RocinError::Format("chunk slice out of bounds".into()))?;
             let is_final = c_idx + 1 == total_chunks;
             encrypt_chunk_record(
                 root_dek.as_slice(),
@@ -782,8 +978,13 @@ pub fn seal_rtime_container(params: SealContainerParams<'_>) -> Result<(Vec<u8>,
     let sb_copy1 = sb.encode_copy(1, sb_offsets[1], total_len)?;
     let sb_copy2 = sb.encode_copy(2, sb_offsets[2], total_len)?;
 
-    let mid_after = geom.mid_superblock_after_stripe() as usize;
-    let mut out = Vec::with_capacity(total_len as usize);
+    let mid_after = usize::try_from(geom.mid_superblock_after_stripe())
+        .map_err(|_| RocinError::Format("mid_after exceeds usize".into()))?;
+    let total_len_usize = usize::try_from(total_len)
+        .map_err(|_| RocinError::Format("container total_len exceeds platform usize".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len_usize)
+        .map_err(|_| RocinError::Format("container buffer allocation failed".into()))?;
     out.extend_from_slice(&sb_copy0);
     for (idx, ss_bytes) in encoded_stripes.into_iter().enumerate() {
         out.extend_from_slice(&ss_bytes);
@@ -803,7 +1004,8 @@ const MAX_CONTAINER_COPIES: usize = 32;
 /// bytes OR by **carving** across a damaged `.zip` file whose ZIP Central Directory was destroyed!
 pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
     // Fast path: check offset 0 directly (normal raw capsule.rtime).
-    if blob.len() >= SB_SYNC_HDR_LEN && blob[0..16] == SUPERBLOCK_MAGIC {
+    let checked_offset_zero = blob.len() >= SB_SYNC_HDR_LEN && blob[0..16] == SUPERBLOCK_MAGIC;
+    if checked_offset_zero {
         if let Ok((sb, copy_idx, sb_off, total_len, rs_used)) = Superblock::decode_copy(blob) {
             if let Ok(total_usize) = usize::try_from(total_len) {
                 if sb_off == 0 && total_usize <= blob.len() {
@@ -815,6 +1017,7 @@ pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
                         rtime_len: total_usize,
                         recovered_from_copy: copy_idx,
                         superblock_rs_repaired: rs_used,
+                        carved: false,
                     });
                 }
             }
@@ -822,7 +1025,8 @@ pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
     }
 
     // Carving path: scan entire blob for 16-byte sync magic `RTIME1_SUPERBLK!`.
-    let mut pos = 0usize;
+    // Start at pos = 1 if offset 0 was already checked and rejected.
+    let mut pos = usize::from(checked_offset_zero);
     let mut candidates_checked = 0usize;
     while pos + SB_SYNC_HDR_LEN <= blob.len() {
         if let Some(rel) = find_magic(&blob[pos..], &SUPERBLOCK_MAGIC) {
@@ -833,27 +1037,43 @@ pub fn locate_or_carve_container(blob: &[u8]) -> Result<LocatedContainer> {
                 ));
             }
             let hit = pos + rel;
-            if let Ok((sb, copy_idx, sb_off, total_len, rs_used)) =
-                Superblock::decode_copy(&blob[hit..])
+            // Cheap sync-header & span bounds check BEFORE expensive RS(16,16) + G2 subgroup checks.
+            if let Ok((_, _, _, sb_off_pre, total_len_pre, _)) =
+                Superblock::parse_sync_header(&blob[hit..])
             {
-                if let (Ok(sb_off_usize), Ok(total_usize)) =
-                    (usize::try_from(sb_off), usize::try_from(total_len))
+                if let (Ok(sb_off_pre_u), Ok(total_pre_u)) =
+                    (usize::try_from(sb_off_pre), usize::try_from(total_len_pre))
                 {
-                    if hit >= sb_off_usize {
-                        let rtime_start = hit - sb_off_usize;
-                        if rtime_start
-                            .checked_add(total_usize)
-                            .is_some_and(|end| end <= blob.len())
+                    let span_ok = hit >= sb_off_pre_u
+                        && (hit - sb_off_pre_u)
+                            .checked_add(total_pre_u)
+                            .is_some_and(|end| end <= blob.len());
+                    if span_ok {
+                        if let Ok((sb, copy_idx, sb_off, total_len, rs_used)) =
+                            Superblock::decode_copy(&blob[hit..])
                         {
-                            let geometry = sb.geometry()?;
-                            return Ok(LocatedContainer {
-                                superblock: sb,
-                                geometry,
-                                rtime_start,
-                                rtime_len: total_usize,
-                                recovered_from_copy: copy_idx,
-                                superblock_rs_repaired: rs_used,
-                            });
+                            if let (Ok(sb_off_usize), Ok(total_usize)) =
+                                (usize::try_from(sb_off), usize::try_from(total_len))
+                            {
+                                if hit >= sb_off_usize {
+                                    let rtime_start = hit - sb_off_usize;
+                                    if rtime_start
+                                        .checked_add(total_usize)
+                                        .is_some_and(|end| end <= blob.len())
+                                    {
+                                        let geometry = sb.geometry()?;
+                                        return Ok(LocatedContainer {
+                                            superblock: sb,
+                                            geometry,
+                                            rtime_start,
+                                            rtime_len: total_usize,
+                                            recovered_from_copy: copy_idx,
+                                            superblock_rs_repaired: rs_used,
+                                            carved: true,
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -921,7 +1141,12 @@ pub fn inspect_container_health(blob: &[u8]) -> Result<ContainerHealthReport> {
         }
     }
 
-    let mut stripes_health = Vec::with_capacity(geom.super_stripe_count as usize);
+    let ss_cap = usize::try_from(geom.super_stripe_count)
+        .map_err(|_| RocinError::Format("super_stripe_count exceeds platform usize".into()))?;
+    let mut stripes_health = Vec::new();
+    stripes_health
+        .try_reserve_exact(ss_cap)
+        .map_err(|_| RocinError::Format("stripes_health allocation failed".into()))?;
     let mut total_shards = 0usize;
     let mut healthy_shards = 0usize;
     let mut worst_margin = isize::MAX;
@@ -1012,30 +1237,24 @@ pub fn scrub_and_repair_containers(blobs: &[&[u8]]) -> Result<(Vec<u8>, Superblo
     let geom = located[0].1.geometry;
     let (sb_offsets, ss_offsets, total_len) = geom.layout_offsets()?;
 
-    // Collect slices from all copies that share the exact same capsule_id, Merkle root,
-    // geometry, and container length.
-    let mut rtime_slices: Vec<&[u8]> = Vec::new();
+    // Fail closed if any located copy does not belong to the exact same capsule.
+    let mut rtime_slices: Vec<&[u8]> = Vec::with_capacity(located.len());
     for (blob, loc) in &located {
-        if loc.superblock.capsule_id == sb.capsule_id
-            && loc.superblock.capsule_merkle_root == sb.capsule_merkle_root
-            && loc.geometry == geom
-            && loc.rtime_len as u64 == total_len
-        {
-            let slice = checked_subslice(blob, loc.rtime_start as u64, loc.rtime_len)?;
-            rtime_slices.push(slice);
+        if loc.superblock != sb || loc.geometry != geom || loc.rtime_len as u64 != total_len {
+            return Err(RocinError::InvalidInput(
+                "input copies belong to different capsules".into(),
+            ));
         }
-    }
-    if rtime_slices.is_empty() {
-        return Err(RocinError::Format(
-            "no located copy matched expected container length".into(),
-        ));
+        let slice = checked_subslice(blob, loc.rtime_start as u64, loc.rtime_len)?;
+        rtime_slices.push(slice);
     }
 
     let sb_copy0 = sb.encode_copy(0, sb_offsets[0], total_len)?;
     let sb_copy1 = sb.encode_copy(1, sb_offsets[1], total_len)?;
     let sb_copy2 = sb.encode_copy(2, sb_offsets[2], total_len)?;
 
-    let mid_after = geom.mid_superblock_after_stripe() as usize;
+    let mid_after = usize::try_from(geom.mid_superblock_after_stripe())
+        .map_err(|_| RocinError::Format("mid_after exceeds usize".into()))?;
     let total_len_usize = usize::try_from(total_len)
         .map_err(|_| RocinError::Format("container total_len exceeds platform usize".into()))?;
     let mut out = Vec::new();
@@ -1106,6 +1325,17 @@ pub fn unlock_and_decrypt_containers(
         ));
     }
 
+    let (_, ss_offsets, total_len) = geom.layout_offsets()?;
+    let mut rtime_slices: Vec<&[u8]> = Vec::with_capacity(located.len());
+    for (b, l) in &located {
+        if l.superblock != sb || l.geometry != geom || l.rtime_len as u64 != total_len {
+            return Err(RocinError::InvalidInput(
+                "input copies belong to different capsules".into(),
+            ));
+        }
+        rtime_slices.push(checked_subslice(b, l.rtime_start as u64, l.rtime_len)?);
+    }
+
     let header_core_hash = sb.header_core_hash();
     let root_dek = derive_root_dek(
         k_time,
@@ -1115,23 +1345,6 @@ pub fn unlock_and_decrypt_containers(
         lock_duration,
         &header_core_hash,
     )?;
-
-    let (_, ss_offsets, total_len) = geom.layout_offsets()?;
-    let mut rtime_slices: Vec<&[u8]> = Vec::new();
-    for (b, l) in &located {
-        if l.superblock.capsule_id == sb.capsule_id
-            && l.superblock.capsule_merkle_root == sb.capsule_merkle_root
-            && l.geometry == geom
-            && l.rtime_len as u64 == total_len
-        {
-            rtime_slices.push(checked_subslice(b, l.rtime_start as u64, l.rtime_len)?);
-        }
-    }
-    if rtime_slices.is_empty() {
-        return Err(RocinError::Format(
-            "no located copy matched expected container length".into(),
-        ));
-    }
 
     let total_chunks = geom.total_data_chunks;
     let chunk_plain_len = geom.chunk_plain_len;
@@ -1165,36 +1378,36 @@ pub fn unlock_and_decrypt_containers(
         )?;
         total_repaired_shards += rep;
 
-        let dec_chunk = |(local_i, shard): (usize, &Vec<u8>)| -> Result<Vec<u8>> {
-            let c_idx = global_chunk_start + local_i as u64;
-            let is_final = c_idx + 1 == total_chunks;
-            decrypt_chunk_record(
-                root_dek.as_slice(),
-                &sb.capsule_id,
-                sb.layer_depth,
-                c_idx,
-                is_final,
-                chunk_plain_len,
-                shard,
-            )
-        };
+        let dec_chunk =
+            |(local_i, shard): (usize, &Vec<u8>)| -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                let c_idx = global_chunk_start + local_i as u64;
+                let is_final = c_idx + 1 == total_chunks;
+                decrypt_chunk_record(
+                    root_dek.as_slice(),
+                    &sb.capsule_id,
+                    sb.layer_depth,
+                    c_idx,
+                    is_final,
+                    chunk_plain_len,
+                    shard,
+                )
+            };
         #[cfg(feature = "parallel")]
-        let decrypted_chunks: Vec<Vec<u8>> = data_shards
+        let decrypted_chunks: Vec<zeroize::Zeroizing<Vec<u8>>> = data_shards
             .par_iter()
             .enumerate()
             .map(dec_chunk)
             .collect::<Result<Vec<_>>>()?;
         #[cfg(not(feature = "parallel"))]
-        let decrypted_chunks: Vec<Vec<u8>> = data_shards
+        let decrypted_chunks: Vec<zeroize::Zeroizing<Vec<u8>>> = data_shards
             .iter()
             .enumerate()
             .map(dec_chunk)
             .collect::<Result<Vec<_>>>()?;
 
         global_chunk_start += data_shards.len() as u64;
-        for mut chunk in decrypted_chunks {
+        for chunk in decrypted_chunks {
             padded_plain.extend_from_slice(&chunk);
-            chunk.zeroize();
         }
     }
 

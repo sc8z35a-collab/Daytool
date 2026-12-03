@@ -99,12 +99,18 @@ pub fn diagnose_2036_compatibility(item: &ArchiveInputItem) -> CodecCompatReport
             }
         }
         EntryType::Video => {
-            // Lightweight FourCC scan in ISOBMFF headers (first 64 KiB) for codec identification.
+            // Lightweight FourCC scan in ISOBMFF head (first 64 KiB) and tail (last 64 KiB, for moov-at-EOF).
             let head = &item.data[..item.data.len().min(65_536)];
-            let has_avc = contains_fourcc(head, b"avc1") || contains_fourcc(head, b"avc3");
-            let has_hevc = contains_fourcc(head, b"hvc1") || contains_fourcc(head, b"hev1");
-            let has_av1 = contains_fourcc(head, b"av01");
-            let has_aac = contains_fourcc(head, b"mp4a");
+            let tail = if item.data.len() > 65_536 {
+                &item.data[item.data.len() - 65_536..]
+            } else {
+                &[]
+            };
+            let has_4cc = |cc: &[u8; 4]| contains_fourcc(head, cc) || contains_fourcc(tail, cc);
+            let has_avc = has_4cc(b"avc1") || has_4cc(b"avc3");
+            let has_hevc = has_4cc(b"hvc1") || has_4cc(b"hev1");
+            let has_av1 = has_4cc(b"av01");
+            let has_aac = has_4cc(b"mp4a");
             let has_ftyp = head.len() >= 8 && &head[4..8] == b"ftyp";
 
             let mut score = 95u8;
@@ -129,10 +135,7 @@ pub fn diagnose_2036_compatibility(item: &ArchiveInputItem) -> CodecCompatReport
             if tags.is_empty() {
                 tags.push("ISOBMFF/UnknownCodec");
                 score = score.saturating_sub(20);
-                warnings.push(
-                    "Codec FourCC not recognized in first 64 KiB (metadata/moov may be at EOF)"
-                        .into(),
-                );
+                warnings.push("Codec FourCC not recognized in first/last 64 KiB".into());
             }
             CodecCompatReport {
                 score,
@@ -168,14 +171,17 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
             "unsafe archive item name: {name}"
         )));
     }
-    let stem = name.split('.').next().unwrap_or("");
-    let stem_upper = stem.to_ascii_uppercase();
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let stem_upper = stem.to_uppercase();
     if matches!(
         stem_upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -185,6 +191,10 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -194,6 +204,9 @@ pub fn validate_archive_item_name(name: &str) -> Result<()> {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     ) {
         return Err(RocinError::InvalidInput(format!(
             "unsafe reserved archive item name: {name}"
@@ -224,7 +237,11 @@ pub(crate) fn validate_mime(mime: &str) -> Result<()> {
 pub fn sanitize_item(item: &ArchiveInputItem) -> Result<ArchiveInputItem> {
     validate_archive_item_name(&item.name)?;
     validate_mime(&item.mime)?;
-    let mut sanitized = Vec::with_capacity(item.data.len());
+    let mut sanitized_raw = Vec::new();
+    sanitized_raw
+        .try_reserve_exact(item.data.len())
+        .map_err(|_| RocinError::Format("sanitized item buffer allocation failed".into()))?;
+    let mut sanitized = zeroize::Zeroizing::new(sanitized_raw);
     let mut sink = |chunk: &[u8]| -> daytool_crypto_common::Result<()> {
         sanitized.extend_from_slice(chunk);
         Ok(())
@@ -269,7 +286,7 @@ pub fn sanitize_item(item: &ArchiveInputItem) -> Result<ArchiveInputItem> {
         } else {
             item.mime.clone()
         },
-        data: sanitized,
+        data: std::mem::take(&mut *sanitized),
     })
 }
 
@@ -298,7 +315,7 @@ pub fn encode_archive_unpadded(items: &[ArchiveInputItem]) -> Result<Vec<u8>> {
     let mut seen_names = std::collections::HashSet::with_capacity(items.len());
     for it in items {
         validate_archive_item_name(&it.name)?;
-        if !seen_names.insert(it.name.as_str()) {
+        if !seen_names.insert(it.name.to_lowercase()) {
             return Err(RocinError::InvalidInput(format!(
                 "duplicate archive item name: {}",
                 it.name
@@ -353,6 +370,18 @@ pub fn pad_archive_csprng(raw: &mut Vec<u8>, target_padded_len: usize) -> Result
     Ok(())
 }
 
+struct ZeroizingRecoveredGuard(Vec<ArchiveRecoveredItem>);
+
+impl Drop for ZeroizingRecoveredGuard {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        for item in &mut self.0 {
+            item.data.zeroize();
+            item.sha256.zeroize();
+        }
+    }
+}
+
 /// Decodes an inner TLV archive, discarding trailing CSPRNG padding and verifying per-item SHA-256.
 pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
     if padded.len() < 20 || padded[0..8] != ARCHIVE_MAGIC {
@@ -371,7 +400,7 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
         .ok_or_else(|| RocinError::Tampered("inner archive raw_end out of bounds".into()))?;
 
     let mut pos = 20usize;
-    let mut items = Vec::with_capacity(entry_count);
+    let mut items = ZeroizingRecoveredGuard(Vec::with_capacity(entry_count));
     let mut seen_names = std::collections::HashSet::with_capacity(entry_count);
     for _ in 0..entry_count {
         if pos.checked_add(3).is_none_or(|e| e > raw_end) {
@@ -396,7 +425,7 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             .to_string();
         validate_archive_item_name(&name)
             .map_err(|_| RocinError::Tampered("unsafe archive entry name".into()))?;
-        if !seen_names.insert(name.clone()) {
+        if !seen_names.insert(name.to_lowercase()) {
             return Err(RocinError::Tampered(format!(
                 "duplicate archive item name: {name}"
             )));
@@ -431,24 +460,24 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             .checked_add(32)
             .filter(|&e| e <= raw_end)
             .ok_or_else(|| RocinError::Tampered("truncated archive entry data".into()))?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(data_len)
-            .map_err(|_| RocinError::Format("archive item allocation failed".into()))?;
-        data.extend_from_slice(&padded[pos..data_end]);
-        pos = data_end;
 
+        // Verify SHA-256 directly over the source slice BEFORE copying plaintext bytes.
         let mut expected_sha = [0u8; 32];
-        expected_sha.copy_from_slice(&padded[pos..sha_end]);
-        pos = sha_end;
-
-        let actual_sha: [u8; 32] = Sha256::digest(&data).into();
+        expected_sha.copy_from_slice(&padded[data_end..sha_end]);
+        let actual_sha: [u8; 32] = Sha256::digest(&padded[pos..data_end]).into();
         if !daytool_crypto_common::secure::ct_eq(&actual_sha, &expected_sha) {
             return Err(RocinError::Tampered(format!(
                 "SHA-256 mismatch for recovered item {name}"
             )));
         }
 
-        items.push(ArchiveRecoveredItem {
+        let mut data = Vec::new();
+        data.try_reserve_exact(data_len)
+            .map_err(|_| RocinError::Format("archive item allocation failed".into()))?;
+        data.extend_from_slice(&padded[pos..data_end]);
+        pos = sha_end;
+
+        items.0.push(ArchiveRecoveredItem {
             entry_type,
             name,
             mime,
@@ -462,7 +491,7 @@ pub fn decode_archive(padded: &[u8]) -> Result<Vec<ArchiveRecoveredItem>> {
             "inner archive trailing bytes before raw_end".into(),
         ));
     }
-    Ok(items)
+    Ok(std::mem::take(&mut items.0))
 }
 
 #[cfg(test)]

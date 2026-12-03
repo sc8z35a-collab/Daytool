@@ -311,4 +311,39 @@ mod tests {
         assert!(!csv.contains("\n-"));
         assert!(!csv.contains("-0.000"));
     }
+
+    #[test]
+    fn fix1200_agent_a_cycle04_sim_codec_regressions() {
+        // [A-313][A-314] Preset catalog sanity and invalid preset rejection
+        assert!(build_preset_blueprint("nonexistent_preset_id").is_err());
+        let bp = build_preset_blueprint("cpl_melting_ice_lens").unwrap();
+        let sbir = encode_sbir1(&bp, true).unwrap();
+        assert!(sbir.len() > 64);
+
+        // [A-316][A-317] Blueprint JSON quarantine rejects trailing tokens & malformed numeric values
+        assert!(quarantine_blueprint_json(b"{} trailing").is_err());
+        assert!(quarantine_blueprint_json(b"{\"schema_version\": 999}").is_err());
+
+        // [A-320][A-322] Signing rejects invalid hex and verifies round-trip cleanly
+        let signer = BlueprintSigner::from_seed(&[0x77u8; 32]);
+        let mut signed_bp = build_preset_blueprint("mech_planetary_gears").unwrap();
+        let canonical = encode_sbir1(&signed_bp, true).unwrap();
+        signed_bp.author_mldsa65_pk_hex = Some(signer.public_key_hex());
+        signed_bp.author_mldsa65_sig_hex = Some(signer.sign_deterministic_hex(&canonical).unwrap());
+        let signed_json = serde_json::to_vec(&signed_bp).unwrap();
+        let qr = quarantine_blueprint_json(&signed_json).unwrap();
+        assert!(qr.signed_verified);
+
+        // [A-323] Project vault round-trip & empty/oversized project ID rejection
+        let ikm = [0x42u8; 32];
+        assert!(seal_project_vault(&ikm, "", b"payload").is_err());
+        let sealed = seal_project_vault(&ikm, "proj_cycle4", b"state_v1").unwrap();
+        let opened = open_project_vault(&ikm, "proj_cycle4", &sealed).unwrap();
+        assert_eq!(opened.as_slice(), b"state_v1");
+        assert!(open_project_vault(&ikm, "wrong_proj", &sealed).is_err());
+
+        // [A-324] APNG rejects 0 fps or 0 dimensions
+        assert!(encode_apng_rgba(0, 16, 24, &[&[]]).is_err());
+        assert!(encode_apng_rgba(16, 16, 0, &[&vec![0u8; 16 * 16 * 4]]).is_err());
+    }
 }

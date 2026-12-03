@@ -1070,3 +1070,89 @@ fn fix1200_agent_a_cycle02_rocintime_regressions() {
     .is_err());
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn fix1200_agent_a_cycle04_rocintime_regressions() {
+    use rocintime_core::archive::validate_archive_item_name;
+    use rocintime_core::kdf::{format_recovery_sheet, verify_recovery_quiz};
+    use rocintime_core::params::checked_quicknet_round_to_unix;
+    use rocintime_core::signing::verify_wasm_for_embed;
+    use rocintime_core::streaming::{seal_files_streaming, StreamInputFile, StreamSealOptions};
+
+    // [A-384] Windows reserved stems (with trailing space / CONIN$ / COM0 / superscripts) rejected
+    assert!(validate_archive_item_name("CONIN$.txt").is_err());
+    assert!(validate_archive_item_name("COM0.log").is_err());
+    assert!(validate_archive_item_name("con .txt").is_err());
+    assert!(validate_archive_item_name("safe_2036.txt").is_ok());
+
+    // [A-386] Overflowing drand round rejected by checked_quicknet_round_to_unix
+    assert!(checked_quicknet_round_to_unix(0).is_none());
+    assert!(checked_quicknet_round_to_unix(u64::MAX).is_none());
+    assert!(checked_quicknet_round_to_unix(1000).is_some());
+
+    // [A-392] Recovery quiz rejects syntactically invalid sheet even if chunks match answers
+    let fake_sheet = [
+        "AAAA-BBBB-CCCC-DDDD".to_string(),
+        "AAAA-BBBB-CCCC-DDDD".to_string(),
+        "AAAA-BBBB-CCCC-DDDD".to_string(),
+        "AAAA-BBBB-CCCC-DDDD".to_string(),
+    ];
+    assert!(!verify_recovery_quiz(
+        &fake_sheet,
+        [0, 1, 2],
+        ["AAAA", "BBBB", "CCCC"]
+    ));
+    let real_sheet = format_recovery_sheet(&[0x5Au8; 32]);
+    let chunks: Vec<&str> = real_sheet.iter().flat_map(|l| l.split('-')).collect();
+    assert!(verify_recovery_quiz(
+        &real_sheet,
+        [0, 5, 10],
+        [chunks[0], chunks[5], chunks[10]]
+    ));
+
+    // [A-393] verify_wasm_for_embed requires valid WebAssembly v1 version header [1,0,0,0]
+    assert!(verify_wasm_for_embed(b"\x00asm\x02\x00\x00\x00", None, None).is_err());
+    assert!(verify_wasm_for_embed(b"\x00asm\x01\x00\x00\x00", None, None).is_ok());
+
+    // [A-396] Case-insensitive duplicate archive item names rejected in streaming seal
+    let tmp_dir = std::env::temp_dir().join("rocintime_cycle4_reg");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let f1 = tmp_dir.join("a.txt");
+    let f2 = tmp_dir.join("b.txt");
+    std::fs::write(&f1, b"alpha").unwrap();
+    std::fs::write(&f2, b"beta").unwrap();
+    let dup_res = seal_files_streaming(
+        &[
+            StreamInputFile {
+                entry_type: EntryType::TextUtf8,
+                name: "Note.txt".into(),
+                mime: "text/plain".into(),
+                path: f1,
+            },
+            StreamInputFile {
+                entry_type: EntryType::TextUtf8,
+                name: "note.txt".into(),
+                mime: "text/plain".into(),
+                path: f2,
+            },
+        ],
+        &tmp_dir.join("out.zip"),
+        StreamSealOptions {
+            current_round: 1000,
+            lock_duration: LockDuration::FixedTenYears,
+            secret: SealSecret::TimelockOnly {
+                acknowledge_non_pq_and_public_unlock: true,
+            },
+            beacon_pk_g2_override: None,
+            sanitize_media: false,
+            enforce_size_budget: false,
+            optional_wasm: None,
+            optional_wasm_sig: None,
+            auto_embed_wasm_within_budget: false,
+        },
+        None,
+    );
+    assert!(dup_res.is_err());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

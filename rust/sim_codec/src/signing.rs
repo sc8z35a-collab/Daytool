@@ -1,11 +1,12 @@
 //! Optional ML-DSA-65 (FIPS 204) blueprint signing & constant-time SHA-256 TOCTOU checks (Q22:A).
 
-use daytool_crypto_common::secure::{ct_eq, random_array};
+use daytool_crypto_common::secure::random_array;
 use ml_dsa::{
     EncodedSignature as MlDsaEncodedSig, KeyExport as _, KeyInit as _, Keypair as _, MlDsa65,
     Signature as MlDsaSig, SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
-use zeroize::Zeroize;
+use subtle::{Choice, ConstantTimeEq};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{Result, SimCodecError};
 
@@ -25,16 +26,16 @@ impl std::fmt::Debug for BlueprintSigner {
 
 impl BlueprintSigner {
     pub fn generate() -> Result<Self> {
-        let mut seed: [u8; 32] = random_array()?;
-        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed.into());
-        seed.zeroize();
+        let mut seed_raw: [u8; 32] = random_array()?;
+        let seed = Zeroizing::new(ml_dsa::Seed::from(seed_raw));
+        seed_raw.zeroize();
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed);
         Ok(Self { sk })
     }
 
     pub fn from_seed(seed: &[u8; 32]) -> Self {
-        let mut seed_copy = *seed;
-        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_copy.into());
-        seed_copy.zeroize();
+        let seed_arr = Zeroizing::new(ml_dsa::Seed::from(*seed));
+        let sk = MlDsaSigningKey::<MlDsa65>::from_seed(&seed_arr);
         Self { sk }
     }
 
@@ -53,8 +54,8 @@ impl BlueprintSigner {
 }
 
 pub fn verify_blueprint_mldsa65_hex(canonical_sbir: &[u8], pk_hex: &str, sig_hex: &str) -> bool {
-    let pk_clean = pk_hex.trim();
-    let sig_clean = sig_hex.trim();
+    let pk_clean = pk_hex.trim_ascii();
+    let sig_clean = sig_hex.trim_ascii();
     if pk_clean.len() != MLDSA65_PK_LEN * 2 || sig_clean.len() != MLDSA65_SIG_LEN * 2 {
         return false;
     }
@@ -79,57 +80,78 @@ pub fn verify_blueprint_mldsa65_hex(canonical_sbir: &[u8], pk_hex: &str, sig_hex
     vk.verify_with_context(canonical_sbir, CTX_BLUEPRINT_V1, &sig)
 }
 
+#[inline]
+fn ct_hex_nibble(b: u8) -> (u8, Choice) {
+    let d_digit = b.wrapping_sub(b'0');
+    let is_digit = Choice::from(u8::from(d_digit < 10));
+    let d_lower = b.wrapping_sub(b'a');
+    let is_lower = Choice::from(u8::from(d_lower < 6));
+    let d_upper = b.wrapping_sub(b'A');
+    let is_upper = Choice::from(u8::from(d_upper < 6));
+
+    let valid = is_digit | is_lower | is_upper;
+    let m_digit = 0u8.wrapping_sub(is_digit.unwrap_u8());
+    let m_lower = 0u8.wrapping_sub(is_lower.unwrap_u8());
+    let m_upper = 0u8.wrapping_sub(is_upper.unwrap_u8());
+    let val = (d_digit & m_digit)
+        | (d_lower.wrapping_add(10) & m_lower)
+        | (d_upper.wrapping_add(10) & m_upper);
+    (val, valid)
+}
+
 pub fn constant_time_sha256_hex_eq(a: &str, b: &str) -> bool {
-    let a_bytes = a.trim().as_bytes();
-    let b_bytes = b.trim().as_bytes();
+    let a_bytes = a.trim_ascii().as_bytes();
+    let b_bytes = b.trim_ascii().as_bytes();
     if a_bytes.len() != 64 || b_bytes.len() != 64 {
         return false;
     }
     let mut a_decoded = [0u8; 32];
     let mut b_decoded = [0u8; 32];
-    let mut valid = true;
+    let mut valid = Choice::from(1u8);
     for i in 0..32 {
-        match (hex_nibble(a_bytes[i * 2]), hex_nibble(a_bytes[i * 2 + 1])) {
-            (Ok(hi), Ok(lo)) => a_decoded[i] = (hi << 4) | lo,
-            _ => valid = false,
-        }
-        match (hex_nibble(b_bytes[i * 2]), hex_nibble(b_bytes[i * 2 + 1])) {
-            (Ok(hi), Ok(lo)) => b_decoded[i] = (hi << 4) | lo,
-            _ => valid = false,
-        }
+        let (a_hi, ca1) = ct_hex_nibble(a_bytes[i * 2]);
+        let (a_lo, ca2) = ct_hex_nibble(a_bytes[i * 2 + 1]);
+        a_decoded[i] = (a_hi << 4) | a_lo;
+        let (b_hi, cb1) = ct_hex_nibble(b_bytes[i * 2]);
+        let (b_lo, cb2) = ct_hex_nibble(b_bytes[i * 2 + 1]);
+        b_decoded[i] = (b_hi << 4) | b_lo;
+        valid &= ca1 & ca2 & cb1 & cb2;
     }
-    valid && ct_eq(&a_decoded, &b_decoded)
+    bool::from(valid & a_decoded.ct_eq(&b_decoded))
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let cap = bytes
+        .len()
+        .checked_mul(2)
+        .expect("hex_encode size overflow");
+    let mut out = Vec::with_capacity(cap);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize]);
+        out.push(LUT[(b & 0x0f) as usize]);
     }
-    out
+    // SAFETY: LUT contains only ASCII hex bytes.
+    String::from_utf8(out).expect("ASCII hex")
 }
 
 pub fn hex_decode(hex: &str) -> Result<Vec<u8>> {
-    let clean = hex.trim();
+    let clean = hex.trim_ascii();
     if clean.len() % 2 != 0 {
         return Err(SimCodecError::InvalidInput("odd hex length".into()));
     }
-    let mut out = Vec::with_capacity(clean.len() / 2);
+    let byte_len = clean.len() / 2;
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len)
+        .map_err(|_| SimCodecError::QuotaExceeded("hex_decode allocation failed".into()))?;
     let bytes = clean.as_bytes();
     for i in (0..bytes.len()).step_by(2) {
-        let hi = hex_nibble(bytes[i])?;
-        let lo = hex_nibble(bytes[i + 1])?;
+        let (hi, c1) = ct_hex_nibble(bytes[i]);
+        let (lo, c2) = ct_hex_nibble(bytes[i + 1]);
+        if !bool::from(c1 & c2) {
+            return Err(SimCodecError::InvalidInput("invalid hex char".into()));
+        }
         out.push((hi << 4) | lo);
     }
     Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(SimCodecError::InvalidInput("invalid hex char".into())),
-    }
 }

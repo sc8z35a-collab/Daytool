@@ -160,7 +160,8 @@ impl<'a> ByteReader<'a> {
 
 pub fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
+    let cap = bytes.len().checked_mul(2).expect("hex length overflow");
+    let mut s = String::with_capacity(cap);
     for b in bytes {
         s.push(DIGITS[(b >> 4) as usize] as char);
         s.push(DIGITS[(b & 0x0f) as usize] as char);
@@ -223,6 +224,24 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Opens a regular file read-only without following symlinks (`O_NOFOLLOW` on Unix) and
+/// verifies via `fstat` that the opened descriptor is a regular file (never a FIFO/device).
+pub(crate) fn open_regular_readonly(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(PassError::InvalidInput("expected a regular file".into()));
+    }
+    Ok(f)
+}
+
 /// Writes `data` to `path` atomically: unique temp file in the same directory, fsync,
 /// rename, then fsync of the directory, so a crash leaves either the old or the new file.
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -255,11 +274,11 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         Ok(())
     })();
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
+        shred_file(&tmp);
         return Err(e);
     }
     if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        shred_file(&tmp);
         return Err(e.into());
     }
     sync_dir(dir);
@@ -276,7 +295,12 @@ pub fn tmp_path(path: &Path) -> PathBuf {
 }
 
 pub fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
+    let target = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    if let Ok(d) = File::open(target) {
         let _ = d.sync_all();
     }
 }
@@ -284,17 +308,17 @@ pub fn sync_dir(dir: &Path) {
 /// Overwrites a regular file (never following symlinks) with zeros (best effort, flash
 /// may keep old pages) and deletes it.
 pub fn shred_file(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_file() {
-            let mut opts = OpenOptions::new();
-            opts.write(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            if let Ok(mut f) = opts.open(path) {
-                let zeros = vec![0u8; 64 * 1024];
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    if let Ok(mut f) = opts.open(path) {
+        if let Ok(meta) = f.metadata() {
+            if meta.file_type().is_file() {
+                let zeros = [0u8; 64 * 1024];
                 let mut left = meta.len();
                 while left > 0 {
                     let n = left.min(zeros.len() as u64) as usize;

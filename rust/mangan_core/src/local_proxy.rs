@@ -11,8 +11,8 @@
 //! - Zero PII logging: records only numeric counters (allowed/blocked/rejected).
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ pub const MAX_CONCURRENT_TUNNELS: usize = 48;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_POLL_TIMEOUT: Duration = Duration::from_secs(1);
+const HEADER_POLL_SLICE: Duration = Duration::from_millis(250);
 const MAX_HEADER_LINE_BYTES: usize = 2048;
 const MAX_DOH_IPS_PER_HOST: usize = 16;
 const MAX_VPN_DIAL_ATTEMPTS: usize = 4;
@@ -36,29 +37,78 @@ const DOH_CACHE_TTL: Duration = Duration::from_secs(300);
 type DohCacheEntry = (Vec<IpAddr>, Instant);
 type DohCacheMap = std::collections::HashMap<String, DohCacheEntry>;
 
+fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.is_loopback() || v4.is_unspecified();
+            }
+            if let Some(v4) = v6.to_ipv4() {
+                return v4.is_loopback() || v4.is_unspecified();
+            }
+            false
+        }
+    }
+}
+
 pub(crate) fn is_valid_proxy_host(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 255
-        && !host
+    if host.is_empty()
+        || host.len() > 255
+        || !host.is_ascii()
+        || host
             .bytes()
             .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
+    {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.contains('[') || host.contains(']') {
+        return false;
+    }
+    if host.contains(':') {
+        return host.parse::<Ipv6Addr>().is_ok();
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let clean = host.strip_suffix('.').unwrap_or(host);
+    if clean.is_empty() || clean.contains("..") {
+        return false;
+    }
+    clean.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn is_self_loopback_target(host: &str, port: u16, self_port: u16) -> bool {
     if port != self_port || self_port == 0 {
         return false;
     }
-    let clean = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    if clean.eq_ignore_ascii_case("localhost") {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let clean = unbracketed.trim_end_matches('.');
+    if clean.eq_ignore_ascii_case("localhost") || clean.to_ascii_lowercase().ends_with(".localhost")
+    {
         return true;
     }
     clean
         .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback() || ip.is_unspecified())
+        .map(is_loopback_or_unspecified_ip)
         .unwrap_or(false)
 }
 
@@ -240,21 +290,26 @@ impl LoopbackConnectProxy {
     }
 
     pub fn set_upstream_mode(&self, mode: UpstreamMode) {
-        if let Ok(mut guard) = self.upstream.write() {
-            *guard = sanitize_upstream_mode(mode, self.port);
-        }
+        let mut guard = self.upstream.write().unwrap_or_else(|e| e.into_inner());
+        *guard = sanitize_upstream_mode(mode, self.port);
     }
 
     /// Injects ODoH/DoH-resolved IPs for a hostname after validating every IP against SSRF rules.
     pub fn put_doh_resolution(&self, host: &str, ips: Vec<IpAddr>) -> Result<()> {
-        let trimmed = host.trim();
-        if trimmed.contains("..") {
+        if host.is_empty() || host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
             return Err(ManganError::InvalidInput("invalid_doh_hostname"));
         }
-        let lower = trimmed
-            .strip_suffix('.')
-            .unwrap_or(trimmed)
-            .to_ascii_lowercase();
+        if host.contains("..") {
+            return Err(ManganError::InvalidInput("invalid_doh_hostname"));
+        }
+        let lower = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+        let unbracketed = lower
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&lower);
+        if unbracketed.parse::<IpAddr>().is_ok() {
+            return Err(ManganError::InvalidInput("invalid_doh_hostname"));
+        }
         validate_public_hostname(&lower)?;
         if ips.is_empty() || ips.len() > MAX_DOH_IPS_PER_HOST {
             return Err(ManganError::DnsWireError("invalid_resolved_ip_count"));
@@ -266,20 +321,22 @@ impl LoopbackConnectProxy {
                 deduped.push(ip);
             }
         }
-        if let Ok(mut guard) = self.doh_cache.write() {
-            let now = Instant::now();
-            guard.retain(|_, (_, inserted_at)| now.duration_since(*inserted_at) < DOH_CACHE_TTL);
-            if guard.len() >= 256 {
-                if let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, (_, ts))| *ts)
-                    .map(|(k, _)| k.clone())
-                {
-                    guard.remove(&oldest_key);
-                }
+        let mut guard = self
+            .doh_cache
+            .write()
+            .map_err(|_| ManganError::Internal("doh_cache_poisoned"))?;
+        let now = Instant::now();
+        guard.retain(|_, (_, inserted_at)| now.duration_since(*inserted_at) < DOH_CACHE_TTL);
+        if !guard.contains_key(&lower) && guard.len() >= 256 {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
             }
-            guard.insert(lower, (deduped, now));
         }
+        guard.insert(lower, (deduped, now));
         Ok(())
     }
 
@@ -298,10 +355,10 @@ impl LoopbackConnectProxy {
         if self.stop_flag.swap(true, Ordering::SeqCst) && self.accept_thread.is_none() {
             return;
         }
-        // Clear any volatile DNS cache entries immediately on stop.
-        if let Ok(mut guard) = self.doh_cache.write() {
-            guard.clear();
-        }
+        // Clear any volatile DNS cache entries immediately on stop (even if poisoned).
+        let mut guard = self.doh_cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        drop(guard);
         if let Some(h) = self.accept_thread.take() {
             let _ = TcpStream::connect_timeout(
                 &SocketAddr::from(([127, 0, 0, 1], self.port)),
@@ -318,9 +375,74 @@ impl Drop for LoopbackConnectProxy {
     }
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn parse_http_header_line(raw: &str) -> Option<(&str, &str)> {
+    let line = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))?;
+    if line.is_empty()
+        || line.starts_with(' ')
+        || line.starts_with('\t')
+        || line.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
+    let (name, val) = line.split_once(':')?;
+    if name.is_empty() || !name.bytes().all(is_http_tchar) {
+        return None;
+    }
+    let val = val.trim_matches(|c| c == ' ' || c == '\t');
+    Some((name, val))
+}
+
+fn host_header_matches_authority(host_val: &str, target_host: &str, target_port: u16) -> bool {
+    if let Some((h, p)) = parse_authority(host_val) {
+        return h == target_host && p == target_port;
+    }
+    if target_port != 443 || host_val.is_empty() || host_val.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if let Some(inner) = host_val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<Ipv6Addr>()
+            .map(|v6| v6.to_string() == target_host)
+            .unwrap_or(false);
+    }
+    if host_val.contains(':') || host_val.contains('[') || host_val.contains(']') {
+        return false;
+    }
+    let normalized = host_val
+        .strip_suffix('.')
+        .unwrap_or(host_val)
+        .to_ascii_lowercase();
+    normalized == target_host
+}
+
 enum LineReadResult {
     Line(String),
     TooLong,
+    InvalidEncoding,
     EofOrError,
 }
 
@@ -331,16 +453,34 @@ fn read_header_line_bounded(
     stream: &mut TcpStream,
     max_bytes: usize,
     deadline: Instant,
+    stop_flag: Option<&AtomicBool>,
 ) -> LineReadResult {
     let mut bytes = Vec::with_capacity(128);
     let mut b = [0u8; 1];
+    let now = Instant::now();
+    if now >= deadline {
+        return LineReadResult::EofOrError;
+    }
+    let mut current_timeout = deadline
+        .saturating_duration_since(now)
+        .min(HEADER_POLL_SLICE);
+    let _ = stream.set_read_timeout(Some(current_timeout));
+    let mut last_timeout_set = now;
     loop {
+        if stop_flag.is_some_and(|sf| sf.load(Ordering::Relaxed)) {
+            return LineReadResult::EofOrError;
+        }
         let now = Instant::now();
         if now >= deadline {
             return LineReadResult::EofOrError;
         }
         let remaining = deadline.saturating_duration_since(now);
-        let _ = stream.set_read_timeout(Some(remaining));
+        let desired = remaining.min(HEADER_POLL_SLICE);
+        if desired < current_timeout || last_timeout_set.elapsed() >= HEADER_POLL_SLICE {
+            let _ = stream.set_read_timeout(Some(desired));
+            current_timeout = desired;
+            last_timeout_set = now;
+        }
         match stream.read(&mut b) {
             Ok(0) => return LineReadResult::EofOrError,
             Ok(_) => {
@@ -353,13 +493,37 @@ fn read_header_line_bounded(
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return LineReadResult::EofOrError;
+                }
+                continue;
+            }
             Err(_) => return LineReadResult::EofOrError,
         }
     }
     match String::from_utf8(bytes) {
         Ok(s) => LineReadResult::Line(s),
-        Err(_) => LineReadResult::EofOrError,
+        Err(_) => LineReadResult::InvalidEncoding,
     }
+}
+
+fn read_exact_deadline(stream: &mut TcpStream, mut buf: &mut [u8], deadline: Instant) -> bool {
+    while !buf.is_empty() {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => buf = &mut buf[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,32 +537,56 @@ fn handle_client(
     stop_flag: Arc<AtomicBool>,
     self_port: u16,
 ) {
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
     let _ = client.set_nonblocking(false);
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let _ = client.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = client.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
-    let request_line =
-        match read_header_line_bounded(&mut client, MAX_HEADER_LINE_BYTES, handshake_deadline) {
-            LineReadResult::Line(l) => l,
-            LineReadResult::TooLong => {
-                counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
-                let _ = client.write_all(b"HTTP/1.1 414 URI Too Long\r\nConnection: close\r\n\r\n");
-                return;
-            }
-            LineReadResult::EofOrError => return,
-        };
+    let request_line = match read_header_line_bounded(
+        &mut client,
+        MAX_HEADER_LINE_BYTES,
+        handshake_deadline,
+        Some(stop_flag.as_ref()),
+    ) {
+        LineReadResult::Line(l) => l,
+        LineReadResult::TooLong => {
+            counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
+            let _ = client.write_all(b"HTTP/1.1 414 URI Too Long\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        LineReadResult::InvalidEncoding => {
+            counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        LineReadResult::EofOrError => return,
+    };
 
-    // Drain remaining request headers (bounded to prevent header-flood DoS).
+    // Drain and validate remaining request headers (anti-smuggling & anti-header-flood).
     let mut header_count = 0usize;
+    let mut host_headers: Vec<String> = Vec::with_capacity(1);
+    let mut malformed_or_smuggled = false;
     loop {
-        match read_header_line_bounded(&mut client, MAX_HEADER_LINE_BYTES, handshake_deadline) {
+        match read_header_line_bounded(
+            &mut client,
+            MAX_HEADER_LINE_BYTES,
+            handshake_deadline,
+            Some(stop_flag.as_ref()),
+        ) {
             LineReadResult::EofOrError => return,
             LineReadResult::TooLong => {
                 counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
                 let _ = client.write_all(
                     b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
                 );
+                return;
+            }
+            LineReadResult::InvalidEncoding => {
+                counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
+                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
                 return;
             }
             LineReadResult::Line(line) => {
@@ -408,9 +596,23 @@ fn handle_client(
                 header_count += 1;
                 if header_count > 64 {
                     counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
-                    let _ =
-                        client.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n");
+                    let _ = client.write_all(
+                        b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+                    );
                     return;
+                }
+                let Some((name, val)) = parse_http_header_line(&line) else {
+                    malformed_or_smuggled = true;
+                    continue;
+                };
+                if name.eq_ignore_ascii_case("transfer-encoding")
+                    || name.eq_ignore_ascii_case("content-length")
+                {
+                    malformed_or_smuggled = true;
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("host") {
+                    host_headers.push(val.to_string());
                 }
             }
         }
@@ -441,11 +643,28 @@ fn handle_client(
         return;
     }
 
+    if malformed_or_smuggled {
+        counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
     let Some((host, port)) = parse_authority(parts[1]) else {
         counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
         return;
     };
+
+    if (parts[2] == "HTTP/1.1" && host_headers.len() != 1)
+        || (parts[2] == "HTTP/1.0" && host_headers.len() > 1)
+        || host_headers
+            .first()
+            .is_some_and(|hv| !host_header_matches_authority(hv, &host, port))
+    {
+        counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
+        let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return;
+    }
 
     if port != 443 {
         counters.blocked_policy.fetch_add(1, Ordering::Relaxed);
@@ -503,6 +722,10 @@ fn handle_client(
         }
     }
 
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
+
     // Dial upstream strictly under Fail-Closed policy (Q21:A).
     let upstream_stream = match mode {
         UpstreamMode::FailClosed => {
@@ -515,7 +738,7 @@ fn handle_client(
         UpstreamMode::HttpConnectProxy {
             host: p_host,
             port: p_port,
-        } => match dial_via_http_connect(&p_host, p_port, &host, port, self_port) {
+        } => match dial_via_http_connect(&p_host, p_port, &host, port, self_port, &stop_flag) {
             Ok(s) => s,
             Err(_) => {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
@@ -525,7 +748,7 @@ fn handle_client(
         UpstreamMode::Socks5Proxy {
             host: p_host,
             port: p_port,
-        } => match dial_via_socks5(&p_host, p_port, &host, port, self_port) {
+        } => match dial_via_socks5(&p_host, p_port, &host, port, self_port, &stop_flag) {
             Ok(s) => s,
             Err(_) => {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
@@ -561,6 +784,9 @@ fn handle_client(
             }
             let mut connected = None;
             for ip in public_ips {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 if let Ok(s) =
                     TcpStream::connect_timeout(&SocketAddr::new(ip, port), HANDSHAKE_TIMEOUT)
                 {
@@ -578,6 +804,10 @@ fn handle_client(
             }
         }
     };
+
+    if stop_flag.load(Ordering::Relaxed) {
+        return;
+    }
 
     counters.allowed_tunnels.fetch_add(1, Ordering::Relaxed);
     if client
@@ -603,28 +833,26 @@ fn parse_authority(authority: &str) -> Option<(String, u16)> {
     {
         return None;
     }
-    let (host_raw, port_str) = if let Some(rest) = authority.strip_prefix('[') {
+    let (host, port_str) = if let Some(rest) = authority.strip_prefix('[') {
         let close = rest.find("]:")?;
         let ipv6_str = &rest[..close];
-        if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
-        (ipv6_str, &rest[close + 2..])
+        let v6 = ipv6_str.parse::<Ipv6Addr>().ok()?;
+        (v6.to_string(), &rest[close + 2..])
     } else {
         let idx = authority.rfind(':')?;
         let h = &authority[..idx];
         if h.contains('[') || h.contains(']') || h.contains(':') || h.ends_with("..") {
             return None;
         }
-        (h, &authority[idx + 1..])
+        let canon = h.strip_suffix('.').unwrap_or(h).to_ascii_lowercase();
+        (canon, &authority[idx + 1..])
     };
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
-    let host = host_raw
-        .strip_suffix('.')
-        .unwrap_or(host_raw)
-        .to_ascii_lowercase();
     let port = port_str.parse::<u16>().ok()?;
     if host.is_empty() || port == 0 {
         return None;
@@ -654,6 +882,7 @@ fn connect_upstream_proxy(
     proxy_host: &str,
     proxy_port: u16,
     self_port: u16,
+    stop_flag: &AtomicBool,
     resolve_err: &'static str,
     no_addr_err: &'static str,
     connect_err: &'static str,
@@ -661,18 +890,23 @@ fn connect_upstream_proxy(
     if is_self_loopback_target(proxy_host, proxy_port, self_port) {
         return Err(ManganError::ProxyError("upstream_self_proxy_loop"));
     }
-    let addrs: Vec<SocketAddr> = (proxy_host, proxy_port)
+    let lookup_host = proxy_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(proxy_host);
+    let addrs: Vec<SocketAddr> = (lookup_host, proxy_port)
         .to_socket_addrs()
         .map_err(|_| ManganError::ProxyError(resolve_err))?
-        .filter(|sa| {
-            !(sa.port() == self_port && (sa.ip().is_loopback() || sa.ip().is_unspecified()))
-        })
+        .filter(|sa| !(sa.port() == self_port && is_loopback_or_unspecified_ip(sa.ip())))
         .take(MAX_VPN_DIAL_ATTEMPTS)
         .collect();
     if addrs.is_empty() {
         return Err(ManganError::ProxyError(no_addr_err));
     }
     for addr in addrs {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(ManganError::ProxyError(connect_err));
+        }
         if let Ok(stream) = TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT) {
             return Ok(stream);
         }
@@ -686,6 +920,7 @@ fn dial_via_http_connect(
     target_host: &str,
     target_port: u16,
     self_port: u16,
+    stop_flag: &AtomicBool,
 ) -> Result<TcpStream> {
     if !is_valid_proxy_host(proxy_host) || proxy_port == 0 {
         return Err(ManganError::InvalidInput("invalid_upstream_proxy"));
@@ -700,6 +935,7 @@ fn dial_via_http_connect(
         proxy_host,
         proxy_port,
         self_port,
+        stop_flag,
         "upstream_proxy_resolve_failed",
         "upstream_proxy_no_addr",
         "upstream_proxy_connect_failed",
@@ -716,24 +952,53 @@ fn dial_via_http_connect(
         .write_all(req.as_bytes())
         .map_err(|_| ManganError::ProxyError("upstream_connect_write_failed"))?;
 
-    let resp_line = match read_header_line_bounded(&mut stream, MAX_HEADER_LINE_BYTES, deadline) {
+    let resp_line = match read_header_line_bounded(
+        &mut stream,
+        MAX_HEADER_LINE_BYTES,
+        deadline,
+        Some(stop_flag),
+    ) {
         LineReadResult::Line(l) => l,
         _ => return Err(ManganError::ProxyError("upstream_connect_read_failed")),
     };
-    let mut status_parts = resp_line.split_whitespace();
-    let http_ver = status_parts.next().unwrap_or("");
-    let status_code = status_parts.next().unwrap_or("");
-    if (http_ver != "HTTP/1.1" && http_ver != "HTTP/1.0") || status_code != "200" {
+    let status_trimmed = resp_line
+        .strip_suffix("\r\n")
+        .or_else(|| resp_line.strip_suffix('\n'))
+        .ok_or(ManganError::ProxyError("upstream_connect_rejected"))?;
+    if status_trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ManganError::ProxyError("upstream_connect_rejected"));
+    }
+    let rest = status_trimmed
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| status_trimmed.strip_prefix("HTTP/1.0 "))
+        .ok_or(ManganError::ProxyError("upstream_connect_rejected"))?;
+    let after_code = rest
+        .strip_prefix("200")
+        .ok_or(ManganError::ProxyError("upstream_connect_rejected"))?;
+    if !after_code.is_empty() && !after_code.starts_with(' ') {
         return Err(ManganError::ProxyError("upstream_connect_rejected"));
     }
     let mut hdr_count = 0usize;
     loop {
-        match read_header_line_bounded(&mut stream, MAX_HEADER_LINE_BYTES, deadline) {
+        match read_header_line_bounded(
+            &mut stream,
+            MAX_HEADER_LINE_BYTES,
+            deadline,
+            Some(stop_flag),
+        ) {
             LineReadResult::Line(h) if h == "\r\n" || h == "\n" => break,
-            LineReadResult::Line(_) => {
+            LineReadResult::Line(h) => {
                 hdr_count += 1;
                 if hdr_count > 64 {
                     return Err(ManganError::ProxyError("upstream_too_many_headers"));
+                }
+                let Some((name, _)) = parse_http_header_line(&h) else {
+                    return Err(ManganError::ProxyError("upstream_connect_rejected"));
+                };
+                if name.eq_ignore_ascii_case("transfer-encoding")
+                    || name.eq_ignore_ascii_case("content-length")
+                {
+                    return Err(ManganError::ProxyError("upstream_connect_rejected"));
                 }
             }
             _ => return Err(ManganError::ProxyError("upstream_connect_read_failed")),
@@ -748,6 +1013,7 @@ fn dial_via_socks5(
     target_host: &str,
     target_port: u16,
     self_port: u16,
+    stop_flag: &AtomicBool,
 ) -> Result<TcpStream> {
     if !is_valid_proxy_host(proxy_host) || proxy_port == 0 {
         return Err(ManganError::InvalidInput("invalid_socks5_proxy"));
@@ -763,10 +1029,12 @@ fn dial_via_socks5(
         proxy_host,
         proxy_port,
         self_port,
+        stop_flag,
         "socks5_resolve_failed",
         "socks5_no_addr",
         "socks5_connect_failed",
     )?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
@@ -775,9 +1043,9 @@ fn dial_via_socks5(
         .write_all(&[0x05, 0x01, 0x00])
         .map_err(|_| ManganError::ProxyError("socks5_greeting_write_failed"))?;
     let mut greet = [0u8; 2];
-    stream
-        .read_exact(&mut greet)
-        .map_err(|_| ManganError::ProxyError("socks5_greeting_read_failed"))?;
+    if !read_exact_deadline(&mut stream, &mut greet, deadline) {
+        return Err(ManganError::ProxyError("socks5_greeting_read_failed"));
+    }
     if greet != [0x05, 0x00] {
         return Err(ManganError::ProxyError("socks5_auth_rejected"));
     }
@@ -801,14 +1069,19 @@ fn dial_via_socks5(
         }
     }
     req.extend_from_slice(&target_port.to_be_bytes());
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(ManganError::ProxyError("socks5_req_write_failed"));
+    }
+    let _ = stream.set_write_timeout(Some(deadline.saturating_duration_since(now)));
     stream
         .write_all(&req)
         .map_err(|_| ManganError::ProxyError("socks5_req_write_failed"))?;
 
     let mut hdr = [0u8; 4];
-    stream
-        .read_exact(&mut hdr)
-        .map_err(|_| ManganError::ProxyError("socks5_resp_read_failed"))?;
+    if !read_exact_deadline(&mut stream, &mut hdr, deadline) {
+        return Err(ManganError::ProxyError("socks5_resp_read_failed"));
+    }
     if hdr[0] != 0x05 || hdr[1] != 0x00 || hdr[2] != 0x00 {
         return Err(ManganError::ProxyError("socks5_connect_failed"));
     }
@@ -817,9 +1090,9 @@ fn dial_via_socks5(
         0x04 => 16 + 2,
         0x03 => {
             let mut l = [0u8; 1];
-            stream
-                .read_exact(&mut l)
-                .map_err(|_| ManganError::ProxyError("socks5_atyp_read_failed"))?;
+            if !read_exact_deadline(&mut stream, &mut l, deadline) {
+                return Err(ManganError::ProxyError("socks5_atyp_read_failed"));
+            }
             if l[0] == 0 {
                 return Err(ManganError::ProxyError("socks5_invalid_atyp"));
             }
@@ -828,9 +1101,9 @@ fn dial_via_socks5(
         _ => return Err(ManganError::ProxyError("socks5_invalid_atyp")),
     };
     let mut discard = vec![0u8; skip_len];
-    stream
-        .read_exact(&mut discard)
-        .map_err(|_| ManganError::ProxyError("socks5_resp_tail_failed"))?;
+    if !read_exact_deadline(&mut stream, &mut discard, deadline) {
+        return Err(ManganError::ProxyError("socks5_resp_tail_failed"));
+    }
     Ok(stream)
 }
 
@@ -838,29 +1111,42 @@ fn relay_one_way(
     reader: &mut TcpStream,
     writer: &mut TcpStream,
     stop_flag: &AtomicBool,
-    peer_done: &AtomicBool,
+    abort_flag: &AtomicBool,
+    relay_start: Instant,
+    last_activity_ms: &AtomicU64,
 ) {
     let mut buf = Zeroizing::new([0u8; 16_384]);
-    let mut last_active = Instant::now();
-    while !stop_flag.load(Ordering::Relaxed) && !peer_done.load(Ordering::Acquire) {
+    let idle_limit_ms = IO_TIMEOUT.as_millis() as u64;
+    while !stop_flag.load(Ordering::Relaxed) && !abort_flag.load(Ordering::Acquire) {
         match reader.read(buf.as_mut()) {
-            Ok(0) => break,
+            Ok(0) => {
+                // Clean TCP half-close: propagate FIN to writer without aborting peer direction.
+                let _ = writer.shutdown(std::net::Shutdown::Write);
+                return;
+            }
             Ok(n) => {
-                last_active = Instant::now();
+                let now_ms = relay_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                last_activity_ms.store(now_ms, Ordering::Relaxed);
                 if writer.write_all(&buf[..n]).is_err() {
+                    abort_flag.store(true, Ordering::Release);
                     break;
                 }
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                if last_active.elapsed() >= IO_TIMEOUT {
+                let now_ms = relay_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let prev_ms = last_activity_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev_ms) >= idle_limit_ms {
+                    abort_flag.store(true, Ordering::Release);
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                abort_flag.store(true, Ordering::Release);
+                break;
+            }
         }
     }
-    peer_done.store(true, Ordering::Release);
     let _ = writer.shutdown(std::net::Shutdown::Write);
 }
 
@@ -874,19 +1160,29 @@ fn relay_bidirectional(client: TcpStream, upstream: TcpStream, stop_flag: Arc<At
     };
     let mut u_read = upstream;
     let mut c_write = client;
-    let peer_done = Arc::new(AtomicBool::new(false));
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let relay_start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
 
     let sf1 = Arc::clone(&stop_flag);
-    let pd1 = Arc::clone(&peer_done);
+    let af1 = Arc::clone(&abort_flag);
+    let la1 = Arc::clone(&last_activity_ms);
     let Ok(t1) = thread::Builder::new()
         .name("mangan-relay".to_string())
         .spawn(move || {
-            relay_one_way(&mut c_read, &mut u_write, &sf1, &pd1);
+            relay_one_way(&mut c_read, &mut u_write, &sf1, &af1, relay_start, &la1);
         })
     else {
         return;
     };
 
-    relay_one_way(&mut u_read, &mut c_write, &stop_flag, &peer_done);
+    relay_one_way(
+        &mut u_read,
+        &mut c_write,
+        &stop_flag,
+        &abort_flag,
+        relay_start,
+        &last_activity_ms,
+    );
     let _ = t1.join();
 }

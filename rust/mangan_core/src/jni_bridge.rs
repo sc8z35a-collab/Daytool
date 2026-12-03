@@ -73,6 +73,26 @@ fn jstr_bounded(env: &mut JNIEnv, s: &JString, max_bytes: usize) -> Result<Zeroi
     if s.is_null() {
         return Ok(Zeroizing::new(String::new()));
     }
+    // Check Modified UTF-8 length before allocating/copying into native heap (anti-OOM).
+    let raw_env = env.get_raw();
+    let utf_len = unsafe {
+        let vtable = *raw_env;
+        match (*vtable).GetStringUTFLength {
+            Some(f) => f(raw_env, s.as_raw()),
+            None => -1,
+        }
+    };
+    if env.exception_check().unwrap_or(true) || utf_len < 0 {
+        clear_jni_exception(env);
+        return Err(ManganError::InvalidInput("jni_string_read_failed"));
+    }
+    // Modified UTF-8 encodes 4-byte supplementary scalars as 6 bytes; allow 1.5x slack pre-check
+    // and enforce exact UTF-8 byte length after CESU-8 -> UTF-8 conversion.
+    let pre_limit = max_bytes.saturating_add(max_bytes / 2).saturating_add(6);
+    if (utf_len as usize) > pre_limit {
+        clear_jni_exception(env);
+        return Err(ManganError::PayloadTooLarge("jni_string_too_long"));
+    }
     let j = match env.get_string(s) {
         Ok(j) => j,
         Err(_) => {
@@ -80,14 +100,16 @@ fn jstr_bounded(env: &mut JNIEnv, s: &JString, max_bytes: usize) -> Result<Zeroi
             return Err(ManganError::InvalidInput("jni_string_read_failed"));
         }
     };
-    let bytes = j.to_bytes();
-    if bytes.len() > max_bytes {
+    let decoded: std::borrow::Cow<'_, str> = (&j).into();
+    if decoded.len() > max_bytes {
         clear_jni_exception(env);
         return Err(ManganError::PayloadTooLarge("jni_string_too_long"));
     }
-    let out = std::str::from_utf8(bytes)
-        .map(|v| Zeroizing::new(v.to_string()))
-        .map_err(|_| ManganError::InvalidInput("jni_string_invalid_utf8"))?;
+    if decoded.as_bytes().contains(&0) {
+        clear_jni_exception(env);
+        return Err(ManganError::InvalidInput("jni_string_contains_nul"));
+    }
+    let out = Zeroizing::new(decoded.into_owned());
     clear_jni_exception(env);
     Ok(out)
 }
@@ -123,7 +145,7 @@ fn take_and_wipe_bytes(env: &mut JNIEnv, arr: &JByteArray) -> Result<Zeroizing<V
         }
     };
     if raw_len > MAX_JNI_PAYLOAD_BYTES {
-        wipe_java_byte_array(env, arr, raw_len);
+        wipe_java_byte_array(env, arr, raw_len.min(MAX_JNI_PAYLOAD_BYTES));
         return Err(ManganError::PayloadTooLarge("jni_payload_exceeds_16mib"));
     }
     let v = match env.convert_byte_array(arr) {
@@ -254,9 +276,13 @@ fn dispatch(method: &str, json: &str, payload: &[u8]) -> Result<Vec<u8>> {
                     .ok()
                     .map(|v| v.normalized_url)
             };
-            let src = validated_src
-                .as_deref()
-                .unwrap_or(verdict.normalized_url.as_str());
+            let is_top_document = req.request_type.trim().eq_ignore_ascii_case("document");
+            let fallback_src = if is_top_document {
+                verdict.normalized_url.as_str()
+            } else {
+                "https://mangan.origin.invalid/"
+            };
+            let src = validated_src.as_deref().unwrap_or(fallback_src);
             let filter = rt
                 .adblock
                 .read()

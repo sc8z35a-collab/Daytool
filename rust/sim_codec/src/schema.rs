@@ -80,6 +80,7 @@ impl QualityTier {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RigidBodySpec {
     pub id: u32,
     /// 0 = static, 1 = dynamic, 2 = kinematic
@@ -106,6 +107,7 @@ pub struct RigidBodySpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct JointSpec {
     pub id: u32,
     /// 0 = revolute/hinge, 1 = distance/spring, 2 = prismatic/piston, 3 = weld
@@ -128,6 +130,7 @@ pub struct JointSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct FluidEmitterSpec {
     pub id: u32,
     /// 0 = water, 1 = oil, 2 = mercury, 3 = lava, 4 = sand, 5 = steam, 6 = ice_crystal
@@ -147,6 +150,7 @@ pub struct FluidEmitterSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct OpticalLightSpec {
     pub id: u32,
     /// 0 = point_gi, 1 = laser_beam, 2 = sun_directional
@@ -167,6 +171,7 @@ pub struct OpticalLightSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SimBlueprint {
     pub schema_version: u8,
     pub preset_id: String,
@@ -224,24 +229,55 @@ pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
     let mut stack: Vec<u8> = Vec::with_capacity(MAX_JSON_NESTING_DEPTH);
     let mut in_string = false;
     let mut escaped = false;
+    let mut seen_root = false;
+    let mut root_closed = false;
     for b in text.bytes() {
         if in_string {
             if escaped {
+                if !matches!(
+                    b,
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
+                ) {
+                    return Err(SimCodecError::InvalidInput(
+                        "invalid JSON escape sequence".into(),
+                    ));
+                }
                 escaped = false;
             } else if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
-            } else if b < 0x20 {
+            } else if b < 0x20 || b == 0x7F {
                 return Err(SimCodecError::InvalidInput(
                     "unescaped control character in JSON string".into(),
                 ));
             }
             continue;
         }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if b < 0x20 || b == 0x7F {
+            return Err(SimCodecError::InvalidInput(
+                "control character outside JSON string".into(),
+            ));
+        }
+        if root_closed {
+            return Err(SimCodecError::InvalidInput(
+                "trailing tokens after root JSON container".into(),
+            ));
+        }
         match b {
-            b'"' => in_string = true,
+            b'"' => {
+                if !seen_root {
+                    return Err(SimCodecError::InvalidInput(
+                        "JSON root must be an object or array container".into(),
+                    ));
+                }
+                in_string = true;
+            }
             b'{' => {
+                seen_root = true;
                 if stack.len() >= MAX_JSON_NESTING_DEPTH {
                     return Err(SimCodecError::QuotaExceeded(format!(
                         "JSON nesting depth exceeded {}",
@@ -251,6 +287,7 @@ pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
                 stack.push(b'}');
             }
             b'[' => {
+                seen_root = true;
                 if stack.len() >= MAX_JSON_NESTING_DEPTH {
                     return Err(SimCodecError::QuotaExceeded(format!(
                         "JSON nesting depth exceeded {}",
@@ -260,19 +297,29 @@ pub fn precheck_json_bytes(raw: &[u8]) -> Result<String> {
                 stack.push(b']');
             }
             b'}' | b']' => match stack.pop() {
-                Some(expected) if expected == b => {}
+                Some(expected) if expected == b => {
+                    if stack.is_empty() {
+                        root_closed = true;
+                    }
+                }
                 _ => {
                     return Err(SimCodecError::InvalidInput(
                         "unbalanced or mismatched JSON delimiter".into(),
                     ));
                 }
             },
-            _ => {}
+            _ => {
+                if !seen_root {
+                    return Err(SimCodecError::InvalidInput(
+                        "JSON root must be an object or array container".into(),
+                    ));
+                }
+            }
         }
     }
-    if in_string || !stack.is_empty() {
+    if in_string || !seen_root || !root_closed || !stack.is_empty() {
         return Err(SimCodecError::InvalidInput(
-            "unterminated JSON string or container".into(),
+            "unterminated or empty JSON container".into(),
         ));
     }
     Ok(sha256_hex(raw))
@@ -297,10 +344,19 @@ fn require_finite_range(name: &str, v: f32, min: f32, max: f32) -> Result<()> {
     Ok(())
 }
 
+#[inline]
+fn canonical_f32(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 /// Validates blueprint quotas & finite numerical bounds.
 /// Q22:A: unsigned external blueprints run under a 50% safe quota sandbox.
 pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     if bp.schema_version != SBIR_VERSION {
         return Err(SimCodecError::InvalidInput(format!(
@@ -325,6 +381,7 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
     let max_emitters = MAX_EMITTERS_FULL / quota_div;
     let max_lights = MAX_LIGHTS_FULL / quota_div;
     let max_particles = MAX_PARTICLES_FULL / quota_div;
+    let max_aggregate_rate = 40_000.0f64 / (quota_div as f64);
 
     if bp.bodies.len() > max_bodies {
         return Err(SimCodecError::QuotaExceeded(format!(
@@ -360,14 +417,17 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
     require_finite_range("world_width", bp.world_width, 4.0, 500.0)?;
     require_finite_range("world_height", bp.world_height, 4.0, 500.0)?;
 
-    let mut body_ids = HashSet::with_capacity(bp.bodies.len());
+    let mut body_types: HashMap<u32, u8> = HashMap::new();
+    body_types
+        .try_reserve(bp.bodies.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("body map allocation failed".into()))?;
     for b in &bp.bodies {
         if b.body_type > 2 || b.shape_kind > 4 || b.material_id > 7 || b.flags != 0 {
             return Err(SimCodecError::InvalidInput(
                 "invalid body enum or flags field".into(),
             ));
         }
-        if !body_ids.insert(b.id) {
+        if body_types.insert(b.id, b.body_type).is_some() {
             return Err(SimCodecError::InvalidInput(format!(
                 "duplicate rigid body id {}",
                 b.id
@@ -382,6 +442,11 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         require_finite_range("body.half_w", b.half_w, 0.02, 200.0)?;
         require_finite_range("body.half_h", b.half_h, 0.02, 200.0)?;
         require_finite_range("body.density", b.density, 0.0, MAX_DENSITY)?;
+        if b.body_type == 0 && (b.vx != 0.0 || b.vy != 0.0 || b.omega != 0.0) {
+            return Err(SimCodecError::InvalidInput(
+                "static body must have zero velocity and angular velocity".into(),
+            ));
+        }
         if b.body_type == 1 && b.density <= 0.0 {
             return Err(SimCodecError::InvalidInput(
                 "dynamic body must have positive density".into(),
@@ -399,7 +464,10 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         require_finite_range("body.break_impulse", b.break_impulse, 0.0, 1_000_000.0)?;
     }
 
-    let mut joint_ids = HashSet::with_capacity(bp.joints.len());
+    let mut joint_ids = HashSet::new();
+    joint_ids
+        .try_reserve(bp.joints.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("joint set allocation failed".into()))?;
     for j in &bp.joints {
         if j.joint_kind > 3 || j.breakable > 1 || j.motor_enabled > 1 || j.reserved != 0 {
             return Err(SimCodecError::InvalidInput(
@@ -412,7 +480,10 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
                 j.id
             )));
         }
-        if j.body_a == j.body_b || !body_ids.contains(&j.body_a) || !body_ids.contains(&j.body_b) {
+        if j.body_a == j.body_b
+            || !body_types.contains_key(&j.body_a)
+            || !body_types.contains_key(&j.body_b)
+        {
             return Err(SimCodecError::InvalidInput(
                 "joint references missing or identical body ids".into(),
             ));
@@ -450,7 +521,11 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
     }
 
     let mut total_initial_particles: usize = 0;
-    let mut emitter_ids = HashSet::with_capacity(bp.emitters.len());
+    let mut total_rate_per_sec: f64 = 0.0;
+    let mut emitter_ids = HashSet::new();
+    emitter_ids
+        .try_reserve(bp.emitters.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("emitter set allocation failed".into()))?;
     for e in &bp.emitters {
         if e.fluid_kind > 6 || e.enabled > 1 || e.reserved != 0 {
             return Err(SimCodecError::InvalidInput(
@@ -475,6 +550,14 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         }
         require_finite_range("emitter.spread_rad", e.spread_rad, 0.0, 6.29)?;
         require_finite_range("emitter.rate_per_sec", e.rate_per_sec, 0.0, 20_000.0)?;
+        if e.enabled == 1 {
+            total_rate_per_sec += e.rate_per_sec as f64;
+            if total_rate_per_sec > max_aggregate_rate {
+                return Err(SimCodecError::QuotaExceeded(format!(
+                    "aggregate emitter rate {total_rate_per_sec} > limit {max_aggregate_rate}"
+                )));
+            }
+        }
         require_finite_range(
             "emitter.temperature_k",
             e.temperature_k,
@@ -490,7 +573,10 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         }
     }
 
-    let mut light_ids = HashSet::with_capacity(bp.lights.len());
+    let mut light_ids = HashSet::new();
+    light_ids
+        .try_reserve(bp.lights.len())
+        .map_err(|_| SimCodecError::QuotaExceeded("light set allocation failed".into()))?;
     for l in &bp.lights {
         if l.light_kind > 2
             || l.spectral_dispersion > 1
@@ -521,6 +607,17 @@ pub fn validate_blueprint(bp: &SimBlueprint, signed_verified: bool) -> Result<()
         require_finite_range("light.color_b", l.color_b, 0.0, 10.0)?;
         require_finite_range("light.intensity", l.intensity, 0.0, 100.0)?;
         require_finite_range("light.thermal_power_w", l.thermal_power_w, 0.0, 5_000.0)?;
+        if l.opto_thermal_enabled == 0 && l.thermal_power_w > 0.0 {
+            return Err(SimCodecError::InvalidInput(
+                "light thermal_power_w must be 0 when light opto_thermal_enabled is 0".into(),
+            ));
+        }
+        if !bp.opto_thermal_enabled && (l.opto_thermal_enabled != 0 || l.thermal_power_w > 0.0) {
+            return Err(SimCodecError::InvalidInput(
+                "light enables opto-thermal heating while blueprint opto_thermal_enabled is false"
+                    .into(),
+            ));
+        }
         require_finite_range("light.beam_radius", l.beam_radius, 0.01, 50.0)?;
     }
 
@@ -566,7 +663,9 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
         .and_then(|v| v.checked_add(bp.lights.len().checked_mul(48)?))
         .and_then(|v| v.checked_add(4))
         .ok_or_else(|| SimCodecError::QuotaExceeded("SBIR1 capacity overflow".into()))?;
-    let mut out = Vec::with_capacity(capacity);
+    let mut out = Vec::new();
+    out.try_reserve_exact(capacity)
+        .map_err(|_| SimCodecError::QuotaExceeded("SBIR1 buffer allocation failed".into()))?;
 
     // 48-byte fixed header
     out.extend_from_slice(SBIR_MAGIC); // 0..5
@@ -574,10 +673,10 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
     out.push(bp.authored_tier as u8); // 6
     out.push(flags); // 7
     out.extend_from_slice(&bp.seed.to_le_bytes()); // 8..16
-    out.extend_from_slice(&bp.gravity_x.to_le_bytes()); // 16..20
-    out.extend_from_slice(&bp.gravity_y.to_le_bytes()); // 20..24
-    out.extend_from_slice(&bp.world_width.to_le_bytes()); // 24..28
-    out.extend_from_slice(&bp.world_height.to_le_bytes()); // 28..32
+    out.extend_from_slice(&canonical_f32(bp.gravity_x).to_le_bytes()); // 16..20
+    out.extend_from_slice(&canonical_f32(bp.gravity_y).to_le_bytes()); // 20..24
+    out.extend_from_slice(&canonical_f32(bp.world_width).to_le_bytes()); // 24..28
+    out.extend_from_slice(&canonical_f32(bp.world_height).to_le_bytes()); // 28..32
     out.extend_from_slice(&body_count_u32.to_le_bytes()); // 32..36
     out.extend_from_slice(&joint_count_u32.to_le_bytes()); // 36..40
     out.extend_from_slice(&emitter_count_u32.to_le_bytes()); // 40..44
@@ -607,7 +706,7 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
             b.temperature_k,
             b.break_impulse,
         ] {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&canonical_f32(f).to_le_bytes());
         }
     }
 
@@ -632,7 +731,7 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
             j.break_force,
             j.break_torque,
         ] {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&canonical_f32(f).to_le_bytes());
         }
     }
 
@@ -642,16 +741,16 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
         out.push(e.fluid_kind);
         out.push(e.enabled);
         out.extend_from_slice(&e.reserved.to_le_bytes());
-        out.extend_from_slice(&e.x.to_le_bytes());
-        out.extend_from_slice(&e.y.to_le_bytes());
-        out.extend_from_slice(&e.dir_x.to_le_bytes());
-        out.extend_from_slice(&e.dir_y.to_le_bytes());
-        out.extend_from_slice(&e.speed.to_le_bytes());
-        out.extend_from_slice(&e.spread_rad.to_le_bytes());
-        out.extend_from_slice(&e.rate_per_sec.to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.x).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.y).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.dir_x).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.dir_y).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.speed).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.spread_rad).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.rate_per_sec).to_le_bytes());
         out.extend_from_slice(&e.initial_count.to_le_bytes());
-        out.extend_from_slice(&e.temperature_k.to_le_bytes());
-        out.extend_from_slice(&e.viscosity.to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.temperature_k).to_le_bytes());
+        out.extend_from_slice(&canonical_f32(e.viscosity).to_le_bytes());
     }
 
     // Lights (48 B each)
@@ -673,7 +772,7 @@ pub fn encode_sbir1(bp: &SimBlueprint, signed_verified: bool) -> Result<Vec<u8>>
             l.thermal_power_w,
             l.beam_radius,
         ] {
-            out.extend_from_slice(&f.to_le_bytes());
+            out.extend_from_slice(&canonical_f32(f).to_le_bytes());
         }
     }
 
@@ -688,7 +787,18 @@ const KNOWN_SBIR_FLAGS_MASK: u8 =
     FLAG_OPTO_THERMAL | FLAG_MODAL_AUDIO | FLAG_LOCK_AUTHORED_PHYSICS | FLAG_SIGNED_VERIFIED;
 
 /// Decodes and strictly verifies an `SBIR1` binary buffer (CRC32 + finite bounds + quotas).
+/// Callers handling unauthenticated `SBIR1` bytes should use
+/// [`decode_sbir1_with_quota_policy`] with `trust_signed_flag = false`.
 pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
+    decode_sbir1_with_quota_policy(bytes, true)
+}
+
+/// Decodes and strictly verifies an `SBIR1` binary buffer with explicit control over whether
+/// the CRC32-only `FLAG_SIGNED_VERIFIED` header bit may elevate entity quotas above 50%.
+pub fn decode_sbir1_with_quota_policy(
+    bytes: &[u8],
+    trust_signed_flag: bool,
+) -> Result<SimBlueprint> {
     if bytes.len() < 52 {
         return Err(SimCodecError::InvalidInput("SBIR1 buffer too short".into()));
     }
@@ -716,13 +826,13 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
             "unknown SBIR1 header flags".into(),
         ));
     }
-    let signed_verified = (flags & FLAG_SIGNED_VERIFIED) != 0;
+    let signed_verified = trust_signed_flag && (flags & FLAG_SIGNED_VERIFIED) != 0;
     let quota_div = if signed_verified { 1 } else { 2 };
     let seed = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let gravity_x = f32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    let gravity_y = f32::from_le_bytes(bytes[20..24].try_into().unwrap());
-    let world_width = f32::from_le_bytes(bytes[24..28].try_into().unwrap());
-    let world_height = f32::from_le_bytes(bytes[28..32].try_into().unwrap());
+    let gravity_x = canonical_f32(f32::from_le_bytes(bytes[16..20].try_into().unwrap()));
+    let gravity_y = canonical_f32(f32::from_le_bytes(bytes[20..24].try_into().unwrap()));
+    let world_width = canonical_f32(f32::from_le_bytes(bytes[24..28].try_into().unwrap()));
+    let world_height = canonical_f32(f32::from_le_bytes(bytes[28..32].try_into().unwrap()));
     let body_count = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
     let joint_count = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
     let emitter_count = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
@@ -764,10 +874,13 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
     let read_f32 = |c: &mut usize| -> f32 {
         let v = f32::from_le_bytes(bytes[*c..*c + 4].try_into().unwrap());
         *c += 4;
-        v
+        canonical_f32(v)
     };
 
-    let mut bodies = Vec::with_capacity(body_count);
+    let mut bodies = Vec::new();
+    bodies
+        .try_reserve_exact(body_count)
+        .map_err(|_| SimCodecError::QuotaExceeded("SBIR1 body allocation failed".into()))?;
     for _ in 0..body_count {
         let id = read_u32(&mut cur);
         let body_type = bytes[cur];
@@ -798,7 +911,10 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
         });
     }
 
-    let mut joints = Vec::with_capacity(joint_count);
+    let mut joints = Vec::new();
+    joints
+        .try_reserve_exact(joint_count)
+        .map_err(|_| SimCodecError::QuotaExceeded("SBIR1 joint allocation failed".into()))?;
     for _ in 0..joint_count {
         let id = read_u32(&mut cur);
         let joint_kind = bytes[cur];
@@ -827,7 +943,10 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
         });
     }
 
-    let mut emitters = Vec::with_capacity(emitter_count);
+    let mut emitters = Vec::new();
+    emitters
+        .try_reserve_exact(emitter_count)
+        .map_err(|_| SimCodecError::QuotaExceeded("SBIR1 emitter allocation failed".into()))?;
     for _ in 0..emitter_count {
         let id = read_u32(&mut cur);
         let fluid_kind = bytes[cur];
@@ -852,7 +971,10 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
         });
     }
 
-    let mut lights = Vec::with_capacity(light_count);
+    let mut lights = Vec::new();
+    lights
+        .try_reserve_exact(light_count)
+        .map_err(|_| SimCodecError::QuotaExceeded("SBIR1 light allocation failed".into()))?;
     for _ in 0..light_count {
         let id = read_u32(&mut cur);
         let light_kind = bytes[cur];
@@ -902,19 +1024,22 @@ pub fn decode_sbir1(bytes: &[u8]) -> Result<SimBlueprint> {
     Ok(bp)
 }
 
-/// Runs the full `isolatedProcess` quarantine pipeline on raw untrusted `.simbench.json` bytes.
-pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
+fn quarantine_blueprint_json_inner(
+    raw: &[u8],
+    trusted_pks: Option<&[&str]>,
+) -> Result<QuarantineReport> {
     let sha256_hex = precheck_json_bytes(raw)?;
     let bp: SimBlueprint = serde_json::from_slice(raw)
         .map_err(|e| SimCodecError::InvalidInput(format!("malformed blueprint JSON: {e}")))?;
 
     // Check optional ML-DSA-65 signature (Q22:A) fail-closed: partial/malformed pairs are rejected
     let mut signed_verified = false;
+    let mut signed_sbir: Option<Vec<u8>> = None;
     match (&bp.author_mldsa65_sig_hex, &bp.author_mldsa65_pk_hex) {
         (None, None) => {}
         (Some(sig_hex), Some(pk_hex)) => {
-            let sig_clean = sig_hex.trim();
-            let pk_clean = pk_hex.trim();
+            let sig_clean = sig_hex.trim_ascii();
+            let pk_clean = pk_hex.trim_ascii();
             if sig_clean.is_empty() && pk_clean.is_empty() {
                 // Explicitly empty pair treated as unsigned
             } else {
@@ -925,10 +1050,31 @@ pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
                         "ML-DSA-65 blueprint signature/key length invalid".into(),
                     ));
                 }
+                let pk_trusted = match trusted_pks {
+                    None => true,
+                    Some(allowlist) => {
+                        let pk_bytes = crate::signing::hex_decode(pk_clean).map_err(|_| {
+                            SimCodecError::Tampered("ML-DSA-65 public key invalid hex".into())
+                        })?;
+                        allowlist.iter().any(|allowed| {
+                            crate::signing::hex_decode(allowed.trim_ascii())
+                                .ok()
+                                .is_some_and(|ab| {
+                                    daytool_crypto_common::secure::ct_eq(&pk_bytes, &ab)
+                                })
+                        })
+                    }
+                };
+                if !pk_trusted {
+                    return Err(SimCodecError::Tampered(
+                        "ML-DSA-65 blueprint public key is not in trusted allowlist".into(),
+                    ));
+                }
                 // Canonical SBIR payload signed by the author
                 let canonical = encode_sbir1(&bp, true)?;
                 if crate::signing::verify_blueprint_mldsa65_hex(&canonical, pk_clean, sig_clean) {
                     signed_verified = true;
+                    signed_sbir = Some(canonical);
                 } else {
                     return Err(SimCodecError::Tampered(
                         "ML-DSA-65 blueprint signature verification failed".into(),
@@ -943,7 +1089,10 @@ pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
         }
     }
 
-    let sbir_bytes = encode_sbir1(&bp, signed_verified)?;
+    let sbir_bytes = match signed_sbir {
+        Some(buf) => buf,
+        None => encode_sbir1(&bp, false)?,
+    };
     Ok(QuarantineReport {
         sha256_hex,
         size_bytes: raw.len(),
@@ -951,4 +1100,18 @@ pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
         safe_quota_applied: !signed_verified,
         sbir_bytes,
     })
+}
+
+/// Runs the full `isolatedProcess` quarantine pipeline on raw untrusted `.simbench.json` bytes.
+pub fn quarantine_blueprint_json(raw: &[u8]) -> Result<QuarantineReport> {
+    quarantine_blueprint_json_inner(raw, None)
+}
+
+/// Runs the quarantine pipeline requiring any signed blueprint's ML-DSA-65 public key to match
+/// a caller-pinned allowlist before elevating quotas above the 50% unsigned sandbox.
+pub fn quarantine_blueprint_json_with_trusted_pks(
+    raw: &[u8],
+    trusted_pks: &[&str],
+) -> Result<QuarantineReport> {
+    quarantine_blueprint_json_inner(raw, Some(trusted_pks))
 }

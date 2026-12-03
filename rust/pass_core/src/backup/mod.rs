@@ -118,19 +118,45 @@ impl CapsuleHeader {
             p_lanes: r.u32()?,
         };
         kdf.validate()?;
+        if kdf.m_kib > 1024 * 1024 || kdf.t_cost > 32 {
+            return Err(PassError::Format("capsule kdf exceeds safety cap".into()));
+        }
+        let salt = r.array()?;
+        let capsule_id = r.array()?;
+        let created_at_ms = r.i64()?;
+        if created_at_ms < 0 {
+            return Err(PassError::Format("negative capsule timestamp".into()));
+        }
+        let slot_salt = r.array()?;
+        let mlkem_ct = r.bytes32(MLKEM1024_CT_LEN)?.to_vec();
+        if mlkem_ct.len() != MLKEM1024_CT_LEN {
+            return Err(PassError::Format("capsule ml-kem ciphertext length".into()));
+        }
+        let x25519_eph_pk = r.array()?;
+        let expected_kem_wrap =
+            pqc::MLKEM_SEED_LEN + pqc::X25519_LEN + crate::crypto::dual::DUAL_OVERHEAD;
+        let expected_verify_tag = VERIFY_TEXT.len() + crate::crypto::dual::DUAL_OVERHEAD;
+        let wrapped_kem_secret = r.bytes32(512)?.to_vec();
+        if wrapped_kem_secret.len() != expected_kem_wrap {
+            return Err(PassError::Format("capsule wrapped kem length".into()));
+        }
+        let verify_tag = r.bytes32(256)?.to_vec();
+        if verify_tag.len() != expected_verify_tag {
+            return Err(PassError::Format("capsule verify tag length".into()));
+        }
         let h = CapsuleHeader {
             kind,
             kdf,
-            salt: r.array()?,
-            capsule_id: r.array()?,
-            created_at_ms: r.i64()?,
-            slot_salt: r.array()?,
+            salt,
+            capsule_id,
+            created_at_ms,
+            slot_salt,
             kem_ct: HybridCiphertext {
-                mlkem_ct: r.bytes32(MLKEM1024_CT_LEN)?.to_vec(),
-                x25519_eph_pk: r.array()?,
+                mlkem_ct,
+                x25519_eph_pk,
             },
-            wrapped_kem_secret: r.bytes32(512)?.to_vec(),
-            verify_tag: r.bytes32(256)?.to_vec(),
+            wrapped_kem_secret,
+            verify_tag,
         };
         if !r.is_empty() {
             return Err(PassError::Format("capsule header trailing bytes".into()));
@@ -151,7 +177,12 @@ fn backup_key(
     salt: &[u8; 32],
     kdf: KdfParams,
 ) -> Result<SecureBuf> {
-    let mut material = SecureBuf::zeroed(master_pw.len() + 1 + passphrase.len());
+    let total = master_pw
+        .len()
+        .checked_add(1)
+        .and_then(|v| v.checked_add(passphrase.len()))
+        .ok_or_else(|| PassError::InvalidInput("backup key material overflow".into()))?;
+    let mut material = SecureBuf::zeroed(total);
     material.as_mut_slice()[..master_pw.len()].copy_from_slice(master_pw);
     material.as_mut_slice()[master_pw.len()] = 0;
     material.as_mut_slice()[master_pw.len() + 1..].copy_from_slice(passphrase);
@@ -221,7 +252,7 @@ fn open_header(
     let dk = data_key(&bk, &ss, &h);
     let ok = open_small(&verify_key(&dk, &h), &h.aad(b"verify"), &h.verify_tag)
         .map_err(|_| PassError::Tampered("capsule verification tag".into()))?;
-    if ok.as_slice() != VERIFY_TEXT {
+    if !crate::secure::ct_eq(ok.as_slice(), VERIFY_TEXT) {
         return Err(PassError::Tampered("capsule verification text".into()));
     }
     Ok((h, dk, 14 + hlen as u64))
@@ -279,6 +310,13 @@ struct PayloadReader {
     next_chunk: u64,
     buf: Zeroizing<Vec<u8>>,
     pos: usize,
+    read_bytes: u64,
+}
+
+impl PayloadReader {
+    fn remaining_bytes(&self) -> u64 {
+        self.inner.plaintext_len().saturating_sub(self.read_bytes)
+    }
 }
 
 impl Read for PayloadReader {
@@ -299,6 +337,7 @@ impl Read for PayloadReader {
         let n = (self.buf.len() - self.pos).min(out.len());
         out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
         self.pos += n;
+        self.read_bytes = self.read_bytes.saturating_add(n as u64);
         Ok(n)
     }
 }
@@ -356,14 +395,36 @@ pub struct CreateRequest<'a> {
     pub log_dir: Option<&'a Path>,
 }
 
-/// Writes a capsule to `dest` (new file only), then reopens it with the confirmation
-/// values. On any failure after creating `dest`, the partial file is removed (an existing
-/// file at `dest` is never deleted).
+/// Writes a capsule atomically via a sibling temp file, verifies it on the same open file
+/// descriptor with the confirmation values, and publishes to `dest` without overwriting
+/// any pre-existing file.
 pub fn create(session: &Session, req: &CreateRequest) -> Result<CreateReport> {
-    let mut created_file = false;
-    let res = create_inner(session, req, &mut created_file);
-    if res.is_err() && created_file {
-        let _ = fs::remove_file(req.dest);
+    if fs::symlink_metadata(req.dest).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "destination capsule already exists",
+        )
+        .into());
+    }
+    let file_name = req
+        .dest
+        .file_name()
+        .ok_or_else(|| PassError::InvalidInput("capsule path without file name".into()))?;
+    let dir = req
+        .dest
+        .parent()
+        .ok_or_else(|| PassError::InvalidInput("capsule path without parent".into()))?;
+    if !dir.as_os_str().is_empty() {
+        fs::create_dir_all(dir)?;
+    }
+    let suffix = new_id()?;
+    let mut tmp_name = file_name.to_os_string();
+    tmp_name.push(format!(".{suffix}.tmp"));
+    let tmp_path = req.dest.with_file_name(tmp_name);
+
+    let res = create_inner(session, req, &tmp_path, dir);
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
     res
 }
@@ -371,7 +432,8 @@ pub fn create(session: &Session, req: &CreateRequest) -> Result<CreateReport> {
 fn create_inner(
     session: &Session,
     req: &CreateRequest,
-    created_file: &mut bool,
+    tmp_path: &Path,
+    dir: &Path,
 ) -> Result<CreateReport> {
     let capsule_id: [u8; 16] = random_array()?;
     let salt: [u8; 32] = random_array()?;
@@ -404,14 +466,13 @@ fn create_inner(
     h.verify_tag = seal_small(&verify_key(&dk, &h), &h.aad(b"verify"), VERIFY_TEXT)?;
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(req.dest)?;
-    *created_file = true;
+    let mut f = opts.open(tmp_path)?;
     let hb = h.to_bytes();
     let hb_len = u32::try_from(hb.len())
         .map_err(|_| PassError::InvalidInput("capsule header overflow".into()))?;
@@ -448,12 +509,9 @@ fn create_inner(
         has_log: log_files.is_some(),
         app: format!("DAYTOOL Bucket PASS 2026 / pass_core {}", crate::VERSION),
     };
-    write_record(
-        &mut w,
-        REC_MANIFEST,
-        &serde_json::to_vec(&manifest).unwrap_or_default(),
-        &[],
-    )?;
+    let manifest_bytes =
+        serde_json::to_vec(&manifest).map_err(|_| PassError::Crypto("manifest json"))?;
+    write_record(&mut w, REC_MANIFEST, &manifest_bytes, &[])?;
     if req.include_secrets {
         let json = Zeroizing::new(
             serde_json::to_vec(&secrets).map_err(|_| PassError::Crypto("secrets json"))?,
@@ -473,27 +531,34 @@ fn create_inner(
         w.write(&len.to_be_bytes())?;
         reader.for_each_chunk(|c| w.write(c))?;
         if m.has_thumb {
-            if let Ok(t) = session.read_thumb(&m.id) {
-                write_record(&mut w, REC_THUMB, m.id.as_bytes(), &t)?;
+            match session.read_thumb(&m.id) {
+                Ok(t) => write_record(&mut w, REC_THUMB, m.id.as_bytes(), &t)?,
+                Err(PassError::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
         }
     }
     if let Some((log, ckp)) = &log_files {
-        let mut data = Vec::with_capacity(log.len() + ckp.len() + 8);
+        let total = log
+            .len()
+            .checked_add(ckp.len())
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(|| PassError::InvalidInput("log archive overflow".into()))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(total)
+            .map_err(|_| PassError::InvalidInput("log archive allocation failed".into()))?;
         data.extend_from_slice(&(log.len() as u64).to_be_bytes());
         data.extend_from_slice(log);
         data.extend_from_slice(ckp);
         write_record(&mut w, REC_LOG, &[], &data)?;
     }
     write_record(&mut w, REC_END, &[], &[])?;
-    let (f, _) = w.finish()?;
+    let (mut f, _) = w.finish()?;
     f.sync_all()?;
     let bytes = f.metadata()?.len();
-    drop(f);
 
-    // Mandatory dry run with the re-typed factors.
-    let mut check = File::open(req.dest)?;
-    match open_header(&mut check, req.master_pw_confirm, req.passphrase_confirm) {
+    // Mandatory dry run on the SAME open descriptor (no path-based TOCTOU).
+    match open_header(&mut f, req.master_pw_confirm, req.passphrase_confirm) {
         Ok(_) => {}
         Err(PassError::WrongPassword) => {
             return Err(PassError::InvalidInput(
@@ -502,6 +567,33 @@ fn create_inner(
         }
         Err(e) => return Err(e),
     }
+    drop(f);
+
+    // Publish atomically without overwriting any existing destination file.
+    match fs::hard_link(tmp_path, req.dest) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            if fs::symlink_metadata(req.dest).is_ok() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination capsule already exists",
+                )
+                .into());
+            }
+            fs::rename(tmp_path, req.dest)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    crate::util::sync_dir(dir);
+
     Ok(CreateReport {
         path: req.dest.to_string_lossy().into_owned(),
         bytes,
@@ -511,43 +603,63 @@ fn create_inner(
     })
 }
 
-/// Checks the two factors against a capsule without restoring anything.
+/// Checks the two factors and authenticates every encrypted chunk of a capsule without restoring.
 pub fn verify(path: &Path, master_pw: &[u8], passphrase: &[u8]) -> Result<CapsuleManifest> {
-    let mut f = File::open(path)?;
-    let (_h, dk, base) = open_header(&mut f, master_pw, passphrase)?;
-    let mut reader = payload_reader(f, base, &dk)?;
+    let mut f = crate::util::open_regular_readonly(path)?;
+    let (h, dk, base) = open_header(&mut f, master_pw, passphrase)?;
+    let mut reader = payload_reader(f, base, &dk, h.capsule_id)?;
     let (kind, meta, _len) = read_record_header(&mut reader)?;
     if kind != REC_MANIFEST {
         return Err(PassError::Tampered("capsule manifest missing".into()));
     }
-    serde_json::from_slice(&meta).map_err(|_| PassError::Tampered("capsule manifest".into()))
+    let manifest: CapsuleManifest = serde_json::from_slice(&meta)
+        .map_err(|_| PassError::Tampered("capsule manifest".into()))?;
+    // Authenticate every chunk in the container so mid-file tampering cannot slip past verify().
+    reader.inner.for_each_chunk(|_| Ok(()))?;
+    Ok(manifest)
 }
 
-fn payload_reader(f: File, base: u64, dk: &SecureBuf) -> Result<PayloadReader> {
+fn payload_reader(
+    f: File,
+    base: u64,
+    dk: &SecureBuf,
+    expected_capsule_id: [u8; 16],
+) -> Result<PayloadReader> {
     let inner = ContainerReader::open(SubFile { f, base }, dk.as_slice())?;
+    if !crate::secure::ct_eq(&inner.header().item_uuid, &expected_capsule_id) {
+        return Err(PassError::Tampered("capsule payload UUID mismatch".into()));
+    }
     Ok(PayloadReader {
         inner,
         next_chunk: 0,
         buf: Zeroizing::new(Vec::new()),
         pos: 0,
+        read_bytes: 0,
     })
 }
 
-fn read_record_header<R: Read>(r: &mut R) -> Result<(u8, Vec<u8>, u64)> {
+fn read_record_header(r: &mut PayloadReader) -> Result<(u8, Vec<u8>, u64)> {
     let mut t = [0u8; 5];
     r.read_exact(&mut t)
         .map_err(|_| PassError::Tampered("capsule record truncated".into()))?;
     let meta_len = u32::from_be_bytes([t[1], t[2], t[3], t[4]]) as usize;
-    if meta_len > 16 * 1024 * 1024 {
+    if meta_len > 16 * 1024 * 1024 || (meta_len as u64) > r.remaining_bytes() {
         return Err(PassError::Tampered("capsule record meta length".into()));
     }
-    let mut meta = vec![0u8; meta_len];
+    let mut meta = Vec::new();
+    meta.try_reserve_exact(meta_len)
+        .map_err(|_| PassError::Tampered("capsule record meta allocation failed".into()))?;
+    meta.resize(meta_len, 0u8);
     r.read_exact(&mut meta)
         .map_err(|_| PassError::Tampered("capsule record truncated".into()))?;
     let mut l = [0u8; 8];
     r.read_exact(&mut l)
         .map_err(|_| PassError::Tampered("capsule record truncated".into()))?;
-    Ok((t[0], meta, u64::from_be_bytes(l)))
+    let data_len = u64::from_be_bytes(l);
+    if data_len > r.remaining_bytes() {
+        return Err(PassError::Tampered("capsule record data length".into()));
+    }
+    Ok((t[0], meta, data_len))
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -562,9 +674,48 @@ pub struct MergeReport {
     pub archive: Option<ArchiveRecord>,
 }
 
+fn sanitize_restore_label(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\'
+                        | '<'
+                        | '>'
+                        | ':'
+                        | '"'
+                        | '|'
+                        | '?'
+                        | '*'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "復元".into()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn with_label(name: &str, label: &str) -> String {
     let (stem, ext) = split_name(name);
-    format!("{stem}（{label}）{ext}")
+    crate::vault::session::sanitize_name(&format!("{stem}（{label}）{ext}"))
 }
 
 /// Restores a capsule into the unlocked vault. `label` is the localized「復元 YYYY-MM-DD」.
@@ -611,9 +762,10 @@ fn restore_staged(
     created_files: &mut Vec<PathBuf>,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<MergeReport> {
-    let mut f = File::open(path)?;
+    let safe_label = sanitize_restore_label(label);
+    let mut f = crate::util::open_regular_readonly(path)?;
     let (h, dk, base) = open_header(&mut f, master_pw, passphrase)?;
-    let mut r = payload_reader(f, base, &dk)?;
+    let mut r = payload_reader(f, base, &dk, h.capsule_id)?;
     let mut report = MergeReport::default();
 
     let mut seen_secret_hashes: HashSet<String> = session
@@ -635,6 +787,7 @@ fn restore_staged(
     let blobs = session.blobs_dir();
     fs::create_dir_all(&blobs)?;
     let saw_end;
+    let mut saw_manifest = false;
     let mut record_count = 0usize;
 
     loop {
@@ -645,23 +798,57 @@ fn restore_staged(
             ));
         }
         let (kind, meta, len) = read_record_header(&mut r)?;
+        if record_count == 1 && kind != REC_MANIFEST {
+            return Err(PassError::Tampered("capsule manifest missing".into()));
+        }
         match kind {
             REC_MANIFEST => {
+                if saw_manifest || len != 0 {
+                    return Err(PassError::Tampered("duplicate or invalid manifest".into()));
+                }
                 let _m: CapsuleManifest = serde_json::from_slice(&meta)
                     .map_err(|_| PassError::Tampered("manifest".into()))?;
+                saw_manifest = true;
             }
             REC_SECRETS => {
                 if len > MAX_SECRETS_RECORD_BYTES {
                     return Err(PassError::Tampered("secrets record length".into()));
                 }
-                let mut buf = Zeroizing::new(vec![0u8; len as usize]);
+                let len_usize = usize::try_from(len)
+                    .map_err(|_| PassError::Tampered("secrets record length".into()))?;
+                let mut raw_buf = Vec::new();
+                raw_buf
+                    .try_reserve_exact(len_usize)
+                    .map_err(|_| PassError::Tampered("secrets record allocation failed".into()))?;
+                raw_buf.resize(len_usize, 0u8);
+                let mut buf = Zeroizing::new(raw_buf);
                 r.read_exact(&mut buf)
                     .map_err(|_| PassError::Tampered("secrets record".into()))?;
                 let incoming: Vec<SecretRecord> = serde_json::from_slice(&buf)
                     .map_err(|_| PassError::Tampered("secrets json".into()))?;
                 for mut s in incoming {
-                    if crate::vault::session::validate_secret_value(&s.value).is_err() {
+                    if crate::vault::session::validate_secret_fields(
+                        &s.title,
+                        &s.username,
+                        &s.url,
+                        &s.notes,
+                        &s.tags,
+                        &s.value,
+                    )
+                    .is_err()
+                    {
                         continue;
+                    }
+                    if session
+                        .index
+                        .secrets
+                        .len()
+                        .saturating_add(staged_secrets.len())
+                        >= crate::vault::session::MAX_SECRETS
+                    {
+                        return Err(PassError::InvalidInput(
+                            "シークレットの登録件数上限に達しています".into(),
+                        ));
                     }
                     let shash = secret_content_hash(&s);
                     if !seen_secret_hashes.insert(shash) {
@@ -677,7 +864,10 @@ fn restore_staged(
                             .any(|e| e.id == s.id || e.title == s.title);
                     if clash {
                         s.id = new_id()?;
-                        s.title = format!("{}（{label}）", s.title);
+                        let suffix = format!("（{safe_label}）");
+                        let max_prefix = 512usize.saturating_sub(suffix.len());
+                        let prefix = truncate_utf8_bytes(&s.title, max_prefix);
+                        s.title = format!("{prefix}{suffix}");
                         report.secrets_renamed += 1;
                     } else {
                         report.secrets_added += 1;
@@ -718,6 +908,7 @@ fn restore_staged(
                 }
                 let (file, _) = w.finish()?;
                 file.sync_all()?;
+                drop(file);
                 let hash = hasher.finish();
                 if !seen_media_hashes.insert(hash.clone()) {
                     let _ = fs::remove_file(&blob_path);
@@ -737,7 +928,7 @@ fn restore_staged(
                 rec.size = len;
                 rec.has_thumb = false;
                 if clash {
-                    rec.name = with_label(&rec.name, label);
+                    rec.name = with_label(&rec.name, &safe_label);
                     report.media_renamed += 1;
                 } else {
                     report.media_added += 1;
@@ -751,7 +942,14 @@ fn restore_staged(
                 if len > 16 * 1024 * 1024 {
                     return Err(PassError::Tampered("thumb length".into()));
                 }
-                let mut buf = Zeroizing::new(vec![0u8; len as usize]);
+                let len_usize =
+                    usize::try_from(len).map_err(|_| PassError::Tampered("thumb length".into()))?;
+                let mut raw_buf = Vec::new();
+                raw_buf
+                    .try_reserve_exact(len_usize)
+                    .map_err(|_| PassError::Tampered("thumb allocation failed".into()))?;
+                raw_buf.resize(len_usize, 0u8);
+                let mut buf = Zeroizing::new(raw_buf);
                 r.read_exact(&mut buf)
                     .map_err(|_| PassError::Tampered("thumb record".into()))?;
                 if let Some(new_id) = id_map.get(&old_id).cloned() {
@@ -767,7 +965,14 @@ fn restore_staged(
                 if len > MAX_LOG_RECORD_BYTES {
                     return Err(PassError::Tampered("log record length".into()));
                 }
-                let mut buf = vec![0u8; len as usize];
+                let len_usize = usize::try_from(len)
+                    .map_err(|_| PassError::Tampered("log record length".into()))?;
+                let mut raw_buf = Vec::new();
+                raw_buf
+                    .try_reserve_exact(len_usize)
+                    .map_err(|_| PassError::Tampered("log record allocation failed".into()))?;
+                raw_buf.resize(len_usize, 0u8);
+                let mut buf = Zeroizing::new(raw_buf);
                 r.read_exact(&mut buf)
                     .map_err(|_| PassError::Tampered("log record".into()))?;
                 if buf.len() < 8 {
@@ -811,6 +1016,11 @@ fn restore_staged(
                 report.archive = Some(rec);
             }
             REC_END => {
+                if !meta.is_empty() || len != 0 || r.remaining_bytes() != 0 {
+                    return Err(PassError::Tampered(
+                        "unexpected trailing data after capsule end marker".into(),
+                    ));
+                }
                 saw_end = true;
                 break;
             }
@@ -823,6 +1033,10 @@ fn restore_staged(
     }
     if !saw_end {
         return Err(PassError::Tampered("capsule end marker missing".into()));
+    }
+    crate::util::sync_dir(&blobs);
+    if !staged_archives.is_empty() {
+        crate::util::sync_dir(&session.dir.join(ARCHIVES_DIR));
     }
     let prev_secrets = session.index.secrets.len();
     let prev_media = session.index.media.len();

@@ -78,6 +78,13 @@ pub struct BlockList {
     pub hashes: HashSet<[u8; 32]>,
 }
 
+impl Drop for BlockList {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+        self.hashes.clear();
+    }
+}
+
 impl BlockList {
     pub fn new(salt: [u8; 32]) -> Self {
         BlockList {
@@ -102,15 +109,30 @@ impl BlockList {
                 "禁止語は128文字以内にしてください".into(),
             ));
         }
-        if self.hashes.len() >= MAX_BLOCK_HASHES {
+        let mut candidates: Vec<[u8; 32]> = Vec::with_capacity(3);
+        for variant in leet_variants(&norm) {
+            let h = salted_hash(&self.salt, &variant);
+            if !candidates.contains(&h) {
+                candidates.push(h);
+            }
+        }
+        let h_norm = salted_hash(&self.salt, &norm);
+        if !candidates.contains(&h_norm) {
+            candidates.push(h_norm);
+        }
+        let new_count = candidates
+            .iter()
+            .filter(|h| !self.hashes.contains(*h))
+            .count();
+        if self.hashes.len().saturating_add(new_count) > MAX_BLOCK_HASHES {
+            norm.zeroize();
             return Err(PassError::InvalidInput(
                 "禁止語の登録上限に達しています".into(),
             ));
         }
-        for variant in leet_variants(&norm) {
-            self.hashes.insert(salted_hash(&self.salt, &variant));
+        for h in candidates {
+            self.hashes.insert(h);
         }
-        self.hashes.insert(salted_hash(&self.salt, &norm));
         norm.zeroize();
         Ok(())
     }
@@ -126,7 +148,10 @@ impl BlockList {
         if hashes.len() > MAX_BLOCK_HASHES {
             return Err(PassError::Format("too many block hashes".into()));
         }
-        let salt_raw = crate::util::unhex(salt_hex)?;
+        if salt_hex.trim().len() != 64 {
+            return Err(PassError::Format("block salt".into()));
+        }
+        let salt_raw = Zeroizing::new(crate::util::unhex(salt_hex)?);
         if salt_raw.len() != 32 {
             return Err(PassError::Format("block salt".into()));
         }
@@ -134,6 +159,9 @@ impl BlockList {
         salt.copy_from_slice(&salt_raw);
         let mut list = BlockList::new(salt);
         for h in hashes {
+            if h.trim().len() != 64 {
+                return Err(PassError::Format("invalid block hash length".into()));
+            }
             let raw = crate::util::unhex(h)?;
             if raw.len() != 32 {
                 return Err(PassError::Format("invalid block hash length".into()));
@@ -446,16 +474,30 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         .iter()
         .any(|&c| c.is_ascii() && SYMBOLS.contains(&(c as u8)));
 
-    let mut counts = std::collections::HashMap::<char, usize>::new();
+    let mut ascii_counts = Zeroizing::new([0u16; 128]);
+    let mut non_ascii_counts: Zeroizing<Vec<(u32, u16)>> = Zeroizing::new(Vec::new());
     for &c in chars.iter() {
-        *counts.entry(c).or_default() += 1;
+        let code = c as u32;
+        if code < 128 {
+            ascii_counts[code as usize] = ascii_counts[code as usize].saturating_add(1);
+        } else if let Some(entry) = non_ascii_counts.iter_mut().find(|(k, _)| *k == code) {
+            entry.1 = entry.1.saturating_add(1);
+        } else {
+            non_ascii_counts.push((code, 1));
+        }
     }
+    let unique_count = ascii_counts.iter().filter(|&&n| n > 0).count() + non_ascii_counts.len();
+    let max_count = ascii_counts
+        .iter()
+        .copied()
+        .chain(non_ascii_counts.iter().map(|&(_, n)| n))
+        .max()
+        .unwrap_or(0) as usize;
     let unique_ratio = if length == 0 {
         0.0
     } else {
-        counts.len() as f64 / length as f64
+        unique_count as f64 / length as f64
     };
-    let max_count = counts.values().copied().max().unwrap_or(0);
     let max_char_ratio = if length == 0 {
         0.0
     } else {
@@ -511,16 +553,18 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
         let lower = Zeroizing::new(text.to_lowercase());
         let mut variants: Vec<Zeroizing<String>> = leet_variants(&lower);
         variants.push(Zeroizing::new(lower.to_string()));
-        let dicts = dictionaries();
-
-        if let Some(w) = BANNED_WORDS
-            .iter()
-            .find(|w| variants.iter().any(|v| v.contains(**w)))
-        {
-            red.push(format!("推測されやすい語（{w} など）が含まれています"));
-        }
         let letter_variants: Vec<Zeroizing<String>> =
             variants.iter().map(|v| letters_only(v)).collect();
+        let dicts = dictionaries();
+
+        if let Some(w) = BANNED_WORDS.iter().find(|w| {
+            variants
+                .iter()
+                .chain(letter_variants.iter())
+                .any(|v| v.contains(**w))
+        }) {
+            red.push(format!("推測されやすい語（{w} など）が含まれています"));
+        }
         if let Some(w) = dicts
             .weak
             .iter()
@@ -531,7 +575,8 @@ pub fn evaluate(password: &[u8], block: Option<&BlockList>) -> JudgeResult {
             ));
         }
         if let Some(list) = block {
-            if list.matches_any_substring(&variants) {
+            if list.matches_any_substring(&variants) || list.matches_any_substring(&letter_variants)
+            {
                 red.push("登録した個人禁止語が含まれています".into());
             }
         }

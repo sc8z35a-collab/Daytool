@@ -159,12 +159,10 @@ fn h4_mask(sigma: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
     zeroize::Zeroizing::new(h.finalize().into())
 }
 
-fn xor32(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
+fn xor32_into(a: &[u8; 32], b: &[u8; 32], out: &mut [u8; 32]) {
     for i in 0..32 {
         out[i] = a[i] ^ b[i];
     }
-    out
 }
 
 impl PairingBackend for BlsfulBackend {
@@ -175,6 +173,9 @@ impl PairingBackend for BlsfulBackend {
         let pk = decode_g2_checked(pk_g2)?;
         let sig = decode_g1_checked(sig_g1)?;
         let q_id = hash_round_to_g1(round);
+        if bool::from(q_id.is_identity()) {
+            return Err(RocinError::Crypto("IBE Q_id is identity"));
+        }
 
         // Check e(sig, G2_gen) == e(Q_id, pk)  <=>  e(sig, -G2_gen) * e(Q_id, pk) == 1_Gt
         let lhs = Bls12381G1Impl::pairing(&[(sig, -G2Projective::GENERATOR), (q_id, pk)]);
@@ -197,6 +198,9 @@ impl PairingBackend for BlsfulBackend {
         }
         let pk = decode_g2_checked(pk_g2)?;
         let q_id = hash_round_to_g1(round);
+        if bool::from(q_id.is_identity()) {
+            return Err(RocinError::Crypto("IBE Q_id is identity"));
+        }
         let r = h3_scalar(sigma, k_time)?;
 
         let u_pt = G2Projective::GENERATOR * *r;
@@ -208,14 +212,22 @@ impl PairingBackend for BlsfulBackend {
         let _ = decode_g2_checked(&u_bytes)?;
 
         // G_id = e(Q_id, r * P_pub)
-        let r_pk = pk * *r;
-        let g_id = Bls12381G1Impl::pairing(&[(q_id, r_pk)]);
+        let r_pk = zeroize::Zeroizing::new(pk * *r);
+        if bool::from(r_pk.is_identity()) {
+            return Err(RocinError::Crypto("IBE r*P_pub is identity"));
+        }
+        let g_id = zeroize::Zeroizing::new(Bls12381G1Impl::pairing(&[(q_id, *r_pk)]));
+        if *g_id == Gt::IDENTITY {
+            return Err(RocinError::Crypto("IBE pairing G_id is identity"));
+        }
 
         let h2 = h2_mask(&g_id);
-        let v = xor32(sigma, &h2);
+        let mut v = [0u8; 32];
+        xor32_into(sigma, &h2, &mut v);
 
         let h4 = h4_mask(sigma);
-        let w = xor32(k_time, &h4);
+        let mut w = [0u8; 32];
+        xor32_into(k_time, &h4, &mut w);
 
         Ok(TimelockCiphertext { u: u_bytes, v, w })
     }
@@ -233,13 +245,18 @@ impl PairingBackend for BlsfulBackend {
         let u_pt = decode_g2_checked(&ct.u)?;
 
         // 2. G_id' = e(S_id, U)
-        let g_id = Bls12381G1Impl::pairing(&[(s_id, u_pt)]);
+        let g_id = zeroize::Zeroizing::new(Bls12381G1Impl::pairing(&[(s_id, u_pt)]));
+        if *g_id == Gt::IDENTITY {
+            return Err(RocinError::Tampered("IBE pairing G_id is identity".into()));
+        }
 
         let h2 = h2_mask(&g_id);
-        let sigma = zeroize::Zeroizing::new(xor32(&ct.v, &h2));
+        let mut sigma = zeroize::Zeroizing::new([0u8; 32]);
+        xor32_into(&ct.v, &h2, &mut sigma);
 
         let h4 = h4_mask(&sigma);
-        let k_time = zeroize::Zeroizing::new(xor32(&ct.w, &h4));
+        let mut k_time = zeroize::Zeroizing::new([0u8; 32]);
+        xor32_into(&ct.w, &h4, &mut k_time);
 
         // 3. Fujisaki-Okamoto CCA consistency check: U == H3(sigma, k_time) * G2_gen.
         let r_check = h3_scalar(&sigma, &k_time)?;

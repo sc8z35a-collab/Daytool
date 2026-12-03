@@ -55,6 +55,9 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> 
         writer
             .write_image_data(rgba)
             .map_err(|e| SimCodecError::Encode(format!("PNG write error: {e}")))?;
+        writer
+            .finish()
+            .map_err(|e| SimCodecError::Encode(format!("PNG finish error: {e}")))?;
     }
     Ok(out)
 }
@@ -126,54 +129,63 @@ pub fn encode_apng_rgba(width: u32, height: u32, fps: u16, frames: &[&[u8]]) -> 
 }
 
 fn sanitize_csv_cell(s: &str) -> String {
-    let filtered: String = s
+    // Strip leading '-' BEFORE truncating to 64 chars so leading dashes cannot erase valid identifiers
+    // while still preventing spreadsheet formula injection (e.g. "-1+1", "-cmd|...").
+    let clean: String = s
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .skip_while(|&c| c == '-')
         .take(64)
         .collect();
-    // Strip leading '-' to prevent spreadsheet formula injection (e.g. "-1+1", "-cmd|...")
-    let clean = filtered.trim_start_matches('-');
     if clean.is_empty() {
         "unknown".to_string()
     } else {
-        clean.to_string()
+        clean
     }
 }
 
-fn safe_f64(v: f64) -> f64 {
-    if !v.is_finite() || v == 0.0 {
+fn safe_f64_prec(v: f64, half_ulp: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let clamped = v.clamp(-1.0e15, 1.0e15);
+    if clamped.abs() < half_ulp {
         0.0
     } else {
-        v
+        clamped
     }
 }
+
+const MAX_CSV_SAMPLES: usize = 250_000;
 
 /// Encodes physical telemetry time-series as strict RFC-4180 CSV with formula-injection protection.
 pub fn encode_telemetry_csv(preset_id: &str, samples: &[TelemetrySample]) -> String {
-    let cap = 128usize.saturating_add(samples.len().saturating_mul(112));
-    let mut out = String::with_capacity(cap.min(16 * 1024 * 1024));
+    let bounded = &samples[..samples.len().min(MAX_CSV_SAMPLES)];
+    let cap = 128usize.saturating_add(bounded.len().saturating_mul(112));
+    let mut out = String::new();
+    let _ = out.try_reserve(cap.min(16 * 1024 * 1024));
     out.push_str(
         "preset_id,frame_index,sim_time_s,quality_tier,active_bodies,active_particles,kinetic_energy_j,potential_energy_j,thermal_energy_j,optical_flux_w,max_temp_k,frame_ms,audio_peak_linear\n",
     );
     let safe_preset = sanitize_csv_cell(preset_id);
-    for s in samples {
+    for s in bounded {
         let safe_tier = sanitize_csv_cell(s.quality_tier);
         let _ = writeln!(
             &mut out,
             "{},{},{:.6},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.2},{:.3},{:.5}",
             safe_preset,
             s.frame_index,
-            safe_f64(s.sim_time_s),
+            safe_f64_prec(s.sim_time_s, 0.5e-6),
             safe_tier,
             s.active_bodies,
             s.active_particles,
-            safe_f64(s.kinetic_energy_j),
-            safe_f64(s.potential_energy_j),
-            safe_f64(s.thermal_energy_j),
-            safe_f64(s.optical_flux_w),
-            safe_f64(s.max_temp_k),
-            safe_f64(s.frame_ms),
-            safe_f64(s.audio_peak_linear),
+            safe_f64_prec(s.kinetic_energy_j, 0.5e-4),
+            safe_f64_prec(s.potential_energy_j, 0.5e-4),
+            safe_f64_prec(s.thermal_energy_j, 0.5e-4),
+            safe_f64_prec(s.optical_flux_w, 0.5e-4),
+            safe_f64_prec(s.max_temp_k, 0.5e-2),
+            safe_f64_prec(s.frame_ms, 0.5e-3),
+            safe_f64_prec(s.audio_peak_linear, 0.5e-5),
         );
     }
     out

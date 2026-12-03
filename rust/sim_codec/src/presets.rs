@@ -278,6 +278,14 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
         seed = seed.wrapping_mul(1_099_511_628_211) ^ (b as u64);
     }
 
+    let is_static_primary = entry.category == "optics";
+    let primary_material = if entry.id.contains("ice") {
+        4
+    } else if entry.category == "optics" || entry.id.contains("glass") {
+        3
+    } else {
+        0
+    };
     let mut bodies = vec![
         // Ground floor
         RigidBodySpec {
@@ -292,7 +300,7 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
             vx: 0.0,
             vy: 0.0,
             omega: 0.0,
-            half_w: 18.0,
+            half_w: 16.0,
             half_h: 0.5,
             density: 0.0,
             friction: 0.6,
@@ -304,7 +312,7 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
         // Dynamic primary body (or optical prism/lens)
         RigidBodySpec {
             id: 2,
-            body_type: if entry.category == "optics" { 0 } else { 1 },
+            body_type: if is_static_primary { 0 } else { 1 },
             shape_kind: if entry.id.contains("prism") {
                 3
             } else if entry.id.contains("lens") {
@@ -312,30 +320,32 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
             } else {
                 0
             },
-            material_id: if entry.id.contains("ice") {
-                4
-            } else if entry.category == "optics" || entry.id.contains("glass") {
-                3
-            } else {
-                0
-            },
+            material_id: primary_material,
             flags: 0,
             x: -2.0,
             y: 2.0,
             angle: 0.0,
-            vx: 1.2,
+            vx: if is_static_primary { 0.0 } else { 1.2 },
             vy: 0.0,
-            omega: 0.5,
+            omega: if is_static_primary { 0.0 } else { 0.5 },
             half_w: 1.0,
             half_h: 1.0,
-            density: if entry.id.contains("ice") {
+            density: if is_static_primary {
+                0.0
+            } else if entry.id.contains("ice") {
                 917.0
             } else {
                 2500.0
             },
             friction: 0.35,
             restitution: 0.65,
-            refractive_index: if entry.id.contains("ice") { 1.31 } else { 1.52 },
+            refractive_index: if primary_material == 4 {
+                1.31
+            } else if primary_material == 3 {
+                1.52
+            } else {
+                1.0
+            },
             temperature_k: if entry.id.contains("ice") {
                 268.0
             } else {
@@ -373,9 +383,16 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
 
     let mut joints = Vec::new();
     if entry.category == "mechanics" || entry.category == "coupled" || entry.category == "stem" {
+        let joint_kind = if entry.id.contains("piston") || entry.id.contains("locomotive") {
+            2
+        } else if entry.id.contains("spring") {
+            1
+        } else {
+            0
+        };
         joints.push(JointSpec {
             id: 101,
-            joint_kind: if entry.id.contains("spring") { 1 } else { 0 },
+            joint_kind,
             breakable: u8::from(entry.id.contains("bridge") || entry.id.contains("castle")),
             motor_enabled: u8::from(entry.id.contains("gear") || entry.id.contains("piston")),
             reserved: 0,
@@ -405,6 +422,9 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
         } else {
             0
         };
+        let raw_dx = 0.9f32;
+        let raw_dy = -0.35f32;
+        let dir_norm = raw_dx.hypot(raw_dy);
         emitters.push(FluidEmitterSpec {
             id: 201,
             fluid_kind,
@@ -412,8 +432,8 @@ pub fn build_preset_blueprint(preset_id: &str) -> Result<SimBlueprint> {
             reserved: 0,
             x: -5.5,
             y: 5.0,
-            dir_x: 0.9,
-            dir_y: -0.35,
+            dir_x: raw_dx / dir_norm,
+            dir_y: raw_dy / dir_norm,
             speed: 6.0,
             spread_rad: 0.25,
             rate_per_sec: 180.0,

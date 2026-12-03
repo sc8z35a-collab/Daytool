@@ -50,6 +50,11 @@ pub fn parse_pinned_release_keys(
     match (ml_hex, slh_hex) {
         (None, None) => Ok(None),
         (Some(ml), Some(slh)) => {
+            if ml.len() != MLDSA65_PK_LEN * 2 || slh.len() != SLH_DSA_SHA2_128S_PK_LEN * 2 {
+                return Err(RocinError::SignatureInvalid(
+                    "pinned release public key length mismatch",
+                ));
+            }
             let mldsa65_pk = crate::capsule::hex_decode(ml).map_err(|_| {
                 RocinError::SignatureInvalid("malformed pinned ML-DSA-65 public key hex")
             })?;
@@ -116,11 +121,10 @@ const MAX_EMBED_WASM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WASM_SIG_JSON_BYTES: usize = 1024 * 1024;
 
 impl DualPqKeypair {
-    /// Generates a fresh random dual PQC keypair from OS CSPRNG.
+    /// Generates a fresh random dual PQC keypair from OS CSPRNG without leaving an unzeroized seed copy on stack.
     pub fn generate() -> Result<Self> {
-        let (kp, seed) = Self::generate_with_packed_seed()?;
-        let _seed_guard = zeroize::Zeroizing::new(seed);
-        Ok(kp)
+        let seed = zeroize::Zeroizing::new(random_array::<DUAL_PQ_PACKED_SEED_LEN>()?);
+        Ok(Self::from_packed_seed(&seed))
     }
 
     /// Generates a fresh random dual PQC keypair and returns its 80-byte packed offline seed
@@ -171,7 +175,8 @@ impl DualPqKeypair {
                 "signature context > 255 bytes".into(),
             ));
         }
-        let mut rng = rand_core::UnwrapErr(getrandom::SysRng);
+        // Pass fallible `getrandom::SysRng` directly (no panicking `UnwrapErr` wrapper).
+        let mut rng = getrandom::SysRng;
         let ml_sig = self
             .mldsa
             .expanded_key()
@@ -271,9 +276,9 @@ pub fn verify_wasm_for_embed(
             "bundled decryptor.wasm exceeds maximum allowed size".into(),
         ));
     }
-    if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\x00asm" {
+    if wasm_bytes.len() < 8 || &wasm_bytes[0..4] != b"\x00asm" || wasm_bytes[4..8] != [1, 0, 0, 0] {
         return Err(RocinError::Format(
-            "bundled decryptor.wasm missing WebAssembly magic header".into(),
+            "bundled decryptor.wasm missing valid WebAssembly v1 magic/version header".into(),
         ));
     }
 
@@ -293,18 +298,32 @@ pub fn verify_wasm_for_embed(
             let obj = v
                 .as_object()
                 .ok_or_else(|| RocinError::Format("wasm sig json must be an object".into()))?;
+            if let Some(sz_val) = obj.get("wasm_size_bytes") {
+                let sz = sz_val.as_u64().ok_or_else(|| {
+                    RocinError::Format("wasm_size_bytes must be an unsigned integer".into())
+                })?;
+                if sz != wasm_bytes.len() as u64 {
+                    return Err(RocinError::SignatureInvalid(
+                        "bundled decryptor.wasm size mismatch",
+                    ));
+                }
+            }
             let ml_hex = obj
                 .get("mldsa65_sig_hex")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| RocinError::Format("missing mldsa65_sig_hex".into()))?
-                .to_string();
+                .ok_or_else(|| RocinError::Format("missing mldsa65_sig_hex".into()))?;
             let slh_hex = obj
                 .get("slh_dsa_sha2_128s_sig_hex")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| RocinError::Format("missing slh_dsa_sha2_128s_sig_hex".into()))?
-                .to_string();
-            let mldsa65_sig = crate::capsule::hex_decode(&ml_hex)?;
-            let slh_dsa_sig = crate::capsule::hex_decode(&slh_hex)?;
+                .ok_or_else(|| RocinError::Format("missing slh_dsa_sha2_128s_sig_hex".into()))?;
+            if ml_hex.len() != MLDSA65_SIG_LEN * 2 || slh_hex.len() != SLH_DSA_SHA2_128S_SIG_LEN * 2
+            {
+                return Err(RocinError::SignatureInvalid(
+                    "bundled decryptor.wasm PQC signature length mismatch",
+                ));
+            }
+            let mldsa65_sig = crate::capsule::hex_decode(ml_hex)?;
+            let slh_dsa_sig = crate::capsule::hex_decode(slh_hex)?;
             if mldsa65_sig.len() != MLDSA65_SIG_LEN
                 || slh_dsa_sig.len() != SLH_DSA_SHA2_128S_SIG_LEN
             {
@@ -326,12 +345,13 @@ pub fn verify_wasm_for_embed(
                 }
                 None => None,
             };
+            let canonical_hex = crate::capsule::DualPqSigHex {
+                mldsa65_sig_hex: crate::capsule::hex_encode(&mldsa65_sig),
+                slh_dsa_sha2_128s_sig_hex: crate::capsule::hex_encode(&slh_dsa_sig),
+            };
             Some((
                 sha_opt,
-                crate::capsule::DualPqSigHex {
-                    mldsa65_sig_hex: ml_hex,
-                    slh_dsa_sha2_128s_sig_hex: slh_hex,
-                },
+                canonical_hex,
                 DualPqSignature {
                     mldsa65_sig,
                     slh_dsa_sig,

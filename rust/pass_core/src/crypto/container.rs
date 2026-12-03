@@ -21,6 +21,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use hkdf::Hkdf;
 use sha2::Sha512;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::dual::{DualKey, DUAL_OVERHEAD};
@@ -122,8 +123,13 @@ fn aad(uuid: &[u8; 16], idx: u64, is_final: bool, stored_len: u32) -> [u8; 39] {
     a
 }
 
+fn ct_is_all_zero(bytes: &[u8]) -> bool {
+    let acc = bytes.iter().fold(0u8, |a, &b| a | b);
+    bool::from(acc.ct_eq(&0u8))
+}
+
 fn validate_root_dek(root_dek: &[u8]) -> Result<()> {
-    if root_dek.len() < 32 || root_dek.iter().all(|&b| b == 0) {
+    if root_dek.len() < 32 || ct_is_all_zero(root_dek) {
         return Err(PassError::InvalidInput("invalid container root key".into()));
     }
     Ok(())
@@ -146,27 +152,45 @@ impl<W: Write> ContainerWriter<W> {
         validate_root_dek(root_dek)?;
         let header = ContainerHeader::new(item_uuid)?;
         w.write_all(&header.to_bytes())?;
-        Ok(Self::with_header(w, root_dek, header, 0))
+        Self::with_header(w, root_dek, header, 0)
+    }
+
+    /// Continues a container whose first `completed_chunks` full records are already on
+    /// disk (`w` must be positioned right after them), validating key and chunk count.
+    pub fn try_resume(
+        w: W,
+        root_dek: &[u8],
+        header: ContainerHeader,
+        completed_chunks: u64,
+    ) -> Result<Self> {
+        validate_root_dek(root_dek)?;
+        Self::with_header(w, root_dek, header, completed_chunks)
     }
 
     /// Continues a container whose first `completed_chunks` full records are already on
     /// disk (`w` must be positioned right after them).
     pub fn resume(w: W, root_dek: &[u8], header: ContainerHeader, completed_chunks: u64) -> Self {
-        Self::with_header(w, root_dek, header, completed_chunks)
+        Self::try_resume(w, root_dek, header, completed_chunks)
+            .expect("ContainerWriter::resume requires valid root key and chunk count")
     }
 
-    fn with_header(w: W, root_dek: &[u8], header: ContainerHeader, next_idx: u64) -> Self {
+    fn with_header(w: W, root_dek: &[u8], header: ContainerHeader, next_idx: u64) -> Result<Self> {
+        let plain_written = next_idx
+            .checked_mul(CHUNK as u64)
+            .ok_or(PassError::Crypto("container resume chunk overflow"))?;
         let item_key = header.item_key(root_dek);
         let mut pending = Zeroizing::new(Vec::new());
-        pending.reserve_exact(MAX_FINAL_STORED + DUAL_OVERHEAD);
-        ContainerWriter {
+        pending
+            .try_reserve_exact(MAX_FINAL_STORED + DUAL_OVERHEAD)
+            .map_err(|_| PassError::Crypto("container buffer allocation failed"))?;
+        Ok(ContainerWriter {
             w,
             header,
             item_key,
             next_idx,
             pending,
-            plain_written: next_idx.saturating_mul(CHUNK as u64),
-        }
+            plain_written,
+        })
     }
 
     pub fn header(&self) -> &ContainerHeader {
@@ -231,7 +255,10 @@ impl<W: Write> ContainerWriter<W> {
             Ok(())
         })();
         self.pending.zeroize();
-        res?;
+        if let Err(e) = res {
+            self.plain_written = self.plain_written.saturating_sub(real_len as u64);
+            return Err(e);
+        }
         self.next_idx = next_after;
         Ok(())
     }
@@ -376,7 +403,15 @@ impl<R: Read + Seek> ContainerReader<R> {
         }
         let mut chunk_salt = Zeroizing::new([0u8; 16]);
         chunk_salt.copy_from_slice(&rh[..16]);
-        let mut buf = Zeroizing::new(vec![0u8; stored + DUAL_OVERHEAD]);
+        let enc_len = stored
+            .checked_add(DUAL_OVERHEAD)
+            .ok_or_else(|| PassError::Tampered(format!("chunk {idx} length overflow")))?;
+        let mut raw_buf = Vec::new();
+        raw_buf
+            .try_reserve_exact(enc_len)
+            .map_err(|_| PassError::Crypto("chunk buffer allocation failed"))?;
+        raw_buf.resize(enc_len, 0u8);
+        let mut buf = Zeroizing::new(raw_buf);
         self.r.read_exact(&mut buf)?;
         let key = chunk_key(&self.item_key, &chunk_salt, idx);
         let a = aad(&self.header.item_uuid, idx, is_final, stored as u32);
@@ -388,7 +423,7 @@ impl<R: Read + Seek> ContainerReader<R> {
             return Err(PassError::Tampered(format!("chunk {idx} length tag")));
         }
         // Padding must be zero (it is authenticated anyway; this catches encoder bugs).
-        if buf[real_len..n - 4].iter().any(|&b| b != 0) {
+        if !ct_is_all_zero(&buf[real_len..n - 4]) {
             return Err(PassError::Tampered(format!("chunk {idx} padding")));
         }
         buf.truncate(real_len);
@@ -451,11 +486,14 @@ pub fn read_header<R: Read + Seek>(r: &mut R) -> Result<ContainerHeader> {
 
 /// Seals a small in-memory payload as a whole container.
 pub fn seal_bytes(root_dek: &[u8], item_uuid: [u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    let mut w = ContainerWriter::create(
-        Vec::with_capacity(data.len() + 4096 + 128),
-        root_dek,
-        item_uuid,
-    )?;
+    let est = data
+        .len()
+        .checked_add(4096 + 128)
+        .ok_or_else(|| PassError::InvalidInput("container payload overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(est)
+        .map_err(|_| PassError::InvalidInput("container allocation failed".into()))?;
+    let mut w = ContainerWriter::create(out, root_dek, item_uuid)?;
     w.write(data)?;
     let (out, _) = w.finish()?;
     Ok(out)
