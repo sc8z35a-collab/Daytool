@@ -140,11 +140,17 @@ object PassNative {
     }
 
     fun call(method: String, args: JSONObject = JSONObject(), vararg bins: ByteArray?): ByteArray {
-        if (!PassNativeBridge.isAvailable) {
-            throw PassNativeException("native_unavailable", PassNativeBridge.loadError ?: "libpass_core.so missing")
+        try {
+            if (!PassNativeBridge.isAvailable) {
+                throw PassNativeException("native_unavailable", PassNativeBridge.loadError ?: "libpass_core.so missing")
+            }
+            val framed = PassNativeBridge.nativeCall(method, args.toString(), arrayOf(*bins))
+            return unwrap(framed)
+        } finally {
+            for (b in bins) {
+                b?.fill(0)
+            }
         }
-        val framed = PassNativeBridge.nativeCall(method, args.toString(), arrayOf(*bins))
-        return unwrap(framed)
     }
 
     fun json(method: String, args: JSONObject = JSONObject(), vararg bins: ByteArray?): JSONObject {

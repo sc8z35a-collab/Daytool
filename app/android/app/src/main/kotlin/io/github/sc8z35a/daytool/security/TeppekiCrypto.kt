@@ -98,6 +98,9 @@ object TeppekiCrypto {
                 val encoded = cert.encoded ?: return ChainStatus.INVALID
                 if (!seenCerts.add(sha256Hex(encoded))) return ChainStatus.INVALID
             }
+            if (chain.size >= 2 && chain[0].basicConstraints >= 0) {
+                return ChainStatus.INVALID
+            }
             for (i in 0 until chain.size - 1) {
                 val subject = chain[i]
                 val issuer = chain[i + 1]
@@ -222,7 +225,16 @@ object TeppekiCrypto {
     }
 
     private fun smallInt(der: ByteArray, tlv: Tlv): Int {
-        require(tlv.valueEnd - tlv.valueStart in 1..4) { "DER: integer too large" }
+        require(!tlv.constructed) { "DER: constructed integer" }
+        val len = tlv.valueEnd - tlv.valueStart
+        require(len in 1..4) { "DER: integer too large" }
+        if (len > 1) {
+            val b0 = der[tlv.valueStart].toInt() and 0xFF
+            val b1 = der[tlv.valueStart + 1].toInt() and 0xFF
+            // X.690 §8.3.2: minimal two's-complement encoding (reject redundant leading 0x00 / 0xFF).
+            require(!(b0 == 0x00 && (b1 and 0x80) == 0)) { "DER: non-canonical leading zero integer" }
+            require(!(b0 == 0xFF && (b1 and 0x80) != 0)) { "DER: non-canonical leading 0xFF integer" }
+        }
         var v = der[tlv.valueStart].toInt() // sign-extended first byte
         for (i in tlv.valueStart + 1 until tlv.valueEnd) {
             v = (v shl 8) or (der[i].toInt() and 0xFF)
@@ -230,48 +242,70 @@ object TeppekiCrypto {
         return v
     }
 
+    private fun rejectDuplicateContextTags(authList: List<Tlv>) {
+        val seen = HashSet<Int>(authList.size)
+        for (item in authList) {
+            if (item.tagClass == CLASS_CONTEXT) {
+                require(seen.add(item.tagNumber)) { "DER: duplicate AuthorizationList tag ${item.tagNumber}" }
+            }
+        }
+    }
+
     private fun readTaggedInt(der: ByteArray, authList: List<Tlv>, tagNum: Int): Int? {
         val entry = authList.firstOrNull { it.tagClass == CLASS_CONTEXT && it.tagNumber == tagNum }
             ?: return null
+        require(entry.constructed) { "DER: tagged int must be EXPLICIT constructed" }
         val inner = readTlv(der, entry.valueStart, entry.valueEnd)
-        require(inner.tagClass == CLASS_UNIVERSAL && inner.tagNumber == TAG_INTEGER && inner.next == entry.valueEnd)
-        return smallInt(der, inner)
+        require(inner.tagClass == CLASS_UNIVERSAL && !inner.constructed && inner.tagNumber == TAG_INTEGER && inner.next == entry.valueEnd)
+        val value = smallInt(der, inner)
+        require(value >= 0) { "DER: negative attestation integer tag $tagNum" }
+        return value
+    }
+
+    private fun parseSecurityLevel(code: Int): SecurityLevel = when (code) {
+        0 -> SecurityLevel.SOFTWARE
+        1 -> SecurityLevel.TRUSTED_ENVIRONMENT
+        2 -> SecurityLevel.STRONG_BOX
+        else -> SecurityLevel.UNKNOWN
     }
 
     private fun parseApplicationId(
         der: ByteArray,
         softwareList: List<Tlv>,
-    ): Pair<List<String>, List<String>> {
+    ): Triple<Boolean, List<String>, List<String>> {
         val entry = softwareList.firstOrNull {
             it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ATTESTATION_APPLICATION_ID
-        } ?: return emptyList<String>() to emptyList()
+        } ?: return Triple(false, emptyList(), emptyList())
+        require(entry.constructed) { "DER: Tag 709 must be EXPLICIT constructed" }
         val octets = readTlv(der, entry.valueStart, entry.valueEnd)
-        require(octets.tagClass == CLASS_UNIVERSAL && octets.tagNumber == TAG_OCTET_STRING && octets.next == entry.valueEnd)
+        require(octets.tagClass == CLASS_UNIVERSAL && !octets.constructed && octets.tagNumber == TAG_OCTET_STRING && octets.next == entry.valueEnd)
         val appIdSeq = readTlv(der, octets.valueStart, octets.valueEnd)
-        require(appIdSeq.constructed && appIdSeq.tagNumber == TAG_SEQUENCE && appIdSeq.next == octets.valueEnd)
+        require(appIdSeq.tagClass == CLASS_UNIVERSAL && appIdSeq.constructed && appIdSeq.tagNumber == TAG_SEQUENCE && appIdSeq.next == octets.valueEnd)
         val parts = children(der, appIdSeq)
-        require(parts.size >= 2)
+        require(parts.size == 2) { "DER: Tag 709 must contain exactly 2 elements" }
+        require(parts[0].tagClass == CLASS_UNIVERSAL && parts[0].constructed && (parts[0].tagNumber == TAG_SET || parts[0].tagNumber == TAG_SEQUENCE))
+        require(parts[1].tagClass == CLASS_UNIVERSAL && parts[1].constructed && (parts[1].tagNumber == TAG_SET || parts[1].tagNumber == TAG_SEQUENCE))
         val packages = ArrayList<String>()
-        if (parts[0].constructed && (parts[0].tagNumber == TAG_SET || parts[0].tagNumber == TAG_SEQUENCE)) {
-            for (pkgInfo in children(der, parts[0])) {
-                if (!pkgInfo.constructed || pkgInfo.tagNumber != TAG_SEQUENCE) continue
-                val pkgFields = children(der, pkgInfo)
-                if (pkgFields.isNotEmpty() && pkgFields[0].tagNumber == TAG_OCTET_STRING) {
-                    val nameBytes = der.copyOfRange(pkgFields[0].valueStart, pkgFields[0].valueEnd)
-                    packages.add(String(nameBytes, Charsets.UTF_8))
-                }
-            }
+        for (pkgInfo in children(der, parts[0])) {
+            require(pkgInfo.tagClass == CLASS_UNIVERSAL && pkgInfo.constructed && pkgInfo.tagNumber == TAG_SEQUENCE)
+            val pkgFields = children(der, pkgInfo)
+            require(pkgFields.size >= 2)
+            require(pkgFields[0].tagClass == CLASS_UNIVERSAL && !pkgFields[0].constructed && pkgFields[0].tagNumber == TAG_OCTET_STRING)
+            require(pkgFields[1].tagClass == CLASS_UNIVERSAL && !pkgFields[1].constructed && pkgFields[1].tagNumber == TAG_INTEGER)
+            val nameBytes = der.copyOfRange(pkgFields[0].valueStart, pkgFields[0].valueEnd)
+            val pkgName = String(nameBytes, Charsets.UTF_8)
+            require(pkgName.isNotEmpty()) { "DER: empty package name in Tag 709" }
+            packages.add(pkgName)
         }
         val digests = ArrayList<String>()
-        if (parts[1].constructed && (parts[1].tagNumber == TAG_SET || parts[1].tagNumber == TAG_SEQUENCE)) {
-            for (digestTlv in children(der, parts[1])) {
-                if (digestTlv.tagNumber == TAG_OCTET_STRING) {
-                    val dBytes = der.copyOfRange(digestTlv.valueStart, digestTlv.valueEnd)
-                    digests.add(dBytes.joinToString("") { "%02x".format(Locale.ROOT, it) })
-                }
-            }
+        for (digestTlv in children(der, parts[1])) {
+            require(digestTlv.tagClass == CLASS_UNIVERSAL && !digestTlv.constructed && digestTlv.tagNumber == TAG_OCTET_STRING)
+            val dBytes = der.copyOfRange(digestTlv.valueStart, digestTlv.valueEnd)
+            require(dBytes.size == 32) { "DER: invalid signing digest length in Tag 709" }
+            digests.add(dBytes.joinToString("") { "%02x".format(Locale.ROOT, it) })
         }
-        return packages to digests
+        require(packages.isNotEmpty()) { "DER: Tag 709 package_infos empty" }
+        return Triple(true, packages, digests)
     }
 
     // --- L8 (formerly L14): Android Key Attestation ---
@@ -296,16 +330,23 @@ object TeppekiCrypto {
         val bootPatchLevel: Int? = null,
         val applicationPackages: List<String> = emptyList(),
         val applicationSignatureDigests: List<String> = emptyList(),
+        /** KeyDescription.keymasterSecurityLevel (fields[3]); defaults to [securityLevel] for compatibility. */
+        val keymasterSecurityLevel: SecurityLevel = securityLevel,
+        /** True when Tag 709 (attestationApplicationId) was explicitly present in softwareEnforced. */
+        val hasApplicationId: Boolean = applicationPackages.isNotEmpty() || applicationSignatureDigests.isNotEmpty(),
     ) {
         val isHardwareBacked: Boolean
-            get() = securityLevel == SecurityLevel.TRUSTED_ENVIRONMENT ||
-                securityLevel == SecurityLevel.STRONG_BOX
+            get() = (securityLevel == SecurityLevel.TRUSTED_ENVIRONMENT ||
+                securityLevel == SecurityLevel.STRONG_BOX) &&
+                (keymasterSecurityLevel == SecurityLevel.TRUSTED_ENVIRONMENT ||
+                    keymasterSecurityLevel == SecurityLevel.STRONG_BOX)
 
         override fun equals(other: Any?): Boolean {
             if (this === other) return true
             if (other !is AttestationRecord) return false
             return attestationVersion == other.attestationVersion &&
                 securityLevel == other.securityLevel &&
+                keymasterSecurityLevel == other.keymasterSecurityLevel &&
                 deviceLocked == other.deviceLocked &&
                 bootState == other.bootState &&
                 attestationChallenge.contentEquals(other.attestationChallenge) &&
@@ -315,12 +356,14 @@ object TeppekiCrypto {
                 osPatchLevel == other.osPatchLevel &&
                 bootPatchLevel == other.bootPatchLevel &&
                 applicationPackages == other.applicationPackages &&
-                applicationSignatureDigests == other.applicationSignatureDigests
+                applicationSignatureDigests == other.applicationSignatureDigests &&
+                hasApplicationId == other.hasApplicationId
         }
 
         override fun hashCode(): Int {
             var result = attestationVersion
             result = 31 * result + securityLevel.hashCode()
+            result = 31 * result + keymasterSecurityLevel.hashCode()
             result = 31 * result + (deviceLocked?.hashCode() ?: 0)
             result = 31 * result + bootState.hashCode()
             result = 31 * result + attestationChallenge.contentHashCode()
@@ -331,6 +374,7 @@ object TeppekiCrypto {
             result = 31 * result + (bootPatchLevel ?: 0)
             result = 31 * result + applicationPackages.hashCode()
             result = 31 * result + applicationSignatureDigests.hashCode()
+            result = 31 * result + hasApplicationId.hashCode()
             return result
         }
     }
@@ -352,9 +396,10 @@ object TeppekiCrypto {
         expectedSigningSha256: String = "",
         requirePresent: Boolean = false,
     ): Boolean {
-        if (record.applicationPackages.isEmpty() && record.applicationSignatureDigests.isEmpty()) {
+        if (!record.hasApplicationId && record.applicationPackages.isEmpty() && record.applicationSignatureDigests.isEmpty()) {
             return !requirePresent
         }
+        if (record.applicationPackages.isEmpty()) return false
         if (expectedPackage !in record.applicationPackages) return false
         if (expectedSigningSha256.isNotBlank()) {
             val normalizedSig = expectedSigningSha256
@@ -472,7 +517,7 @@ object TeppekiCrypto {
      */
     fun parseAttestation(extensionValue: ByteArray): AttestationRecord? = try {
         val wrapper = readTlv(extensionValue, 0)
-        require(wrapper.tagClass == CLASS_UNIVERSAL && wrapper.tagNumber == TAG_OCTET_STRING)
+        require(wrapper.tagClass == CLASS_UNIVERSAL && !wrapper.constructed && wrapper.tagNumber == TAG_OCTET_STRING)
         require(wrapper.next == extensionValue.size)
         val description = readTlv(extensionValue, wrapper.valueStart, wrapper.valueEnd)
         require(
@@ -482,31 +527,38 @@ object TeppekiCrypto {
                 description.next == wrapper.valueEnd,
         )
         val fields = children(extensionValue, description)
-        require(fields.size >= 8)
-        require(fields[0].tagClass == CLASS_UNIVERSAL && fields[0].tagNumber == TAG_INTEGER)
-        require(fields[1].tagClass == CLASS_UNIVERSAL && fields[1].tagNumber == TAG_ENUMERATED)
-        require(fields[2].tagClass == CLASS_UNIVERSAL && fields[2].tagNumber == TAG_INTEGER)
-        require(fields[3].tagClass == CLASS_UNIVERSAL && fields[3].tagNumber == TAG_ENUMERATED)
-        require(fields[4].tagClass == CLASS_UNIVERSAL && fields[4].tagNumber == TAG_OCTET_STRING)
-        require(fields[5].tagClass == CLASS_UNIVERSAL && fields[5].tagNumber == TAG_OCTET_STRING)
+        require(fields.size == 8)
+        require(fields[0].tagClass == CLASS_UNIVERSAL && !fields[0].constructed && fields[0].tagNumber == TAG_INTEGER)
+        require(fields[1].tagClass == CLASS_UNIVERSAL && !fields[1].constructed && fields[1].tagNumber == TAG_ENUMERATED)
+        require(fields[2].tagClass == CLASS_UNIVERSAL && !fields[2].constructed && fields[2].tagNumber == TAG_INTEGER)
+        require(fields[3].tagClass == CLASS_UNIVERSAL && !fields[3].constructed && fields[3].tagNumber == TAG_ENUMERATED)
+        require(fields[4].tagClass == CLASS_UNIVERSAL && !fields[4].constructed && fields[4].tagNumber == TAG_OCTET_STRING)
+        require(fields[5].tagClass == CLASS_UNIVERSAL && !fields[5].constructed && fields[5].tagNumber == TAG_OCTET_STRING)
         val version = smallInt(extensionValue, fields[0])
-        val level = when (smallInt(extensionValue, fields[1])) {
-            0 -> SecurityLevel.SOFTWARE
-            1 -> SecurityLevel.TRUSTED_ENVIRONMENT
-            2 -> SecurityLevel.STRONG_BOX
-            else -> SecurityLevel.UNKNOWN
-        }
+        require(version >= 0)
+        val level = parseSecurityLevel(smallInt(extensionValue, fields[1]))
+        val kmVersion = smallInt(extensionValue, fields[2])
+        require(kmVersion >= 0)
+        val keymasterLevel = parseSecurityLevel(smallInt(extensionValue, fields[3]))
         val challenge = extensionValue.copyOfRange(fields[4].valueStart, fields[4].valueEnd)
 
         // fields[6] = softwareEnforced, fields[7] = hardwareEnforced (teeEnforced)
         val softwareListTlv = fields[6]
         require(softwareListTlv.tagClass == CLASS_UNIVERSAL && softwareListTlv.constructed && softwareListTlv.tagNumber == TAG_SEQUENCE)
         val softwareAuths = children(extensionValue, softwareListTlv)
-        val (appPackages, appSigDigests) = parseApplicationId(extensionValue, softwareAuths)
+        rejectDuplicateContextTags(softwareAuths)
+        require(softwareAuths.none { it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ROOT_OF_TRUST }) {
+            "DER: RootOfTrust (704) forbidden in softwareEnforced"
+        }
+        val (hasAppId, appPackages, appSigDigests) = parseApplicationId(extensionValue, softwareAuths)
 
         val hardwareList = fields[7]
         require(hardwareList.tagClass == CLASS_UNIVERSAL && hardwareList.constructed && hardwareList.tagNumber == TAG_SEQUENCE)
         val hwAuths = children(extensionValue, hardwareList)
+        rejectDuplicateContextTags(hwAuths)
+        require(hwAuths.none { it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ATTESTATION_APPLICATION_ID }) {
+            "DER: attestationApplicationId (709) forbidden in hardwareEnforced"
+        }
         val rootOfTrust = hwAuths.firstOrNull {
             it.tagClass == CLASS_CONTEXT && it.tagNumber == TAG_ROOT_OF_TRUST
         }
@@ -516,6 +568,7 @@ object TeppekiCrypto {
         var bootHash: ByteArray? = null
         if (rootOfTrust != null) {
             // EXPLICIT tagging: the tagged element contains the RootOfTrust SEQUENCE
+            require(rootOfTrust.constructed) { "DER: RootOfTrust must be EXPLICIT constructed" }
             val sequence = readTlv(extensionValue, rootOfTrust.valueStart, rootOfTrust.valueEnd)
             require(
                 sequence.tagClass == CLASS_UNIVERSAL &&
@@ -524,7 +577,7 @@ object TeppekiCrypto {
                     sequence.next == rootOfTrust.valueEnd,
             )
             val parts = children(extensionValue, sequence)
-            require(parts.size >= 3)
+            require(parts.size in 3..4)
             require(parts[0].tagClass == CLASS_UNIVERSAL && !parts[0].constructed && parts[0].tagNumber == TAG_OCTET_STRING)
             require(
                 parts[1].tagClass == CLASS_UNIVERSAL &&
@@ -534,7 +587,9 @@ object TeppekiCrypto {
             )
             require(parts[2].tagClass == CLASS_UNIVERSAL && !parts[2].constructed && parts[2].tagNumber == TAG_ENUMERATED)
             bootKey = extensionValue.copyOfRange(parts[0].valueStart, parts[0].valueEnd)
-            locked = extensionValue[parts[1].valueStart].toInt() != 0
+            val lockedByte = extensionValue[parts[1].valueStart].toInt() and 0xFF
+            require(lockedByte == 0x00 || lockedByte == 0xFF) { "DER: non-canonical BOOLEAN byte in RootOfTrust" }
+            locked = lockedByte == 0xFF
             boot = when (smallInt(extensionValue, parts[2])) {
                 0 -> BootState.VERIFIED
                 1 -> BootState.SELF_SIGNED
@@ -542,7 +597,8 @@ object TeppekiCrypto {
                 3 -> BootState.FAILED
                 else -> BootState.UNKNOWN
             }
-            if (parts.size >= 4 && parts[3].tagClass == CLASS_UNIVERSAL && !parts[3].constructed && parts[3].tagNumber == TAG_OCTET_STRING) {
+            if (parts.size == 4) {
+                require(parts[3].tagClass == CLASS_UNIVERSAL && !parts[3].constructed && parts[3].tagNumber == TAG_OCTET_STRING)
                 bootHash = extensionValue.copyOfRange(parts[3].valueStart, parts[3].valueEnd)
             }
         }
@@ -563,6 +619,8 @@ object TeppekiCrypto {
             bootPatchLevel = bootPatchLevel,
             applicationPackages = appPackages,
             applicationSignatureDigests = appSigDigests,
+            keymasterSecurityLevel = keymasterLevel,
+            hasApplicationId = hasAppId,
         )
     } catch (_: IllegalArgumentException) {
         null
@@ -645,7 +703,10 @@ object TeppekiCrypto {
     // --- L17: RFC 9449 DPoP proof helpers ---
 
     private val BASE64URL_SHA256 = Regex("[A-Za-z0-9_-]{43}")
-    private val ENCODED_CTRL_OR_SEP = Regex("(?i)%(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c)")
+    // Reject encoded control chars, path separators (%2f/%5c), encoded dots (%2e) that hide traversal
+    // segments from literal "."/".." checks, and double-encoding (%25).
+    private val ENCODED_CTRL_OR_SEP = Regex("(?i)%(?:0[0-9a-f]|1[0-9a-f]|7f|2f|5c|2e|25)")
+    private val INVALID_PERCENT_ESCAPE = Regex("%(?![0-9A-Fa-f]{2})")
 
     /**
      * Restricts DPoP signing to safe HTTP methods (`GET`/`POST`) and canonical `https://` URLs
@@ -683,7 +744,10 @@ object TeppekiCrypto {
         }
         if (parsed.port != -1 && parsed.port !in 1..65535) return false
         val rawPath = parsed.rawPath.orEmpty()
-        if (rawPath.contains("//") || ENCODED_CTRL_OR_SEP.containsMatchIn(rawPath)) {
+        if (rawPath.contains("//") ||
+            ENCODED_CTRL_OR_SEP.containsMatchIn(rawPath) ||
+            INVALID_PERCENT_ESCAPE.containsMatchIn(rawPath)
+        ) {
             return false
         }
         if (rawPath.isNotEmpty()) {

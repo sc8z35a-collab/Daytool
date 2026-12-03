@@ -32,6 +32,21 @@ class DeviceBindingKeys {
         private const val ALIAS = "daytool_device_binding_v1"
         // Process-wide lock because multiple SecurityEngine instances share ALIAS.
         private val keyLock = Any()
+        internal fun shouldDeleteCorruptKey(t: Throwable): Boolean {
+            var cur: Throwable? = t
+            var depth = 0
+            while (cur != null && depth < 8) {
+                if (cur is java.security.UnrecoverableKeyException) return true
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                    cur is android.security.keystore.KeyPermanentlyInvalidatedException
+                ) {
+                    return true
+                }
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -95,7 +110,11 @@ class DeviceBindingKeys {
                     val priv = ks.getKey(ALIAS, null) as? PrivateKey
                     val pub = ks.getCertificate(ALIAS)?.publicKey as? ECPublicKey
                     priv != null && pub != null && pub.encoded != null
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    if (!shouldDeleteCorruptKey(t)) {
+                        // Transient KeyMint or locked-device error: preserve existing bound hardware key.
+                        throw t
+                    }
                     false
                 }
                 if (intact) return

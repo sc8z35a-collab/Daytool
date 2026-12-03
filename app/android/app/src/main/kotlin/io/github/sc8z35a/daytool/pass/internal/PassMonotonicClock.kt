@@ -79,7 +79,11 @@ object LockoutPolicy {
         } else {
             state
         }
-        val left = (anchored.untilElapsedMs - now.elapsedMs).coerceAtLeast(0L)
+        val left = when {
+            anchored.untilElapsedMs <= now.elapsedMs -> 0L
+            now.elapsedMs < 0L && anchored.untilElapsedMs > Long.MAX_VALUE + now.elapsedMs -> Long.MAX_VALUE
+            else -> anchored.untilElapsedMs - now.elapsedMs
+        }
         val next = if (left == 0L) {
             anchored.copy(untilElapsedMs = 0L, remainingAtLastCheckMs = 0L)
         } else {
@@ -120,7 +124,7 @@ object LockoutPolicy {
             val currentLockouts = state.lockouts.coerceAtLeast(0)
             started = durationMs(currentLockouts)
             next = next.copy(
-                lockouts = (currentLockouts + 1).coerceAtMost(DURATIONS_MIN.size),
+                lockouts = minOf(currentLockouts, DURATIONS_MIN.size - 1) + 1,
                 untilElapsedMs = safeAdd(now.elapsedMs, started),
                 lockoutBootCount = now.bootCount ?: -1,
                 remainingAtLastCheckMs = started,

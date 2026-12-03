@@ -8,7 +8,9 @@ import io.github.sc8z35a.daytool.BuildConfig
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Secua Z2 L18 — Google Play Integrity Standard API client bridge.
@@ -37,12 +39,17 @@ class PlayIntegrityBridge(context: Context) {
             if (trimmed.any { it.code < 0x20 || it.code == 0x7F }) return null
             return trimmed
         }
+
+        internal fun shouldRetryTokenFailure(
+            failedNonCanceled: Boolean,
+            budgetLeftMs: Long,
+        ): Boolean = failedNonCanceled && budgetLeftMs >= MIN_RETRY_BUDGET_MS
     }
 
     private val appContext: Context = context.applicationContext ?: context
     private val cachedProvider =
         AtomicReference<StandardIntegrityManager.StandardIntegrityTokenProvider?>(null)
-    private val prepareLock = Any()
+    private val prepareLock = ReentrantLock()
     private val directExecutor = Executor { runnable -> runnable.run() }
 
     private fun isMainThread(): Boolean = try {
@@ -68,15 +75,12 @@ class PlayIntegrityBridge(context: Context) {
 
         return try {
             val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs)
-            repeat(2) { attempt ->
+            repeat(2) {
                 val remainingBeforePrepareMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
                 if (remainingBeforePrepareMs <= 0L) return null
-                val prepareBudgetMs = if (attempt == 0) {
-                    (remainingBeforePrepareMs / 2).coerceAtLeast(1L)
-                } else {
-                    (remainingBeforePrepareMs / 2).coerceAtLeast(1L)
-                }
-                val provider = getOrPrepareProvider(projectNumber, prepareBudgetMs) ?: return null
+                val prepareDeadlineNanos = System.nanoTime() +
+                    TimeUnit.MILLISECONDS.toNanos((remainingBeforePrepareMs / 2).coerceAtLeast(1L))
+                val provider = getOrPrepareProvider(projectNumber, prepareDeadlineNanos) ?: return null
                 val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
                 if (remainingMs <= 0L) return null
 
@@ -85,16 +89,16 @@ class PlayIntegrityBridge(context: Context) {
                     .build()
                 val latch = CountDownLatch(1)
                 val resultRef = AtomicReference<String?>(null)
-                val providerInvalidated = java.util.concurrent.atomic.AtomicBoolean(false)
+                val failedNonCanceled = AtomicBoolean(false)
                 provider.request(request)
                     .addOnCompleteListener(directExecutor) { task ->
                         if (task.isSuccessful) {
                             resultRef.set(task.result?.token()?.takeIf { it.isNotBlank() })
                         } else if (!task.isCanceled) {
-                            // Only drop the exact handle that failed so a freshly prepared provider isn't clobbered.
-                            if (cachedProvider.compareAndSet(provider, null)) {
-                                providerInvalidated.set(true)
-                            }
+                            // Evict the failed provider if still cached, and allow every concurrent caller
+                            // that observed the same stale provider to retry with a freshly prepared one.
+                            cachedProvider.compareAndSet(provider, null)
+                            failedNonCanceled.set(true)
                         }
                         latch.countDown()
                     }
@@ -104,7 +108,7 @@ class PlayIntegrityBridge(context: Context) {
                 val token = resultRef.get()
                 if (token != null) return token
                 val budgetLeft = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-                if (!providerInvalidated.get() || budgetLeft < MIN_RETRY_BUDGET_MS) {
+                if (!shouldRetryTokenFailure(failedNonCanceled.get(), budgetLeft)) {
                     return null
                 }
             }
@@ -119,36 +123,48 @@ class PlayIntegrityBridge(context: Context) {
 
     private fun getOrPrepareProvider(
         projectNumber: Long,
-        timeoutMs: Long,
+        prepareDeadlineNanos: Long,
     ): StandardIntegrityManager.StandardIntegrityTokenProvider? {
         cachedProvider.get()?.let { return it }
-        synchronized(prepareLock) {
+        val lockWaitMs = TimeUnit.NANOSECONDS.toMillis(prepareDeadlineNanos - System.nanoTime())
+        if (lockWaitMs <= 0L) return null
+        val acquired = try {
+            prepareLock.tryLock(lockWaitMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        }
+        if (!acquired) return null
+        return try {
             cachedProvider.get()?.let { return it }
-            return try {
-                val manager = IntegrityManagerFactory.createStandard(appContext)
-                val req = StandardIntegrityManager.PrepareIntegrityTokenRequest.builder()
-                    .setCloudProjectNumber(projectNumber)
-                    .build()
-                val latch = CountDownLatch(1)
-                val ref = AtomicReference<StandardIntegrityManager.StandardIntegrityTokenProvider?>(null)
-                manager.prepareIntegrityToken(req)
-                    .addOnCompleteListener(directExecutor) { task ->
-                        if (task.isSuccessful) {
-                            val provider = task.result
-                            if (provider != null) {
-                                cachedProvider.set(provider)
-                                ref.set(provider)
-                            }
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(prepareDeadlineNanos - System.nanoTime())
+            if (remainingMs <= 0L) return null
+            val manager = IntegrityManagerFactory.createStandard(appContext)
+            val req = StandardIntegrityManager.PrepareIntegrityTokenRequest.builder()
+                .setCloudProjectNumber(projectNumber)
+                .build()
+            val latch = CountDownLatch(1)
+            val ref = AtomicReference<StandardIntegrityManager.StandardIntegrityTokenProvider?>(null)
+            manager.prepareIntegrityToken(req)
+                .addOnCompleteListener(directExecutor) { task ->
+                    if (task.isSuccessful) {
+                        val provider = task.result
+                        if (provider != null) {
+                            // Never let a late timed-out prepare callback clobber a newer cached provider.
+                            cachedProvider.compareAndSet(null, provider)
+                            ref.set(cachedProvider.get() ?: provider)
                         }
-                        latch.countDown()
                     }
-                if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) ref.get() else null
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                null
-            } catch (_: Throwable) {
-                null
-            }
+                    latch.countDown()
+                }
+            if (latch.await(remainingMs, TimeUnit.MILLISECONDS)) ref.get() else null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            prepareLock.unlock()
         }
     }
 }
