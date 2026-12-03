@@ -108,15 +108,85 @@ def scan_secrets(text: str, path: str) -> list[Finding]:
 
 def _is_debug_source(path: str) -> bool:
     p = path.replace("\\", "/")
-    return "/src/debug/" in p or "/src/androidTest/" in p or "/src/test/" in p
+    return bool(re.search(r"(?:^|/)src/(?:debug|androidTest|test)/", p))
+
+
+def _strip_xml_comments(text: str) -> str:
+    return re.sub(r"<!--[\s\S]*?-->", lambda mm: "\n" * mm.group(0).count("\n"), text)
+
+
+def _strip_c_comments(text: str) -> str:
+    """Replace // and /* ... */ comments with spaces/newlines while preserving line numbers and strings."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_str: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if text[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _balanced_block(text: str, start_brace: int) -> str:
-    depth, i = 0, start_brace
-    while i < len(text):
-        if text[i] == "{":
+    """Return balanced `{ ... }` slice ignoring braces inside comments and string literals."""
+    depth, i, n = 0, start_brace, len(text)
+    in_str: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end_c = text.find("*/", i + 2)
+            i = n if end_c < 0 else end_c + 2
+            continue
+        if ch == "{":
             depth += 1
-        elif text[i] == "}":
+        elif ch == "}":
             depth -= 1
             if depth == 0:
                 return text[start_brace: i + 1]
@@ -126,11 +196,12 @@ def _balanced_block(text: str, start_brace: int) -> str:
 
 def _release_block(text: str) -> Optional[tuple[int, str]]:
     """Extracts the `release { ... }` block inside `buildTypes { ... }`, avoiding `signingConfigs { release {`."""
+    cleaned = _strip_c_comments(text)
     search_offset = 0
-    scope = text
-    bt = re.search(r"\bbuildTypes\s*\{", text)
+    scope = cleaned
+    bt = re.search(r"\bbuildTypes\s*\{", cleaned)
     if bt:
-        bt_body = _balanced_block(text, bt.end() - 1)
+        bt_body = _balanced_block(cleaned, bt.end() - 1)
         search_offset = bt.end() - 1
         scope = bt_body
 
@@ -148,46 +219,60 @@ def scan_android_config(text: str, path: str) -> list[Finding]:
     debug_src = _is_debug_source(path)
 
     if name == "AndroidManifest.xml" and not debug_src:
-        for m in re.finditer(r'android:usesCleartextTraffic\s*=\s*"true"', text):
-            findings.append(Finding("cleartext-manifest", "block", "平文 HTTP を許可しないでください（Network Security Config で cleartextTrafficPermitted=false）", path, _line_of(text, m.start())))
-        for m in re.finditer(r'android:debuggable\s*=\s*"true"', text):
-            findings.append(Finding("debuggable-manifest", "block", "本番マニフェストに android:debuggable=\"true\" は禁止です", path, _line_of(text, m.start())))
+        xml_body = _strip_xml_comments(text)
+        for m in re.finditer(r'android:usesCleartextTraffic\s*=\s*["\']true["\']', xml_body, re.IGNORECASE):
+            findings.append(Finding("cleartext-manifest", "block", "平文 HTTP を許可しないでください（Network Security Config で cleartextTrafficPermitted=false）", path, _line_of(xml_body, m.start())))
+        for m in re.finditer(r'android:debuggable\s*=\s*["\']true["\']', xml_body, re.IGNORECASE):
+            findings.append(Finding("debuggable-manifest", "block", "本番マニフェストに android:debuggable=\"true\" は禁止です", path, _line_of(xml_body, m.start())))
 
     if name.endswith(".xml") and "network-security-config" in text and not debug_src:
-        body = re.sub(r"<debug-overrides>[\s\S]*?</debug-overrides>", lambda mm: "\n" * mm.group(0).count("\n"), text)
-        for m in re.finditer(r'cleartextTrafficPermitted\s*=\s*"true"', body):
+        xml_body = _strip_xml_comments(text)
+        body = re.sub(r"<debug-overrides\b[^>]*>[\s\S]*?</debug-overrides>", lambda mm: "\n" * mm.group(0).count("\n"), xml_body)
+        for m in re.finditer(r'cleartextTrafficPermitted\s*=\s*["\']true["\']', body, re.IGNORECASE):
             findings.append(Finding("cleartext-nsc", "block", "cleartextTrafficPermitted=\"true\" は禁止です（必要ならデバッグ専用の src/debug に置く）", path, _line_of(body, m.start())))
-        for m in re.finditer(r'<certificates\s+src\s*=\s*"user"', body):
+        for m in re.finditer(r'<certificates\b[^>]*\bsrc\s*=\s*["\']user["\']', body, re.IGNORECASE):
             findings.append(Finding("user-ca-trusted", "block", "リリースでユーザー追加 CA を信頼しないでください（MITM の入口になる）", path, _line_of(body, m.start())))
-        for m in re.finditer(r"<pin-set", body):
+        for m in re.finditer(r"<pin-set\b", body, re.IGNORECASE):
             findings.append(Finding("hardcoded-pin", "warn", "ハードコードの証明書ピンは Cloudflare 等の自動証明書更新で通信断を招きます（CT＋ECH＋デバイス署名で守る）", path, _line_of(body, m.start())))
 
     if name in ("build.gradle", "build.gradle.kts"):
         block = _release_block(text)
         if block:
             offset, rel = block
-            for m in re.finditer(r'signingConfig\s*(?:=\s*)?signingConfigs\.(?:getByName\(\s*["\']debug["\']\s*\)|debug)', rel):
+            for m in re.finditer(
+                r'signingConfig\s*(?:=\s*)?signingConfigs(?:\.(?:getByName|named|findByName)\(\s*["\']debug["\']\s*\)|\[\s*["\']debug["\']\s*\]|\.debug\b)',
+                rel,
+            ):
                 findings.append(Finding("debug-signing-release", "block", "release をデバッグ鍵で署名しないでください（署名情報がなければビルドを失敗させる）", path, _line_of(text, offset + m.start())))
-            for m in re.finditer(r"\b(?:isDebuggable\s*=\s*true|debuggable\s+true)", rel):
+            for m in re.finditer(r"\b(?:isDebuggable\s*=\s*true|debuggable\s+true)\b", rel):
                 findings.append(Finding("debuggable-release", "block", "release で debuggable を有効にしないでください", path, _line_of(text, offset + m.start())))
 
-    if re.search(r"CertificatePinner\.Builder\(\)\s*\.\s*add\(", text) or re.search(r"\bsha256/[A-Za-z0-9+/=]{43,44}", text):
-        m = re.search(r"CertificatePinner|sha256/", text)
-        findings.append(Finding("hardcoded-pin", "warn", "ハードコードの証明書ピンは証明書の自動更新で通信断を招きます", path, _line_of(text, m.start() if m else 0)))
+    pin_match = re.search(r"CertificatePinner\.Builder\(\)\s*\.\s*add\(|\bsha256/[A-Za-z0-9+/=]{43,44}", text)
+    if pin_match:
+        findings.append(Finding("hardcoded-pin", "warn", "ハードコードの証明書ピンは証明書の自動更新で通信断を招きます", path, _line_of(text, pin_match.start())))
     return findings
 
 
 def scan_bash_command(command: str) -> list[Finding]:
     findings = [f for f in scan_secrets(command, "<bash>") if f.severity == "block"]
-    # Block writing keystores into the repository tree (allow /tmp or $RUNNER_TEMP only).
-    ks_write = re.search(
-        r"(?:-keystore\s+|[>]{1,2}\s*|tee\s+)(?!['\"]?(?:/tmp/|\$\{?RUNNER_TEMP\}?))([^\s'\"|;&]+\.(?:jks|keystore|p12)\b|[^\s'\"|;&]*release_keystore_base64\.txt\b)",
+    # Block writing keystores into the repository tree (allow clean /tmp or $RUNNER_TEMP without .. traversal).
+    for m in re.finditer(
+        r"(?:-keystore\s+|[>]{1,2}\s*|tee\s+(?:-a\s+)?)['\"]?([^\s'\"|;&]+\.(?:jks|keystore|p12)\b|[^\s'\"|;&]*release_keystore_base64\.txt\b)",
         command,
-    )
-    if ks_write:
-        findings.append(Finding("bash-keystore-write", "block", f"リポジトリ内へ署名鍵ファイルを書き込むコマンドをブロックしました: {ks_write.group(1)}", "<bash>", 1))
-    # Block injecting cleartext/debuggable flags directly via shell redirection/sed into release configs.
-    if re.search(r'usesCleartextTraffic\s*=\s*"true"|cleartextTrafficPermitted\s*=\s*"true"|android:debuggable\s*=\s*"true"', command):
+    ):
+        target = m.group(1)
+        is_allowed_tmp = (
+            (target.startswith("/tmp/") or target.startswith("$RUNNER_TEMP/") or target.startswith("${RUNNER_TEMP}/"))
+            and ".." not in target.split("/")
+        )
+        if not is_allowed_tmp:
+            findings.append(Finding("bash-keystore-write", "block", f"リポジトリ内へ署名鍵ファイルを書き込むコマンドをブロックしました: {target}", "<bash>", 1))
+    # Block injecting cleartext/debuggable/user-CA flags directly via shell redirection/sed into release configs.
+    if re.search(
+        r'usesCleartextTraffic\s*=\s*["\']true["\']|cleartextTrafficPermitted\s*=\s*["\']true["\']|android:debuggable\s*=\s*["\']true["\']|<certificates\b[^>]*\bsrc\s*=\s*["\']user["\']',
+        command,
+        re.IGNORECASE,
+    ):
         findings.append(Finding("bash-insecure-android-config", "block", "シェル経由で平文 HTTP や debuggable=true を書き込まないでください", "<bash>", 1))
     return findings
 
@@ -202,6 +287,8 @@ def is_text_candidate(path: Path) -> bool:
 
 def scan_file(path: Path, display: Optional[str] = None) -> list[Finding]:
     try:
+        if path.is_symlink() or not path.is_file():
+            return []
         if path.stat().st_size > MAX_BYTES:
             return []
         data = path.read_bytes()
@@ -213,11 +300,11 @@ def scan_file(path: Path, display: Optional[str] = None) -> list[Finding]:
 
 
 def iter_files(root: Path) -> Iterable[Path]:
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not Path(dirpath, d).is_symlink()]
         for fn in filenames:
             p = Path(dirpath, fn)
-            if is_text_candidate(p):
+            if not p.is_symlink() and is_text_candidate(p):
                 yield p
 
 
@@ -226,8 +313,8 @@ def scan_tree(root: Path) -> list[Finding]:
     for p in iter_files(root):
         findings.extend(scan_file(p, str(p.relative_to(root))))
     # Committed signing material is always blocking.
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not Path(dirpath, d).is_symlink()]
         for fn in filenames:
             if fn.endswith((".jks", ".keystore", ".p12")) or fn == "release_keystore_base64.txt":
                 rel = str(Path(dirpath, fn).relative_to(root))
@@ -235,8 +322,11 @@ def scan_tree(root: Path) -> list[Finding]:
     return findings
 
 
-def _hook_content(payload: dict) -> tuple[str, str, str]:
-    tool_input = payload.get("tool_input") or {}
+def _hook_content(payload: object) -> tuple[str, str, str]:
+    if not isinstance(payload, dict):
+        return "", "", ""
+    raw_input = payload.get("tool_input")
+    tool_input = raw_input if isinstance(raw_input, dict) else {}
     tool = str(payload.get("tool_name") or "")
     if tool == "Bash":
         return tool, "<bash>", str(tool_input.get("command") or "")
@@ -246,7 +336,9 @@ def _hook_content(payload: dict) -> tuple[str, str, str]:
     if tool == "Edit":
         return tool, path, str(tool_input.get("new_string") or "")
     if tool == "MultiEdit":
-        return tool, path, "\n".join(str(e.get("new_string") or "") for e in tool_input.get("edits") or [])
+        raw_edits = tool_input.get("edits")
+        edits = [e for e in raw_edits if isinstance(e, dict)] if isinstance(raw_edits, list) else []
+        return tool, path, "\n".join(str(e.get("new_string") or "") for e in edits)
     return tool, path, ""
 
 
@@ -267,7 +359,8 @@ def run_hook(mode: str) -> int:
             if mode == "pre":
                 # Scan only what is being written; block on blocking findings.
                 findings = [f for f in scan_text(content, path) if f.severity == "block"]
-                if Path(path).name.endswith((".jks", ".keystore", ".p12")):
+                fname = Path(path).name
+                if fname.endswith((".jks", ".keystore", ".p12")) or fname == "release_keystore_base64.txt":
                     findings.append(Finding("keystore-in-tree", "block", "署名鍵ファイルを書き込まないでください", path, 1))
             else:
                 p = Path(path)
@@ -293,7 +386,16 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.hook:
         return run_hook(args.hook)
-    findings = scan_tree(args.scan) if args.scan else scan_file(args.file)
+    if args.scan is not None:
+        if not args.scan.is_dir():
+            print(f"android-play-forge guard: directory not found: {args.scan}", file=sys.stderr)
+            return 2
+        findings = scan_tree(args.scan)
+    else:
+        if not args.file.is_file():
+            print(f"android-play-forge guard: file not found: {args.file}", file=sys.stderr)
+            return 2
+        findings = scan_file(args.file)
     if args.json:
         print(json.dumps([f.__dict__ for f in findings], ensure_ascii=False, indent=2))
     else:

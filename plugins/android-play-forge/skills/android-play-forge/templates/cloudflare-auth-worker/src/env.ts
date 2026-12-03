@@ -90,13 +90,48 @@ export async function readJson<T>(request: Request, maxBytes = 64 * 1024): Promi
   if (Number.isFinite(length) && length > maxBytes) {
     throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
   }
-  const text = await request.text();
-  if (text.length > maxBytes) {
-    throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+  let bytes: Uint8Array;
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new HttpError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+    }
+    bytes = buf;
   }
+  const text = new TextDecoder('utf-8').decode(bytes);
+  let parsed: unknown;
   try {
-    return JSON.parse(text) as T;
+    parsed = JSON.parse(text);
   } catch {
     throw new HttpError(400, 'INVALID_JSON', 'Request body must be valid JSON.');
   }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HttpError(400, 'INVALID_JSON', 'Request body must be a JSON object.');
+  }
+  return parsed as T;
 }

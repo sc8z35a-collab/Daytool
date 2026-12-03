@@ -102,16 +102,37 @@ export function isSubscriptionStateGranted(state: string | undefined): boolean {
   return state === 'SUBSCRIPTION_STATE_ACTIVE' || state === 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD';
 }
 
+const PURCHASE_TOKEN_RE = /^[A-Za-z0-9._-]{10,1000}$/;
+const PRODUCT_ID_RE = /^[A-Za-z0-9._-]{1,200}$/;
+const ORDER_ID_RE = /^[A-Za-z0-9._-]{1,200}$/;
+const PACKAGE_NAME_RE = /^[A-Za-z][A-Za-z0-9_.]*$/;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function requirePackageName(packageName: string): string {
+  if (typeof packageName !== 'string' || !PACKAGE_NAME_RE.test(packageName)) {
+    throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid APP_PACKAGE_NAME.');
+  }
+  return encodeURIComponent(packageName);
+}
+
 export async function verifyAndAcknowledge(
   input: VerifyPurchaseInput,
   deps: PlayBillingDeps,
 ): Promise<VerifiedPurchase> {
-  if (!/^[A-Za-z0-9._-]{1,200}$/.test(input.productId)) throw new HttpError(400, 'INVALID_PRODUCT', 'Invalid product id.');
-  if (!/^[A-Za-z0-9._-]{10,1000}$/.test(input.purchaseToken)) throw new HttpError(400, 'INVALID_PURCHASE_TOKEN', 'Invalid purchase token.');
+  if (typeof input.productId !== 'string' || !PRODUCT_ID_RE.test(input.productId)) {
+    throw new HttpError(400, 'INVALID_PRODUCT', 'Invalid product id.');
+  }
+  if (typeof input.purchaseToken !== 'string' || !PURCHASE_TOKEN_RE.test(input.purchaseToken)) {
+    throw new HttpError(400, 'INVALID_PURCHASE_TOKEN', 'Invalid purchase token.');
+  }
   if (!input.accountHash || input.accountHash.length > 64) {
     throw new HttpError(500, 'SERVER_MISCONFIGURED', 'Invalid accountHash.');
   }
 
+  const pkg = requirePackageName(deps.packageName);
   const fetcher = deps.fetcher ?? fetch;
   const now = deps.now ?? Date.now();
   const existing = await deps.storage.getPurchase(input.purchaseToken);
@@ -132,7 +153,6 @@ export async function verifyAndAcknowledge(
 
   const accessToken = await getGoogleAccessToken(deps.serviceAccountJson, SCOPE, fetcher);
   const auth = { authorization: `Bearer ${accessToken}` };
-  const pkg = encodeURIComponent(deps.packageName);
   const token = encodeURIComponent(input.purchaseToken);
 
   let granted = false;
@@ -146,14 +166,16 @@ export async function verifyAndAcknowledge(
   if (input.kind === 'product') {
     const res = await fetcher(`${API}/${pkg}/purchases/productsv2/tokens/${token}`, { headers: auth });
     if (!res.ok) throw new HttpError(502, 'PLAY_VERIFY_FAILED', `productsv2.get HTTP ${res.status}`);
-    const p = (await res.json()) as ProductPurchaseV2;
-    const item = (p.productLineItem ?? []).find((li) => li.productId === input.productId);
+    const raw = (await res.json()) as unknown;
+    if (!isPlainObject(raw)) throw new HttpError(502, 'PLAY_VERIFY_FAILED', 'productsv2.get returned non-object JSON.');
+    const p = raw as ProductPurchaseV2;
+    const item = (Array.isArray(p.productLineItem) ? p.productLineItem : []).find((li) => li?.productId === input.productId);
     if (!item) throw new HttpError(400, 'PRODUCT_MISMATCH', 'Purchase does not contain the requested product.');
     const rawState = p.purchaseStateContext?.purchaseState;
     state = normalizeProductState(rawState);
     granted = isProductStateGranted(rawState);
-    orderId = p.orderId ?? null;
-    accountId = p.obfuscatedExternalAccountId;
+    orderId = typeof p.orderId === 'string' ? p.orderId : null;
+    accountId = typeof p.obfuscatedExternalAccountId === 'string' ? p.obfuscatedExternalAccountId : undefined;
     alreadyConsumed = item.productOfferDetails?.consumptionState === 'CONSUMPTION_STATE_CONSUMED';
     if (input.consumable) {
       needsConsume = granted && !alreadyConsumed;
@@ -167,14 +189,19 @@ export async function verifyAndAcknowledge(
   } else {
     const res = await fetcher(`${API}/${pkg}/purchases/subscriptionsv2/tokens/${token}`, { headers: auth });
     if (!res.ok) throw new HttpError(502, 'PLAY_VERIFY_FAILED', `subscriptionsv2.get HTTP ${res.status}`);
-    const s = (await res.json()) as SubscriptionPurchaseV2;
-    const item = (s.lineItems ?? []).find((li) => li.productId === input.productId);
+    const raw = (await res.json()) as unknown;
+    if (!isPlainObject(raw)) throw new HttpError(502, 'PLAY_VERIFY_FAILED', 'subscriptionsv2.get returned non-object JSON.');
+    const s = raw as SubscriptionPurchaseV2;
+    const item = (Array.isArray(s.lineItems) ? s.lineItems : []).find((li) => li?.productId === input.productId);
     if (!item) throw new HttpError(400, 'PRODUCT_MISMATCH', 'Subscription does not contain the product.');
-    state = s.subscriptionState ?? 'unknown';
+    state = typeof s.subscriptionState === 'string' ? s.subscriptionState : 'unknown';
     granted = isSubscriptionStateGranted(state);
     needsAck = granted && s.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_PENDING';
-    orderId = s.latestOrderId ?? null;
-    accountId = s.externalAccountIdentifiers?.obfuscatedExternalAccountId;
+    orderId = typeof s.latestOrderId === 'string' ? s.latestOrderId : null;
+    accountId =
+      typeof s.externalAccountIdentifiers?.obfuscatedExternalAccountId === 'string'
+        ? s.externalAccountIdentifiers.obfuscatedExternalAccountId
+        : undefined;
   }
 
   // SECURITY: Verify account binding fail-closed BEFORE calling :acknowledge or :consume.
@@ -247,12 +274,15 @@ export async function syncPurchaseFromPlay(
   },
   deps: PlayBillingDeps,
 ): Promise<{ updated: boolean; revoked: boolean; state: string }> {
+  if (typeof input.purchaseToken !== 'string' || !PURCHASE_TOKEN_RE.test(input.purchaseToken)) {
+    throw new HttpError(400, 'INVALID_PURCHASE_TOKEN', 'Invalid purchase token.');
+  }
+  const pkg = requirePackageName(deps.packageName);
   const fetcher = deps.fetcher ?? fetch;
   const now = deps.now ?? Date.now();
   const existing = await deps.storage.getPurchase(input.purchaseToken);
   const accessToken = await getGoogleAccessToken(deps.serviceAccountJson, SCOPE, fetcher);
   const auth = { authorization: `Bearer ${accessToken}` };
-  const pkg = encodeURIComponent(deps.packageName);
   const token = encodeURIComponent(input.purchaseToken);
 
   let state = 'unknown';
@@ -266,29 +296,44 @@ export async function syncPurchaseFromPlay(
   if (input.kind === 'product') {
     const res = await fetcher(`${API}/${pkg}/purchases/productsv2/tokens/${token}`, { headers: auth });
     if (!res.ok) throw new HttpError(502, 'PLAY_VERIFY_FAILED', `productsv2.get HTTP ${res.status}`);
-    const p = (await res.json()) as ProductPurchaseV2;
-    const line = p.productLineItem?.[0];
-    if (line?.productId) productId = line.productId;
+    const raw = (await res.json()) as unknown;
+    if (!isPlainObject(raw)) throw new HttpError(502, 'PLAY_VERIFY_FAILED', 'productsv2.get returned non-object JSON.');
+    const p = raw as ProductPurchaseV2;
+    const line = Array.isArray(p.productLineItem) ? p.productLineItem[0] : undefined;
+    if (typeof line?.productId === 'string' && line.productId) productId = line.productId;
     const rawState = p.purchaseStateContext?.purchaseState;
     state = input.forceRevoke ? 'revoked' : normalizeProductState(rawState);
-    if (rawState === 'CANCELLED' || (line?.productOfferDetails?.refundableQuantity === 0 && !consumed)) {
+    if (
+      existing?.revokedAt !== null && existing !== null
+    ) {
+      // Never un-revoke an already refunded/voided one-time product via out-of-order RTDN.
+      revoked = true;
+      state = 'revoked';
+    } else if (rawState === 'CANCELLED' || (line?.productOfferDetails?.refundableQuantity === 0 && !consumed)) {
       revoked = true;
     }
-    orderId = p.orderId ?? orderId;
-    accountHash = p.obfuscatedExternalAccountId ?? accountHash;
+    orderId = typeof p.orderId === 'string' ? p.orderId : orderId;
+    accountHash = typeof p.obfuscatedExternalAccountId === 'string' ? p.obfuscatedExternalAccountId : accountHash;
     acknowledged = p.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED' || acknowledged;
     consumed = line?.productOfferDetails?.consumptionState === 'CONSUMPTION_STATE_CONSUMED' || consumed;
   } else {
     const res = await fetcher(`${API}/${pkg}/purchases/subscriptionsv2/tokens/${token}`, { headers: auth });
     if (!res.ok) throw new HttpError(502, 'PLAY_VERIFY_FAILED', `subscriptionsv2.get HTTP ${res.status}`);
-    const s = (await res.json()) as SubscriptionPurchaseV2;
-    if (s.lineItems?.[0]?.productId) productId = s.lineItems[0].productId;
-    state = input.forceRevoke ? 'SUBSCRIPTION_STATE_REVOKED' : (s.subscriptionState ?? 'unknown');
+    const raw = (await res.json()) as unknown;
+    if (!isPlainObject(raw)) throw new HttpError(502, 'PLAY_VERIFY_FAILED', 'subscriptionsv2.get returned non-object JSON.');
+    const s = raw as SubscriptionPurchaseV2;
+    if (Array.isArray(s.lineItems) && typeof s.lineItems[0]?.productId === 'string' && s.lineItems[0].productId) {
+      productId = s.lineItems[0].productId;
+    }
+    state = input.forceRevoke ? 'SUBSCRIPTION_STATE_REVOKED' : (typeof s.subscriptionState === 'string' ? s.subscriptionState : 'unknown');
     if (state === 'SUBSCRIPTION_STATE_EXPIRED' || state === 'SUBSCRIPTION_STATE_REVOKED' || state === 'SUBSCRIPTION_STATE_CANCELED') {
       revoked = true;
     }
-    orderId = s.latestOrderId ?? orderId;
-    accountHash = s.externalAccountIdentifiers?.obfuscatedExternalAccountId ?? accountHash;
+    orderId = typeof s.latestOrderId === 'string' ? s.latestOrderId : orderId;
+    accountHash =
+      typeof s.externalAccountIdentifiers?.obfuscatedExternalAccountId === 'string'
+        ? s.externalAccountIdentifiers.obfuscatedExternalAccountId
+        : accountHash;
     acknowledged = s.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED' || acknowledged;
   }
 
@@ -329,14 +374,19 @@ export async function revokeOrRefundPurchase(
   },
   deps: PlayBillingDeps,
 ): Promise<{ ok: true }> {
+  if (typeof input.purchaseToken !== 'string' || !PURCHASE_TOKEN_RE.test(input.purchaseToken)) {
+    throw new HttpError(400, 'INVALID_PURCHASE_TOKEN', 'Invalid purchase token.');
+  }
+  const pkg = requirePackageName(deps.packageName);
   const fetcher = deps.fetcher ?? fetch;
   const now = deps.now ?? Date.now();
   const accessToken = await getGoogleAccessToken(deps.serviceAccountJson, SCOPE, fetcher);
   const auth = { authorization: `Bearer ${accessToken}` };
-  const pkg = encodeURIComponent(deps.packageName);
 
   if (input.kind === 'product') {
-    if (!input.orderId) throw new HttpError(400, 'ORDER_ID_REQUIRED', 'orderId is required to refund a one-time product.');
+    if (typeof input.orderId !== 'string' || !ORDER_ID_RE.test(input.orderId)) {
+      throw new HttpError(400, 'ORDER_ID_REQUIRED', 'Valid orderId is required to refund a one-time product.');
+    }
     const res = await fetcher(`${API}/${pkg}/orders/${encodeURIComponent(input.orderId)}:refund?revoke=true`, {
       method: 'POST',
       headers: auth,

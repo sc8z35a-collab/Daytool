@@ -60,11 +60,18 @@ export class MemoryStorage implements Storage {
   async upsertDevice(device: DeviceRecord): Promise<void> {
     const key = `${device.userId}:${device.deviceId}`;
     const existing = this.devices.get(key);
-    this.devices.set(key, existing ? { ...existing, ...device, killed: existing.killed, createdAt: existing.createdAt } : device);
+    const clonedJwk: JsonWebKey = { ...device.publicKeyJwk };
+    this.devices.set(
+      key,
+      existing
+        ? { ...existing, ...device, publicKeyJwk: clonedJwk, killed: existing.killed, createdAt: existing.createdAt }
+        : { ...device, publicKeyJwk: clonedJwk },
+    );
   }
 
   async getDevice(userId: string, deviceId: string): Promise<DeviceRecord | null> {
-    return this.devices.get(`${userId}:${deviceId}`) ?? null;
+    const d = this.devices.get(`${userId}:${deviceId}`);
+    return d ? { ...d, publicKeyJwk: { ...d.publicKeyJwk } } : null;
   }
 
   async setDeviceKilled(userId: string, deviceId: string, killed: boolean): Promise<void> {
@@ -133,8 +140,10 @@ export class MemoryStorage implements Storage {
   }
 
   async listAudit(limit: number, chainKey?: string): Promise<AuditRow[]> {
+    const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 0;
+    if (safeLimit === 0) return [];
     const filtered = chainKey ? this.audit.filter((r) => r.chainKey === chainKey) : this.audit;
-    return filtered.slice(0, limit).map((r) => ({ ...r }));
+    return filtered.slice(0, safeLimit).map((r) => ({ ...r }));
   }
 
   async getAppConfig(): Promise<unknown | null> {
@@ -157,6 +166,7 @@ export class MemoryStorage implements Storage {
         ...existing,
         userId: purchase.userId ?? existing.userId,
         accountHash: purchase.accountHash || existing.accountHash,
+        productId: purchase.productId && purchase.productId !== 'unknown' ? purchase.productId : existing.productId,
         state: purchase.state,
         orderId: purchase.orderId ?? existing.orderId,
         acknowledged: purchase.acknowledged,

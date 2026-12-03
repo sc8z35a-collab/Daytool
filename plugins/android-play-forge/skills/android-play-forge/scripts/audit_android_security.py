@@ -26,6 +26,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -44,6 +45,8 @@ FLUTTER_DEFAULT_MIN_SDK = 24
 DEFAULT_EXCLUDES = ["**/templates/**", ".android-play-forge/**", "plugins/android-play-forge/**", "**/node_modules/**"]
 CODE_SUFFIXES = {".kt", ".java", ".dart", ".ts", ".tsx", ".js", ".mjs", ".cs", ".gd", ".cpp", ".cc", ".c", ".rs", ".swift"}
 PRERELEASE_VERSION_RE = re.compile(r"[\"'=:\s](\d+(?:\.\d+){1,3}-(?:alpha|beta|rc|dev|preview|eap|M)\d*[\w.-]*)[\"']?", re.IGNORECASE)
+XML_UNSAFE_DTD_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+NSC_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 SENSITIVE_PERMISSIONS = {
     "android.permission.READ_SMS", "android.permission.RECEIVE_SMS", "android.permission.SEND_SMS",
     "android.permission.READ_CALL_LOG", "android.permission.WRITE_CALL_LOG", "android.permission.PROCESS_OUTGOING_CALLS",
@@ -88,6 +91,8 @@ class Report:
 
 def read(path: Path) -> str:
     try:
+        if path.is_symlink():
+            return ""
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
@@ -104,19 +109,68 @@ def line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
+def _strip_hash_comments(text: str) -> str:
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        in_str: Optional[str] = None
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if in_str is not None:
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "#":
+                cut = idx
+                break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _write_text_atomic(target: Path, content: str) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def excluded(relpath: str, patterns: list[str]) -> bool:
     p = relpath.replace("\\", "/")
-    return any(fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(p + "/", pat) for pat in patterns)
+    for pat in patterns:
+        if fnmatch.fnmatch(p, pat) or fnmatch.fnmatch(p + "/", pat):
+            return True
+        if pat.startswith("**/"):
+            short = pat[3:]
+            if fnmatch.fnmatch(p, short) or fnmatch.fnmatch(p + "/", short):
+                return True
+    return False
 
 
 def walk(root: Path, patterns: list[str]) -> Iterable[Path]:
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         reldir = rel(root, Path(dirpath))
         prefix = "" if reldir in (".", "") else reldir + "/"
-        dirnames[:] = [d for d in dirnames if d not in guard.SKIP_DIRS and not excluded(prefix + d, patterns)]
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in guard.SKIP_DIRS and not Path(dirpath, d).is_symlink() and not excluded(prefix + d, patterns)
+        ]
         for fn in filenames:
             p = Path(dirpath, fn)
-            if not excluded(rel(root, p), patterns):
+            if not p.is_symlink() and not excluded(rel(root, p), patterns):
                 yield p
 
 
@@ -124,7 +178,8 @@ def find_app_modules(root: Path, patterns: list[str]) -> list[Path]:
     modules = []
     for p in walk(root, patterns):
         if p.name in ("build.gradle", "build.gradle.kts"):
-            for line in read(p).splitlines():
+            cleaned = guard._strip_c_comments(read(p))
+            for line in cleaned.splitlines():
                 # `apply false` only puts the plugin on the classpath (root build file), it is not an app module.
                 if re.search(r"com\.android\.application|libs\.plugins\.android\.application", line) and "apply false" not in line:
                     modules.append(p.parent)
@@ -149,42 +204,69 @@ def load_catalog(gradle_root: Path) -> dict[str, str]:
     try:
         import tomllib
 
-        return {k: str(v) for k, v in tomllib.loads(read(cat)).get("versions", {}).items()}
+        data = tomllib.loads(read(cat))
+        versions = data.get("versions") if isinstance(data, dict) else {}
+        return {k: str(v) for k, v in versions.items()} if isinstance(versions, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
 
 
+def _lookup_catalog_version(catalog: dict[str, str], accessor: str) -> Optional[str]:
+    if accessor in catalog:
+        return catalog[accessor]
+    kebab = accessor.replace(".", "-")
+    if kebab in catalog:
+        return catalog[kebab]
+    snake = accessor.replace(".", "_")
+    if snake in catalog:
+        return catalog[snake]
+    camel = "".join(part if i == 0 else part[:1].upper() + part[1:] for i, part in enumerate(accessor.split(".")))
+    return catalog.get(camel)
+
+
 def resolve_sdk(text: str, names: list[str], catalog: dict[str, str], flutter_default: Optional[int]) -> tuple[Optional[int], str]:
+    cleaned = guard._strip_c_comments(text)
     for name in names:
-        m = re.search(rf"\b{name}(?:Version)?\s*(?:=|\(|\s)\s*(\d{{2}})\b", text)
+        m = re.search(rf"\b{name}(?:Version)?\s*(?:=|\(|\s)\s*(\d+)\b", cleaned)
         if m:
             return int(m.group(1)), "literal"
-        m = re.search(rf"\b{name}(?:Version)?\s*=\s*libs\.versions\.(\w+)\.get\(\)", text)
-        if m and m.group(1) in catalog:
-            try:
-                return int(float(catalog[m.group(1)])), f"catalog:{m.group(1)}"
-            except ValueError:
-                pass
-        if re.search(rf"\b{name}(?:Version)?\s*=\s*flutter\.\w+", text) and flutter_default is not None:
+        m = re.search(rf"\b{name}(?:Version)?\s*=\s*libs\.versions\.([A-Za-z0-9_.]+)\.get\(\)", cleaned)
+        if m:
+            raw_ver = _lookup_catalog_version(catalog, m.group(1))
+            if raw_ver is not None:
+                try:
+                    return int(float(raw_ver)), f"catalog:{m.group(1)}"
+                except ValueError:
+                    pass
+        if re.search(rf"\b{name}(?:Version)?\s*=\s*flutter\.\w+", cleaned) and flutter_default is not None:
             return flutter_default, "flutter-default"
     return None, "unknown"
 
 
 def elf_min_load_align(data: bytes) -> Optional[int]:
-    if len(data) < 64 or data[:4] != b"\x7fELF":
+    if len(data) < 52 or data[:4] != b"\x7fELF":
         return None
-    is64 = data[4] == 2
-    endian = "<" if data[5] == 1 else ">"
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return None
+    is64 = ei_class == 2
+    if is64 and len(data) < 64:
+        return None
+    endian = "<" if ei_data == 1 else ">"
+    min_phent = 56 if is64 else 32
     if is64:
         phoff = struct.unpack_from(endian + "Q", data, 0x20)[0]
         phentsize, phnum = struct.unpack_from(endian + "HH", data, 0x36)
     else:
         phoff = struct.unpack_from(endian + "I", data, 0x1C)[0]
         phentsize, phnum = struct.unpack_from(endian + "HH", data, 0x2A)
+    if phentsize < min_phent or phoff >= len(data):
+        return None
     aligns = []
     for i in range(phnum):
         off = phoff + i * phentsize
-        if off + phentsize > len(data):
+        if off + min_phent > len(data):
             break
         p_type = struct.unpack_from(endian + "I", data, off)[0]
         if p_type != 1:  # PT_LOAD
@@ -229,7 +311,8 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
     sources = [build_file] + [p for p in (groot / "settings.gradle.kts", groot / "settings.gradle", groot / "build.gradle.kts", groot / "build.gradle", groot / "gradle" / "libs.versions.toml") if p.is_file()]
     pre = []
     for p in sources:
-        t = read(p)
+        raw_t = read(p)
+        t = _strip_hash_comments(raw_t) if p.suffix == ".toml" else guard._strip_c_comments(raw_t)
         for m in PRERELEASE_VERSION_RE.finditer(t):
             pre.append(f"{rel(root, p)}:{line_of(t, m.start())} {m.group(1)}")
     if pre:
@@ -248,11 +331,12 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
         report.add(f"resilience.shrink[{tag}]", "WARN", "release で shrinkResources が無効", "", loc_build, "MASVS-RESILIENCE-3", "isShrinkResources = true")
     for f in guard.scan_android_config(build, loc_build):
         report.add(f"resilience.{f.rule}[{tag}]", "FAIL" if f.severity == "block" else "WARN", f.message, "", f"{f.path}:{f.line}", "MASVS-RESILIENCE-1")
-    if re.search(r"GradleException|throw\s+GradleException|error\(", build) and re.search(r"release", build, re.IGNORECASE) and re.search(r"signing", build, re.IGNORECASE):
+    cleaned_build = guard._strip_c_comments(build)
+    if re.search(r"GradleException|throw\s+GradleException|error\(", cleaned_build) and re.search(r"release", cleaned_build, re.IGNORECASE) and re.search(r"signing", cleaned_build, re.IGNORECASE):
         report.add(f"resilience.strict_signing[{tag}]", "PASS", "署名情報が無いリリースビルドを失敗させる仕組みあり", "", loc_build, "MASVS-RESILIENCE-1")
     else:
         report.add(f"resilience.strict_signing[{tag}]", "WARN", "リリース署名の厳格化（署名情報不足でビルド失敗）が見当たらない", "", loc_build, "MASVS-RESILIENCE-1", "templates/android-build-config/app/build.gradle.kts の方式を採用")
-    if re.search(r"useLegacyPackaging\s*=\s*true", build):
+    if re.search(r"useLegacyPackaging\s*=\s*true", cleaned_build):
         report.add(f"sixteen_kb.legacy_packaging[{tag}]", "WARN", "useLegacyPackaging = true（.so が圧縮され 16 KB 整列されない）", "", loc_build, "MASVS-CODE-1", "useLegacyPackaging = false")
 
     # Manifest ------------------------------------------------------------------------------------
@@ -262,6 +346,9 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
         return
     mtext = read(manifest_path)
     loc_manifest = rel(root, manifest_path)
+    if XML_UNSAFE_DTD_RE.search(mtext):
+        report.add(f"platform.manifest[{tag}]", "FAIL", "AndroidManifest.xml に不正な DOCTYPE/ENTITY 宣言が含まれている", "", loc_manifest, "MASVS-CODE-1")
+        return
     try:
         mroot = ET.fromstring(mtext)
     except ET.ParseError as exc:
@@ -289,17 +376,25 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
 
         nsc_ref = a(app, "networkSecurityConfig")
         if nsc_ref and nsc_ref.startswith("@xml/"):
-            nsc_path = module / "src" / "main" / "res" / "xml" / (nsc_ref.split("/", 1)[1] + ".xml")
-            ntext = read(nsc_path)
-            loc_nsc = rel(root, nsc_path)
-            nfind = guard.scan_android_config(ntext, loc_nsc)
-            for f in nfind:
-                report.add(f"network.{f.rule}[{tag}]", "FAIL" if f.severity == "block" else "WARN", f.message, "", f"{f.path}:{f.line}", "MASVS-NETWORK-2" if "pin" in f.rule else "MASVS-NETWORK-1")
-            base = re.sub(r"<debug-overrides>[\s\S]*?</debug-overrides>", "", ntext)
-            if re.search(r'<certificates\s+src\s*=\s*"@raw/', base):
-                report.add(f"network.custom_trust_anchor[{tag}]", "WARN", "独自のトラストアンカーを使用（Android 17 ではこの接続に CT 検証が行われない）", "", loc_nsc, "MASVS-NETWORK-2", "独自 CA が不要ならシステム CA のみにする")
-            if not nfind:
-                report.add(f"network.nsc[{tag}]", "PASS", "Network Security Config: 平文禁止・ユーザー CA 不信頼・ピン無し", "", loc_nsc, "MASVS-NETWORK-1")
+            nsc_name = nsc_ref.split("/", 1)[1]
+            if not NSC_NAME_RE.match(nsc_name):
+                report.add(f"network.nsc[{tag}]", "FAIL", f"不正な networkSecurityConfig リソース名: {nsc_ref}", "", loc_manifest, "MASVS-NETWORK-1")
+            else:
+                nsc_path = module / "src" / "main" / "res" / "xml" / f"{nsc_name}.xml"
+                loc_nsc = rel(root, nsc_path)
+                if not nsc_path.is_file() or nsc_path.is_symlink():
+                    report.add(f"network.nsc[{tag}]", "FAIL", f"参照されている Network Security Config ファイルが見つからない: {nsc_ref}", "", loc_nsc, "MASVS-NETWORK-1", "res/xml に network_security_config.xml を作成する")
+                else:
+                    ntext = read(nsc_path)
+                    nfind = guard.scan_android_config(ntext, loc_nsc)
+                    for f in nfind:
+                        report.add(f"network.{f.rule}[{tag}]", "FAIL" if f.severity == "block" else "WARN", f.message, "", f"{f.path}:{f.line}", "MASVS-NETWORK-2" if "pin" in f.rule else "MASVS-NETWORK-1")
+                    xml_clean = guard._strip_xml_comments(ntext)
+                    base = re.sub(r"<debug-overrides\b[^>]*>[\s\S]*?</debug-overrides>", "", xml_clean)
+                    if re.search(r'<certificates\b[^>]*\bsrc\s*=\s*["\']@raw/', base):
+                        report.add(f"network.custom_trust_anchor[{tag}]", "WARN", "独自のトラストアンカーを使用（Android 17 ではこの接続に CT 検証が行われない）", "", loc_nsc, "MASVS-NETWORK-2", "独自 CA が不要ならシステム CA のみにする")
+                    if not nfind:
+                        report.add(f"network.nsc[{tag}]", "PASS", "Network Security Config: 平文禁止・ユーザー CA 不信頼・ピン無し", "", loc_nsc, "MASVS-NETWORK-1")
         else:
             status = "PASS" if (target or 0) >= 28 else "WARN"
             report.add(f"network.nsc[{tag}]", status, "Network Security Config 未設定（targetSdk 28+ の既定値は平文禁止・システム CA のみ）", "", loc_manifest, "MASVS-NETWORK-1", "明示的な network_security_config.xml を推奨")
@@ -314,12 +409,16 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
                 continue
             name = a(comp, "name") or "?"
             exported = a(comp, "exported")
-            permission = a(comp, "permission") or (a(comp, "readPermission") if kind == "provider" else None)
+            if kind == "provider":
+                # Provider requires either android:permission OR both readPermission and writePermission.
+                protected = bool(a(comp, "permission")) or (bool(a(comp, "readPermission")) and bool(a(comp, "writePermission")))
+            else:
+                protected = bool(a(comp, "permission"))
             launcher = any(
                 cat.get(ANDROID_NS + "name") == "android.intent.category.LAUNCHER"
                 for f in comp.findall("intent-filter") for cat in f.findall("category")
             )
-            if exported == "true" and not permission and not launcher:
+            if exported == "true" and not protected and not launcher:
                 exported_issues.append((kind, name))
         for kind, name in exported_issues:
             status = "FAIL" if kind == "provider" else "WARN"
@@ -336,7 +435,10 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
     bad_so = []
     for p in walk(module, patterns):
         if p.suffix == ".so":
-            data = p.read_bytes()
+            try:
+                data = p.read_bytes()
+            except OSError:
+                continue
             if len(data) < 5 or data[4] != 2:
                 continue  # 32-bit ELF: 16 KB pages exist only on 64-bit devices
             align = elf_min_load_align(data)
@@ -368,7 +470,7 @@ def audit_code(report: Report, root: Path, patterns: list[str]) -> None:
     for p in walk(root, patterns):
         relp = rel(root, p)
         if p.name == "AndroidManifest.xml":
-            if "android.hardware.npu" in read(p):
+            if "android.hardware.npu" in guard._strip_xml_comments(read(p)):
                 declares_npu = True
         if p.suffix in {".kts", ".gradle", ".toml"}:
             t = read(p)
@@ -376,7 +478,8 @@ def audit_code(report: Report, root: Path, patterns: list[str]) -> None:
                 uses_ml_npu = True
         if p.suffix not in CODE_SUFFIXES:
             continue
-        text = read(p)
+        raw_text = read(p)
+        text = guard._strip_c_comments(raw_text) if p.suffix != ".gd" else _strip_hash_comments(raw_text)
         flag_secure += text.count("FLAG_SECURE")
         if re.search(r"\bANeuralNetworks|CompiledModel|LiteRt", text):
             uses_ml_npu = True
@@ -469,8 +572,13 @@ def audit_licenses(report: Report, root: Path, patterns: list[str]) -> None:
                 lock = json.loads(read(p))
             except json.JSONDecodeError:
                 continue
-            for key, meta in (lock.get("packages") or {}).items():
-                lic = str((meta or {}).get("license") or "")
+            if not isinstance(lock, dict):
+                continue
+            packages = lock.get("packages")
+            if not isinstance(packages, dict):
+                continue
+            for key, meta in packages.items():
+                lic = str(meta.get("license") or "") if isinstance(meta, dict) else ""
                 if COPYLEFT_RE.search(lic) and "LGPL" not in lic.upper():
                     hits.append(f"{rel(root, p)} {key or '(root)'} {lic}")
     if hits:
@@ -627,14 +735,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--strict", action="store_true", help="exit 1 when any FAIL exists")
     args = parser.parse_args(argv)
 
+    if not args.project.is_dir():
+        print(f"audit: project directory not found: {args.project}", file=sys.stderr)
+        return 2
+
     report = run_audit(args.project, DEFAULT_EXCLUDES + args.exclude)
     md = to_markdown(report)
     if args.output:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(md, encoding="utf-8")
+        _write_text_atomic(args.output, md)
     if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps({**asdict(report), "summary": report.summary()}, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_text_atomic(args.json, json.dumps({**asdict(report), "summary": report.summary()}, ensure_ascii=False, indent=2))
     if not args.output:
         print(md)
     s = report.summary()

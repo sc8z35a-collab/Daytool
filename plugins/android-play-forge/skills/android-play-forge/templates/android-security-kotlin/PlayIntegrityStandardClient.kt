@@ -40,17 +40,23 @@ class PlayIntegrityStandardClient(
 
     suspend fun requestToken(requestHash: String): String {
         repeat(2) { attempt ->
+            val activeProvider = warmUp()
             try {
-                val token = warmUp().request(
+                val token = activeProvider.request(
                     StandardIntegrityManager.StandardIntegrityTokenRequest.builder()
                         .setRequestHash(requestHash)
                         .build(),
                 ).await()
                 return token.token()
             } catch (e: StandardIntegrityException) {
-                // The provider expires: re-prepare once, then surface the error.
-                if (e.errorCode == StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID && attempt == 0) {
-                    provider = null
+                val retryable = e.errorCode == StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID ||
+                    e.errorCode == StandardIntegrityErrorCode.CLIENT_TRANSIENT_ERROR
+                if (retryable && attempt == 0) {
+                    if (e.errorCode == StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID) {
+                        mutex.withLock {
+                            if (provider === activeProvider) provider = null
+                        }
+                    }
                 } else {
                     throw e
                 }
@@ -61,7 +67,7 @@ class PlayIntegrityStandardClient(
 
     companion object {
         fun requestHash(operation: String): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(operation.toByteArray())
+            val digest = MessageDigest.getInstance("SHA-256").digest(operation.toByteArray(Charsets.UTF_8))
             return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
         }
 
@@ -72,10 +78,14 @@ class PlayIntegrityStandardClient(
          * "signin|<nonce>|<deviceId>|" + canonical JSON of the public JWK (sorted keys crv, kty, x, y).
          */
         fun signInOperation(nonce: String, deviceId: String, publicJwk: JSONObject): String {
+            require(nonce.length in 16..128) { "nonce must be 16..128 characters" }
+            require(deviceId.length in 16..64) { "deviceId must be 16..64 characters" }
+            require(!publicJwk.has("d")) { "Public JWK must not include private key parameter 'd'" }
             val crv = publicJwk.getString("crv")
             val kty = publicJwk.getString("kty")
             val x = publicJwk.getString("x")
             val y = publicJwk.getString("y")
+            require(kty == "EC" && crv == "P-256") { "Device key must be an EC P-256 public JWK" }
             require(listOf(nonce, deviceId, crv, kty, x, y).all { JOSE_SAFE.matches(it) }) { "Unexpected characters in sign-in binding" }
             return "signin|$nonce|$deviceId|{\"crv\":\"$crv\",\"kty\":\"$kty\",\"x\":\"$x\",\"y\":\"$y\"}"
         }

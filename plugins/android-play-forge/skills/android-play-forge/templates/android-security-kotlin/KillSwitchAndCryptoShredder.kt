@@ -22,10 +22,11 @@ data class AppConfigDecision(
             val features = buildMap {
                 flags?.keys()?.forEach { key -> put(key, flags.optBoolean(key, false)) }
             }
+            val rawMessage = if (json.isNull("message")) null else json.optString("message").takeIf { it.isNotEmpty() }
             return AppConfigDecision(
                 update = json.optString("update", "none"),
                 killed = json.optBoolean("killed", false),
-                message = json.optString("message").takeIf { it.isNotEmpty() },
+                message = rawMessage,
                 features = features,
                 maintenance = json.optBoolean("maintenance", false),
                 minVersionCode = json.optInt("minVersionCode", 0),
@@ -44,14 +45,16 @@ data class AppConfigDecision(
  * keeps their work.
  */
 class KillSwitchAndCryptoShredder(
-    private val context: Context,
+    context: Context,
     private val crypto: StrongBoxCryptoStore,
     private val tokenStore: EncryptedTokenStore,
     private val audit: TamperEvidentAuditQueue,
     private val onReauthRequired: ((reason: String) -> Unit)? = null,
 ) {
-    private val prefs = context.getSharedPreferences("forge_remote_control", Context.MODE_PRIVATE)
-    private val sensitiveCacheDir = File(context.cacheDir, "forge_sensitive")
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("forge_remote_control", Context.MODE_PRIVATE)
+    private val sensitiveCacheDir = File(appContext.cacheDir, "forge_sensitive")
+    private val shredLock = Any()
 
     /** Persist the last server decision so kill/forced-update rules also apply offline. */
     fun rememberDecision(raw: JSONObject) {
@@ -66,7 +69,7 @@ class KillSwitchAndCryptoShredder(
 
     /** Call only after POST /v1/auth/google succeeds with the newly generated device public key. */
     fun clearReauthRequired() {
-        prefs.edit().putBoolean("reauth_required", false).apply()
+        prefs.edit().putBoolean("reauth_required", false).commit()
     }
 
     fun onRiskAssessed(assessment: RiskAssessment) {
@@ -74,23 +77,26 @@ class KillSwitchAndCryptoShredder(
         if (assessment.level == RiskLevel.HIGH) shredCredentials("rasp_high:" + assessment.signals.firstOrNull().orEmpty())
     }
 
-    /** Call when the server answers DEVICE_BLOCKED / REFRESH_TOKEN_REUSED / REFRESH_TOKEN_REVOKED. */
+    /** Call when the server answers DEVICE_BLOCKED / UNKNOWN_DEVICE / REFRESH_TOKEN_REUSED / REFRESH_TOKEN_REVOKED. */
     fun onServerRevocation(code: String) {
-        if (code in setOf("DEVICE_BLOCKED", "REFRESH_TOKEN_REUSED", "REFRESH_TOKEN_REVOKED")) shredCredentials("server:$code")
+        if (code in setOf("DEVICE_BLOCKED", "UNKNOWN_DEVICE", "REFRESH_TOKEN_REUSED", "REFRESH_TOKEN_REVOKED")) {
+            shredCredentials("server:$code")
+        }
     }
 
-    @Synchronized
     fun shredCredentials(reason: String) {
-        tokenStore.clear()
-        crypto.deleteKey(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS)
-        crypto.deleteKey(StrongBoxCryptoStore.DEVICE_SIGN_ALIAS)
-        sensitiveCacheDir.deleteRecursively()
-        prefs.edit()
-            .putLong("shredded_at", System.currentTimeMillis())
-            .putString("shred_reason", reason)
-            .putBoolean("reauth_required", true)
-            .apply()
-        audit.enqueue("credentials_shredded", mapOf("reason" to reason))
+        synchronized(shredLock) {
+            runCatching { tokenStore.clear() }
+            runCatching { crypto.deleteKey(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS) }
+            runCatching { crypto.deleteKey(StrongBoxCryptoStore.DEVICE_SIGN_ALIAS) }
+            runCatching { sensitiveCacheDir.deleteRecursively() }
+            prefs.edit()
+                .putLong("shredded_at", System.currentTimeMillis())
+                .putString("shred_reason", reason)
+                .putBoolean("reauth_required", true)
+                .commit()
+            runCatching { audit.enqueue("credentials_shredded", mapOf("reason" to reason)) }
+        }
         onReauthRequired?.invoke(reason)
     }
 

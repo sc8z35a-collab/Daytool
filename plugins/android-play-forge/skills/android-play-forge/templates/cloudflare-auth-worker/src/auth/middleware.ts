@@ -12,8 +12,8 @@ export interface AuthContext {
 /** Bearer access token + DPoP proof bound to the registered device key. */
 export async function authenticate(request: Request, env: Env, storage: Storage, nowSeconds?: number): Promise<AuthContext> {
   const authz = request.headers.get('authorization') ?? '';
-  const match = /^Bearer\s+([A-Za-z0-9._~-]+)$/.exec(authz);
-  if (!match?.[1]) throw new HttpError(401, 'UNAUTHENTICATED', 'Missing bearer token.');
+  const match = /^Bearer\s+([A-Za-z0-9._~-]+)$/i.exec(authz);
+  if (!match?.[1] || match[1].length > 8192) throw new HttpError(401, 'UNAUTHENTICATED', 'Missing bearer token.');
   const token = match[1];
 
   const claims = await verifyAccessToken(token, signingKeysFromEnv(env), env.API_ISSUER || 'android-play-forge', nowSeconds);

@@ -38,7 +38,7 @@ interface DeviceProofSigner {
  * Keys are non-exportable; StrongBox falls back to TEE when the device has none.
  */
 class StrongBoxCryptoStore(
-    private val context: Context,
+    context: Context,
     override val deviceId: String,
 ) : DeviceProofSigner {
 
@@ -49,13 +49,15 @@ class StrongBoxCryptoStore(
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val GCM_IV_BYTES = 12
         private const val GCM_TAG_BITS = 128
+        private const val GCM_TAG_BYTES = GCM_TAG_BITS / 8
     }
 
+    private val appContext = context.applicationContext
     private val keyStore: KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
 
     val hasStrongBox: Boolean
         get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-            context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+            appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
 
     fun hasDeviceSigningKey(): Boolean = keyStore.containsAlias(DEVICE_SIGN_ALIAS)
 
@@ -103,7 +105,7 @@ class StrongBoxCryptoStore(
     }
 
     fun decrypt(alias: String, blob: ByteArray, aad: ByteArray? = null): ByteArray {
-        require(blob.size > GCM_IV_BYTES) { "Ciphertext too short" }
+        require(blob.size >= GCM_IV_BYTES + GCM_TAG_BYTES) { "Ciphertext too short" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, ensureAesKey(alias), GCMParameterSpec(GCM_TAG_BITS, blob, 0, GCM_IV_BYTES))
         aad?.let { cipher.updateAAD(it) }
@@ -111,6 +113,7 @@ class StrongBoxCryptoStore(
     }
 
     /** Crypto-shredding primitive: data encrypted with a deleted key becomes unrecoverable. */
+    @Synchronized
     fun deleteKey(alias: String) {
         if (keyStore.containsAlias(alias)) keyStore.deleteEntry(alias)
     }
@@ -140,11 +143,13 @@ class StrongBoxCryptoStore(
     }
 
     private fun unsigned32(value: BigInteger): ByteArray {
+        require(value.signum() >= 0) { "Coordinate/scalar must be non-negative" }
         val bytes = value.toByteArray()
         return when {
             bytes.size == 32 -> bytes
-            bytes.size > 32 -> bytes.copyOfRange(bytes.size - 32, bytes.size)
-            else -> ByteArray(32 - bytes.size) + bytes
+            bytes.size == 33 && bytes[0] == 0.toByte() -> bytes.copyOfRange(1, 33)
+            bytes.size < 32 -> ByteArray(32 - bytes.size) + bytes
+            else -> throw IllegalArgumentException("Integer exceeds 32 bytes")
         }
     }
 
@@ -157,8 +162,10 @@ class StrongBoxCryptoStore(
         val seqLen = if ((seqLenByte and 0x80) != 0) {
             val numBytes = seqLenByte and 0x7F
             require(numBytes in 1..2 && i + numBytes <= der.size) { "Invalid DER length" }
+            require(der[i].toInt() != 0) { "Non-canonical DER length leading zero" }
             var acc = 0
             repeat(numBytes) { acc = (acc shl 8) or (der[i++].toInt() and 0xFF) }
+            require(acc >= 0x80) { "Non-canonical DER long-form length" }
             acc
         } else {
             seqLenByte
@@ -171,7 +178,16 @@ class StrongBoxCryptoStore(
             require(len in 1..33 && i + len <= der.size) { "Invalid DER integer length: $len" }
             val v = der.copyOfRange(i, i + len)
             i += len
-            return unsigned32(BigInteger(1, v))
+            require((v[0].toInt() and 0x80) == 0) { "Negative DER integer" }
+            if (v.size > 1 && v[0] == 0.toByte()) {
+                require((v[1].toInt() and 0x80) != 0) { "Non-minimal DER integer leading zero" }
+            }
+            if (v.size == 33) {
+                require(v[0] == 0.toByte()) { "33-byte DER integer missing leading zero sign byte" }
+            }
+            val bi = BigInteger(1, v)
+            require(bi.signum() > 0) { "Zero ECDSA signature component" }
+            return unsigned32(bi)
         }
         val r = readInt()
         val s = readInt()
@@ -185,32 +201,40 @@ class StrongBoxCryptoStore(
 
 /** Stores access/refresh tokens encrypted with forge.token.wrap under files/forge_secure/ (excluded from backup). */
 class EncryptedTokenStore(context: Context, private val crypto: StrongBoxCryptoStore) {
-    private val file = File(File(context.filesDir, "forge_secure").apply { mkdirs() }, "session.bin")
-    private val aad = "forge-session-v1".toByteArray()
+    private val dir = File(context.applicationContext.filesDir, "forge_secure").apply { mkdirs() }
+    private val file = File(dir, "session.bin")
+    private val tmpFile = File(dir, "session.bin.tmp")
+    private val aad = "forge-session-v1".toByteArray(Charsets.UTF_8)
 
     @Synchronized
     fun write(session: JSONObject) {
-        val tmp = File(file.parentFile, "session.bin.tmp")
-        val ciphertext = crypto.encrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, session.toString().toByteArray(), aad)
-        FileOutputStream(tmp).use { out ->
-            out.write(ciphertext)
-            out.flush()
-            out.fd.sync()
-        }
-        if (!tmp.renameTo(file)) {
-            file.delete()
-            check(tmp.renameTo(file)) { "Failed to atomically replace session store" }
+        dir.mkdirs()
+        val ciphertext = crypto.encrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, session.toString().toByteArray(Charsets.UTF_8), aad)
+        try {
+            FileOutputStream(tmpFile).use { out ->
+                out.write(ciphertext)
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmpFile.renameTo(file)) {
+                file.delete()
+                check(tmpFile.renameTo(file)) { "Failed to atomically replace session store" }
+            }
+        } catch (err: Exception) {
+            tmpFile.delete()
+            throw err
         }
     }
 
     @Synchronized
     fun read(): JSONObject? = runCatching {
         if (!file.isFile) return null
-        JSONObject(String(crypto.decrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, file.readBytes(), aad)))
+        JSONObject(String(crypto.decrypt(StrongBoxCryptoStore.TOKEN_WRAP_ALIAS, file.readBytes(), aad), Charsets.UTF_8))
     }.getOrNull()
 
     @Synchronized
     fun clear() {
+        tmpFile.delete()
         file.delete()
     }
 }
