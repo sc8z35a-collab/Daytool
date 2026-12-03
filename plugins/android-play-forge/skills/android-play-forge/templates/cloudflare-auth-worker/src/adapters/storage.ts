@@ -179,10 +179,18 @@ export class D1Storage implements Storage {
       .bind(userId, deviceId)
       .first<Row>();
     if (!row) return null;
+    let publicKeyJwk: JsonWebKey;
+    try {
+      const parsed = JSON.parse(str(row, 'public_key_jwk')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      publicKeyJwk = parsed as JsonWebKey;
+    } catch {
+      return null;
+    }
     return {
       userId: str(row, 'user_id'),
       deviceId: str(row, 'device_id'),
-      publicKeyJwk: JSON.parse(str(row, 'public_key_jwk')) as JsonWebKey,
+      publicKeyJwk,
       riskLevel: (str(row, 'risk_level') || 'low') as DeviceRecord['riskLevel'],
       killed: Number(row.killed ?? 0) === 1,
       createdAt: Number(row.created_at),
@@ -243,11 +251,14 @@ export class D1Storage implements Storage {
       .run();
   }
 
-  async consumeOnce(key: string, expiresAt: number, _now: number): Promise<boolean> {
-    // Expired rows are pruned by the daily Cron trigger (pruneExpired) instead of random hot-path DELETEs.
+  async consumeOnce(key: string, expiresAt: number, now: number): Promise<boolean> {
+    // Allow re-use only after expiry even before the daily Cron prune runs; active nonces conflict safely.
     const res = await this.db
-      .prepare('INSERT INTO used_nonces (nonce_key, expires_at) VALUES (?1, ?2) ON CONFLICT(nonce_key) DO NOTHING')
-      .bind(key, expiresAt)
+      .prepare(
+        `INSERT INTO used_nonces (nonce_key, expires_at) VALUES (?1, ?2)
+         ON CONFLICT(nonce_key) DO UPDATE SET expires_at = excluded.expires_at WHERE used_nonces.expires_at < ?3`,
+      )
+      .bind(key, expiresAt, now)
       .run();
     return (res.meta.changes ?? 0) === 1;
   }
@@ -273,9 +284,11 @@ export class D1Storage implements Storage {
   }
 
   async listAudit(limit: number, chainKey?: string): Promise<AuditRow[]> {
+    const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.min(10_000, Math.floor(limit))) : 0;
+    if (safeLimit === 0) return [];
     const res = chainKey
-      ? await this.db.prepare('SELECT * FROM audit_log WHERE chain_key = ?1 ORDER BY seq ASC LIMIT ?2').bind(chainKey, limit).all<Row>()
-      : await this.db.prepare('SELECT * FROM audit_log ORDER BY seq ASC LIMIT ?1').bind(limit).all<Row>();
+      ? await this.db.prepare('SELECT * FROM audit_log WHERE chain_key = ?1 ORDER BY seq ASC LIMIT ?2').bind(chainKey, safeLimit).all<Row>()
+      : await this.db.prepare('SELECT * FROM audit_log ORDER BY seq ASC LIMIT ?1').bind(safeLimit).all<Row>();
     return (res.results ?? []).map((r) => ({
       seq: Number(r.seq),
       chainKey: str(r, 'chain_key') || 'global',
@@ -290,7 +303,12 @@ export class D1Storage implements Storage {
 
   async getAppConfig(): Promise<unknown | null> {
     const row = await this.db.prepare('SELECT config_json FROM app_config WHERE id = 1').first<Row>();
-    return row ? (JSON.parse(str(row, 'config_json')) as unknown) : null;
+    if (!row) return null;
+    try {
+      return JSON.parse(str(row, 'config_json')) as unknown;
+    } catch {
+      return null;
+    }
   }
 
   async putAppConfig(config: unknown, now: number): Promise<void> {
@@ -313,6 +331,7 @@ export class D1Storage implements Storage {
          ON CONFLICT(purchase_token) DO UPDATE SET
            user_id = COALESCE(excluded.user_id, purchases.user_id),
            account_hash = CASE WHEN excluded.account_hash != '' THEN excluded.account_hash ELSE purchases.account_hash END,
+           product_id = CASE WHEN excluded.product_id != '' AND excluded.product_id != 'unknown' THEN excluded.product_id ELSE purchases.product_id END,
            state = excluded.state,
            order_id = COALESCE(excluded.order_id, purchases.order_id),
            acknowledged = excluded.acknowledged,

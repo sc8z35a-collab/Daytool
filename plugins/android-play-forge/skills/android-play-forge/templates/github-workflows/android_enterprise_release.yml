@@ -134,7 +134,7 @@ jobs:
           TARGETS=()
           [ -f reports/sbom.cdx.json ] && TARGETS+=(-L reports/sbom.cdx.json)
           [ -f pubspec.lock ] && TARGETS+=(-L pubspec.lock)
-          for lock in $(git ls-files '*package-lock.json'); do TARGETS+=(-L "$lock"); done
+          while IFS= read -r -d '' lock; do TARGETS+=(-L "$lock"); done < <(git ls-files -z '*package-lock.json')
           if [ ${#TARGETS[@]} -eq 0 ]; then echo "No lockfile/SBOM to scan"; exit 0; fi
           "$(go env GOPATH)/bin/osv-scanner" scan source "${TARGETS[@]}"
 
@@ -188,10 +188,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${INPUT_VERSION_CODE}" ]]; then
-            if ! [[ "${INPUT_VERSION_CODE}" =~ ^[0-9]+$ ]] || (( INPUT_VERSION_CODE < 1 || INPUT_VERSION_CODE > 2100000000 )); then
-              echo "::error::version_code must be an integer between 1 and 2100000000."; exit 1
+            if ! [[ "${INPUT_VERSION_CODE}" =~ ^[1-9][0-9]{0,9}$ ]] || (( 10#${INPUT_VERSION_CODE} < 1 || 10#${INPUT_VERSION_CODE} > 2100000000 )); then
+              echo "::error::version_code must be a decimal integer (no leading zeros) between 1 and 2100000000."; exit 1
             fi
-            VC="${INPUT_VERSION_CODE}"
+            VC="$(( 10#${INPUT_VERSION_CODE} ))"
           else
             # Monotonic UTC-minute counter (epoch minutes - 29,000,000 -> ~890,000 in late 2026, max 2,100,000,000).
             # Never resets even if the workflow file is renamed or the repository is recreated.
@@ -215,6 +215,9 @@ jobs:
           umask 077
           KS="${RUNNER_TEMP}/upload.keystore"
           ALIAS="${ANDROID_KEY_ALIAS:-upload}"
+          if ! [[ "${ALIAS}" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+            echo "::error::ANDROID_KEY_ALIAS must match ^[A-Za-z0-9._-]{1,64}$."; exit 1
+          fi
           if [[ -z "${ANDROID_KEYSTORE_PASSWORD}" || ${#ANDROID_KEYSTORE_PASSWORD} -lt 16 ]]; then
             echo "::error::Secret ANDROID_KEYSTORE_PASSWORD (16+ chars) is required."; exit 1
           fi
@@ -236,8 +239,9 @@ jobs:
               -validity 10000 -storepass:env ANDROID_KEYSTORE_PASSWORD -keypass:env ANDROID_KEYSTORE_PASSWORD \
               -dname "CN=Upload Key, O=App Owner, C=JP" >/dev/null 2>&1
             base64 -w 0 "${KS}" > "${RUNNER_TEMP}/release_keystore_base64.txt"
-            gpg --batch --yes --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 \
-              --passphrase-fd 3 3<<<"${KEYSTORE_ARTIFACT_PASSPHRASE}" \
+            printf '%s' "${KEYSTORE_ARTIFACT_PASSPHRASE}" | gpg --batch --yes --pinentry-mode loopback \
+              --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 \
+              --passphrase-fd 0 \
               --output "${RUNNER_TEMP}/release_keystore_base64.txt.gpg" \
               "${RUNNER_TEMP}/release_keystore_base64.txt"
             shred -u "${RUNNER_TEMP}/release_keystore_base64.txt" 2>/dev/null || rm -f "${RUNNER_TEMP}/release_keystore_base64.txt"
@@ -313,7 +317,10 @@ jobs:
           flutter pub get
           mkdir -p dist
           DEFINE_ARGS=()
-          if [ -n "${FORGE_DART_DEFINE_FILE}" ] && [ -f "${FORGE_DART_DEFINE_FILE}" ]; then
+          if [ -n "${FORGE_DART_DEFINE_FILE}" ]; then
+            if [ ! -f "${FORGE_DART_DEFINE_FILE}" ]; then
+              echo "::error::Configured FORGE_DART_DEFINE_FILE does not exist: ${FORGE_DART_DEFINE_FILE}"; exit 1
+            fi
             DEFINE_ARGS+=(--dart-define-from-file="${FORGE_DART_DEFINE_FILE}")
           fi
           if [[ "${FORMAT}" == "apk" || "${FORMAT}" == "both" ]]; then
@@ -329,11 +336,16 @@ jobs:
       - name: Verify 16 KB alignment, signature and write checksums
         run: |
           set -euo pipefail
+          ARTIFACTS=()
           for f in dist/*.apk dist/*.aab; do
             [ -e "$f" ] || continue
+            ARTIFACTS+=("$(basename "$f")")
             bash .android-play-forge/scripts/verify_16kb_and_signing.sh "$f" | tee -a "$GITHUB_STEP_SUMMARY"
           done
-          (cd dist && sha256sum ./*.apk ./*.aab 2>/dev/null > SHA256SUMS.txt || true)
+          if [ ${#ARTIFACTS[@]} -eq 0 ]; then
+            echo "::error::No release APK/AAB artifacts found in dist/ to verify."; exit 1
+          fi
+          (cd dist && sha256sum "${ARTIFACTS[@]}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

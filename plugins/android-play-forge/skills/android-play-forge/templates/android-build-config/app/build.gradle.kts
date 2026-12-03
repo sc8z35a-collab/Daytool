@@ -1,4 +1,6 @@
 import java.io.FileInputStream
+import java.net.URI
+import java.util.Locale
 import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -23,6 +25,20 @@ val keyProperties = Properties().apply {
 fun signingValue(env: String, prop: String): String =
     System.getenv(env)?.trim().takeUnless { it.isNullOrEmpty() } ?: keyProperties.getProperty(prop)?.trim().orEmpty()
 
+fun escapeBuildConfigString(value: String): String = buildString {
+    append('"')
+    for (ch in value) {
+        when (ch) {
+            '\\' -> append("\\\\")
+            '"' -> append("\\\"")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            else -> append(ch)
+        }
+    }
+    append('"')
+}
+
 val releaseStorePath = signingValue("ANDROID_KEYSTORE_PATH", "storeFile")
 val releaseStorePassword = signingValue("ANDROID_KEYSTORE_PASSWORD", "storePassword")
 val releaseKeyAlias = signingValue("ANDROID_KEY_ALIAS", "keyAlias").ifEmpty { "upload" }
@@ -32,7 +48,9 @@ val releaseStoreFile = releaseStorePath.takeIf { it.isNotEmpty() }?.let { p ->
 }
 val hasReleaseSigning = releaseStoreFile?.isFile == true && releaseStorePassword.isNotEmpty()
 val releaseRequested = gradle.startParameter.taskNames.any { t ->
-    t.lowercase().let { it.contains("release") && !it.contains("debug") }
+    val lower = t.lowercase(Locale.ROOT)
+    val shortName = lower.substringAfterLast(':')
+    shortName in setOf("build", "assemble", "bundle") || (lower.contains("release") && !lower.contains("debug"))
 }
 if (releaseRequested && !hasReleaseSigning) {
     throw GradleException(
@@ -47,6 +65,13 @@ val forgeApiBaseUrl = forgeProperty("forge.apiBaseUrl")
 val forgeGoogleWebClientId = forgeProperty("forge.googleWebClientId")
 val forgeCloudProjectNumber = forgeProperty("forge.cloudProjectNumber").toLongOrNull() ?: 0L
 val forgeRequiresBackend = forgeProperty("forge.requiresBackend").ifEmpty { "true" }.equals("true", ignoreCase = true)
+val forgeVersionCodeRaw = forgeProperty("forge.versionCode")
+val forgeVersionCode = if (forgeVersionCodeRaw.isEmpty()) {
+    1
+} else {
+    forgeVersionCodeRaw.toIntOrNull()?.takeIf { it in 1..2_100_000_000 }
+        ?: throw GradleException("forge.versionCode must be an integer in 1..2100000000 (got '$forgeVersionCodeRaw').")
+}
 
 if (releaseRequested) {
     val invalidPlaceholders = listOf(forgeApiBaseUrl, forgeGoogleWebClientId).any { it.contains("{{") || it.contains("}}") }
@@ -54,8 +79,13 @@ if (releaseRequested) {
         throw GradleException("Unresolved {{...}} placeholder detected in forge.* Gradle properties.")
     }
     if (forgeRequiresBackend) {
-        if (!forgeApiBaseUrl.startsWith("https://")) {
-            throw GradleException("Release build requires -Pforge.apiBaseUrl=https://... (set -Pforge.requiresBackend=false for 100% offline apps).")
+        val parsedApiUri = runCatching { URI(forgeApiBaseUrl) }.getOrNull()
+        val validApiHttps = parsedApiUri != null &&
+            parsedApiUri.scheme.equals("https", ignoreCase = true) &&
+            !parsedApiUri.host.isNullOrBlank() &&
+            parsedApiUri.userInfo == null
+        if (!validApiHttps) {
+            throw GradleException("Release build requires valid -Pforge.apiBaseUrl=https://<host>... (set -Pforge.requiresBackend=false for 100% offline apps).")
         }
         if (forgeGoogleWebClientId.isEmpty()) {
             throw GradleException("Release build requires -Pforge.googleWebClientId=... (Web OAuth Client ID).")
@@ -82,11 +112,11 @@ android {
         applicationId = "com.example.forge" // {{APPLICATION_ID}}
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = forgeProperty("forge.versionCode").toIntOrNull() ?: 1
+        versionCode = forgeVersionCode
         versionName = forgeProperty("forge.versionName").ifEmpty { "1.0.0" }
 
-        buildConfigField("String", "API_BASE_URL", "\"$forgeApiBaseUrl\"")
-        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$forgeGoogleWebClientId\"")
+        buildConfigField("String", "API_BASE_URL", escapeBuildConfigString(forgeApiBaseUrl))
+        buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", escapeBuildConfigString(forgeGoogleWebClientId))
         buildConfigField("long", "CLOUD_PROJECT_NUMBER", "${forgeCloudProjectNumber}L")
     }
 

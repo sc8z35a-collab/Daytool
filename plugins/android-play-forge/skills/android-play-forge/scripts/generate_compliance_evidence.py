@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -43,6 +45,7 @@ CONTROLS: list[tuple[str, str, str, str, str, tuple[str, ...]]] = [
 
 # Controls whose audit rules only report problems: no finding means "no risky pattern found".
 NEGATIVE_CHECK_CONTROLS = {"C-07", "C-09"}
+SEVERITY_ORDER = {"FAIL": 0, "WARN": 1, "INFO": 2, "PASS": 3}
 
 HUMAN_CONTROLS = [
     ("H-01", "実行時の動的テスト（MASTG の動的テスト、侵入テスト、改ざん耐性の実機確認）", "MASVS 全般", "A.8.29", "CC7.1"),
@@ -56,32 +59,71 @@ HUMAN_CONTROLS = [
 ]
 
 
+def _md_cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def evaluate(checks: list[dict], prefixes: tuple[str, ...]) -> tuple[str, list[dict]]:
-    related = [c for c in checks if any(c["id"].startswith(p) for p in prefixes)]
+    related = [
+        c for c in checks
+        if isinstance(c, dict) and isinstance(c.get("id"), str) and any(c["id"].startswith(p) for p in prefixes)
+    ]
+    related.sort(key=lambda c: (SEVERITY_ORDER.get(str(c.get("status", "")), 99), str(c.get("id", ""))))
     if not related:
         return "📝", related
-    statuses = {c["status"] for c in related}
+    statuses = {c.get("status") for c in related}
     if "FAIL" in statuses:
         return "❌", related
     if "WARN" in statuses:
         return "⚠️", related
-    return "✅", related
+    if "PASS" in statuses:
+        return "✅", related
+    return "📝", related
 
 
 def build(project: Path, audit_json: Optional[Path]) -> str:
-    if audit_json and audit_json.is_file():
+    if audit_json is not None:
+        if not audit_json.is_file():
+            raise FileNotFoundError(f"--audit-json file does not exist: {audit_json}")
         data = json.loads(audit_json.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+            raise ValueError(f"Malformed audit JSON (expected object with 'checks' list): {audit_json}")
     else:
+        if not project.is_dir():
+            raise FileNotFoundError(f"--project directory does not exist: {project}")
         rep = audit.run_audit(project, audit.DEFAULT_EXCLUDES)
         data = {**audit.asdict(rep), "summary": rep.summary()}
-    checks = data["checks"]
+    checks = [c for c in data["checks"] if isinstance(c, dict)]
+    summary = data.get("summary")
+    if not isinstance(summary, dict):
+        summary = {k: sum(1 for c in checks if c.get("status") == k) for k in ("FAIL", "WARN", "PASS", "INFO")}
     now = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
 
     lines = [
         "# 適合証跡マトリクス（MASVS v2.1 / Google Play MASA / ISO/IEC 27001:2022 / SOC 2）",
         "",
-        f"- 対象: `{data['project']}` / 生成: {now} / 監査: {data.get('generated_at', '')}",
-        f"- 監査結果: FAIL {data['summary']['FAIL']} / WARN {data['summary']['WARN']} / PASS {data['summary']['PASS']} / INFO {data['summary']['INFO']}",
+        f"- 対象: `{_md_cell(str(data.get('project', project)))}` / 生成: {now} / 監査: {_md_cell(str(data.get('generated_at', '')))}",
+        f"- 監査結果: FAIL {summary.get('FAIL', 0)} / WARN {summary.get('WARN', 0)} / PASS {summary.get('PASS', 0)} / INFO {summary.get('INFO', 0)}",
         "",
         "> これは第三者認証ではありません。審査機関・監査人・App Defense Alliance 認定ラボへ提出する技術的証跡の整理です。",
         "> ✅ 自動確認済み / ⚠️ 要確認 / ❌ 要対応 / 📝 自動では確認できない（人の証跡が必要）",
@@ -96,7 +138,14 @@ def build(project: Path, audit_json: Optional[Path]) -> str:
         if not related and cid in NEGATIVE_CHECK_CONTROLS:
             mark, evidence = "✅", "危険なパターンの検出なし（静的解析）"
         else:
-            evidence = "<br>".join(f"{c['status']} `{c['id']}`" + (f" → `{c['location']}`" if c.get("location") else "") for c in related[:4]) or "該当する監査項目なし"
+            shown = [
+                f"{_md_cell(str(c.get('status', '')))} `{_md_cell(str(c.get('id', '')))}`"
+                + (f" → `{_md_cell(str(c['location']))}`" if c.get("location") else "")
+                for c in related[:4]
+            ]
+            if len(related) > 4:
+                shown.append(f"… (+{len(related) - 4})")
+            evidence = "<br>".join(shown) or "該当する監査項目なし"
         lines.append(f"| {cid} | {title} | {masvs} | {iso} | {soc} | {mark} | {evidence} |")
 
     lines += [
@@ -119,11 +168,12 @@ def build(project: Path, audit_json: Optional[Path]) -> str:
     for hid, title, masvs, iso, soc in HUMAN_CONTROLS:
         lines.append(f"| {hid} | {title} | {masvs} | {iso} | {soc} | {examples[hid]} |")
 
-    fails = [c for c in checks if c["status"] == "FAIL"]
+    fails = [c for c in checks if c.get("status") == "FAIL"]
     lines += ["", "## 3. 要対応（FAIL）", ""]
     if fails:
         for c in fails:
-            lines.append(f"- `{c['id']}` {c['title']} — {c.get('remediation') or c.get('detail') or ''}")
+            rem = _md_cell(str(c.get("remediation") or c.get("detail") or ""))
+            lines.append(f"- `{_md_cell(str(c.get('id', '')))}` {_md_cell(str(c.get('title', '')))} — {rem}")
     else:
         lines.append("- なし")
     lines += [
@@ -143,9 +193,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--audit-json", type=Path, help="reuse an existing audit_android_security.py --json report")
     args = parser.parse_args(argv)
-    md = build(args.project.resolve(), args.audit_json)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(md, encoding="utf-8")
+    try:
+        md = build(args.project.resolve(), args.audit_json)
+        _write_text_atomic(args.output, md)
+    except (FileNotFoundError, ValueError, json.JSONDecodeError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"evidence written: {args.output}")
     return 0
 

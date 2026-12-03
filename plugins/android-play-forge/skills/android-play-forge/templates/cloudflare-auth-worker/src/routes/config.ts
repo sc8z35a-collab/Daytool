@@ -34,8 +34,17 @@ export async function handleAppConfig(
   userId: string | null,
   preloadedConfig?: AppConfig,
 ): Promise<Response> {
-  const versionCode = Number.parseInt(request.headers.get('x-app-version-code') ?? '0', 10);
-  if (!Number.isFinite(versionCode) || versionCode < 0) throw new HttpError(400, 'INVALID_VERSION', 'x-app-version-code header required.');
+  const rawVersion = request.headers.get('x-app-version-code');
+  let versionCode = 0;
+  if (rawVersion !== null) {
+    if (!/^\d{1,10}$/.test(rawVersion.trim())) {
+      throw new HttpError(400, 'INVALID_VERSION', 'x-app-version-code must be a non-negative integer.');
+    }
+    versionCode = Number.parseInt(rawVersion.trim(), 10);
+  }
+  if (!Number.isSafeInteger(versionCode) || versionCode < 0) {
+    throw new HttpError(400, 'INVALID_VERSION', 'x-app-version-code header required.');
+  }
   const config = preloadedConfig ?? (await loadAppConfig(deps));
   const decision = await evaluateForClient(config, versionCode, userId);
   return jsonResponse(
@@ -53,8 +62,10 @@ export async function handleAppConfig(
 
 function requireAdmin(request: Request, deps: Deps): void {
   const expected = deps.env.ADMIN_TOKEN;
-  const presented = (request.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
-  if (!expected || expected.length < 32 || !timingSafeEqual(presented, expected)) {
+  const authz = request.headers.get('authorization') ?? '';
+  const match = /^Bearer\s+(\S+)$/i.exec(authz);
+  const presented = match?.[1] ?? '';
+  if (!expected || expected.length < 32 || !presented || !timingSafeEqual(presented, expected)) {
     throw new HttpError(401, 'ADMIN_UNAUTHORIZED', 'Admin token required.');
   }
 }
@@ -73,17 +84,25 @@ export async function handleAdminPutConfig(request: Request, deps: Deps): Promis
 /** Operator endpoint: block a device or revoke every session of a user (incident containment). */
 export async function handleAdminContain(request: Request, deps: Deps): Promise<Response> {
   requireAdmin(request, deps);
-  const body = await readJson<{ userId?: string; deviceId?: string; action?: 'kill_device' | 'revoke_user' }>(request);
+  const body = await readJson<{ userId?: unknown; deviceId?: unknown; action?: unknown }>(request);
   const now = deps.nowSeconds();
-  if (body.action === 'kill_device' && body.userId && body.deviceId) {
+  if (
+    body.action === 'kill_device' &&
+    typeof body.userId === 'string' && body.userId.length > 0 &&
+    typeof body.deviceId === 'string' && body.deviceId.length > 0
+  ) {
     await deps.storage.setDeviceKilled(body.userId, body.deviceId, true);
     await deps.storage.revokeAllForUser(body.userId, 'device_killed', now);
-  } else if (body.action === 'revoke_user' && body.userId) {
+  } else if (body.action === 'revoke_user' && typeof body.userId === 'string' && body.userId.length > 0) {
     await deps.storage.revokeAllForUser(body.userId, 'admin_revoke', now);
   } else {
     throw new HttpError(400, 'INVALID_REQUEST', 'action + userId (+ deviceId) required.');
   }
-  await appendAudit(deps.storage, { actor: 'admin', action: `contain_${body.action}`, detail: { userId: body.userId, deviceId: body.deviceId } });
+  await appendAudit(deps.storage, {
+    actor: 'admin',
+    action: `contain_${body.action}`,
+    detail: { userId: body.userId, deviceId: typeof body.deviceId === 'string' ? body.deviceId : null },
+  });
   deps.telemetry.log('security', 'containment', { action: body.action });
   return jsonResponse({ ok: true });
 }

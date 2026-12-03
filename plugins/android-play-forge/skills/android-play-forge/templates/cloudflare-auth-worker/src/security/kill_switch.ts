@@ -35,27 +35,61 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   disabledRoutes: [],
 };
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
 export function parseAppConfig(raw: unknown): AppConfig {
-  const c = (raw ?? {}) as Partial<AppConfig>;
-  const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+  const c = (isPlainObject(raw) ? raw : {}) as Partial<AppConfig>;
+  const nonNegInt = (v: unknown, d: number) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 ? v : d);
   const features: Record<string, FeatureFlag> = {};
-  for (const [name, f] of Object.entries((c.features ?? {}) as Record<string, Partial<FeatureFlag>>)) {
-    features[name] = {
-      enabled: f.enabled === true,
-      ...(typeof f.rollout === 'number' ? { rollout: Math.min(1, Math.max(0, f.rollout)) } : {}),
-      ...(typeof f.minVersionCode === 'number' ? { minVersionCode: f.minVersionCode } : {}),
-    };
+  if (isPlainObject(c.features)) {
+    for (const [name, rawFlag] of Object.entries(c.features)) {
+      if (!isPlainObject(rawFlag)) continue;
+      const f = rawFlag as Partial<FeatureFlag>;
+      features[name] = {
+        enabled: f.enabled === true,
+        ...(typeof f.rollout === 'number' && Number.isFinite(f.rollout)
+          ? { rollout: Math.min(1, Math.max(0, f.rollout)) }
+          : {}),
+        ...(typeof f.minVersionCode === 'number' && Number.isInteger(f.minVersionCode) && f.minVersionCode >= 0
+          ? { minVersionCode: f.minVersionCode }
+          : {}),
+      };
+    }
   }
+  const disabledRoutes = Array.isArray(c.disabledRoutes)
+    ? c.disabledRoutes.filter(
+        (v): v is string =>
+          typeof v === 'string' &&
+          v.length > 1 &&
+          v.startsWith('/') &&
+          v !== '/v1' &&
+          v !== '/v1/' &&
+          !v.startsWith('/v1/admin') &&
+          !'/v1/admin/app-config'.startsWith(v),
+      )
+    : [];
+  const maintenance = isPlainObject(c.maintenance)
+    ? {
+        active: c.maintenance.active === true,
+        ...(typeof c.maintenance.message === 'string' && c.maintenance.message
+          ? { message: c.maintenance.message }
+          : {}),
+      }
+    : undefined;
   return {
     schema: 1,
-    minVersionCode: num(c.minVersionCode, DEFAULT_APP_CONFIG.minVersionCode),
-    latestVersionCode: num(c.latestVersionCode, DEFAULT_APP_CONFIG.latestVersionCode),
+    minVersionCode: nonNegInt(c.minVersionCode, DEFAULT_APP_CONFIG.minVersionCode),
+    latestVersionCode: nonNegInt(c.latestVersionCode, DEFAULT_APP_CONFIG.latestVersionCode),
     updatePolicy: c.updatePolicy === 'none' || c.updatePolicy === 'forced' ? c.updatePolicy : 'soft',
-    killedVersionCodes: Array.isArray(c.killedVersionCodes) ? c.killedVersionCodes.filter((v): v is number => typeof v === 'number') : [],
+    killedVersionCodes: Array.isArray(c.killedVersionCodes)
+      ? c.killedVersionCodes.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0)
+      : [],
     ...(typeof c.killMessage === 'string' ? { killMessage: c.killMessage } : {}),
     features,
-    disabledRoutes: Array.isArray(c.disabledRoutes) ? c.disabledRoutes.filter((v): v is string => typeof v === 'string') : [],
-    ...(c.maintenance && typeof c.maintenance === 'object' ? { maintenance: { active: c.maintenance.active === true, ...(c.maintenance.message ? { message: String(c.maintenance.message) } : {}) } } : {}),
+    disabledRoutes,
+    ...(maintenance ? { maintenance } : {}),
   };
 }
 
@@ -98,7 +132,8 @@ export async function evaluateForClient(config: AppConfig, versionCode: number, 
 }
 
 export function isRouteDisabled(config: AppConfig, path: string): boolean {
-  return config.disabledRoutes.some((prefix) => path.startsWith(prefix));
+  if (path.startsWith('/v1/admin/')) return false;
+  return config.disabledRoutes.some((prefix) => prefix.length > 1 && prefix.startsWith('/') && path.startsWith(prefix));
 }
 
 /**
@@ -110,13 +145,17 @@ export class CircuitBreaker {
   private total = 0;
   private windowStart = 0;
   private openedAt: number | null = null;
+  private readonly threshold: number;
+  private readonly minRequests: number;
+  private readonly windowMs: number;
+  private readonly coolDownMs: number;
 
-  constructor(
-    private readonly threshold = 0.5,
-    private readonly minRequests = 20,
-    private readonly windowMs = 60_000,
-    private readonly coolDownMs = 30_000,
-  ) {}
+  constructor(threshold = 0.5, minRequests = 20, windowMs = 60_000, coolDownMs = 30_000) {
+    this.threshold = Number.isFinite(threshold) && threshold > 0 && threshold <= 1 ? threshold : 0.5;
+    this.minRequests = Number.isFinite(minRequests) && minRequests >= 1 ? Math.floor(minRequests) : 20;
+    this.windowMs = Number.isFinite(windowMs) && windowMs >= 1 ? Math.floor(windowMs) : 60_000;
+    this.coolDownMs = Number.isFinite(coolDownMs) && coolDownMs >= 0 ? Math.floor(coolDownMs) : 30_000;
+  }
 
   canPass(now = Date.now()): boolean {
     if (this.openedAt === null) return true;

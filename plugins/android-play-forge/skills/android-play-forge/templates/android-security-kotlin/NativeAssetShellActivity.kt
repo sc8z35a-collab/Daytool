@@ -49,6 +49,9 @@ open class NativeAssetShellActivity : ComponentActivity() {
         const val APP_ORIGIN = "https://$APP_HOST"
         const val ENTRY_URL = "$APP_ORIGIN/assets/www/index.html"
 
+        private const val MAX_BRIDGE_MESSAGE_CHARS = 64 * 1024
+        private val SAFE_HOST_RE = Regex("^[a-z0-9.-]+$")
+
         private val MIME_BY_EXT = mapOf(
             "html" to "text/html",
             "htm" to "text/html",
@@ -89,10 +92,17 @@ open class NativeAssetShellActivity : ComponentActivity() {
     protected open val allowedExternalApiOrigins: Set<String> = emptySet()
 
     private val normalizedApiOrigins: Set<String> by lazy {
-        allowedExternalApiOrigins
-            .map { it.trim().trimEnd('/').lowercase(Locale.ROOT) }
-            .filter { it.startsWith("https://") }
-            .toSet()
+        allowedExternalApiOrigins.mapNotNull { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it == ';' || it == ',' }) return@mapNotNull null
+            val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return@mapNotNull null
+            if (!parsed.scheme.equals("https", ignoreCase = true)) return@mapNotNull null
+            if (!parsed.userInfo.isNullOrEmpty() || !parsed.query.isNullOrEmpty() || !parsed.fragment.isNullOrEmpty()) return@mapNotNull null
+            if (!parsed.path.isNullOrEmpty() && parsed.path != "/") return@mapNotNull null
+            val host = parsed.host?.lowercase(Locale.ROOT) ?: return@mapNotNull null
+            if (!SAFE_HOST_RE.matches(host)) return@mapNotNull null
+            originOf(parsed)
+        }.toSet()
     }
 
     private val assetLoader by lazy {
@@ -117,6 +127,10 @@ open class NativeAssetShellActivity : ComponentActivity() {
             domStorageEnabled = true
             allowFileAccess = false
             allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             javaScriptCanOpenWindowsAutomatically = false
             setSupportMultipleWindows(false)
@@ -144,13 +158,31 @@ open class NativeAssetShellActivity : ComponentActivity() {
         if (savedInstanceState == null) webView.loadUrl(ENTRY_URL) else webView.restoreState(savedInstanceState)
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::webView.isInitialized) webView.onResume()
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) webView.onPause()
+        super.onPause()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        if (::webView.isInitialized) webView.saveState(outState)
     }
 
     override fun onDestroy() {
-        webView.destroy()
+        if (::webView.isInitialized) {
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+                runCatching { WebViewCompat.removeWebMessageListener(webView, "ForgeBridge") }
+            }
+            webView.stopLoading()
+            (webView.parent as? android.view.ViewGroup)?.removeView(webView)
+            webView.removeAllViews()
+            webView.destroy()
+        }
         super.onDestroy()
     }
 
@@ -164,8 +196,10 @@ open class NativeAssetShellActivity : ComponentActivity() {
      * Extend with save/load (encrypted with StrongBoxCryptoStore DATA_WRAP_ALIAS), purchases, sign-in.
      */
     protected open fun onBridgeMessage(view: WebView, message: WebMessageCompat, sourceOrigin: Uri, isMainFrame: Boolean, reply: JavaScriptReplyProxy) {
-        if (!isMainFrame || sourceOrigin.toString().trimEnd('/') != APP_ORIGIN) return
-        val json = runCatching { JSONObject(message.data ?: return) }.getOrNull() ?: return
+        if (!isMainFrame || originOf(sourceOrigin) != APP_ORIGIN) return
+        val raw = message.data ?: return
+        if (raw.length > MAX_BRIDGE_MESSAGE_CHARS) return
+        val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         when (json.optString("type")) {
             "haptic" -> view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
             "ping" -> reply.postMessage(JSONObject().put("type", "pong").toString())
@@ -218,10 +252,13 @@ open class NativeAssetShellActivity : ComponentActivity() {
     private inner class ShellWebViewClient : WebViewClient() {
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val url = request.url
-            if (url.scheme.equals("https", ignoreCase = true) && url.host.equals(APP_HOST, ignoreCase = true)) {
-                return assetLoader.shouldInterceptRequest(url) ?: emptyResponse(404, "Not Found")
+            if (url.userInfo != null) {
+                return emptyResponse(403, "Forbidden")
             }
             val origin = originOf(url)
+            if (origin == APP_ORIGIN) {
+                return assetLoader.shouldInterceptRequest(url) ?: emptyResponse(404, "Not Found")
+            }
             if (origin != null && origin in normalizedApiOrigins) {
                 return null // Allow explicitly whitelisted HTTPS API origin only.
             }
@@ -231,7 +268,8 @@ open class NativeAssetShellActivity : ComponentActivity() {
 
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val url = request.url
-            if (url.host.equals(APP_HOST, ignoreCase = true) && url.scheme.equals("https", ignoreCase = true)) return false
+            if (url.userInfo != null) return true
+            if (originOf(url) == APP_ORIGIN) return false
             if (url.scheme.equals("https", ignoreCase = true)) {
                 runCatching { startActivity(Intent(Intent.ACTION_VIEW, url).addCategory(Intent.CATEGORY_BROWSABLE)) }
             }
@@ -246,7 +284,8 @@ open class NativeAssetShellActivity : ComponentActivity() {
     ) : WebViewAssetLoader.PathHandler {
         override fun handle(path: String): WebResourceResponse? {
             val response = delegate.handle(path) ?: return null
-            val ext = path.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val fileName = path.substringAfterLast('/')
+            val ext = if ('.' in fileName) fileName.substringAfterLast('.').lowercase(Locale.ROOT) else ""
             MIME_BY_EXT[ext]?.let { response.mimeType = it }
             response.responseHeaders = (response.responseHeaders ?: emptyMap()) + mapOf(
                 "Content-Security-Policy" to cspHeader,

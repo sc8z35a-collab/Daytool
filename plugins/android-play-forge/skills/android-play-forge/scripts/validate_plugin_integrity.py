@@ -19,11 +19,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import py_compile
 import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 from typing import Optional
 
@@ -54,20 +54,42 @@ class Result:
         self.passed.append(msg)
 
 
+def _unquote(value: str) -> str:
+    s = value.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+
+def _is_within_root(root: Path, candidate: Path) -> bool:
+    try:
+        resolved_root = root.resolve()
+        resolved_cand = candidate.resolve()
+        return resolved_cand == resolved_root or resolved_root in resolved_cand.parents
+    except OSError:
+        return False
+
+
 def parse_frontmatter(text: str) -> Optional[dict[str, str]]:
-    if not text.startswith("---\n"):
+    normalized = text.replace("\r\n", "\n")
+    if not normalized.startswith("---\n"):
         return None
-    end = text.find("\n---", 4)
-    if end < 0:
+    lines = normalized.split("\n")
+    end_idx: Optional[int] = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
         return None
     data: dict[str, str] = {}
-    for line in text[4:end].splitlines():
+    for line in lines[1:end_idx]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if ":" not in line:
             return None
         key, value = line.split(":", 1)
-        data[key.strip()] = value.strip().strip('"').strip("'")
+        data[key.strip()] = _unquote(value)
     return data
 
 
@@ -75,7 +97,7 @@ def parse_simple_yaml(text: str) -> dict[str, dict[str, str]]:
     """Two-level `section:\\n  key: value` YAML (enough for agents/openai.yaml)."""
     out: dict[str, dict[str, str]] = {}
     section: Optional[str] = None
-    for raw in text.splitlines():
+    for raw in text.replace("\r\n", "\n").splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         if not raw.startswith(" "):
@@ -83,7 +105,7 @@ def parse_simple_yaml(text: str) -> dict[str, dict[str, str]]:
             out[section] = {}
         elif section is not None and ":" in raw:
             key, value = raw.strip().split(":", 1)
-            out[section][key.strip()] = value.strip().strip('"').strip("'")
+            out[section][key.strip()] = _unquote(value)
     return out
 
 
@@ -102,15 +124,18 @@ def check_manifests(root: Path, r: Result) -> Optional[str]:
         return None
     try:
         plugin = json.loads(plugin_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, OSError) as exc:
         r.error(f"plugin.json が不正な JSON: {exc}")
         return None
-    version = plugin.get("version", "")
+    if not isinstance(plugin, dict):
+        r.error("plugin.json のルートは JSON オブジェクトである必要がある")
+        return None
+    version = plugin.get("version", "") if isinstance(plugin.get("version"), str) else ""
     if plugin.get("name") != SKILL_DIR_NAME:
         r.error(f"plugin.json name が {SKILL_DIR_NAME} ではない: {plugin.get('name')}")
     if not SEMVER.match(version):
         r.error(f"plugin.json version が semver ではない: {version}")
-    if not plugin.get("description"):
+    if not isinstance(plugin.get("description"), str) or not plugin.get("description"):
         r.error("plugin.json description が空")
     if plugin.get("license") != "MIT":
         r.warn("plugin.json license が MIT ではない")
@@ -119,10 +144,14 @@ def check_manifests(root: Path, r: Result) -> Optional[str]:
     if market_path.is_file():
         try:
             market = json.loads(market_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, OSError) as exc:
             r.error(f"marketplace.json が不正な JSON: {exc}")
             return version
-        entries = [p for p in market.get("plugins", []) if p.get("name") == SKILL_DIR_NAME]
+        if not isinstance(market, dict):
+            r.error("marketplace.json のルートは JSON オブジェクトである必要がある")
+            return version
+        raw_plugins = market.get("plugins")
+        entries = [p for p in raw_plugins if isinstance(p, dict) and p.get("name") == SKILL_DIR_NAME] if isinstance(raw_plugins, list) else []
         if not entries:
             r.error("marketplace.json に android-play-forge のエントリがない")
         else:
@@ -131,7 +160,8 @@ def check_manifests(root: Path, r: Result) -> Optional[str]:
                 r.error(f"marketplace.json の version {entry['version']} が plugin.json {version} と不一致")
             if entry.get("source") not in ("./", "."):
                 r.warn(f"marketplace.json の source が './' ではない: {entry.get('source')}")
-        meta_version = (market.get("metadata") or {}).get("version")
+        meta = market.get("metadata")
+        meta_version = meta.get("version") if isinstance(meta, dict) else None
         if meta_version and meta_version != version:
             r.error(f"marketplace.json metadata.version {meta_version} が plugin.json {version} と不一致")
         r.ok("marketplace.json OK")
@@ -167,7 +197,7 @@ def check_skill(skill_dir: Path, r: Result) -> None:
     mentioned = set(re.findall(r"`((?:references|scripts|templates)/[A-Za-z0-9_./-]+)`", body))
     for item in sorted(mentioned):
         target = skill_dir / item.rstrip("/")
-        if not target.exists():
+        if not _is_within_root(skill_dir, target) or not target.exists():
             r.error(f"SKILL.md が存在しないファイルを参照: {item}")
     refs = sorted(p.name for p in (skill_dir / "references").glob("*.md"))
     if len(refs) != 9:
@@ -201,18 +231,38 @@ def check_hooks(root: Path, r: Result) -> None:
         return
     try:
         hooks = json.loads(hooks_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, OSError) as exc:
         r.error(f"hooks.json が不正な JSON: {exc}")
         return
+    if not isinstance(hooks, dict):
+        r.error("hooks.json のルートは JSON オブジェクトである必要がある")
+        return
+    hook_map = hooks.get("hooks")
+    if hook_map is not None and not isinstance(hook_map, dict):
+        r.error("hooks.json の hooks フィールドはオブジェクトである必要がある")
+        return
     count = 0
-    for event, groups in (hooks.get("hooks") or {}).items():
+    for event, groups in (hook_map or {}).items():
+        if not isinstance(groups, list):
+            r.error(f"hooks.json ({event}) のグループ一覧が配列ではない")
+            continue
         for group in groups:
-            for hook in group.get("hooks", []):
+            if not isinstance(group, dict):
+                continue
+            sub_hooks = group.get("hooks")
+            if not isinstance(sub_hooks, list):
+                continue
+            for hook in sub_hooks:
+                if not isinstance(hook, dict):
+                    continue
                 cmd = hook.get("command", "")
+                if not isinstance(cmd, str):
+                    continue
                 count += 1
                 for path in re.findall(r"\$\{CLAUDE_PLUGIN_ROOT\}/([^\"'\s]+)", cmd):
-                    if not (root / path).is_file():
-                        r.error(f"hooks.json ({event}) が存在しないファイルを参照: {path}")
+                    target = root / path
+                    if not _is_within_root(root, target) or target.is_symlink() or not target.is_file():
+                        r.error(f"hooks.json ({event}) がプラグイン外のパスまたは存在しないファイルを参照: {path}")
     r.ok(f"hooks.json OK（{count} 個のフック）")
 
 
@@ -235,16 +285,25 @@ def check_agents(root: Path, r: Result) -> None:
 def check_links(root: Path, r: Result) -> None:
     broken = 0
     for md in root.rglob("*.md"):
-        if any(part in guard.SKIP_DIRS for part in md.parts):
+        if any(part in guard.SKIP_DIRS for part in md.parts) or md.is_symlink():
             continue
-        text = FENCE_RE.sub("", md.read_text(encoding="utf-8"))
+        try:
+            raw = md.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            broken += 1
+            r.error(f"Markdown 読み込みエラー: {md.relative_to(root)}: {exc}")
+            continue
+        text = FENCE_RE.sub("", raw)
         for target in LINK_RE.findall(text):
             if re.match(r"^(?:https?:|mailto:|#)", target) or target.startswith("<"):
                 continue
-            path = target.split("#", 1)[0]
-            if path and not (md.parent / path).exists():
+            raw_path = urllib.parse.unquote(target.split("#", 1)[0].split("?", 1)[0])
+            if not raw_path:
+                continue
+            resolved_target = md.parent / raw_path
+            if not _is_within_root(root, resolved_target) or not resolved_target.exists():
                 broken += 1
-                r.error(f"リンク切れ: {md.relative_to(root)} → {target}")
+                r.error(f"リンク切れまたはプラグイン外参照: {md.relative_to(root)} → {target}")
     if not broken:
         r.ok("Markdown の相対リンクはすべて有効")
 
@@ -257,14 +316,22 @@ def check_layout_rules(root: Path, layout: str, r: Result) -> None:
             if (root / name).exists():
                 r.error(f"Claude Code パッケージのルートに {name} を置かない")
     for py in root.rglob("*.py"):
-        if any(part in guard.SKIP_DIRS for part in py.parts):
+        if any(part in guard.SKIP_DIRS for part in py.parts) or py.is_symlink():
             continue
         try:
-            py_compile.compile(str(py), doraise=True, cfile=None)
-        except py_compile.PyCompileError as exc:
-            r.error(f"Python の構文エラー: {py.relative_to(root)}: {exc.msg}")
+            # Pure in-memory syntax check: avoids creating __pycache__/*.pyc inside plugin trees.
+            compile(py.read_text(encoding="utf-8"), str(py), "exec")
+        except (SyntaxError, ValueError, OSError, UnicodeDecodeError) as exc:
+            r.error(f"Python の構文エラー: {py.relative_to(root)}: {exc}")
     for sh in root.rglob("*.sh"):
-        if not sh.read_text(encoding="utf-8").startswith("#!"):
+        if any(part in guard.SKIP_DIRS for part in sh.parts) or sh.is_symlink():
+            continue
+        try:
+            first_line = sh.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            r.error(f"シェルスクリプト読み込みエラー: {sh.relative_to(root)}: {exc}")
+            continue
+        if not first_line.startswith("#!"):
             r.error(f"シェルスクリプトに shebang がない: {sh.relative_to(root)}")
     findings = [f for f in guard.scan_tree(root) if f.severity == "block"]
     for f in findings:
@@ -286,7 +353,11 @@ def run_claude_cli(root: Path, r: Result) -> None:
     if not claude:
         r.warn("claude CLI が見つからないため `claude plugin validate --strict` は未実行")
         return
-    proc = subprocess.run([claude, "plugin", "validate", "--strict", str(root)], capture_output=True, text=True, timeout=120)
+    try:
+        proc = subprocess.run([claude, "plugin", "validate", "--strict", str(root)], capture_output=True, text=True, timeout=120)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        r.error(f"claude plugin validate --strict 実行失敗: {exc}")
+        return
     if proc.returncode == 0:
         r.ok("claude plugin validate --strict: 合格")
     else:

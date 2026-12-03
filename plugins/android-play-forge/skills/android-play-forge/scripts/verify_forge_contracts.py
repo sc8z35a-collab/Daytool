@@ -154,8 +154,16 @@ def check_contracts(plugin_root: Path, skill_dir: Path, r: ContractRunner) -> No
     # 6. CI workflow & Renovate hardening
     ci_yml = read_text(ci_dir / "android_enterprise_release.yml")
     renovate = read_text(ci_dir / "renovate.json")
-    uses_refs = re.findall(r"uses:\s*([^\s#]+)", ci_yml)
-    unpinned = [u for u in uses_refs if not re.search(r"@[0-9a-f]{40}$", u)]
+    uses_refs: list[str] = []
+    for raw_line in ci_yml.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code_part = raw_line.split("#", 1)[0]
+        m_uses = re.search(r"(?:^|[\s-])uses:\s*(['\"]?)([^'\"\s]+)\1(?:\s|$)", code_part)
+        if m_uses:
+            uses_refs.append(m_uses.group(2))
+    unpinned = [u for u in uses_refs if not re.search(r"@[0-9a-fA-F]{40}$", u)]
     r.check(
         len(uses_refs) >= 6 and not unpinned,
         "contract.ci_actions_pinned_to_40char_sha",
@@ -202,14 +210,20 @@ android {
         "tool_name": "Bash",
         "tool_input": {"command": "keytool -genkeypair -keystore app/upload.keystore -storepass supersecret123456"},
     })
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPT_DIR / "guard_security_edit.py"), "--hook", "pre"],
-        input=bash_payload,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    r.check(proc.returncode == 2, "contract.guard_bash_hook_blocks_repo_keystore", f"Expected exit 2, got {proc.returncode}")
+    guard_script = skill_dir / "scripts" / "guard_security_edit.py"
+    if not guard_script.is_file():
+        guard_script = SCRIPT_DIR / "guard_security_edit.py"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(guard_script), "--hook", "pre"],
+            input=bash_payload,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        r.check(proc.returncode == 2, "contract.guard_bash_hook_blocks_repo_keystore", f"Expected exit 2, got {proc.returncode}")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        r.check(False, "contract.guard_bash_hook_blocks_repo_keystore", f"Failed to execute guard_security_edit.py: {exc}")
 
     # 8. Setup guide, completion form & Japanese commercial law template completeness
     setup_md = read_text(ref_dir / "07-web-console-setup-guide.md")
@@ -237,6 +251,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     plugin_root = args.plugin_root.resolve()
+    if not plugin_root.is_dir():
+        print(f"error: --plugin-root does not exist or is not a directory: {plugin_root}", file=sys.stderr)
+        return 2
     skill_dir = plugin_root / "skills" / "android-play-forge"
     if not skill_dir.is_dir():
         # Fallback when invoked from .android-play-forge/scripts inside a generated project

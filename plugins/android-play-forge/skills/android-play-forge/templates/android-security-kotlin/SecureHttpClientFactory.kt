@@ -29,6 +29,7 @@ import java.util.concurrent.TimeUnit
  *    never leak to third-party hosts.
  */
 object SecureHttpClientFactory {
+    private val HOST_RE = Regex("^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$")
 
     fun create(
         signer: DeviceProofSigner,
@@ -38,6 +39,7 @@ object SecureHttpClientFactory {
     ): OkHttpClient {
         val normalizedHosts = allowedApiHosts.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
         require(normalizedHosts.isNotEmpty()) { "allowedApiHosts must contain at least one API host" }
+        require(normalizedHosts.all { HOST_RE.matches(it) }) { "allowedApiHosts entries must be bare hostnames (no scheme, path, or port)" }
 
         val builder = OkHttpClient.Builder()
             .connectionSpecs(listOf(ConnectionSpec.RESTRICTED_TLS))
@@ -46,7 +48,8 @@ object SecureHttpClientFactory {
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .callTimeout(45, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
+            // Disable automatic connection retries so single-use DPoP-Proof jti values are never replayed.
+            .retryOnConnectionFailure(false)
             .addInterceptor(DeviceProofInterceptor(signer, normalizedHosts, accessToken))
 
         when {
@@ -70,12 +73,12 @@ object SecureHttpClientFactory {
             .put("htu", htu)
             .put("iat", nowSeconds)
             .put("jti", UUID.randomUUID().toString())
-        if (accessToken != null) {
-            payload.put("ath", b64url(sha256(accessToken.toByteArray())))
+        if (!accessToken.isNullOrEmpty()) {
+            payload.put("ath", b64url(sha256(accessToken.toByteArray(Charsets.UTF_8))))
         }
         val header = JSONObject().put("typ", "dpop+jwt").put("alg", "ES256").put("kid", signer.deviceId)
-        val signingInput = "${b64url(header.toString().toByteArray())}.${b64url(payload.toString().toByteArray())}"
-        return "$signingInput.${b64url(signer.signEs256(signingInput.toByteArray()))}"
+        val signingInput = "${b64url(header.toString().toByteArray(Charsets.UTF_8))}.${b64url(payload.toString().toByteArray(Charsets.UTF_8))}"
+        return "$signingInput.${b64url(signer.signEs256(signingInput.toByteArray(Charsets.UTF_8)))}"
     }
 
     private fun defaultPort(scheme: String): Int = if (scheme == "https") 443 else 80
@@ -104,7 +107,10 @@ class DeviceProofInterceptor(
             )
         }
 
-        val token = accessToken() ?: return chain.proceed(original)
+        val token = accessToken()?.trim()
+        if (token.isNullOrEmpty()) {
+            return chain.proceed(original.newBuilder().removeHeader("Authorization").build())
+        }
         val proof = SecureHttpClientFactory.createDpopProof(signer, original.method, url, token)
         return chain.proceed(
             original.newBuilder()
