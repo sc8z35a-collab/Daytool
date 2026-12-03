@@ -307,18 +307,28 @@ class _PassSecretDisplayState extends State<PassSecretDisplay> with WidgetsBindi
               if (widget.maxChars != null)
                 Text('$n/${widget.maxChars}', style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, color: DaytoolColors.inkMuted)),
               const SizedBox(width: 6),
-              GestureDetector(
+              Listener(
                 behavior: HitTestBehavior.opaque,
-                onTapDown: (_) {
+                onPointerDown: (_) {
                   if (widget.buffer.isNotEmpty) setState(() => _peek = true);
                 },
-                onTapUp: (_) => setState(() => _peek = false),
-                onTapCancel: () => setState(() => _peek = false),
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: Tooltip(
-                    message: '押している間だけ表示',
-                    child: Icon(peeking ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18, color: DaytoolColors.inkSecondary),
+                onPointerUp: (_) => setState(() => _peek = false),
+                onPointerCancel: (_) => setState(() => _peek = false),
+                child: Semantics(
+                  button: true,
+                  label: '押している間だけ表示',
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Tooltip(
+                      message: '押している間だけ表示',
+                      triggerMode: TooltipTriggerMode.manual,
+                      child: Icon(
+                        peeking ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                        key: const ValueKey('pass_secret_peek_btn'),
+                        size: 18,
+                        color: DaytoolColors.inkSecondary,
+                      ),
+                    ),
                   ),
                 ),
               ),

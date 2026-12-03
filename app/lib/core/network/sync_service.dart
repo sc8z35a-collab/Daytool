@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 
@@ -88,6 +89,10 @@ class SyncService {
   /// [AppDatabase.syncBatchLimit] rows per table and pulls one delta page).
   static const int maxRoundsPerSync = 10;
 
+  /// Conservative UTF-8 JSON body budget (safely below Worker's 512 KiB limit).
+  static const int maxSyncRequestBytes = 400 * 1024;
+  static const int _maxClientFutureSkewMs = 60000;
+
   final _controller = StreamController<SyncStatusState>.broadcast();
   StreamSubscription<List<ConnectivityResult>>? _connSub;
 
@@ -102,6 +107,9 @@ class SyncService {
   DateTime? _lastAttemptAt;
   Timer? _trailingSyncTimer;
 
+  int _monitorEpoch = 0;
+  int _stateVersion = 0;
+
   SyncStatusState get state => _state;
   Stream<SyncStatusState> get stream => _controller.stream;
 
@@ -114,44 +122,80 @@ class SyncService {
   }
 
   Future<void>? _startMonitoringInFlight;
+  bool? _startMonitoringInFlightAutoSync;
+  int _startMonitoringInFlightEpoch = 0;
 
   Future<void> startMonitoring({bool autoSync = true}) {
     if (_disposed) return Future<void>.value();
     final existing = _startMonitoringInFlight;
-    if (existing != null) return existing;
-    final next = _startMonitoringInternal(autoSync: autoSync);
+    if (existing != null &&
+        _startMonitoringInFlightAutoSync == autoSync &&
+        _startMonitoringInFlightEpoch == _monitorEpoch) {
+      return existing;
+    }
+    final epoch = ++_monitorEpoch;
+    final next = _startMonitoringInternal(autoSync: autoSync, monitorEpoch: epoch);
     _startMonitoringInFlight = next;
+    _startMonitoringInFlightAutoSync = autoSync;
+    _startMonitoringInFlightEpoch = epoch;
     return next.whenComplete(() {
       if (identical(_startMonitoringInFlight, next)) {
         _startMonitoringInFlight = null;
+        _startMonitoringInFlightAutoSync = null;
       }
     });
   }
 
-  Future<void> _startMonitoringInternal({required bool autoSync}) async {
-    if (_disposed) return;
+  /// Stops background connectivity monitoring & trailing timers and clears user-specific
+  /// sync status upon sign-out or security token quarantine.
+  Future<void> resetForSignOut() async {
+    _monitorEpoch++;
+    _stateVersion++;
+    _startMonitoringInFlight = null;
+    _startMonitoringInFlightAutoSync = null;
+    _trailingSyncTimer?.cancel();
+    _trailingSyncTimer = null;
+    _rerunRequested = false;
+    _rerunForce = false;
+    _lastAttemptAt = null;
+    final sub = _connSub;
+    _connSub = null;
+    try {
+      await sub?.cancel();
+    } catch (_) {}
+    if (!_disposed) {
+      _emit(const SyncStatusState(phase: SyncPhase.idle));
+    }
+  }
+
+  Future<void> _startMonitoringInternal({
+    required bool autoSync,
+    required int monitorEpoch,
+  }) async {
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
+    final startStateVersion = _stateVersion;
     var pending = 0;
     try {
       pending = await _db.countPendingSyncItems();
     } catch (_) {}
-    if (_disposed) return;
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
     var lastSynced = 0;
     try {
       lastSynced = await _db.getLastSyncedAt();
     } catch (_) {}
-    if (_disposed) return;
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
     AuthSession? session;
     try {
       session = await _sessionStore.readSession();
     } catch (_) {}
-    if (_disposed) return;
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
     var disabledByUser = false;
     try {
       disabledByUser = await (_isSyncDisabledByUser?.call() ?? false);
     } catch (_) {
       disabledByUser = true;
     }
-    if (_disposed) return;
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
 
     final conn = _connectivity;
     var online = false;
@@ -162,14 +206,16 @@ class SyncService {
       } catch (_) {
         online = false;
       }
-      if (_disposed) return;
+      if (_disposed || monitorEpoch != _monitorEpoch) return;
 
       final oldSub = _connSub;
       _connSub = null;
-      await oldSub?.cancel();
-      if (_disposed) return;
+      try {
+        await oldSub?.cancel();
+      } catch (_) {}
+      if (_disposed || monitorEpoch != _monitorEpoch) return;
       _connSub = conn.onConnectivityChanged.listen((results) {
-        if (_disposed) return;
+        if (_disposed || monitorEpoch != _monitorEpoch) return;
         final nowOnline = _hasNetwork(results);
         final wasOffline = !_state.isOnline;
         final nextPhase = _state.needsReauth
@@ -191,25 +237,37 @@ class SyncService {
       }, onError: (_) {});
     }
 
-    _emit(
-      SyncStatusState(
-        phase: disabledByUser
-            ? SyncPhase.disabled
-            : ((session?.reauthRequired ?? false)
-                ? SyncPhase.reauthRequired
-                : (online ? SyncPhase.idle : SyncPhase.offline)),
-        isOnline: online,
-        pendingCount: pending,
-        lastSyncedAtMs: lastSynced > 0 ? lastSynced : null,
-        message: disabledByUser
-            ? 'クラウド同期はオフです（端末内にだけ保存しています）'
-            : ((session?.reauthRequired ?? false)
-                ? '同期の再認証が必要です（ローカル機能は利用可能）'
-                : null),
-      ),
-    );
+    if (_disposed || monitorEpoch != _monitorEpoch) return;
+    // Do not clobber a newer active/completed sync or reauth state with stale pre-await snapshots.
+    if (_syncInFlight || _stateVersion != startStateVersion) {
+      if (_state.isOnline != online) {
+        _emit(_state.copyWith(isOnline: online));
+      }
+    } else {
+      _emit(
+        SyncStatusState(
+          phase: disabledByUser
+              ? SyncPhase.disabled
+              : ((session?.reauthRequired ?? false)
+                  ? SyncPhase.reauthRequired
+                  : (online ? SyncPhase.idle : SyncPhase.offline)),
+          isOnline: online,
+          pendingCount: pending,
+          lastSyncedAtMs: lastSynced > 0 ? lastSynced : null,
+          message: disabledByUser
+              ? 'クラウド同期はオフです（端末内にだけ保存しています）'
+              : ((session?.reauthRequired ?? false)
+                  ? '同期の再認証が必要です（ローカル機能は利用可能）'
+                  : null),
+        ),
+      );
+    }
 
-    if (autoSync && !disabledByUser && online && session != null && !session.reauthRequired) {
+    if (autoSync &&
+        !disabledByUser &&
+        online &&
+        session != null &&
+        !session.reauthRequired) {
       unawaited(syncIfPossible(force: false));
     }
   }
@@ -226,6 +284,7 @@ class SyncService {
     bool persistSession = true,
   }) async {
     if (_disposed) return;
+    _stateVersion++;
     if (persistSession) {
       await _sessionStore.writeSession(
         freshSession.copyWith(reauthRequired: false),
@@ -237,6 +296,7 @@ class SyncService {
     if (disabledByUser) {
       final pending = await _db.countPendingSyncItems();
       if (_disposed) return;
+      _stateVersion++;
       _emit(
         _state.copyWith(
           phase: SyncPhase.disabled,
@@ -246,6 +306,7 @@ class SyncService {
       );
       return;
     }
+    _stateVersion++;
     _emit(
       _state.copyWith(
         phase: _state.isOnline ? SyncPhase.idle : SyncPhase.offline,
@@ -389,6 +450,7 @@ class SyncService {
     _trailingSyncTimer?.cancel();
     _trailingSyncTimer = null;
     _lastAttemptAt = now;
+    _stateVersion++;
     final initialPending = await _db.countPendingSyncItems();
     _emit(
       _state.copyWith(
@@ -413,6 +475,7 @@ class SyncService {
 
       final activeUserId = session.user.id;
       var lastServerTimeMs = await _db.getLastSyncedAt();
+      var hasMoreRemote = false;
       for (var round = 0; round < maxRoundsPerSync; round++) {
         if (_disposed) return false;
         if (await (_isSyncDisabledByUser?.call() ?? false)) {
@@ -429,7 +492,16 @@ class SyncService {
           );
           return false;
         }
-        final payload = await _buildSyncPayload();
+        // Verify DB sync owner BEFORE building/uploading payload so mismatched account rows
+        // are never uploaded into another account's cloud tables.
+        final preUploadOwner = await _db.getMeta('sync_owner_user_id');
+        if (preUploadOwner != null && preUploadOwner != activeUserId) {
+          await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
+          return false;
+        }
+
+        final built = await _buildSyncPayload();
+        final payload = built.payload;
         SyncResponseData response;
         try {
           response = await _apiClient.sync(
@@ -445,10 +517,36 @@ class SyncService {
               }
               return false;
             }
-            response = await _apiClient.sync(
-              accessToken: session.accessToken,
-              payload: payload,
-            );
+            if (_disposed) return false;
+            if (await (_isSyncDisabledByUser?.call() ?? false)) {
+              await _exitSyncing(
+                phase: SyncPhase.disabled,
+                message: 'クラウド同期はオフです（端末内にだけ保存しています）',
+              );
+              return false;
+            }
+            if (_isSyncBlockedBySecurity?.call() == true) {
+              await _exitSyncing(
+                phase: SyncPhase.idle,
+                message: 'セキュリティ保護により同期を一時保留中（オフライン利用可能）',
+              );
+              return false;
+            }
+            try {
+              response = await _apiClient.sync(
+                accessToken: session.accessToken,
+                payload: payload,
+              );
+            } on ApiException catch (retryErr) {
+              if (retryErr.isRefreshTokenDead) {
+                await _markReauthRequired(session);
+                return false;
+              }
+              rethrow;
+            }
+          } else if (e.isRefreshTokenDead) {
+            await _markReauthRequired(session!);
+            return false;
           } else {
             rethrow;
           }
@@ -475,22 +573,43 @@ class SyncService {
           return false;
         }
 
+        final echoedSettingsUpdatedAt = <String, int>{};
+        for (final item in response.settings) {
+          final key = item['settingKey'];
+          final ts = item['updatedAt'];
+          if (key is String && ts is num && ts.isFinite && ts >= 0) {
+            echoedSettingsUpdatedAt[key] = ts.toInt();
+          }
+        }
+        final echoedLogsUpdatedAt = <String, int>{};
+        for (final item in response.exportLogs) {
+          final id = item['id'];
+          final ts = item['updatedAt'];
+          if (id is String && ts is num && ts.isFinite && ts >= 0) {
+            echoedLogsUpdatedAt[id] = ts.toInt();
+          }
+        }
+        final maxServerAlignedTs = response.serverTimeMs + _maxClientFutureSkewMs;
+
         // Atomically mark uploaded rows as synced (compare-and-set: rows edited while
-        // the request was in flight stay pending) and apply server deltas only if the
+        // the request was in flight stay pending, while fast-clock uploaded rows align
+        // down to the server's clamped updatedAt) and apply server deltas only if the
         // DB sync owner still belongs to this account.
         final committed = await _db.transaction<bool>(() async {
           final owner = await _db.getMeta('sync_owner_user_id');
           if (owner != null && owner != activeUserId) {
             return false;
           }
-          await _db.markSettingsSynced({
-            for (final s in payload.settings)
-              s['settingKey'] as String: s['updatedAt'] as int,
-          });
-          await _db.markExportLogsSynced({
-            for (final l in payload.exportLogs)
-              l['id'] as String: l['updatedAt'] as int,
-          });
+          await _db.markSettingsSynced(
+            built.uploadedSettingUpdatedAtByKey,
+            serverUpdatedAtByKey: echoedSettingsUpdatedAt,
+            maxAllowedUpdatedAt: maxServerAlignedTs,
+          );
+          await _db.markExportLogsSynced(
+            built.uploadedLogUpdatedAtById,
+            serverUpdatedAtById: echoedLogsUpdatedAt,
+            maxAllowedUpdatedAt: maxServerAlignedTs,
+          );
 
           if (response.settings.isNotEmpty) {
             await _db.applyRemoteSettings(response.settings);
@@ -517,27 +636,39 @@ class SyncService {
         lastServerTimeMs = response.serverTimeMs;
 
         final uploadFull =
+            built.trimmedByBudget ||
             payload.settings.length >= AppDatabase.syncBatchLimit ||
             payload.exportLogs.length >= AppDatabase.syncBatchLimit;
         final moreToPull = response.hasMore && cursorAdvanced;
-        if (!uploadFull && !moreToPull) break;
+        hasMoreRemote = moreToPull;
+        if (!uploadFull && !moreToPull) {
+          hasMoreRemote = false;
+          break;
+        }
       }
 
       final remainingPending = await _db.countPendingSyncItems();
+      _stateVersion++;
 
       _emit(
         SyncStatusState(
-          phase: SyncPhase.synced,
+          phase: hasMoreRemote ? SyncPhase.idle : SyncPhase.synced,
           isOnline: true,
           pendingCount: remainingPending,
           lastSyncedAtMs: lastServerTimeMs > 0 ? lastServerTimeMs : _state.lastSyncedAtMs,
         ),
       );
-      if (remainingPending > 0 && !_disposed && _minSyncCooldown > Duration.zero) {
-        _scheduleTrailingSync(_minSyncCooldown);
+      if ((hasMoreRemote || remainingPending > 0) && !_disposed) {
+        final delay = _minSyncCooldown > Duration.zero
+            ? _minSyncCooldown
+            : const Duration(milliseconds: 50);
+        if (hasMoreRemote || _minSyncCooldown > Duration.zero) {
+          _scheduleTrailingSync(delay);
+        }
       }
       return true;
     } on ApiException catch (e) {
+      _stateVersion++;
       final pending = await _db.countPendingSyncItems();
       if (e.code == 'NETWORK_OFFLINE' ||
           e.code == 'NETWORK_ERROR' ||
@@ -561,6 +692,7 @@ class SyncService {
       }
       return false;
     } catch (_) {
+      _stateVersion++;
       final pending = await _db.countPendingSyncItems();
       _emit(
         _state.copyWith(
@@ -573,6 +705,51 @@ class SyncService {
     }
   }
 
+  Future<bool> _writeSessionAtomicIfMatching(
+    AuthSession expected,
+    AuthSession next,
+  ) async {
+    if (_disposed || _isSyncBlockedBySecurity?.call() == true) return false;
+    final store = _sessionStore;
+    if (store is AtomicSessionStore) {
+      return store.writeSessionIfMatching(
+        expectedUserId: expected.user.id,
+        expectedRefreshToken: expected.refreshToken,
+        next: next,
+      );
+    }
+    final latest = await store.readSession();
+    if (_disposed || _isSyncBlockedBySecurity?.call() == true) return false;
+    if (latest == null ||
+        latest.user.id != expected.user.id ||
+        latest.refreshToken != expected.refreshToken) {
+      return false;
+    }
+    await store.writeSession(next);
+    return true;
+  }
+
+  Future<void> _markReauthRequired(AuthSession current) async {
+    if (_disposed || _isSyncBlockedBySecurity?.call() == true) return;
+    final marked = current.copyWith(reauthRequired: true);
+    final updated = await _writeSessionAtomicIfMatching(current, marked);
+    if (!updated || _disposed) {
+      if (_state.phase == SyncPhase.syncing) {
+        await _exitSyncing(phase: SyncPhase.idle, clearMessage: true);
+      }
+      return;
+    }
+    _stateVersion++;
+    final pending = await _db.countPendingSyncItems();
+    _emit(
+      _state.copyWith(
+        phase: SyncPhase.reauthRequired,
+        pendingCount: pending,
+        message: 'セッション期限切れ: 再認証でクラウド同期を再開できます',
+      ),
+    );
+  }
+
   /// Attempts to rotate the Refresh Token.
   /// If expired/revoked after long offline use, preserves local session with
   /// `reauthRequired = true` instead of clearing local auth or blocking local tools.
@@ -582,44 +759,73 @@ class SyncService {
         refreshToken: current.refreshToken,
         deviceId: current.deviceId,
       );
-      if (_disposed || _isSyncBlockedBySecurity?.call() == true) return null;
-      final latest = await _sessionStore.readSession();
-      if (latest == null ||
-          latest.user.id != current.user.id ||
-          latest.refreshToken != current.refreshToken) {
-        return null;
-      }
-      await _sessionStore.writeSession(refreshed);
+      final persisted = await _writeSessionAtomicIfMatching(current, refreshed);
+      if (!persisted) return null;
       return refreshed;
     } on ApiException catch (e) {
       if (e.isRefreshTokenDead) {
-        if (_disposed || _isSyncBlockedBySecurity?.call() == true) return null;
-        final latest = await _sessionStore.readSession();
-        if (latest == null ||
-            latest.user.id != current.user.id ||
-            latest.refreshToken != current.refreshToken) {
-          return null;
-        }
-        // CRITICAL: Never sign out or block offline tools; mark non-intrusive reauth status.
-        final marked = current.copyWith(reauthRequired: true);
-        await _sessionStore.writeSession(marked);
-        final pending = await _db.countPendingSyncItems();
-        _emit(
-          _state.copyWith(
-            phase: SyncPhase.reauthRequired,
-            pendingCount: pending,
-            message: 'セッション期限切れ: 再認証でクラウド同期を再開できます',
-          ),
-        );
+        await _markReauthRequired(current);
         return null;
       }
       rethrow;
     }
   }
 
-  Future<SyncPayload> _buildSyncPayload() async {
+  static final RegExp _controlChars = RegExp(r'[\u0000-\u001F\u007F]');
+
+  static String _safeTruncate(String value, int maxChars) {
+    if (maxChars <= 0 || value.isEmpty) return '';
+    if (value.length <= maxChars) return value;
+    var cut = maxChars;
+    final lastUnit = value.codeUnitAt(cut - 1);
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+      cut--;
+    }
+    return value.substring(0, cut);
+  }
+
+  static String _sanitizeSingleLine(String value, int maxChars, {required String fallback}) {
+    final cleaned = value.replaceAll(_controlChars, ' ').trim();
+    if (cleaned.isEmpty) return fallback;
+    return _safeTruncate(cleaned, maxChars);
+  }
+
+  static String? _sanitizeNullableSingleLine(String? value, int maxChars) {
+    if (value == null) return null;
+    final cleaned = value.replaceAll(_controlChars, ' ').trim();
+    if (cleaned.isEmpty) return null;
+    return _safeTruncate(cleaned, maxChars);
+  }
+
+  static String? _sanitizeNullableMultiline(String? value, int maxChars) {
+    if (value == null) return null;
+    final cleaned = value.replaceAll('\u0000', '');
+    return _safeTruncate(cleaned, maxChars);
+  }
+
+  static bool _isValidDeviceProfile(Map<String, dynamic> profile) {
+    final specHash = profile['specHash'];
+    final deviceId = profile['deviceId'];
+    final sdkInt = profile['sdkInt'];
+    final capsJson = profile['codecCapabilitiesJson'];
+    if (specHash is! String || specHash.trim().isEmpty || specHash.length > 128) {
+      return false;
+    }
+    if (deviceId is! String || deviceId.trim().isEmpty || deviceId.length > 128) {
+      return false;
+    }
+    if (sdkInt is! int || sdkInt < 1 || sdkInt > 1000) {
+      return false;
+    }
+    if (capsJson is! String || capsJson.trim().isEmpty || capsJson.length > 65536) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<_BuiltSyncPayload> _buildSyncPayload() async {
     final lastSyncedAt = await _db.getLastSyncedAt();
-    // The Worker accepts at most 200 rows per table per request.
+    // The Worker accepts at most 200 rows per table per request and 512 KiB total JSON body.
     final dirtySettings = await _db.getPendingSettings(
       limit: AppDatabase.syncBatchLimit,
     );
@@ -633,7 +839,7 @@ class SyncService {
         final currentProfile = await _deviceProfileProvider();
         final lastHash = await _db.getMeta('last_device_spec_hash');
         if (currentProfile != null &&
-            currentProfile['specHash'] is String &&
+            _isValidDeviceProfile(currentProfile) &&
             currentProfile['specHash'] != lastHash) {
           deviceProfileToSend = currentProfile;
         }
@@ -642,53 +848,108 @@ class SyncService {
       }
     }
 
-    return SyncPayload(
-      lastSyncedAt: lastSyncedAt,
-      deviceProfile: deviceProfileToSend,
-      settings: dirtySettings
-          .map(
-            (s) => {
-              'settingKey': s.settingKey,
-              'settingValue': s.settingValue,
-              'updatedAt': s.updatedAt,
-              'deletedAt': s.deletedAt,
-            },
-          )
-          .toList(),
-      exportLogs: dirtyLogs
-          .map(
-            (l) => {
-              'id': l.id,
-              'deviceId': l.deviceId,
-              'toolId': l.toolId,
-              'startedAt': l.startedAt,
-              'finishedAt': l.finishedAt,
-              'elapsedMs': l.elapsedMs,
-              'itemCount': l.itemCount,
-              'totalDurationMs': l.totalDurationMs,
-              'aspectRatioLabel': l.aspectRatioLabel,
-              'width': l.width,
-              'height': l.height,
-              'fps': l.fps,
-              'fitMode': l.fitMode,
-              'container': l.container,
-              'videoCodec': l.videoCodec,
-              'encoderBackend': l.encoderBackend,
-              'encoderName': l.encoderName,
-              'videoBitrateBps': l.videoBitrateBps,
-              'audioBitrateBps': l.audioBitrateBps,
-              'audioCodec': ?l.audioCodec,
-              'predictedSizeBytes': l.predictedSizeBytes,
-              'actualSizeBytes': l.actualSizeBytes,
-              'status': l.status,
-              'errorMessage': l.errorMessage,
-              'outputDisplayName': l.outputDisplayName,
-              'createdAt': l.createdAt,
-              'updatedAt': l.updatedAt,
-              'deletedAt': l.deletedAt,
-            },
-          )
-          .toList(),
+    var estimatedBytes = utf8
+        .encode(
+          jsonEncode({
+            'lastSyncedAt': lastSyncedAt,
+            'deviceProfile': ?deviceProfileToSend,
+            'settings': const <Object>[],
+            'exportLogs': const <Object>[],
+          }),
+        )
+        .length;
+    var trimmedByBudget = false;
+
+    final settingsOut = <Map<String, dynamic>>[];
+    final uploadedSettingUpdatedAtByKey = <String, int>{};
+    for (final s in dirtySettings) {
+      final rawVal = s.settingValue.replaceAll('\u0000', '');
+      final safeVal = rawVal.trim().isEmpty
+          ? 'null'
+          : _safeTruncate(rawVal, 8192);
+      final safeUpdatedAt = s.updatedAt < 0 ? 0 : s.updatedAt;
+      final safeDeletedAt = s.deletedAt != null && s.deletedAt! < 0 ? 0 : s.deletedAt;
+      final entry = <String, dynamic>{
+        'settingKey': _sanitizeSingleLine(s.settingKey, 128, fallback: 'setting'),
+        'settingValue': safeVal,
+        'updatedAt': safeUpdatedAt,
+        'deletedAt': safeDeletedAt,
+      };
+      final itemBytes = utf8.encode(jsonEncode(entry)).length + 1;
+      if (settingsOut.isNotEmpty &&
+          estimatedBytes + itemBytes > maxSyncRequestBytes) {
+        trimmedByBudget = true;
+        break;
+      }
+      estimatedBytes += itemBytes;
+      settingsOut.add(entry);
+      uploadedSettingUpdatedAtByKey[s.settingKey] = s.updatedAt;
+    }
+
+    final logsOut = <Map<String, dynamic>>[];
+    final uploadedLogUpdatedAtById = <String, int>{};
+    for (final l in dirtyLogs) {
+      final safeStartedAt = l.startedAt < 0 ? 0 : l.startedAt;
+      final safeFinishedAt =
+          l.finishedAt < safeStartedAt ? safeStartedAt : l.finishedAt;
+      final safeCreatedAt = l.createdAt < 0 ? 0 : l.createdAt;
+      final safeUpdatedAt = l.updatedAt < 0 ? 0 : l.updatedAt;
+      final safeDeletedAt = l.deletedAt != null && l.deletedAt! < 0 ? 0 : l.deletedAt;
+      final safeActualSize =
+          l.actualSizeBytes != null && l.actualSizeBytes! < 0
+              ? 0
+              : l.actualSizeBytes;
+      final entry = <String, dynamic>{
+        'id': _sanitizeSingleLine(l.id, 128, fallback: l.id),
+        'deviceId': _sanitizeSingleLine(l.deviceId, 128, fallback: 'device'),
+        'toolId': _sanitizeSingleLine(l.toolId, 64, fallback: 'media_concat'),
+        'startedAt': safeStartedAt,
+        'finishedAt': safeFinishedAt,
+        'elapsedMs': l.elapsedMs.clamp(0, 30 * 24 * 60 * 60 * 1000),
+        'itemCount': l.itemCount.clamp(0, 1000000),
+        'totalDurationMs': l.totalDurationMs.clamp(0, 365 * 24 * 60 * 60 * 1000),
+        'aspectRatioLabel': _sanitizeSingleLine(l.aspectRatioLabel, 64, fallback: 'auto'),
+        'width': l.width.clamp(1, 16384),
+        'height': l.height.clamp(1, 16384),
+        'fps': l.fps.clamp(1, 1000),
+        'fitMode': l.fitMode,
+        'container': l.container,
+        'videoCodec': l.videoCodec,
+        'encoderBackend': l.encoderBackend,
+        'encoderName': _sanitizeSingleLine(l.encoderName, 128, fallback: 'unknown'),
+        'videoBitrateBps': l.videoBitrateBps.clamp(0, 2000000000),
+        'audioBitrateBps': l.audioBitrateBps.clamp(0, 100000000),
+        'audioCodec': ?l.audioCodec,
+        'predictedSizeBytes': l.predictedSizeBytes < 0 ? 0 : l.predictedSizeBytes,
+        'actualSizeBytes': safeActualSize,
+        'status': l.status,
+        'errorMessage': _sanitizeNullableMultiline(l.errorMessage, 2048),
+        'outputDisplayName': _sanitizeNullableSingleLine(l.outputDisplayName, 256),
+        'createdAt': safeCreatedAt,
+        'updatedAt': safeUpdatedAt,
+        'deletedAt': safeDeletedAt,
+      };
+      final itemBytes = utf8.encode(jsonEncode(entry)).length + 1;
+      if ((logsOut.isNotEmpty || settingsOut.isNotEmpty) &&
+          estimatedBytes + itemBytes > maxSyncRequestBytes) {
+        trimmedByBudget = true;
+        break;
+      }
+      estimatedBytes += itemBytes;
+      logsOut.add(entry);
+      uploadedLogUpdatedAtById[l.id] = l.updatedAt;
+    }
+
+    return _BuiltSyncPayload(
+      payload: SyncPayload(
+        lastSyncedAt: lastSyncedAt,
+        deviceProfile: deviceProfileToSend,
+        settings: settingsOut,
+        exportLogs: logsOut,
+      ),
+      uploadedSettingUpdatedAtByKey: uploadedSettingUpdatedAtByKey,
+      uploadedLogUpdatedAtById: uploadedLogUpdatedAtById,
+      trimmedByBudget: trimmedByBudget,
     );
   }
 
@@ -708,10 +969,32 @@ class SyncService {
 
   Future<void> dispose() async {
     _disposed = true;
+    _monitorEpoch++;
     _trailingSyncTimer?.cancel();
     _trailingSyncTimer = null;
-    await _connSub?.cancel();
+    final sub = _connSub;
     _connSub = null;
-    await _controller.close();
+    try {
+      await sub?.cancel();
+    } catch (_) {
+    } finally {
+      if (!_controller.isClosed) {
+        await _controller.close();
+      }
+    }
   }
+}
+
+class _BuiltSyncPayload {
+  const _BuiltSyncPayload({
+    required this.payload,
+    required this.uploadedSettingUpdatedAtByKey,
+    required this.uploadedLogUpdatedAtById,
+    required this.trimmedByBudget,
+  });
+
+  final SyncPayload payload;
+  final Map<String, int> uploadedSettingUpdatedAtByKey;
+  final Map<String, int> uploadedLogUpdatedAtById;
+  final bool trimmedByBudget;
 }

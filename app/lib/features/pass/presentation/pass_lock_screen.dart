@@ -307,6 +307,7 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
   PassJudgeResult? _judge;
   bool _saving = false;
   bool _generating = false;
+  int _genSeq = 0;
   String? _error;
 
   @override
@@ -320,8 +321,14 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
   }
 
   void _wipe() {
+    _genSeq++;
     _buffer.clear();
-    if (mounted) setState(() => _judge = null);
+    if (mounted) {
+      setState(() {
+        _judge = null;
+        _generating = false;
+      });
+    }
   }
 
   @override
@@ -363,17 +370,20 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
               generating: _generating || _saving,
               onGenerate: () async {
                 if (_generating || _saving) return;
+                final seq = ++_genSeq;
                 setState(() {
                   _generating = true;
                   _error = null;
                 });
                 try {
                   final pw = await ref.read(passChannelProvider).generatePassword();
-                  if (mounted && pw.isNotEmpty) _buffer.setText(pw);
+                  if (mounted && seq == _genSeq && !_saving && pw.isNotEmpty) {
+                    _buffer.setText(pw);
+                  }
                 } catch (e) {
-                  if (mounted) setState(() => _error = passErrorMessage(e));
+                  if (mounted && seq == _genSeq) setState(() => _error = passErrorMessage(e));
                 } finally {
-                  if (mounted) setState(() => _generating = false);
+                  if (mounted && seq == _genSeq) setState(() => _generating = false);
                 }
               },
             ),
@@ -387,9 +397,10 @@ class _PassRecoveryFollowUpViewState extends ConsumerState<PassRecoveryFollowUpV
               builder: (context, _) => PassSecureKeypad(
                 buffer: _buffer,
                 submitLabel: '設定する',
-                submitEnabled: !_saving && (_judge?.canRegister ?? false),
+                submitEnabled: !_saving && !_generating && (_judge?.canRegister ?? false),
                 onSubmit: () async {
-                  if (_saving || !(_judge?.canRegister ?? false)) return;
+                  if (_saving || _generating || !(_judge?.canRegister ?? false)) return;
+                  _genSeq++;
                   setState(() {
                     _saving = true;
                     _error = null;

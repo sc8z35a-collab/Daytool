@@ -162,7 +162,7 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
       );
       if (strip == null || !mounted) return;
       final batchSeqBefore = _batchFinishSeq;
-      await ch.importStart(paths, strip: strip ? null : false);
+      await ch.importStart(paths, strip: strip);
       if (!mounted) return;
       if (_progress == null && _batchFinishSeq == batchSeqBefore) {
         setState(() => _progress = _ImportProgress(name: '', done: 0, total: est.totalBytes, etaMs: est.etaMs, index: 0, count: paths.length));
@@ -171,6 +171,37 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
       if (mounted) showPassSnack(context, passErrorMessage(e));
     } finally {
       if (mounted) setState(() => _startingImport = false);
+    }
+  }
+
+  Future<void> _resumeJob(PassResumeJob job) async {
+    if (_startingImport || _progress != null) return;
+    setState(() => _startingImport = true);
+    try {
+      final batchSeqBefore = _batchFinishSeq;
+      await ref.read(passChannelProvider).resumeJob(job.itemId);
+      if (!mounted) return;
+      if (_progress == null && _batchFinishSeq == batchSeqBefore) {
+        setState(() => _progress = _ImportProgress(name: job.name, done: job.doneBytes, total: job.sourceSize, etaMs: 0, index: 0, count: 1));
+      }
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted) await _reload();
+    } finally {
+      if (mounted) setState(() => _startingImport = false);
+    }
+  }
+
+  Future<void> _discardJob(PassResumeJob job) async {
+    if (_startingImport || _progress != null) return;
+    setState(() => _startingImport = true);
+    try {
+      await ref.read(passChannelProvider).discardJob(job.itemId);
+    } catch (e) {
+      if (mounted) showPassSnack(context, passErrorMessage(e));
+    } finally {
+      if (mounted) setState(() => _startingImport = false);
+      if (mounted) await _reload();
     }
   }
 
@@ -281,7 +312,12 @@ class _PassMediaScreenState extends ConsumerState<PassMediaScreen> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     for (final job in _resume)
-                      _ResumeBanner(job: job, onChanged: _reload, busy: progress != null || _startingImport),
+                      _ResumeBanner(
+                        job: job,
+                        busy: progress != null || _startingImport,
+                        onResume: () => _resumeJob(job),
+                        onDiscard: () => _discardJob(job),
+                      ),
                   ],
                 ),
               ),
@@ -516,27 +552,24 @@ class _ProgressPanel extends StatelessWidget {
   }
 }
 
-class _ResumeBanner extends ConsumerStatefulWidget {
-  const _ResumeBanner({required this.job, required this.onChanged, required this.busy});
+class _ResumeBanner extends StatelessWidget {
+  const _ResumeBanner({
+    required this.job,
+    required this.busy,
+    required this.onResume,
+    required this.onDiscard,
+  });
 
   final PassResumeJob job;
-  final Future<void> Function() onChanged;
   final bool busy;
-
-  @override
-  ConsumerState<_ResumeBanner> createState() => _ResumeBannerState();
-}
-
-class _ResumeBannerState extends ConsumerState<_ResumeBanner> {
-  bool _acting = false;
+  final VoidCallback onResume;
+  final VoidCallback onDiscard;
 
   @override
   Widget build(BuildContext context) {
-    final job = widget.job;
     final expires = job.expiresAtMs > 0 && job.expiresAtMs <= 8640000000000000
         ? DateTime.fromMillisecondsSinceEpoch(job.expiresAtMs)
         : null;
-    final disabled = widget.busy || _acting;
     return Container(
       key: ValueKey('pass_resume_${job.itemId}'),
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
@@ -563,35 +596,11 @@ class _ResumeBannerState extends ConsumerState<_ResumeBanner> {
             runSpacing: 4,
             children: [
               TextButton(
-                onPressed: disabled
-                    ? null
-                    : () async {
-                        setState(() => _acting = true);
-                        try {
-                          await ref.read(passChannelProvider).discardJob(job.itemId);
-                        } catch (e) {
-                          if (context.mounted) showPassSnack(context, passErrorMessage(e));
-                        } finally {
-                          await widget.onChanged();
-                          if (mounted) setState(() => _acting = false);
-                        }
-                      },
+                onPressed: busy ? null : onDiscard,
                 child: const Text('今すぐ破棄'),
               ),
               FilledButton(
-                onPressed: disabled
-                    ? null
-                    : () async {
-                        setState(() => _acting = true);
-                        try {
-                          await ref.read(passChannelProvider).resumeJob(job.itemId);
-                        } catch (e) {
-                          if (context.mounted) showPassSnack(context, passErrorMessage(e));
-                          await widget.onChanged();
-                        } finally {
-                          if (mounted) setState(() => _acting = false);
-                        }
-                      },
+                onPressed: busy ? null : onResume,
                 child: const Text('再開'),
               ),
             ],

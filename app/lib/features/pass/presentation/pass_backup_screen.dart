@@ -37,30 +37,51 @@ const passMasterMaxChars = 24;
 const passPassphraseMaxChars = 24;
 
 /// Collects [PassCapsuleSecrets] on the PASS keypad (never the system keyboard).
-Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {String passphraseLabel = 'バックアップ用パスフレーズ'}) async {
+Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(
+  BuildContext context, {
+  String passphraseLabel = 'バックアップ用パスフレーズ',
+  PassController? passController,
+}) async {
+  PassController? ctrl = passController;
+  if (ctrl == null && context.mounted) {
+    try {
+      ctrl = ProviderScope.containerOf(context, listen: false).read(passControllerProvider.notifier);
+    } catch (_) {}
+  }
   final got = <Uint8List>[];
+  var wiped = false;
   void wipeAll() {
     for (final b in got) {
       b.fillRange(0, b.length, 0);
     }
   }
 
-  Future<bool> ask(String title, {String? subtitle, bool passphrase = false, bool judge = false}) async {
-    if (!context.mounted) return false;
-    final v = await showPassKeypadPrompt(
-      context,
-      title: title,
-      subtitle: subtitle,
-      minChars: 12,
-      maxChars: passphrase ? passPassphraseMaxChars : passMasterMaxChars,
-      judge: judge,
-    );
-    if (v == null) return false;
-    got.add(v);
-    return true;
+  void onWipe() {
+    wiped = true;
+    wipeAll();
   }
 
+  ctrl?.registerWiper(onWipe);
   try {
+    Future<bool> ask(String title, {String? subtitle, bool passphrase = false, bool judge = false}) async {
+      if (wiped || !context.mounted) return false;
+      final v = await showPassKeypadPrompt(
+        context,
+        title: title,
+        subtitle: subtitle,
+        minChars: 12,
+        maxChars: passphrase ? passPassphraseMaxChars : passMasterMaxChars,
+        judge: judge,
+      );
+      if (v == null) return false;
+      if (wiped) {
+        v.fillRange(0, v.length, 0);
+        return false;
+      }
+      got.add(v);
+      return true;
+    }
+
     final ok = await ask('マスターパスワード', subtitle: 'この金庫のマスターパスワード') &&
         await ask(
           passphraseLabel,
@@ -70,7 +91,7 @@ Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {Str
         ) &&
         await ask('確認: マスターパスワードをもう一度', subtitle: '入力ミスがないか確認します') &&
         await ask('確認: $passphraseLabelをもう一度', subtitle: '入力ミスがないか確認します', passphrase: true);
-    if (!ok || !context.mounted) {
+    if (!ok || wiped || !context.mounted || got.length != 4) {
       wipeAll();
       return null;
     }
@@ -78,6 +99,8 @@ Future<PassCapsuleSecrets?> collectPassCapsuleSecrets(BuildContext context, {Str
   } catch (_) {
     wipeAll();
     rethrow;
+  } finally {
+    ctrl?.unregisterWiper(onWipe);
   }
 }
 
@@ -99,6 +122,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
   final List<bool> _checks = List.filled(4, false);
   bool _busy = false;
   bool _disposing = false;
+  int _wipeGen = 0;
   late final PassController _ctrl = ref.read(passControllerProvider.notifier);
 
   static int _safeInt(Object? v) => v is num && v.isFinite ? v.toInt() : 0;
@@ -117,6 +141,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
   }
 
   void _wipe() {
+    _wipeGen++;
     _created = null;
     _restored = null;
     _checks.fillRange(0, _checks.length, false);
@@ -133,14 +158,15 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
   Future<void> _create() async {
     if (_busy) return;
     setState(() => _busy = true);
+    final wipeGen = _wipeGen;
     PassCapsuleSecrets? secrets;
     try {
       final dir = await Navigator.of(context).push<String>(
         DaytoolPageRoute(builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFolder, title: 'バックアップの保存先')),
       );
-      if (dir == null || !mounted) return;
-      secrets = await collectPassCapsuleSecrets(context);
-      if (secrets == null || !mounted) return;
+      if (dir == null || !mounted || wipeGen != _wipeGen) return;
+      secrets = await collectPassCapsuleSecrets(context, passController: _ctrl);
+      if (secrets == null || !mounted || wipeGen != _wipeGen) return;
       final s = secrets;
       final r = await runWithPassProgress(
         context,
@@ -153,14 +179,14 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
               passphraseConfirm: s.passphraseConfirm,
             ),
       );
-      if (mounted) {
+      if (mounted && wipeGen == _wipeGen) {
         setState(() {
           _created = r;
           _checks.fillRange(0, _checks.length, false);
         });
       }
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && wipeGen == _wipeGen) showPassSnack(context, passErrorMessage(e));
     } finally {
       secrets?.wipe();
       if (mounted) setState(() => _busy = false);
@@ -170,19 +196,30 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
   Future<void> _restore() async {
     if (_busy) return;
     setState(() => _busy = true);
+    final wipeGen = _wipeGen;
     Uint8List? master;
     Uint8List? pass;
+    var wiped = false;
+    void onWipe() {
+      wiped = true;
+      final m = master;
+      if (m != null) m.fillRange(0, m.length, 0);
+      final p = pass;
+      if (p != null) p.fillRange(0, p.length, 0);
+    }
+
+    _ctrl.registerWiper(onWipe);
     try {
       final path = await Navigator.of(context).push<String>(
         DaytoolPageRoute(
           builder: (_) => const PassFileBrowserScreen(mode: PassBrowseMode.pickFile, kinds: {'capsule'}, title: 'カプセル（.bpass26）を選択'),
         ),
       );
-      if (path == null || !mounted) return;
+      if (path == null || !mounted || wiped || wipeGen != _wipeGen) return;
       master = await showPassKeypadPrompt(context, title: 'カプセル作成時のマスターパスワード', minChars: 12, maxChars: passMasterMaxChars);
-      if (master == null || !mounted) return;
+      if (master == null || !mounted || wiped || wipeGen != _wipeGen) return;
       pass = await showPassKeypadPrompt(context, title: 'カプセルのパスフレーズ', minChars: 12, maxChars: passPassphraseMaxChars);
-      if (pass == null || !mounted) return;
+      if (pass == null || !mounted || wiped || wipeGen != _wipeGen) return;
       final ch = ref.read(passChannelProvider);
       final masterBytes = master;
       final passBytes = pass;
@@ -200,7 +237,7 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
         verifyMaster.fillRange(0, verifyMaster.length, 0);
         verifyPass.fillRange(0, verifyPass.length, 0);
       }
-      if (!mounted) return;
+      if (!mounted || wiped || wipeGen != _wipeGen) return;
       final kind = manifest['kind'] == 'share' ? '共有カプセル' : 'バックアップ';
       final ok = await showPassConfirm(
         context,
@@ -212,12 +249,13 @@ class _PassBackupScreenState extends ConsumerState<PassBackupScreen> {
             '刻印ログはこの金庫の連鎖に混ぜず、アーカイブとして別に保管します。',
         confirm: '復元する',
       );
-      if (!ok || !mounted) return;
+      if (!ok || !mounted || wiped || wipeGen != _wipeGen) return;
       final report = await runWithPassProgress(context, '復元中…', () => ch.backupRestore(path, masterBytes, passBytes));
-      if (mounted) setState(() => _restored = report);
+      if (mounted && !wiped && wipeGen == _wipeGen) setState(() => _restored = report);
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && !wiped && wipeGen == _wipeGen) showPassSnack(context, passErrorMessage(e));
     } finally {
+      _ctrl.unregisterWiper(onWipe);
       master?.fillRange(0, master.length, 0);
       pass?.fillRange(0, pass.length, 0);
       if (mounted) setState(() => _busy = false);
