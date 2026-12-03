@@ -22,9 +22,10 @@ class ItizuSkyplotArt extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final safeSize = size.isFinite && size > 0 ? size : 160.0;
     return SizedBox(
-      width: size,
-      height: size,
+      width: safeSize,
+      height: safeSize,
       child: CustomPaint(
         painter: _ItizuSkyplotPainter(
           satellites: satellites,
@@ -46,8 +47,12 @@ class _ItizuSkyplotPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    if (!size.width.isFinite || !size.height.isFinite || size.width <= 0 || size.height <= 0) {
+      return;
+    }
     final center = Offset(size.width / 2, size.height / 2);
     final radius = math.min(size.width, size.height) * 0.44;
+    if (!radius.isFinite || radius <= 1.0) return;
 
     final ringPaint = Paint()
       ..color = DaytoolColors.borderStrong
@@ -178,7 +183,8 @@ class _ItizuSkyplotPainter extends CustomPainter {
     );
     try {
       tp.layout();
-      tp.paint(canvas, Offset(center.dx - tp.width / 2, center.dy - radius - tp.height - 2));
+      final y = math.max(0.0, center.dy - radius - tp.height - 2);
+      tp.paint(canvas, Offset(center.dx - tp.width / 2, y));
     } finally {
       tp.dispose();
     }
@@ -187,5 +193,6 @@ class _ItizuSkyplotPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ItizuSkyplotPainter oldDelegate) =>
       oldDelegate.satellites != satellites ||
+      oldDelegate.satellites.length != satellites.length ||
       oldDelegate.horizonProfileDeg != horizonProfileDeg;
 }

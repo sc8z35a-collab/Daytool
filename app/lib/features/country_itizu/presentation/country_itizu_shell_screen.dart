@@ -208,6 +208,7 @@ class _CountryItizuShellScreenState
   }
 
   Future<void> _showOverflowMenuSheet(BuildContext context) async {
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -217,7 +218,7 @@ class _CountryItizuShellScreenState
             final st = ref.watch(itizuControllerProvider);
             final ctrl = ref.read(itizuControllerProvider.notifier);
             return SafeArea(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -225,20 +226,29 @@ class _CountryItizuShellScreenState
                   children: [
                     Row(
                       children: [
-                        const Text(
-                          'Country Itizu',
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.4,
+                        const Expanded(
+                          child: Text(
+                            'Country Itizu',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.4,
+                            ),
                           ),
                         ),
-                        const Spacer(),
-                        Text(
-                          '到達 ${st.totalCompletionCount} · Season ${st.currentSeason}',
-                          style: DaytoolTheme.monoNumeric.copyWith(
-                            fontSize: 11.5,
-                            color: DaytoolColors.inkSecondary,
+                        const SizedBox(width: 8),
+                        Flexible(
+                          flex: 0,
+                          child: Text(
+                            '到達 ${st.totalCompletionCount} · Season ${st.currentSeason}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: DaytoolTheme.monoNumeric.copyWith(
+                              fontSize: 11.5,
+                              color: DaytoolColors.inkSecondary,
+                            ),
                           ),
                         ),
                       ],
@@ -252,7 +262,7 @@ class _CountryItizuShellScreenState
                       subtitle: '田舎・Count・愛知・愛知の地図・I TIZU・aichi\'s・一途',
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
-                        unawaited(_showNameMeaningsSheet(context));
+                        if (mounted) unawaited(_showNameMeaningsSheet(this.context));
                       },
                     ),
                     _MenuTile(
@@ -263,7 +273,7 @@ class _CountryItizuShellScreenState
                           '通算 ${st.totalCompletionCount} 回 / Season ${st.currentSeason} 制覇率 ${(st.seasonCoverageRatio * 100).toStringAsFixed(1)}%',
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
-                        unawaited(_showArrivalRecordsSheet(context));
+                        if (mounted) unawaited(_showArrivalRecordsSheet(this.context));
                       },
                     ),
                     _MenuTile(
@@ -275,7 +285,7 @@ class _CountryItizuShellScreenState
                           : '未導入（SAF から署名付き愛知県パックを読込）',
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
-                        unawaited(_showOfflinePackSheet(context));
+                        if (mounted) unawaited(_showOfflinePackSheet(this.context));
                       },
                     ),
                     _MenuTile(
@@ -286,7 +296,7 @@ class _CountryItizuShellScreenState
                           '経路: ${st.bicycleProfile == 'gravel' ? 'グラベル許容' : '舗装優先'} / GPX: ${st.gpxRecordingEnabled ? 'ON' : 'OFF'} / 500mマスク: ${st.exportPrivacyTrimEnabled ? 'ON' : 'OFF'}',
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
-                        unawaited(_showSettingsSheet(context));
+                        if (mounted) unawaited(_showSettingsSheet(this.context));
                       },
                     ),
                     _MenuTile(
@@ -297,7 +307,7 @@ class _CountryItizuShellScreenState
                           '${st.environment.hasBarometer ? '気圧+DEM' : 'DEM+GNSS自動構成'} / ${st.environment.keystoreProtection}',
                       onTap: () {
                         Navigator.of(sheetCtx).pop();
-                        unawaited(_showGnssDiagnosticsSheet(context));
+                        if (mounted) unawaited(_showGnssDiagnosticsSheet(this.context));
                       },
                     ),
                     if (st.isLocked)
@@ -308,7 +318,14 @@ class _CountryItizuShellScreenState
                         subtitle: 'GPL v3 境界分離の外部連携起動（ロックは維持）',
                         onTap: () async {
                           Navigator.of(sheetCtx).pop();
-                          await ctrl.openExternalGoogleMaps();
+                          final launched = await ctrl.openExternalGoogleMaps();
+                          if (!launched && mounted) {
+                            ScaffoldMessenger.maybeOf(this.context)
+                              ?..hideCurrentSnackBar()
+                              ..showSnackBar(
+                                const SnackBar(content: Text('外部 Google マップを開けませんでした')),
+                              );
+                          }
                         },
                       ),
                   ],
@@ -322,6 +339,7 @@ class _CountryItizuShellScreenState
   }
 
   Future<void> _showNameMeaningsSheet(BuildContext context) async {
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -412,6 +430,7 @@ class _CountryItizuShellScreenState
   }
 
   Future<void> _showArrivalRecordsSheet(BuildContext context) async {
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -431,11 +450,15 @@ class _CountryItizuShellScreenState
                   children: [
                     Row(
                       children: [
-                        const Text(
-                          '到達記録（改ざん検知ハッシュ連鎖）',
-                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                        const Expanded(
+                          child: Text(
+                            '到達記録（改ざん検知ハッシュ連鎖）',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                          ),
                         ),
-                        const Spacer(),
+                        const SizedBox(width: 8),
                         Text(
                           '${st.visitedSpotIdsCurrentSeason.length} / ${st.totalSpotsCount}',
                           style: DaytoolTheme.monoNumeric.copyWith(
@@ -479,7 +502,7 @@ class _CountryItizuShellScreenState
                           child: DaytoolPressable(
                             onTap: () {
                               Navigator.of(sheetCtx).pop();
-                              unawaited(_showArrivalDetailSheet(context, rec));
+                              if (mounted) unawaited(_showArrivalDetailSheet(this.context, rec));
                             },
                             borderRadius: BorderRadius.circular(10),
                             child: Container(
@@ -518,7 +541,7 @@ class _CountryItizuShellScreenState
                                         ),
                                         const SizedBox(height: 2),
                                         Text(
-                                          '${rec.municipality} · ${rec.arrivalNetworkMode} · 残${rec.finalGeodesicDistanceM.toStringAsFixed(0)}m (±${rec.finalWeightedAccuracyM.toStringAsFixed(0)}m)',
+                                          '${rec.municipality} · ${rec.arrivalNetworkMode} · 残${(rec.finalGeodesicDistanceM.isFinite ? rec.finalGeodesicDistanceM : 0.0).toStringAsFixed(0)}m (±${(rec.finalWeightedAccuracyM.isFinite ? rec.finalWeightedAccuracyM : 999.0).toStringAsFixed(0)}m)',
                                           style: DaytoolTheme.monoNumeric.copyWith(
                                             fontSize: 11,
                                             color: DaytoolColors.inkSecondary,
@@ -543,11 +566,18 @@ class _CountryItizuShellScreenState
     );
   }
 
+  static String _formatHashPreview(String raw) {
+    if (raw.isEmpty) return '-';
+    if (raw.length <= 18) return raw;
+    return '${raw.substring(0, 18)}...';
+  }
+
   Future<void> _showArrivalDetailSheet(
     BuildContext context,
     ItizuArrivalRecordsTableData rec, {
     bool isJustUnlocked = false,
   }) async {
+    if (!mounted) return;
     final skyList = <ItizuSatellitePoint>[];
     try {
       final decoded = jsonDecode(rec.skyplotJson);
@@ -567,151 +597,171 @@ class _CountryItizuShellScreenState
       context: context,
       isScrollControlled: true,
       builder: (sheetCtx) {
-        final durationMin = (rec.monotonicDurationMs / 60000.0).toStringAsFixed(1);
-        return DraggableScrollableSheet(
-          expand: false,
-          initialChildSize: 0.85,
-          minChildSize: 0.5,
-          maxChildSize: 0.95,
-          builder: (_, scrollCtrl) {
-            return ListView(
-              controller: scrollCtrl,
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
-              children: [
-                if (isJustUnlocked) ...[
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: _goBlue.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: _goBlue.withValues(alpha: 0.35)),
-                    ),
-                    child: const Text(
-                      '半径 300m 到達確認 — ロック解除・到達記録を刻印しました',
-                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: _goBlue),
-                    ),
-                  ),
-                ],
-                Text(
-                  '#${rec.completionNumber}  ${rec.spotName}',
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  '${rec.municipality} · ${kItizuAreaGroupLabels[rec.areaGroup] ?? rec.areaGroup} · Season ${rec.season}',
-                  style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
-                ),
-                const SizedBox(height: 16),
+        final safeDurMs = rec.monotonicDurationMs < 0 ? 0 : rec.monotonicDurationMs;
+        final durationMin = (safeDurMs / 60000.0).toStringAsFixed(1);
+        var exporting = false;
+        return StatefulBuilder(
+          builder: (sbCtx, setSheetState) {
+            Future<void> runExport(String format, bool share) async {
+              if (exporting) return;
+              setSheetState(() => exporting = true);
+              try {
+                final ok = await ctrl.exportArrival(
+                  record: rec,
+                  format: format,
+                  shareInsteadOfSave: share,
+                );
+                if (mounted) {
+                  ScaffoldMessenger.maybeOf(this.context)
+                    ?..hideCurrentSnackBar()
+                    ..showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          ok
+                              ? (share ? 'エクスポート共有を起動しました' : '到達記録を保存しました')
+                              : 'エクスポートはキャンセルまたは失敗しました',
+                        ),
+                      ),
+                    );
+                }
+              } finally {
+                if (sbCtx.mounted) {
+                  setSheetState(() => exporting = false);
+                }
+              }
+            }
 
-                // Idea #3: Arrival Satellite Constellation Skyplot Fingerprint Art
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: DaytoolColors.surface,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: DaytoolColors.border, width: 0.75),
-                  ),
-                  child: Column(
-                    children: [
-                      const Text(
-                        '到達瞬間の衛星星座スカイプロット指紋（DEM ホライズン重畳）',
-                        style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
-                      ),
-                      const SizedBox(height: 10),
-                      ItizuSkyplotArt(
-                        satellites: skyList,
-                        horizonProfileDeg: spot?.horizonProfileDeg,
-                        size: 168,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        '使用衛星 ${rec.satellitesUsed} · L5 ${rec.l5LockCount} · QZSS ${rec.qzssLockCount} · 平均 C/N0 ${rec.meanBasebandCn0DbHz.toStringAsFixed(1)} dB-Hz',
-                        style: DaytoolTheme.monoNumeric.copyWith(
-                          fontSize: 11,
-                          color: DaytoolColors.inkSecondary,
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.85,
+              minChildSize: 0.5,
+              maxChildSize: 0.95,
+              builder: (_, scrollCtrl) {
+                return ListView(
+                  controller: scrollCtrl,
+                  padding: const EdgeInsets.fromLTRB(18, 16, 18, 28),
+                  children: [
+                    if (isJustUnlocked) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        margin: const EdgeInsets.only(bottom: 10),
+                        decoration: BoxDecoration(
+                          color: _goBlue.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: _goBlue.withValues(alpha: 0.35)),
+                        ),
+                        child: const Text(
+                          '半径 300m 到達確認 — ロック解除・到達記録を刻印しました',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: _goBlue),
                         ),
                       ),
                     ],
-                  ),
-                ),
-                const SizedBox(height: 14),
+                    Text(
+                      '#${rec.completionNumber}  ${rec.spotName}',
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${rec.municipality} · ${kItizuAreaGroupLabels[rec.areaGroup] ?? rec.areaGroup} · Season ${rec.season}',
+                      style: const TextStyle(fontSize: 12, color: DaytoolColors.inkSecondary),
+                    ),
+                    const SizedBox(height: 16),
 
-                // Detailed telemetry table (Q15:A)
-                _TelemetryCard(
-                  rows: [
-                    ('到達測位モード', rec.arrivalNetworkMode),
-                    ('最終 WGS84 楕円体距離', '${rec.finalGeodesicDistanceM.toStringAsFixed(1)} m'),
-                    ('重み付き水平精度', '±${rec.finalWeightedAccuracyM.toStringAsFixed(1)} m'),
-                    ('所要時間（単調クロック）', '$durationMin 分'),
-                    ('開始時直線距離', '${(rec.startGeodesicDistanceM / 1000).toStringAsFixed(2)} km'),
-                    ('計画自転車ルート / 獲得標高', '${(rec.plannedRouteDistanceM / 1000).toStringAsFixed(2)} km / +${rec.plannedElevationGainM.toStringAsFixed(0)} m'),
-                    ('実測 EKF 距離 / 獲得標高', '${(rec.actualEkfDistanceM / 1000).toStringAsFixed(2)} km / +${rec.actualElevationGainM.toStringAsFixed(0)} m'),
-                    ('平均 / 最高速度', '${rec.avgSpeedKmh.toStringAsFixed(1)} / ${rec.maxSpeedKmh.toStringAsFixed(1)} km/h'),
-                    ('プロファイル / 偽装スコア', '${rec.bicycleProfile} / ${(rec.spoofCheckScore * 100).toStringAsFixed(0)}%'),
-                    ('GNSS ストール自動復旧', '${rec.gnssStallRecoveries} 回'),
-                    ('Season Commit Root', rec.seasonCommitRoot.isEmpty ? '-' : '${rec.seasonCommitRoot.substring(0, math.min(18, rec.seasonCommitRoot.length))}...'),
-                    ('SHA-512 連鎖ハッシュ', rec.entrySha512.isEmpty ? '-' : '${rec.entrySha512.substring(0, math.min(18, rec.entrySha512.length))}...'),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                const Text(
-                  'エクスポート（完全ローカル生成・出発 500m マスク設定準拠）',
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                ),
-                const SizedBox(height: 8),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: () => ctrl.exportArrival(
-                        record: rec,
-                        format: 'zero_proof',
-                        shareInsteadOfSave: true,
+                    // Idea #3: Arrival Satellite Constellation Skyplot Fingerprint Art
+                    Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: DaytoolColors.surface,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: DaytoolColors.border, width: 0.75),
                       ),
-                      icon: const Icon(Icons.verified_outlined, size: 15),
-                      label: const Text('ゼロ座標到達証明を共有'),
-                    ),
-                    OutlinedButton(
-                      onPressed: () => ctrl.exportArrival(
-                        record: rec,
-                        format: 'json',
-                        shareInsteadOfSave: false,
+                      child: Column(
+                        children: [
+                          const Text(
+                            '到達瞬間の衛星星座スカイプロット指紋（DEM ホライズン重畳）',
+                            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 10),
+                          ItizuSkyplotArt(
+                            satellites: skyList,
+                            horizonProfileDeg: spot?.horizonProfileDeg,
+                            size: 168,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            '使用衛星 ${rec.satellitesUsed} · L5 ${rec.l5LockCount} · QZSS ${rec.qzssLockCount} · 平均 C/N0 ${rec.meanBasebandCn0DbHz.toStringAsFixed(1)} dB-Hz',
+                            style: DaytoolTheme.monoNumeric.copyWith(
+                              fontSize: 11,
+                              color: DaytoolColors.inkSecondary,
+                            ),
+                          ),
+                        ],
                       ),
-                      child: const Text('JSON 保存'),
                     ),
-                    OutlinedButton(
-                      onPressed: () => ctrl.exportArrival(
-                        record: rec,
-                        format: 'csv',
-                        shareInsteadOfSave: false,
-                      ),
-                      child: const Text('CSV 保存'),
+                    const SizedBox(height: 14),
+
+                    // Detailed telemetry table (Q15:A)
+                    _TelemetryCard(
+                      rows: [
+                        ('到達測位モード', rec.arrivalNetworkMode),
+                        ('最終 WGS84 楕円体距離', '${rec.finalGeodesicDistanceM.toStringAsFixed(1)} m'),
+                        ('重み付き水平精度', '±${rec.finalWeightedAccuracyM.toStringAsFixed(1)} m'),
+                        ('所要時間（単調クロック）', '$durationMin 分'),
+                        ('開始時直線距離', '${(rec.startGeodesicDistanceM / 1000).toStringAsFixed(2)} km'),
+                        ('計画自転車ルート / 獲得標高', '${(rec.plannedRouteDistanceM / 1000).toStringAsFixed(2)} km / +${rec.plannedElevationGainM.toStringAsFixed(0)} m'),
+                        ('実測 EKF 距離 / 獲得標高', '${(rec.actualEkfDistanceM / 1000).toStringAsFixed(2)} km / +${rec.actualElevationGainM.toStringAsFixed(0)} m'),
+                        ('平均 / 最高速度', '${rec.avgSpeedKmh.toStringAsFixed(1)} / ${rec.maxSpeedKmh.toStringAsFixed(1)} km/h'),
+                        ('プロファイル / 偽装スコア', '${rec.bicycleProfile} / ${(rec.spoofCheckScore * 100).toStringAsFixed(0)}%'),
+                        ('GNSS ストール自動復旧', '${rec.gnssStallRecoveries} 回'),
+                        ('Season Commit Root', _formatHashPreview(rec.seasonCommitRoot)),
+                        ('SHA-512 連鎖ハッシュ', _formatHashPreview(rec.entrySha512)),
+                      ],
                     ),
-                    if (rec.hasGpxTrack)
-                      OutlinedButton(
-                        onPressed: () => ctrl.exportArrival(
-                          record: rec,
-                          format: 'gpx',
-                          shareInsteadOfSave: false,
+                    const SizedBox(height: 14),
+                    const Text(
+                      'エクスポート（完全ローカル生成・出発 500m マスク設定準拠）',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: exporting ? null : () => runExport('zero_proof', true),
+                          icon: const Icon(Icons.verified_outlined, size: 15),
+                          label: const Text('ゼロ座標到達証明を共有'),
                         ),
-                        child: const Text('GPX 1.1 保存'),
-                      ),
+                        OutlinedButton(
+                          onPressed: exporting ? null : () => runExport('json', false),
+                          child: const Text('JSON 保存'),
+                        ),
+                        OutlinedButton(
+                          onPressed: exporting ? null : () => runExport('csv', false),
+                          child: const Text('CSV 保存'),
+                        ),
+                        if (rec.hasGpxTrack)
+                          OutlinedButton(
+                            onPressed: exporting ? null : () => runExport('gpx', false),
+                            child: const Text('GPX 1.1 保存'),
+                          ),
+                      ],
+                    ),
                   ],
-                ),
-              ],
+                );
+              },
             );
           },
         );
       },
     );
-    if (isJustUnlocked) {
+    if (isJustUnlocked && mounted) {
       ctrl.dismissJustCompletedBanner();
     }
   }
 
   Future<void> _showOfflinePackSheet(BuildContext context) async {
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -721,8 +771,11 @@ class _CountryItizuShellScreenState
             final st = ref.watch(itizuControllerProvider);
             final ctrl = ref.read(itizuControllerProvider.notifier);
             final pack = st.environment.installedPack;
+            final packMb = pack != null
+                ? ((pack.totalBytes < 0 ? 0 : pack.totalBytes) / (1024 * 1024)).toStringAsFixed(1)
+                : '0.0';
             return SafeArea(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(18, 16, 18, 24),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -745,7 +798,7 @@ class _CountryItizuShellScreenState
                         children: [
                           Text(
                             pack != null
-                                ? '導入済: ${pack.packId} v${pack.packVersion} (${(pack.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)'
+                                ? '導入済: ${pack.packId} v${pack.packVersion} ($packMb MB)'
                                 : '未導入（初回のみ署名付き愛知県パックを導入してください）',
                             style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                           ),
@@ -771,7 +824,7 @@ class _CountryItizuShellScreenState
                     ),
                     const SizedBox(height: 8),
                     OutlinedButton.icon(
-                      onPressed: () => ctrl.triggerAgnssPrewarm(),
+                      onPressed: st.busy ? null : () => ctrl.triggerAgnssPrewarm(),
                       icon: const Icon(Icons.satellite_outlined, size: 16),
                       label: const Text('出発前 A-GNSS / 予測衛星軌道プリウォーム'),
                     ),
@@ -786,15 +839,17 @@ class _CountryItizuShellScreenState
   }
 
   Future<void> _showSettingsSheet(BuildContext context) async {
+    if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (sheetCtx) {
         return Consumer(
           builder: (ctx, ref, _) {
             final st = ref.watch(itizuControllerProvider);
             final ctrl = ref.read(itizuControllerProvider.notifier);
             return SafeArea(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.fromLTRB(18, 16, 18, 22),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -807,11 +862,21 @@ class _CountryItizuShellScreenState
                     const SizedBox(height: 12),
                     SegmentedButton<String>(
                       segments: const [
-                        ButtonSegment(value: 'paved', label: Text('舗装優先（既定）')),
-                        ButtonSegment(value: 'gravel', label: Text('グラベル許容')),
+                        ButtonSegment(
+                          value: 'paved',
+                          label: Text('舗装優先（既定）', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        ButtonSegment(
+                          value: 'gravel',
+                          label: Text('グラベル許容', maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ],
                       selected: {st.bicycleProfile},
-                      onSelectionChanged: (sel) => ctrl.setBicycleProfile(sel.first),
+                      onSelectionChanged: st.busy
+                          ? null
+                          : (sel) {
+                              if (sel.isNotEmpty) ctrl.setBicycleProfile(sel.first);
+                            },
                     ),
                     const SizedBox(height: 10),
                     SwitchListTile(
@@ -819,21 +884,21 @@ class _CountryItizuShellScreenState
                       title: const Text('GPX 走行軌跡を記録（既定 OFF）', style: TextStyle(fontSize: 13)),
                       subtitle: const Text('ローカル暗号化 DB のみに保存', style: TextStyle(fontSize: 11.5)),
                       value: st.gpxRecordingEnabled,
-                      onChanged: ctrl.setGpxRecordingEnabled,
+                      onChanged: st.busy ? null : ctrl.setGpxRecordingEnabled,
                     ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('エクスポート時の出発 500m プライバシーマスク', style: TextStyle(fontSize: 13)),
                       subtitle: const Text('自宅周辺の座標を自動トリムして出力', style: TextStyle(fontSize: 11.5)),
                       value: st.exportPrivacyTrimEnabled,
-                      onChanged: ctrl.setExportPrivacyTrimEnabled,
+                      onChanged: st.busy ? null : ctrl.setExportPrivacyTrimEnabled,
                     ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('画面保護（FLAG_SECURE）', style: TextStyle(fontSize: 13)),
                       subtitle: const Text('スクリーンショット・画面録画を遮断', style: TextStyle(fontSize: 11.5)),
                       value: st.flagSecureEnabled,
-                      onChanged: ctrl.setFlagSecureEnabled,
+                      onChanged: st.busy ? null : ctrl.setFlagSecureEnabled,
                     ),
                   ],
                 ),
@@ -956,67 +1021,70 @@ class _IdleGoView extends StatelessWidget {
     return Container(
       color: DaytoolColors.background,
       child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DaytoolPressable(
-              key: const ValueKey('itizu_blue_go_button'),
-              enabled: enabled,
-              pressedScale: 0.94,
-              borderRadius: BorderRadius.circular(999),
-              onTap: enabled ? onPressGo : null,
-              child: AnimatedContainer(
-                duration: DaytoolMotion.standard,
-                curve: DaytoolMotion.snappy,
-                width: 148,
-                height: 148,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: enabled ? _goBlue : _goBlue.withValues(alpha: 0.28),
-                  boxShadow: enabled
-                      ? [
-                          BoxShadow(
-                            color: _goBlue.withValues(alpha: 0.22),
-                            blurRadius: 28,
-                            offset: const Offset(0, 10),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.symmetric(vertical: 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DaytoolPressable(
+                key: const ValueKey('itizu_blue_go_button'),
+                enabled: enabled,
+                pressedScale: 0.94,
+                borderRadius: BorderRadius.circular(999),
+                onTap: enabled ? onPressGo : null,
+                child: AnimatedContainer(
+                  duration: DaytoolMotion.standard,
+                  curve: DaytoolMotion.snappy,
+                  width: 148,
+                  height: 148,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: enabled ? _goBlue : _goBlue.withValues(alpha: 0.28),
+                    boxShadow: enabled
+                        ? [
+                            BoxShadow(
+                              color: _goBlue.withValues(alpha: 0.22),
+                              blurRadius: 28,
+                              offset: const Offset(0, 10),
+                            ),
+                          ]
+                        : null,
+                  ),
+                  child: state.busy
+                      ? const SizedBox(
+                          width: 28,
+                          height: 28,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: DaytoolColors.background,
                           ),
-                        ]
-                      : null,
-                ),
-                child: state.busy
-                    ? const SizedBox(
-                        width: 28,
-                        height: 28,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.2,
-                          color: DaytoolColors.background,
+                        )
+                      : const Text(
+                          'GO',
+                          style: TextStyle(
+                            fontSize: 32,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: 3.0,
+                            color: DaytoolColors.background,
+                          ),
                         ),
-                      )
-                    : const Text(
-                        'GO',
-                        style: TextStyle(
-                          fontSize: 32,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 3.0,
-                          color: DaytoolColors.background,
-                        ),
-                      ),
-              ),
-            ),
-            if (!state.hasVerifiedOfflinePack) ...[
-              const SizedBox(height: 28),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 32),
-                child: OutlinedButton.icon(
-                  key: const ValueKey('itizu_initial_pack_setup_btn'),
-                  onPressed: state.busy ? null : onImportPack,
-                  icon: const Icon(Icons.download_for_offline_outlined, size: 16),
-                  label: const Text('初回のみ愛知県オフラインパックを導入して GO を解放'),
                 ),
               ),
+              if (!state.hasVerifiedOfflinePack) ...[
+                const SizedBox(height: 28),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('itizu_initial_pack_setup_btn'),
+                    onPressed: state.busy ? null : onImportPack,
+                    icon: const Icon(Icons.download_for_offline_outlined, size: 16),
+                    label: const Text('初回のみ愛知県オフラインパックを導入して GO を解放'),
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );
@@ -1063,12 +1131,17 @@ class _LockedMapOverlay extends StatelessWidget {
             thermalPaused: g.thermalSevere,
           );
 
-    final distLabel = g.geodesicDistanceM >= 1000
-        ? '${(g.geodesicDistanceM / 1000).toStringAsFixed(2)}km'
-        : '${g.geodesicDistanceM.toStringAsFixed(0)}m';
-    final accLabel = g.weightedAccuracyM < 500
-        ? '±${g.weightedAccuracyM.toStringAsFixed(0)}m'
-        : '捕捉中';
+    final safeDistM =
+        (g.geodesicDistanceM.isFinite && g.geodesicDistanceM >= 0)
+            ? g.geodesicDistanceM
+            : 0.0;
+    final distLabel = safeDistM >= 1000
+        ? '${(safeDistM / 1000).toStringAsFixed(2)}km'
+        : '${safeDistM.toStringAsFixed(0)}m';
+    final accLabel =
+        (g.weightedAccuracyM.isFinite && g.weightedAccuracyM >= 0 && g.weightedAccuracyM < 500)
+            ? '±${g.weightedAccuracyM.toStringAsFixed(0)}m'
+            : '捕捉中';
     final modeLabel = g.stallRecovering
         ? 'GNSS再同期'
         : (g.isOfflineGnss ? 'OFFLINE GNSS' : 'ONLINE GNSS');
@@ -1110,11 +1183,15 @@ class _LockedMapOverlay extends StatelessWidget {
                         color: const Color(0xFF1565C0),
                       ),
                       const SizedBox(width: 6),
-                      Text(
-                        '$modeLabel · $accLabel · $distLabel',
-                        style: DaytoolTheme.monoNumeric.copyWith(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
+                      Flexible(
+                        child: Text(
+                          '$modeLabel · $accLabel · $distLabel',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: DaytoolTheme.monoNumeric.copyWith(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
                     ],
@@ -1181,7 +1258,7 @@ class _TamperHaltView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1329,10 +1406,13 @@ class _RadialRevealClipper extends CustomClipper<Path> {
 
   @override
   Path getClip(Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final maxR =
-        math.sqrt(size.width * size.width + size.height * size.height) * 0.6;
-    final r = 74.0 + (maxR - 74.0) * progress.clamp(0.0, 1.0);
+    final w = size.width.isFinite && size.width > 0 ? size.width : 0.0;
+    final h = size.height.isFinite && size.height > 0 ? size.height : 0.0;
+    final center = Offset(w / 2, h / 2);
+    final maxR = math.sqrt(w * w + h * h) * 0.6;
+    final p = progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
+    final startR = math.min(74.0, maxR);
+    final r = startR + (maxR - startR) * p;
     return Path()..addOval(Rect.fromCircle(center: center, radius: r));
   }
 

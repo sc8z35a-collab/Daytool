@@ -39,6 +39,8 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
   bool _sealPwConfirmMode = false;
   bool _unlockUseRecovery = false;
   bool _submittingQuiz = false;
+  bool _sealing = false;
+  bool _unlocking = false;
 
   @override
   void dispose() {
@@ -83,9 +85,13 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
           children: [
             Icon(Icons.hourglass_top_rounded, size: 18),
             SizedBox(width: 8),
-            Text(
-              "Rocin'Time",
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: 0.8),
+            Flexible(
+              child: Text(
+                "Rocin'Time",
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, letterSpacing: 0.8),
+              ),
             ),
           ],
         ),
@@ -113,21 +119,21 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   ButtonSegment(
                     value: RocinTimeTab.seal,
                     icon: Icon(Icons.lock_clock_outlined, size: 16),
-                    label: Text('10年封印'),
+                    label: Text('10年封印', maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                   ButtonSegment(
                     value: RocinTimeTab.health,
                     icon: Icon(Icons.health_and_safety_outlined, size: 16),
-                    label: Text('検査・修復'),
+                    label: Text('検査・修復', maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                   ButtonSegment(
                     value: RocinTimeTab.unlock,
                     icon: Icon(Icons.lock_open_rounded, size: 16),
-                    label: Text('解錠・救出'),
+                    label: Text('解錠・救出', maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                 ],
                 selected: {st.tab},
-                onSelectionChanged: st.busy
+                onSelectionChanged: (st.busy || _sealing || _unlocking)
                     ? null
                     : (sel) => ctrl.setTab(sel.first),
               ),
@@ -186,6 +192,8 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
   ) {
     final envOk = st.env?.secuaZ1Allowed ?? false;
     final res = st.sealResult;
+    final hasValidQuizIndices = st.quizIndices.length >= 3 &&
+        st.quizIndices.take(3).every((idx) => idx >= 0 && idx < 16);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -211,7 +219,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                 ),
                 value: st.sanitizeMedia,
-                onChanged: st.busy ? null : ctrl.setSanitizeMedia,
+                onChanged: (st.busy || _sealing) ? null : ctrl.setSanitizeMedia,
               ),
             ],
           ),
@@ -235,7 +243,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               const SizedBox(height: 10),
               FilledButton.icon(
                 key: const ValueKey('rocintime_fetch_quorum_btn'),
-                onPressed: (!envOk || st.busy)
+                onPressed: (!envOk || st.busy || _sealing)
                     ? null
                     : () => ctrl.fetchQuorum(customRelay: _customRelayCtrl.text),
                 icon: const Icon(Icons.verified_outlined, size: 17),
@@ -309,7 +317,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               const SizedBox(height: 10),
               OutlinedButton.icon(
                 key: const ValueKey('rocintime_pick_media_btn'),
-                onPressed: st.busy ? null : ctrl.pickMediaForSeal,
+                onPressed: (st.busy || _sealing) ? null : ctrl.pickMediaForSeal,
                 icon: const Icon(Icons.add_photo_alternate_outlined, size: 17),
                 label: const Text('JPEG / 動画 / テキストファイルを追加（SAF）'),
               ),
@@ -318,7 +326,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                 for (var i = 0; i < st.pickedMedia.length; i++)
                   _PickedMediaTile(
                     file: st.pickedMedia[i],
-                    onRemove: st.busy ? null : () => ctrl.removePickedMedia(i),
+                    onRemove: (st.busy || _sealing) ? null : () => ctrl.removePickedMedia(i),
                   ),
               ],
             ],
@@ -348,7 +356,16 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkSecondary),
                 ),
                 value: st.timelockOnly,
-                onChanged: st.busy ? null : ctrl.setTimelockOnly,
+                onChanged: (st.busy || _sealing)
+                    ? null
+                    : (v) {
+                        if (v) {
+                          _sealPwBuf1.clear();
+                          _sealPwBuf2.clear();
+                          setState(() => _sealPwConfirmMode = false);
+                        }
+                        ctrl.setTimelockOnly(v);
+                      },
               ),
               if (st.timelockOnly) ...[
                 CheckboxListTile(
@@ -356,7 +373,9 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                   contentPadding: EdgeInsets.zero,
                   controlAffinity: ListTileControlAffinity.leading,
                   value: st.ackTimelockOnlyRisk,
-                  onChanged: st.busy ? null : (v) => ctrl.setAckTimelockOnlyRisk(v ?? false),
+                  onChanged: (st.busy || _sealing)
+                      ? null
+                      : (v) => ctrl.setAckTimelockOnlyRisk(v ?? false),
                   title: const Text(
                     '量子計算機による早期解読リスクおよび10年後の第三者公開解錠リスクを理解して同意します',
                     style: TextStyle(fontSize: 12, color: DaytoolColors.warning),
@@ -382,9 +401,11 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                               ),
                             ),
                             TextButton(
-                              onPressed: () {
-                                setState(() => _sealPwConfirmMode = !_sealPwConfirmMode);
-                              },
+                              onPressed: (st.busy || _sealing)
+                                  ? null
+                                  : () {
+                                      setState(() => _sealPwConfirmMode = !_sealPwConfirmMode);
+                                    },
                               child: Text(_sealPwConfirmMode ? '1回目に戻る' : '2回目確認へ'),
                             ),
                           ],
@@ -407,7 +428,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                           allowSpace: true,
                           submitLabel: _sealPwConfirmMode ? '確認完了' : '確認へ',
                           onSubmit: () {
-                            if (!_sealPwConfirmMode) {
+                            if (!_sealPwConfirmMode && !st.busy && !_sealing) {
                               setState(() => _sealPwConfirmMode = true);
                             }
                           },
@@ -420,9 +441,9 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               const SizedBox(height: 14),
               FilledButton.icon(
                 key: const ValueKey('rocintime_execute_seal_btn'),
-                onPressed: (!envOk || st.busy || st.quorum == null)
+                onPressed: (!envOk || st.busy || _sealing || st.quorum == null)
                     ? null
-                    : () => _handleSealSubmit(ctrl, st),
+                    : () => _handleSealSubmit(ctrl),
                 icon: const Icon(Icons.lock_rounded, size: 17),
                 label: const Text('10年固定カプセルを封印して書き出す'),
               ),
@@ -485,51 +506,54 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      for (var i = 0; i < 3; i++)
-                        Expanded(
-                          child: Padding(
-                            padding: EdgeInsets.only(right: i < 2 ? 8 : 0),
-                            child: TextField(
-                              key: ValueKey('rocintime_quiz_input_$i'),
-                              controller: _quizCtrls[i],
-                              textCapitalization: TextCapitalization.characters,
-                              maxLength: 4,
-                              decoration: InputDecoration(
-                                isDense: true,
-                                counterText: '',
-                                labelText: 'Block #${st.quizIndices[i] + 1}',
+                  if (hasValidQuizIndices) ...[
+                    Row(
+                      children: [
+                        for (var i = 0; i < 3; i++)
+                          Expanded(
+                            child: Padding(
+                              padding: EdgeInsets.only(right: i < 2 ? 8 : 0),
+                              child: TextField(
+                                key: ValueKey('rocintime_quiz_input_$i'),
+                                controller: _quizCtrls[i],
+                                enabled: !_submittingQuiz && !st.busy,
+                                textCapitalization: TextCapitalization.characters,
+                                maxLength: 4,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  counterText: '',
+                                  labelText: 'Block #${st.quizIndices[i] + 1}',
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  FilledButton(
-                    key: const ValueKey('rocintime_quiz_verify_btn'),
-                    onPressed: _submittingQuiz
-                        ? null
-                        : () async {
-                            setState(() => _submittingQuiz = true);
-                            try {
-                              final ok = await ctrl.submitRecoveryQuiz(
-                                _quizCtrls.map((c) => c.text).toList(growable: false),
-                              );
-                              if (ok && mounted) {
-                                for (final c in _quizCtrls) {
-                                  c.clear();
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    FilledButton(
+                      key: const ValueKey('rocintime_quiz_verify_btn'),
+                      onPressed: (_submittingQuiz || st.busy)
+                          ? null
+                          : () async {
+                              setState(() => _submittingQuiz = true);
+                              try {
+                                final ok = await ctrl.submitRecoveryQuiz(
+                                  _quizCtrls.map((c) => c.text).toList(growable: false),
+                                );
+                                if (ok && mounted) {
+                                  for (final c in _quizCtrls) {
+                                    c.clear();
+                                  }
+                                }
+                              } finally {
+                                if (mounted) {
+                                  setState(() => _submittingQuiz = false);
                                 }
                               }
-                            } finally {
-                              if (mounted) {
-                                setState(() => _submittingQuiz = false);
-                              }
-                            }
-                          },
-                    child: const Text('3ブロック確認テストを完了してシートを消去'),
-                  ),
+                            },
+                      child: const Text('3ブロック確認テストを完了してシートを消去'),
+                    ),
+                  ],
                 ],
                 if (st.quizConfirmed && res.sourceMediaUris.isNotEmpty) ...[
                   const SizedBox(height: 12),
@@ -552,10 +576,14 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
     );
   }
 
-  Future<void> _handleSealSubmit(RocinTimeController ctrl, RocinTimeState st) async {
+  Future<void> _handleSealSubmit(RocinTimeController ctrl) async {
+    if (_sealing) return;
+    final latest = ref.read(rocinTimeControllerProvider);
+    if (latest.busy) return;
+    setState(() => _sealing = true);
     Uint8List? pw;
     try {
-      if (!st.timelockOnly) {
+      if (!latest.timelockOnly) {
         if (_sealPwBuf1.isEmpty) {
           ScaffoldMessenger.maybeOf(context)?.showSnackBar(
             const SnackBar(content: Text('パスフレーズを入力してください')),
@@ -585,6 +613,9 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
       }
     } finally {
       pw?.fillRange(0, pw.length, 0);
+      if (mounted) {
+        setState(() => _sealing = false);
+      }
     }
   }
 
@@ -683,7 +714,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
             children: [
               OutlinedButton.icon(
                 key: const ValueKey('rocintime_pick_unlock_btn'),
-                onPressed: (!envOk || st.busy) ? null : ctrl.pickCapsulesForUnlock,
+                onPressed: (!envOk || st.busy || _unlocking) ? null : ctrl.pickCapsulesForUnlock,
                 icon: const Icon(Icons.unarchive_outlined, size: 17),
                 label: const Text('解錠する ZIP を選択（複数コピー同時選択でマージ救出）'),
               ),
@@ -709,7 +740,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
             children: [
               OutlinedButton.icon(
                 key: const ValueKey('rocintime_fetch_sig_btn'),
-                onPressed: (!envOk || st.busy || h == null)
+                onPressed: (!envOk || st.busy || _unlocking || h == null)
                     ? null
                     : () => ctrl.fetchSignatureForUnlock(customRelay: _customRelayCtrl.text),
                 icon: const Icon(Icons.cloud_download_outlined, size: 17),
@@ -719,6 +750,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
               TextField(
                 key: const ValueKey('rocintime_sig_hex_field'),
                 controller: _sigHexCtrl,
+                enabled: !st.busy && !_unlocking,
                 onChanged: ctrl.setUnlockSigHex,
                 maxLines: 2,
                 style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11),
@@ -746,7 +778,18 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                     style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                   ),
                   value: _unlockUseRecovery,
-                  onChanged: (v) => setState(() => _unlockUseRecovery = v),
+                  onChanged: (st.busy || _unlocking)
+                      ? null
+                      : (v) {
+                          if (v) {
+                            _unlockPwBuf.clear();
+                          } else {
+                            for (final c in _recoveryLineCtrls) {
+                              c.clear();
+                            }
+                          }
+                          setState(() => _unlockUseRecovery = v);
+                        },
                 ),
                 if (_unlockUseRecovery) ...[
                   for (var i = 0; i < 4; i++)
@@ -755,6 +798,7 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
                       child: TextField(
                         key: ValueKey('rocintime_unlock_rc_$i'),
                         controller: _recoveryLineCtrls[i],
+                        enabled: !st.busy && !_unlocking,
                         textCapitalization: TextCapitalization.characters,
                         style: DaytoolTheme.monoNumeric.copyWith(fontSize: 12),
                         decoration: InputDecoration(
@@ -792,32 +836,9 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
         const SizedBox(height: 12),
         FilledButton.icon(
           key: const ValueKey('rocintime_execute_unlock_btn'),
-          onPressed: (!envOk || st.busy || st.unlockFiles.isEmpty)
+          onPressed: (!envOk || st.busy || _unlocking || st.unlockFiles.isEmpty)
               ? null
-              : () async {
-                  Uint8List? pw;
-                  List<String>? lines;
-                  try {
-                    if (h == null || h.isTwoFactor) {
-                      if (_unlockUseRecovery) {
-                        lines = _recoveryLineCtrls
-                            .map((c) => c.text.trim())
-                            .toList(growable: false);
-                      } else {
-                        pw = _unlockPwBuf.takeCopy();
-                      }
-                    }
-                    await ctrl.unlockSelected(passphrase: pw, recoveryLines: lines);
-                    if (mounted) {
-                      _unlockPwBuf.clear();
-                      for (final c in _recoveryLineCtrls) {
-                        c.clear();
-                      }
-                    }
-                  } finally {
-                    pw?.fillRange(0, pw.length, 0);
-                  }
-                },
+              : () => _handleUnlockSubmit(ctrl),
           icon: const Icon(Icons.lock_open_rounded, size: 17),
           label: const Text('検証してタイムカプセルを解錠・復元する'),
         ),
@@ -837,6 +858,39 @@ class _RocinTimeShellScreenState extends ConsumerState<RocinTimeShellScreen> {
         ],
       ],
     );
+  }
+
+  Future<void> _handleUnlockSubmit(RocinTimeController ctrl) async {
+    if (_unlocking) return;
+    final latest = ref.read(rocinTimeControllerProvider);
+    if (latest.busy || latest.unlockFiles.isEmpty) return;
+    final h = latest.unlockSummary;
+    setState(() => _unlocking = true);
+    Uint8List? pw;
+    List<String>? lines;
+    try {
+      if (h == null || h.isTwoFactor) {
+        if (_unlockUseRecovery) {
+          lines = _recoveryLineCtrls
+              .map((c) => c.text.trim())
+              .toList(growable: false);
+        } else {
+          pw = _unlockPwBuf.takeCopy();
+        }
+      }
+      final ok = await ctrl.unlockSelected(passphrase: pw, recoveryLines: lines);
+      if (ok && mounted) {
+        _unlockPwBuf.clear();
+        for (final c in _recoveryLineCtrls) {
+          c.clear();
+        }
+      }
+    } finally {
+      pw?.fillRange(0, pw.length, 0);
+      if (mounted) {
+        setState(() => _unlocking = false);
+      }
+    }
   }
 }
 
@@ -913,7 +967,12 @@ class _BusyProgressCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Expanded(
-                child: Text(label, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                child: Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
               ),
               TextButton(
                 onPressed: onCancel,
@@ -966,12 +1025,15 @@ class _HealthGaugeCard extends StatelessWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                summary.recoverable
-                    ? (summary.needsRepair ? '要スクラブ修復（復元可能）' : '100% 健全')
-                    : '単体復元不可（別コピー統合救出が必要）',
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: statusColor),
+              Expanded(
+                child: Text(
+                  summary.recoverable
+                      ? (summary.needsRepair ? '要スクラブ修復（復元可能）' : '100% 健全')
+                      : '単体復元不可（別コピー統合救出が必要）',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: statusColor),
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '${pct.toStringAsFixed(1)}%',
                 style: DaytoolTheme.monoNumeric.copyWith(

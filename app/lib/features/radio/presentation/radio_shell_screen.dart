@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -29,7 +31,9 @@ class _RadioShellScreenState extends ConsumerState<RadioShellScreen> {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      ref.read(radioControllerProvider.notifier).ensureInitialized();
+      unawaited(
+        ref.read(radioControllerProvider.notifier).ensureInitialized().catchError((_) {}),
+      );
     });
   }
 
@@ -46,12 +50,15 @@ class _RadioShellScreenState extends ConsumerState<RadioShellScreen> {
           children: [
             Icon(Icons.radio_rounded, size: 18),
             SizedBox(width: 8),
-            Text(
-              'Radio',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.0,
+            Flexible(
+              child: Text(
+                'Radio',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.0,
+                ),
               ),
             ),
           ],
@@ -172,12 +179,14 @@ class _PlatformGateCard extends StatelessWidget {
             children: [
               Icon(Icons.error_outline_rounded, size: 17, color: DaytoolColors.danger),
               SizedBox(width: 8),
-              Text(
-                '動作要件を満たしていません',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                  color: DaytoolColors.danger,
+              Expanded(
+                child: Text(
+                  '動作要件を満たしていません',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: DaytoolColors.danger,
+                  ),
                 ),
               ),
             ],
@@ -411,7 +420,7 @@ class _LiveBroadcastDeck extends StatelessWidget {
             children: [
               FilledButton.icon(
                 key: const ValueKey('radio_play_stop_btn'),
-                onPressed: (!allowed || state.busy) ? null : onTogglePlay,
+                onPressed: (!allowed || state.busy || state.loadingEnv) ? null : onTogglePlay,
                 icon: Icon(
                   state.playing ? Icons.stop_rounded : Icons.play_arrow_rounded,
                   size: 19,
@@ -670,14 +679,16 @@ class _TelemetryCard extends StatelessWidget {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          SizedBox(
-            width: 134,
+          Expanded(
+            flex: 4,
             child: Text(
               k,
               style: const TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
             ),
           ),
+          const SizedBox(width: 8),
           Expanded(
+            flex: 6,
             child: Text(
               v,
               style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
@@ -716,7 +727,7 @@ class _SavedAirchecksSection extends StatelessWidget {
               '録音されたエアチェックはまだありません。ライブ再生中に「24-bit FLAC 録音」を押すとチャプター付きで保存されます。',
               style: TextStyle(fontSize: 11.5, color: DaytoolColors.inkSecondary, height: 1.4),
             )
-          else
+          else ...[
             for (final item in airchecks.take(10))
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 5),
@@ -734,7 +745,7 @@ class _SavedAirchecksSection extends StatelessWidget {
                     ),
                     const SizedBox(width: 8),
                     Text(
-                      '${(item.sizeBytes / (1024 * 1024)).toStringAsFixed(1)} MB',
+                      '${((item.sizeBytes < 0 ? 0 : item.sizeBytes) / (1024 * 1024)).toStringAsFixed(1)} MB',
                       style: DaytoolTheme.monoNumeric.copyWith(
                         fontSize: 11,
                         color: DaytoolColors.inkMuted,
@@ -743,6 +754,15 @@ class _SavedAirchecksSection extends StatelessWidget {
                   ],
                 ),
               ),
+            if (airchecks.length > 10)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Text(
+                  '他 ${airchecks.length - 10} 件（計 ${airchecks.length} 件）',
+                  style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted),
+                ),
+              ),
+          ],
         ],
       ),
     );
@@ -800,7 +820,7 @@ class _StudioPacksCard extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      '${pack.tier.toUpperCase()} (${pack.format.toUpperCase()} · ${pack.instruments}楽器 · ${(pack.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)',
+                      '${pack.tier.toUpperCase()} (${pack.format.toUpperCase()} · ${pack.instruments}楽器 · ${((pack.totalBytes < 0 ? 0 : pack.totalBytes) / (1024 * 1024)).toStringAsFixed(1)} MB)',
                       style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11.5),
                     ),
                     if (pack.bundled || installedNames.contains(pack.file))

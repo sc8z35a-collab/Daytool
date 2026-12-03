@@ -38,20 +38,32 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
   bool _fpObserverEnabled = true;
   bool _clearBraveKeyRequested = false;
   bool _formHydrated = false;
+  bool _dialogOpen = false;
 
   @override
   void initState() {
     super.initState();
     _channel = ref.read(ssManganChannelProvider);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _formHydrated) return;
+      final env = ref.read(ssManganControllerProvider).env;
+      if (env != null) {
+        setState(() => _hydrateFromConfig(env.config));
+      }
+    });
   }
 
   @override
   void dispose() {
     _braveKeyCtrl.clear();
     _braveKeyCtrl.dispose();
+    _searxngCtrl.clear();
     _searxngCtrl.dispose();
+    _proxyHostCtrl.clear();
     _proxyHostCtrl.dispose();
+    _proxyPortCtrl.clear();
     _proxyPortCtrl.dispose();
+    _uBlacklistCtrl.clear();
     _uBlacklistCtrl.dispose();
     unawaited(_channel.leaveShell().catchError((_) {}));
     super.dispose();
@@ -73,7 +85,8 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
 
   Future<void> _saveCurrentConfig() async {
     if (ref.read(ssManganControllerProvider).busy) return;
-    final port = int.tryParse(_proxyPortCtrl.text.trim()) ?? 0;
+    final parsedPort = int.tryParse(_proxyPortCtrl.text.trim());
+    final effectivePort = _proxyType == SsManganProxyType.none ? 0 : (parsedPort ?? -1);
     final ok = await ref.read(ssManganControllerProvider.notifier).saveConfig(
           webSearchPreset: _webPreset,
           dohResolver: _dohPreset,
@@ -82,137 +95,171 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
           customSearxngUrl: _searxngCtrl.text,
           externalProxyType: _proxyType,
           externalProxyHost: _proxyHostCtrl.text,
-          externalProxyPort: _proxyType == SsManganProxyType.none ? 0 : port,
+          externalProxyPort: effectivePort,
           airlockDefaultEnabled: _airlockEnabled,
           fingerprintObserverEnabled: _fpObserverEnabled,
           uBlacklistRules: _uBlacklistCtrl.text,
         );
     if (ok && mounted) {
       _braveKeyCtrl.clear();
-      setState(() => _clearBraveKeyRequested = false);
+      final updatedEnv = ref.read(ssManganControllerProvider).env;
+      setState(() {
+        _clearBraveKeyRequested = false;
+        if (updatedEnv != null) {
+          _hydrateFromConfig(updatedEnv.config);
+        }
+      });
     }
   }
 
   Future<void> _confirmWipeAll() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        scrollable: true,
-        title: const Text(
-          'SS Mangan を完全消去しますか？',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-        ),
-        content: const Text(
-          '稼働中の :ss_mangan セッションを強制終了し、ハードウェア鍵・BYOK API キー・外部プロキシ設定・'
-          'uBlacklist ルール・app_webview_ss_mangan ディレクトリをすべて消去します。',
-          style: TextStyle(fontSize: 12.5, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(false),
-            child: const Text('キャンセル'),
+    if (_dialogOpen) return;
+    _dialogOpen = true;
+    bool? confirmed;
+    try {
+      confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          scrollable: true,
+          title: const Text(
+            'SS Mangan を完全消去しますか？',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
           ),
-          FilledButton(
-            key: const ValueKey('ss_mangan_confirm_wipe_btn'),
-            style: FilledButton.styleFrom(backgroundColor: DaytoolColors.danger),
-            onPressed: () => Navigator.of(dlgCtx).pop(true),
-            child: const Text('完全消去'),
+          content: const Text(
+            '稼働中の :ss_mangan セッションを強制終了し、ハードウェア鍵・BYOK API キー・外部プロキシ設定・'
+            'uBlacklist ルール・app_webview_ss_mangan ディレクトリをすべて消去します。',
+            style: TextStyle(fontSize: 12.5, height: 1.5),
           ),
-        ],
-      ),
-    );
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dlgCtx).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              key: const ValueKey('ss_mangan_confirm_wipe_btn'),
+              style: FilledButton.styleFrom(backgroundColor: DaytoolColors.danger),
+              onPressed: () => Navigator.of(dlgCtx).pop(true),
+              child: const Text('完全消去'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _dialogOpen = false;
+    }
     if (confirmed == true && mounted) {
-      await ref.read(ssManganControllerProvider.notifier).wipeAllData();
-      if (!mounted) return;
+      final wiped = await ref.read(ssManganControllerProvider.notifier).wipeAllData();
+      if (!mounted || !wiped) return;
       _braveKeyCtrl.clear();
       _searxngCtrl.clear();
       _proxyHostCtrl.clear();
       _proxyPortCtrl.clear();
       _uBlacklistCtrl.clear();
+      final env = ref.read(ssManganControllerProvider).env;
       setState(() {
         _clearBraveKeyRequested = false;
-        _formHydrated = false;
+        if (env != null) {
+          _hydrateFromConfig(env.config);
+        } else {
+          _formHydrated = false;
+        }
       });
     }
   }
 
-  Future<void> _showDiagnosticsSheet(List<SsManganDiagEntry> entries) async {
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: DaytoolColors.background,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
-      ),
-      builder: (sheetCtx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                const Text(
-                  'ゼロ PII メモリ内診断（最大 256 件・再起動で消滅）',
-                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(height: 6),
-                const Text(
-                  '検索語・URL・IP・ドメイン・ヘッダは一切記録せず、イベント種別・所要時間・件数のみ保持します。',
-                  style: TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
-                ),
-                const SizedBox(height: 12),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 320),
-                  child: entries.isEmpty
-                      ? const Center(
-                          child: Padding(
-                            padding: EdgeInsets.all(24),
-                            child: Text(
-                              '記録されたイベントはありません',
-                              style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
-                            ),
-                          ),
-                        )
-                      : ListView.separated(
-                          shrinkWrap: true,
-                          itemCount: entries.length,
-                          separatorBuilder: (_, _) =>
-                              const Divider(height: 1, color: DaytoolColors.border),
-                          itemBuilder: (_, idx) {
-                            final e = entries[entries.length - 1 - idx];
-                            return Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 8),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Text(
-                                      e.code,
-                                      style: DaytoolTheme.monoNumeric.copyWith(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
+  Future<void> _showDiagnosticsSheet() async {
+    if (_dialogOpen) return;
+    _dialogOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: DaytoolColors.background,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+        ),
+        builder: (sheetCtx) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+              child: Consumer(
+                builder: (context, sheetRef, _) {
+                  final entries = sheetRef.watch(
+                    ssManganControllerProvider.select((s) => s.diagnostics),
+                  );
+                  return Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Text(
+                        'ゼロ PII メモリ内診断（最大 256 件・再起動で消滅）',
+                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        '検索語・URL・IP・ドメイン・ヘッダは一切記録せず、イベント種別・所要時間・件数のみ保持します。',
+                        style: TextStyle(fontSize: 11.5, color: DaytoolColors.inkMuted),
+                      ),
+                      const SizedBox(height: 12),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 320),
+                        child: entries.isEmpty
+                            ? const Center(
+                                child: Padding(
+                                  padding: EdgeInsets.all(24),
+                                  child: Text(
+                                    '記録されたイベントはありません',
+                                    style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted),
                                   ),
-                                  Text(
-                                    '${e.durationMs}ms · n=${e.count}',
-                                    style: DaytoolTheme.monoNumeric.copyWith(
-                                      fontSize: 11,
-                                      color: DaytoolColors.inkMuted,
+                                ),
+                              )
+                            : ListView.separated(
+                                shrinkWrap: true,
+                                itemCount: entries.length,
+                                separatorBuilder: (_, _) =>
+                                    const Divider(height: 1, color: DaytoolColors.border),
+                                itemBuilder: (_, idx) {
+                                  final e = entries[entries.length - 1 - idx];
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 8),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            e.code,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: DaytoolTheme.monoNumeric.copyWith(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Text(
+                                          '${e.durationMs}ms · n=${e.count}',
+                                          style: DaytoolTheme.monoNumeric.copyWith(
+                                            fontSize: 11,
+                                            color: DaytoolColors.inkMuted,
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                  ),
-                                ],
+                                  );
+                                },
                               ),
-                            );
-                          },
-                        ),
-                ),
-              ],
+                      ),
+                    ],
+                  );
+                },
+              ),
             ),
-          ),
-        );
-      },
-    );
+          );
+        },
+      );
+    } finally {
+      _dialogOpen = false;
+    }
   }
 
   @override
@@ -220,6 +267,14 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
     final st = ref.watch(ssManganControllerProvider);
     final ctrl = ref.read(ssManganControllerProvider.notifier);
 
+    ref.listen<SsManganEnvironment?>(
+      ssManganControllerProvider.select((s) => s.env),
+      (_, next) {
+        if (next != null && !_formHydrated && mounted) {
+          setState(() => _hydrateFromConfig(next.config));
+        }
+      },
+    );
     ref.listen<String?>(
       ssManganControllerProvider.select((s) => s.statusMessage),
       (prev, next) {
@@ -247,15 +302,14 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
     );
 
     final env = st.env;
-    if (env != null && !_formHydrated) {
-      _hydrateFromConfig(env.config);
-    }
 
     return Scaffold(
       backgroundColor: DaytoolColors.background,
       appBar: AppBar(
         title: const Text(
           'SS Mangan',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
         ),
         actions: [
@@ -263,7 +317,7 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
             key: const ValueKey('ss_mangan_diag_btn'),
             tooltip: 'ゼロ PII 診断ログ',
             icon: const Icon(Icons.monitor_heart_outlined, size: 20),
-            onPressed: () => _showDiagnosticsSheet(st.diagnostics),
+            onPressed: _showDiagnosticsSheet,
           ),
           IconButton(
             key: const ValueKey('ss_mangan_refresh_btn'),
@@ -499,9 +553,15 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
                         TextField(
                           key: const ValueKey('ss_mangan_brave_key_field'),
                           controller: _braveKeyCtrl,
+                          enabled: !st.busy,
                           obscureText: true,
                           enableSuggestions: false,
                           autocorrect: false,
+                          onChanged: (v) {
+                            if (_clearBraveKeyRequested && v.trim().isNotEmpty) {
+                              setState(() => _clearBraveKeyRequested = false);
+                            }
+                          },
                           decoration: InputDecoration(
                             labelText: 'Brave Search API キー（BYOK・月\$5無料枠対応）',
                             hintText: (env?.config.hasBraveByok ?? false)
@@ -527,6 +587,7 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
                         TextField(
                           key: const ValueKey('ss_mangan_searxng_field'),
                           controller: _searxngCtrl,
+                          enabled: !st.busy,
                           enableSuggestions: false,
                           autocorrect: false,
                           keyboardType: TextInputType.url,
@@ -557,35 +618,48 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
                         ),
                         if (_proxyType != SsManganProxyType.none) ...[
                           const SizedBox(height: 10),
-                          Row(
-                            children: [
-                              Expanded(
-                                flex: 3,
-                                child: TextField(
-                                  key: const ValueKey('ss_mangan_proxy_host_field'),
-                                  controller: _proxyHostCtrl,
-                                  enableSuggestions: false,
-                                  autocorrect: false,
-                                  decoration: const InputDecoration(
-                                    labelText: 'プロキシホスト',
-                                    hintText: '127.0.0.1',
-                                  ),
+                          LayoutBuilder(
+                            builder: (context, constraints) {
+                              final hostField = TextField(
+                                key: const ValueKey('ss_mangan_proxy_host_field'),
+                                controller: _proxyHostCtrl,
+                                enabled: !st.busy,
+                                enableSuggestions: false,
+                                autocorrect: false,
+                                decoration: const InputDecoration(
+                                  labelText: 'プロキシホスト',
+                                  hintText: '127.0.0.1',
                                 ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                flex: 2,
-                                child: TextField(
-                                  key: const ValueKey('ss_mangan_proxy_port_field'),
-                                  controller: _proxyPortCtrl,
-                                  keyboardType: TextInputType.number,
-                                  decoration: const InputDecoration(
-                                    labelText: 'ポート',
-                                    hintText: '9050',
-                                  ),
+                              );
+                              final portField = TextField(
+                                key: const ValueKey('ss_mangan_proxy_port_field'),
+                                controller: _proxyPortCtrl,
+                                enabled: !st.busy,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: 'ポート',
+                                  hintText: '9050',
                                 ),
-                              ),
-                            ],
+                              );
+                              final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+                              if (constraints.maxWidth < 300 || textScale >= 1.5) {
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    hostField,
+                                    const SizedBox(height: 8),
+                                    portField,
+                                  ],
+                                );
+                              }
+                              return Row(
+                                children: [
+                                  Expanded(flex: 3, child: hostField),
+                                  const SizedBox(width: 10),
+                                  Expanded(flex: 2, child: portField),
+                                ],
+                              );
+                            },
                           ),
                         ],
                       ],
@@ -607,6 +681,7 @@ class _SsManganShellScreenState extends ConsumerState<SsManganShellScreen> {
                         TextField(
                           key: const ValueKey('ss_mangan_ublacklist_field'),
                           controller: _uBlacklistCtrl,
+                          enabled: !st.busy,
                           maxLines: 5,
                           enableSuggestions: false,
                           autocorrect: false,
@@ -716,9 +791,13 @@ class _StatusChip extends StatelessWidget {
             color: fg,
           ),
           const SizedBox(width: 5),
-          Text(
-            label,
-            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: fg),
+            ),
           ),
         ],
       ),

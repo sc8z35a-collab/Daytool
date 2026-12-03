@@ -89,6 +89,32 @@ enum SimBenchCategory {
   final String labelJa;
 }
 
+String _sbStr(Object? raw, [String fallback = '']) => raw is String ? raw : fallback;
+
+bool _sbBool(Object? raw, [bool fallback = false]) => raw is bool ? raw : fallback;
+
+int _sbNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is int) return raw < 0 ? fallback : raw;
+  if (raw is double) {
+    if (!raw.isFinite || raw < 0) return fallback;
+    return raw.toInt();
+  }
+  return fallback;
+}
+
+double _sbFiniteDouble(Object? raw, double fallback) {
+  if (raw is num) {
+    final v = raw.toDouble();
+    return v.isFinite ? v : fallback;
+  }
+  return fallback;
+}
+
+String _sbExportFormat(Object? raw, [String fallback = 'png']) {
+  final v = raw is String ? raw.trim().toLowerCase() : '';
+  return (v == 'png' || v == 'csv' || v == 'mp4') ? v : fallback;
+}
+
 @immutable
 class SimBenchPreset {
   const SimBenchPreset({
@@ -111,13 +137,13 @@ class SimBenchPreset {
 
   factory SimBenchPreset.fromMap(Map<Object?, Object?> raw) {
     return SimBenchPreset(
-      id: (raw['id'] as String?) ?? '',
-      category: (raw['category'] as String?) ?? 'coupled',
-      titleJa: (raw['titleJa'] as String?) ?? '',
-      subtitleJa: (raw['subtitleJa'] as String?) ?? '',
-      defaultTier: SimBenchQualityTier.fromId(raw['defaultTierId'] as String?),
-      optoThermal: (raw['optoThermal'] as bool?) ?? false,
-      modalAudio: (raw['modalAudio'] as bool?) ?? true,
+      id: _sbStr(raw['id']).trim(),
+      category: _sbStr(raw['category'], 'coupled'),
+      titleJa: _sbStr(raw['titleJa']),
+      subtitleJa: _sbStr(raw['subtitleJa']),
+      defaultTier: SimBenchQualityTier.fromId(_sbStr(raw['defaultTierId'])),
+      optoThermal: _sbBool(raw['optoThermal'], false),
+      modalAudio: _sbBool(raw['modalAudio'], true),
     );
   }
 }
@@ -179,17 +205,18 @@ class SimBenchConfig {
   final int exportFps;
 
   factory SimBenchConfig.fromMap(Map<Object?, Object?> raw) {
-    final rawScale = (raw['slowMotionScale'] as num?)?.toDouble();
-    final safeScale = (rawScale != null && rawScale.isFinite) ? rawScale.clamp(0.1, 2.0) : 1.0;
+    final safeScale = _sbFiniteDouble(raw['slowMotionScale'], 1.0).clamp(0.1, 2.0);
+    final rawLastPreset = _sbStr(raw['lastPresetId']).trim();
+    final safeFps = _sbNonNegInt(raw['exportFps'], 24);
     return SimBenchConfig(
-      qualityTier: SimBenchQualityTier.fromId(raw['qualityTierId'] as String?),
-      optoThermalEnabled: (raw['optoThermalEnabled'] as bool?) ?? true,
-      modalAudioEnabled: (raw['modalAudioEnabled'] as bool?) ?? true,
-      lockAuthoredPhysics: (raw['lockAuthoredPhysics'] as bool?) ?? false,
+      qualityTier: SimBenchQualityTier.fromId(_sbStr(raw['qualityTierId'])),
+      optoThermalEnabled: _sbBool(raw['optoThermalEnabled'], true),
+      modalAudioEnabled: _sbBool(raw['modalAudioEnabled'], true),
+      lockAuthoredPhysics: _sbBool(raw['lockAuthoredPhysics'], false),
       slowMotionScale: safeScale,
-      lastPresetId: (raw['lastPresetId'] as String?) ?? 'cpl_solar_steam_turbine',
-      exportFormat: (raw['exportFormat'] as String?) ?? 'png',
-      exportFps: (raw['exportFps'] as num?)?.toInt() ?? 24,
+      lastPresetId: rawLastPreset.isNotEmpty ? rawLastPreset : 'cpl_solar_steam_turbine',
+      exportFormat: _sbExportFormat(raw['exportFormat'], 'png'),
+      exportFps: safeFps == 0 ? 24 : safeFps.clamp(1, 120),
     );
   }
 
@@ -203,15 +230,25 @@ class SimBenchConfig {
     String? exportFormat,
     int? exportFps,
   }) {
+    final nextScale = slowMotionScale == null
+        ? this.slowMotionScale
+        : (slowMotionScale.isFinite ? slowMotionScale.clamp(0.1, 2.0) : this.slowMotionScale);
+    final nextPreset = lastPresetId != null && lastPresetId.trim().isNotEmpty
+        ? lastPresetId.trim()
+        : this.lastPresetId;
+    final nextFormat = exportFormat != null
+        ? _sbExportFormat(exportFormat, this.exportFormat)
+        : this.exportFormat;
+    final nextFps = exportFps != null ? exportFps.clamp(1, 120) : this.exportFps;
     return SimBenchConfig(
       qualityTier: qualityTier ?? this.qualityTier,
       optoThermalEnabled: optoThermalEnabled ?? this.optoThermalEnabled,
       modalAudioEnabled: modalAudioEnabled ?? this.modalAudioEnabled,
       lockAuthoredPhysics: lockAuthoredPhysics ?? this.lockAuthoredPhysics,
-      slowMotionScale: slowMotionScale ?? this.slowMotionScale,
-      lastPresetId: lastPresetId ?? this.lastPresetId,
-      exportFormat: exportFormat ?? this.exportFormat,
-      exportFps: exportFps ?? this.exportFps,
+      slowMotionScale: nextScale,
+      lastPresetId: nextPreset,
+      exportFormat: nextFormat,
+      exportFps: nextFps,
     );
   }
 }
@@ -240,14 +277,14 @@ class SimBenchIsolationPosture {
 
   factory SimBenchIsolationPosture.fromMap(Map<Object?, Object?> raw) {
     return SimBenchIsolationPosture(
-      allGreen: (raw['allGreen'] as bool?) ?? false,
-      mainWebViewDisabled: (raw['mainWebViewDisabled'] as bool?) ?? false,
-      workerProcessIsolated: (raw['workerProcessIsolated'] as bool?) ?? false,
-      workerNotExported: (raw['workerNotExported'] as bool?) ?? false,
-      quarantineIsolatedProcess: (raw['quarantineIsolatedProcess'] as bool?) ?? false,
-      brokerNotExported: (raw['brokerNotExported'] as bool?) ?? false,
-      exportServiceNotExported: (raw['exportServiceNotExported'] as bool?) ?? false,
-      zeroDangerousPermissionsAdded: (raw['zeroDangerousPermissionsAdded'] as bool?) ?? false,
+      allGreen: _sbBool(raw['allGreen']),
+      mainWebViewDisabled: _sbBool(raw['mainWebViewDisabled']),
+      workerProcessIsolated: _sbBool(raw['workerProcessIsolated']),
+      workerNotExported: _sbBool(raw['workerNotExported']),
+      quarantineIsolatedProcess: _sbBool(raw['quarantineIsolatedProcess']),
+      brokerNotExported: _sbBool(raw['brokerNotExported']),
+      exportServiceNotExported: _sbBool(raw['exportServiceNotExported']),
+      zeroDangerousPermissionsAdded: _sbBool(raw['zeroDangerousPermissionsAdded']),
     );
   }
 }
@@ -279,18 +316,26 @@ class SimBenchEnvironment {
   final SimBenchConfig config;
 
   factory SimBenchEnvironment.fromMap(Map<Object?, Object?> raw) {
-    final reasonsRaw = (raw['reasons'] as List<Object?>?) ?? const [];
-    final isoRaw = (raw['isolation'] as Map<Object?, Object?>?) ?? const {};
-    final cfgRaw = (raw['config'] as Map<Object?, Object?>?) ?? const {};
+    final reasonsRaw = raw['reasons'] is List ? raw['reasons'] as List<Object?> : const <Object?>[];
+    final isoRaw = raw['isolation'] is Map
+        ? raw['isolation'] as Map<Object?, Object?>
+        : const <Object?, Object?>{};
+    final cfgRaw = raw['config'] is Map
+        ? raw['config'] as Map<Object?, Object?>
+        : const <Object?, Object?>{};
     return SimBenchEnvironment(
-      allowed: (raw['allowed'] as bool?) ?? false,
-      reasons: reasonsRaw.map((e) => e.toString()).toList(growable: false),
-      sdkInt: (raw['sdkInt'] as num?)?.toInt() ?? 0,
-      is64Bit: (raw['is64Bit'] as bool?) ?? false,
-      deviceSecure: (raw['deviceSecure'] as bool?) ?? false,
-      offlineOnly: (raw['offlineOnly'] as bool?) ?? true,
-      memoryCapMb: (raw['memoryCapMb'] as num?)?.toInt() ?? 512,
-      presetCount: (raw['presetCount'] as num?)?.toInt() ?? 30,
+      allowed: _sbBool(raw['allowed']),
+      reasons: reasonsRaw
+          .where((e) => e != null)
+          .map((e) => e.toString())
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false),
+      sdkInt: _sbNonNegInt(raw['sdkInt'], 0),
+      is64Bit: _sbBool(raw['is64Bit']),
+      deviceSecure: _sbBool(raw['deviceSecure']),
+      offlineOnly: _sbBool(raw['offlineOnly'], true),
+      memoryCapMb: _sbNonNegInt(raw['memoryCapMb'], 512),
+      presetCount: _sbNonNegInt(raw['presetCount'], 30),
       isolation: SimBenchIsolationPosture.fromMap(isoRaw),
       config: SimBenchConfig.fromMap(cfgRaw),
     );
@@ -311,9 +356,9 @@ class SimBenchDiagEntry {
 
   factory SimBenchDiagEntry.fromMap(Map<Object?, Object?> raw) {
     return SimBenchDiagEntry(
-      timestampMs: (raw['timestampMs'] as num?)?.toInt() ?? 0,
-      code: (raw['code'] as String?) ?? '',
-      detail: (raw['detail'] as String?) ?? '',
+      timestampMs: _sbNonNegInt(raw['timestampMs'], 0),
+      code: _sbStr(raw['code']),
+      detail: _sbStr(raw['detail']),
     );
   }
 }

@@ -40,6 +40,19 @@ class ItizuMapLibreCanvas extends StatelessWidget {
   final String? localPmtilesPath;
   final bool thermalPaused;
 
+  static bool _isSafeLocalPmtilesPath(String rawPath) {
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty ||
+        trimmed.contains('://') ||
+        trimmed.contains('\\') ||
+        RegExp(r'[\x00-\x1F\x7F]').hasMatch(trimmed)) {
+      return false;
+    }
+    final segments = trimmed.split('/');
+    if (segments.any((s) => s == '..')) return false;
+    return trimmed.toLowerCase().endsWith('.pmtiles');
+  }
+
   /// Builds an offline-first minimalist MapLibre style JSON pointing to the verified local
   /// `aichi_vector.pmtiles` archive when installed (zero external tile network calls!).
   static String buildOfflineMinimalStyleJson(String? pmtilesPath) {
@@ -52,8 +65,8 @@ class ItizuMapLibreCanvas extends StatelessWidget {
       },
     ];
 
-    if (pmtilesPath != null && pmtilesPath.isNotEmpty) {
-      final fileUri = Uri.file(pmtilesPath).toString();
+    if (pmtilesPath != null && _isSafeLocalPmtilesPath(pmtilesPath)) {
+      final fileUri = Uri.file(pmtilesPath.trim()).toString();
       sources['aichi_osm'] = {
         'type': 'vector',
         'url': 'pmtiles://$fileUri',
@@ -134,7 +147,16 @@ class ItizuMapLibreCanvas extends StatelessWidget {
         .toList(growable: false);
 
     final routePositions = routePoints
-        .where((p) => p.length >= 2 && p[0].isFinite && p[1].isFinite)
+        .where(
+          (p) =>
+              p.length >= 2 &&
+              p[0].isFinite &&
+              p[1].isFinite &&
+              p[0] >= -90.0 &&
+              p[0] <= 90.0 &&
+              p[1] >= -180.0 &&
+              p[1] <= 180.0,
+        )
         .map((p) => Geographic(lon: p[1], lat: p[0]))
         .toList(growable: false);
 
@@ -142,8 +164,11 @@ class ItizuMapLibreCanvas extends StatelessWidget {
         riderDisplayLon != null &&
         riderDisplayLat!.isFinite &&
         riderDisplayLon!.isFinite &&
-        riderDisplayLat != 0.0 &&
-        riderDisplayLon != 0.0;
+        riderDisplayLat! >= -90.0 &&
+        riderDisplayLat! <= 90.0 &&
+        riderDisplayLon! >= -180.0 &&
+        riderDisplayLon! <= 180.0 &&
+        (riderDisplayLat != 0.0 || riderDisplayLon != 0.0);
 
     final layers = <Layer<Feature<Geometry>>>[
       // 300m unlock zone ring
@@ -190,7 +215,12 @@ class ItizuMapLibreCanvas extends StatelessWidget {
           id: 'itizu_rider_dot',
           points: [
             Feature<Point>(
-              geometry: Point(Geographic(lon: riderDisplayLon!, lat: riderDisplayLat!)),
+              geometry: Point(
+                Geographic(
+                  lon: riderDisplayLon!.clamp(-180.0, 180.0),
+                  lat: riderDisplayLat!.clamp(-90.0, 90.0),
+                ),
+              ),
             ),
           ],
           radius: const Expression.literal(6.5),

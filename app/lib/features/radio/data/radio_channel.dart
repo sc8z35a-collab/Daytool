@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -10,18 +12,54 @@ class RadioChannel {
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/radio_events');
   static Stream<RadioEngineEvent>? _eventStream;
 
+  static int _asInt(Object? raw, int fallback) =>
+      (raw is num && raw.isFinite) ? raw.toInt() : fallback;
+
   Stream<RadioEngineEvent> events() {
-    return _eventStream ??= _events.receiveBroadcastStream().map((raw) {
-      if (raw is Map) {
-        return RadioEngineEvent.fromMap(raw);
-      }
-      return const RadioEngineEvent(type: 'unknown');
-    }).asBroadcastStream();
+    if (_eventStream != null) {
+      return _eventStream!;
+    }
+    StreamSubscription<dynamic>? upstream;
+    late final StreamController<RadioEngineEvent> controller;
+    controller = StreamController<RadioEngineEvent>.broadcast(
+      onListen: () {
+        upstream ??= _events.receiveBroadcastStream().listen(
+          (raw) {
+            if (controller.isClosed) return;
+            if (raw is Map) {
+              controller.add(RadioEngineEvent.fromMap(raw));
+            } else {
+              controller.add(const RadioEngineEvent(type: 'unknown'));
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (!controller.isClosed) {
+              controller.addError(err, st);
+            }
+          },
+        );
+      },
+      onCancel: () {
+        final sub = upstream;
+        upstream = null;
+        if (sub != null) {
+          unawaited(sub.cancel());
+        }
+        if (identical(_eventStream, controller.stream)) {
+          _eventStream = null;
+        }
+        if (!controller.isClosed) {
+          unawaited(controller.close());
+        }
+      },
+    );
+    _eventStream = controller.stream;
+    return controller.stream;
   }
 
   Future<RadioEnvironment> checkEnvironment() async {
-    final raw = await _method.invokeMethod<Map<Object?, Object?>>('checkEnvironment');
-    if (raw == null) {
+    final raw = await _method.invokeMethod<Object?>('checkEnvironment');
+    if (raw is! Map) {
       return const RadioEnvironment(
         apiLevel: 0,
         is64Bit: false,
@@ -44,47 +82,47 @@ class RadioChannel {
     required int stationId,
     required RadioQualityTier qualityTier,
   }) async {
-    final rc = await _method.invokeMethod<int>('startRadio', {
+    final raw = await _method.invokeMethod<Object?>('startRadio', {
       'stationId': stationId,
       'qualityTier': qualityTier.nativeCode,
     });
-    return rc ?? -1;
+    return _asInt(raw, -1);
   }
 
   Future<int> stopRadio() async {
-    final rc = await _method.invokeMethod<int>('stopRadio');
-    return rc ?? -1;
+    final raw = await _method.invokeMethod<Object?>('stopRadio');
+    return _asInt(raw, -1);
   }
 
   Future<int> selectStation(int stationId) async {
-    final rc = await _method.invokeMethod<int>('selectStation', {
+    final raw = await _method.invokeMethod<Object?>('selectStation', {
       'stationId': stationId,
     });
-    return rc ?? -1;
+    return _asInt(raw, -1);
   }
 
   Future<int> setQualityTier(RadioQualityTier tier) async {
-    final rc = await _method.invokeMethod<int>('setQualityTier', {
+    final raw = await _method.invokeMethod<Object?>('setQualityTier', {
       'qualityTier': tier.nativeCode,
     });
-    return rc ?? -1;
+    return _asInt(raw, -1);
   }
 
   Future<int> startAircheck(String stationLabel) async {
-    final rc = await _method.invokeMethod<int>('startAircheck', {
+    final raw = await _method.invokeMethod<Object?>('startAircheck', {
       'stationLabel': stationLabel,
     });
-    return rc ?? -1;
+    return _asInt(raw, -1);
   }
 
   Future<int> stopAircheck() async {
-    final rc = await _method.invokeMethod<int>('stopAircheck');
-    return rc ?? -1;
+    final raw = await _method.invokeMethod<Object?>('stopAircheck');
+    return _asInt(raw, -1);
   }
 
   Future<List<SavedAircheck>> listAirchecks() async {
-    final raw = await _method.invokeMethod<List<Object?>>('listAirchecks');
-    if (raw == null) return const [];
+    final raw = await _method.invokeMethod<Object?>('listAirchecks');
+    if (raw is! List) return const [];
     return raw
         .whereType<Map<Object?, Object?>>()
         .map(SavedAircheck.fromMap)
@@ -92,8 +130,8 @@ class RadioChannel {
   }
 
   Future<List<InstalledRadioPack>> listPacks() async {
-    final raw = await _method.invokeMethod<List<Object?>>('listPacks');
-    if (raw == null) return const [];
+    final raw = await _method.invokeMethod<Object?>('listPacks');
+    if (raw is! List) return const [];
     return raw
         .whereType<Map<Object?, Object?>>()
         .map(InstalledRadioPack.fromMap)
@@ -106,13 +144,13 @@ class RadioChannel {
     required String sha256,
     required int estimatedBytes,
   }) async {
-    final ok = await _method.invokeMethod<bool>('schedulePackDownload', {
+    final raw = await _method.invokeMethod<Object?>('schedulePackDownload', {
       'url': url,
       'fileName': fileName,
       'sha256': sha256,
       'estimatedBytes': estimatedBytes,
     });
-    return ok ?? false;
+    return raw == true;
   }
 
   Future<RadioPackManifest> loadPackManifest() async {
@@ -125,7 +163,7 @@ class RadioChannel {
   }
 
   Future<bool> openBatterySettings() async {
-    final ok = await _method.invokeMethod<bool>('openBatterySettings');
-    return ok ?? false;
+    final raw = await _method.invokeMethod<Object?>('openBatterySettings');
+    return raw == true;
   }
 }

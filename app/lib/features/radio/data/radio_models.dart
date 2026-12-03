@@ -148,6 +148,32 @@ String thermalTierLabel(int tierCode) {
   };
 }
 
+int _radioNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final v = raw.toInt();
+  return v < 0 ? 0 : v;
+}
+
+int? _radioNullableNonNegInt(Object? raw) {
+  if (raw is! num || !raw.isFinite) return null;
+  final v = raw.toInt();
+  return v < 0 ? 0 : v;
+}
+
+int _radioFiniteInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  return raw.toInt();
+}
+
+List<String> _radioStringList(Object? raw) {
+  if (raw is! List) return const <String>[];
+  return raw
+      .where((e) => e != null)
+      .map((e) => e.toString().trim())
+      .where((e) => e.isNotEmpty)
+      .toList(growable: false);
+}
+
 class RadioEnvironment {
   const RadioEnvironment({
     required this.apiLevel,
@@ -182,20 +208,19 @@ class RadioEnvironment {
   final bool isRecording;
 
   factory RadioEnvironment.fromMap(Map<Object?, Object?> map) {
-    final rawReasons = (map['reasons'] as List?) ?? const [];
     return RadioEnvironment(
-      apiLevel: (map['apiLevel'] as num?)?.toInt() ?? 0,
+      apiLevel: _radioNonNegInt(map['apiLevel']),
       is64Bit: map['is64Bit'] == true,
       nativeAvailable: map['nativeAvailable'] == true,
       platformSupported: map['platformSupported'] == true,
       allowed: map['allowed'] == true,
-      reasons: rawReasons.map((e) => e.toString()).toList(growable: false),
+      reasons: _radioStringList(map['reasons']),
       recommendedUltraAllowed: map['recommendedUltraAllowed'] == true,
-      deviceTotalRamMb: (map['deviceTotalRamMb'] as num?)?.toInt() ?? 0,
+      deviceTotalRamMb: _radioNonNegInt(map['deviceTotalRamMb']),
       deviceModel: map['deviceModel']?.toString() ?? '',
       ignoringBatteryOptimizations: map['ignoringBatteryOptimizations'] == true,
       isHyperOsDevice: map['isHyperOsDevice'] == true,
-      installedPackCount: (map['installedPackCount'] as num?)?.toInt() ?? 0,
+      installedPackCount: _radioNonNegInt(map['installedPackCount']),
       isPlaying: map['isPlaying'] == true,
       isRecording: map['isRecording'] == true,
     );
@@ -278,7 +303,10 @@ class RadioTelemetry {
       if (decoded is! Map<String, dynamic>) {
         return const RadioTelemetry();
       }
-      final rawInst = (decoded['activeInstrumentIds'] as List?) ?? const [];
+      final rawInstField = decoded['activeInstrumentIds'];
+      final rawInst = rawInstField is List ? rawInstField : const <Object?>[];
+      final parsedBpmX10 = _radioFiniteInt(decoded['bpmX10'], 800);
+      final safeBpmX10 = parsedBpmX10 <= 0 ? 800 : parsedBpmX10.clamp(200, 3000);
       return RadioTelemetry(
         xrunCount: _nonNegInt(decoded['xrunCount']),
         totalFrames: _nonNegInt(decoded['totalFrames']),
@@ -290,8 +318,8 @@ class RadioTelemetry {
         pitReadyCount: _nonNegInt(decoded['pitReadyCount']),
         recordedSeconds: _nonNegInt(decoded['recordedSeconds']),
         recordedChapters: _nonNegInt(decoded['recordedChapters']),
-        peakDbfs: _finiteDouble(decoded['peakDbfs'], -96.0),
-        shortTermLufs: _finiteDouble(decoded['shortTermLufs'], -24.0),
+        peakDbfs: _finiteDouble(decoded['peakDbfs'], -96.0).clamp(-144.0, 24.0),
+        shortTermLufs: _finiteDouble(decoded['shortTermLufs'], -24.0).clamp(-144.0, 24.0),
         outputMode: _nonNegInt(decoded['outputMode']),
         recordingActive: decoded['recordingActive'] == true,
         fallbackActive: decoded['fallbackActive'] == true,
@@ -299,13 +327,14 @@ class RadioTelemetry {
         qualityTier: _nonNegInt(decoded['qualityTier']),
         onnxActive: decoded['onnxActive'] == true,
         stationId: _nonNegInt(decoded['stationId']),
-        bpmX10: _nonNegInt(decoded['bpmX10'], 800),
-        keyPc: (decoded['keyPc'] as num?)?.toInt() ?? 9,
+        bpmX10: safeBpmX10,
+        keyPc: _radioFiniteInt(decoded['keyPc'], 9),
         formSection: _nonNegInt(decoded['formSection']),
         activeInstrumentIds: rawInst
             .whereType<num>()
-            .where((e) => e.isFinite)
+            .where((e) => e.isFinite && e >= 0)
             .map((e) => e.toInt())
+            .take(64)
             .toList(growable: false),
       );
     } catch (_) {
@@ -328,12 +357,11 @@ class SavedAircheck {
   final int dateAddedSec;
 
   factory SavedAircheck.fromMap(Map<Object?, Object?> map) {
-    final rawSize = map['sizeBytes'];
-    final safeSize = rawSize is num && rawSize.isFinite && rawSize >= 0 ? rawSize.toInt() : 0;
-    final rawDate = map['dateAddedSec'];
-    final safeDate = rawDate is num && rawDate.isFinite && rawDate >= 0 ? rawDate.toInt() : 0;
+    final safeSize = _radioNonNegInt(map['sizeBytes']);
+    final safeDate = _radioNonNegInt(map['dateAddedSec']);
+    final name = map['displayName']?.toString().trim() ?? '';
     return SavedAircheck(
-      displayName: map['displayName']?.toString() ?? 'aircheck.flac',
+      displayName: name.isEmpty ? 'aircheck.flac' : name,
       uri: map['uri']?.toString() ?? '',
       sizeBytes: safeSize,
       dateAddedSec: safeDate,
@@ -380,8 +408,8 @@ class RadioEngineEvent {
       statusMessage: map['statusMessage']?.toString(),
       displayName: map['displayName']?.toString(),
       contentUri: map['contentUri']?.toString(),
-      durationSec: (map['durationSec'] as num?)?.toInt(),
-      chapterCount: (map['chapterCount'] as num?)?.toInt(),
+      durationSec: _radioNullableNonNegInt(map['durationSec']),
+      chapterCount: _radioNullableNonNegInt(map['chapterCount']),
       errorCode: map['code']?.toString(),
       errorMessage: map['message']?.toString(),
     );
@@ -400,7 +428,7 @@ class InstalledRadioPack {
   factory InstalledRadioPack.fromMap(Map<Object?, Object?> map) {
     return InstalledRadioPack(
       name: map['name']?.toString() ?? '',
-      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+      sizeBytes: _radioNonNegInt(map['sizeBytes']),
     );
   }
 }
@@ -433,9 +461,9 @@ class RadioPackCatalogEntry {
       tier: map['tier']?.toString() ?? 'standard',
       file: map['file']?.toString() ?? '',
       format: map['format']?.toString() ?? 'pcm16',
-      instruments: (map['instruments'] as num?)?.toInt() ?? 40,
-      regions: (map['regions'] as num?)?.toInt() ?? 0,
-      totalBytes: (map['total_bytes'] as num?)?.toInt() ?? 0,
+      instruments: _radioNonNegInt(map['instruments'], 40),
+      regions: _radioNonNegInt(map['regions']),
+      totalBytes: _radioFiniteInt(map['total_bytes']),
       sha256: map['sha256']?.toString() ?? '',
       url: map['url']?.toString() ?? '',
       bundled: map['bundled'] == true,
@@ -477,21 +505,31 @@ class RadioPackManifest {
   final List<RadioPackCatalogEntry> packs;
   final List<RadioSampleCredit> credits;
 
+  static Map<String, dynamic> _asStringMap(Map<Object?, Object?> raw) {
+    final out = <String, dynamic>{};
+    raw.forEach((k, v) {
+      if (k != null) out[k.toString()] = v;
+    });
+    return out;
+  }
+
   factory RadioPackManifest.fromJsonString(String raw) {
     try {
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return const RadioPackManifest();
-      final rawPacks = (decoded['packs'] as List?) ?? const [];
-      final rawSources = (decoded['sources'] as List?) ?? const [];
+      final rawPacksField = decoded['packs'];
+      final rawSourcesField = decoded['sources'];
+      final rawPacks = rawPacksField is List ? rawPacksField : const <Object?>[];
+      final rawSources = rawSourcesField is List ? rawSourcesField : const <Object?>[];
       return RadioPackManifest(
         releaseTag: decoded['release_tag']?.toString() ?? '',
         packs: rawPacks
-            .whereType<Map<String, dynamic>>()
-            .map(RadioPackCatalogEntry.fromJson)
+            .whereType<Map<Object?, Object?>>()
+            .map((m) => RadioPackCatalogEntry.fromJson(_asStringMap(m)))
             .toList(growable: false),
         credits: rawSources
-            .whereType<Map<String, dynamic>>()
-            .map(RadioSampleCredit.fromJson)
+            .whereType<Map<Object?, Object?>>()
+            .map((m) => RadioSampleCredit.fromJson(_asStringMap(m)))
             .toList(growable: false),
       );
     } catch (_) {

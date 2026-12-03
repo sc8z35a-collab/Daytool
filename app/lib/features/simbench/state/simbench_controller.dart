@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -80,12 +81,24 @@ class SimBenchState {
 }
 
 class SimBenchController extends Notifier<SimBenchState> {
+  static const int _maxBlueprintJsonBytes = 2 * 1024 * 1024;
+  static const Set<String> _refreshEventTypes = {
+    'session_exited',
+    'state_changed',
+    'wipe_completed',
+    'env_changed',
+  };
+
   StreamSubscription<Map<String, dynamic>>? _eventSub;
+  bool _initialized = false;
+  int _refreshSeq = 0;
+  int _configSeq = 0;
+  bool _eventRefreshInFlight = false;
 
   @override
   SimBenchState build() {
     ref.onDispose(() {
-      _eventSub?.cancel();
+      unawaited(_eventSub?.cancel());
       _eventSub = null;
     });
     Future.microtask(initialize);
@@ -104,7 +117,8 @@ class SimBenchController extends Notifier<SimBenchState> {
   }
 
   Future<void> initialize() async {
-    if (!ref.mounted) return;
+    if (!ref.mounted || _initialized) return;
+    _initialized = true;
     final channel = ref.read(simBenchChannelProvider);
     unawaited(_eventSub?.cancel());
     _eventSub = channel.events().listen(
@@ -112,7 +126,9 @@ class SimBenchController extends Notifier<SimBenchState> {
         if (!ref.mounted) return;
         final type = ev['type']?.toString() ?? '';
         if (type == 'export_progress') {
-          final pct = ((ev['percent'] as num?)?.toInt() ?? 0).clamp(0, 100);
+          final rawPct = ev['percent'];
+          final parsed = rawPct is num && rawPct.toDouble().isFinite ? rawPct.toInt() : 0;
+          final pct = parsed.clamp(0, 100);
           state = state.copyWith(
             exportProgressPercent: pct,
             exportStage: ev['stage']?.toString() ?? '',
@@ -124,14 +140,14 @@ class SimBenchController extends Notifier<SimBenchState> {
             statusMessage: '24 Hz Cinema Ultra 書き出し完了: $path',
             clearError: true,
           );
-          unawaited(refresh(silent: true));
+          _scheduleCoalescedRefresh();
         } else if (type == 'export_failed' || type == 'export_timeout') {
           state = state.copyWith(
             clearExportProgress: true,
             errorMessage: ev['error']?.toString() ?? ev['message']?.toString() ?? '書き出しが中断されました',
           );
-        } else {
-          unawaited(refresh(silent: true));
+        } else if (_refreshEventTypes.contains(type)) {
+          _scheduleCoalescedRefresh();
         }
       },
       onError: (_) {},
@@ -146,8 +162,19 @@ class SimBenchController extends Notifier<SimBenchState> {
     await refresh();
   }
 
+  void _scheduleCoalescedRefresh() {
+    if (_eventRefreshInFlight || !ref.mounted) return;
+    _eventRefreshInFlight = true;
+    unawaited(
+      refresh(silent: true).whenComplete(() {
+        _eventRefreshInFlight = false;
+      }),
+    );
+  }
+
   Future<void> refresh({bool silent = false}) async {
     if (!ref.mounted) return;
+    final seq = ++_refreshSeq;
     if (!silent) {
       state = state.copyWith(loading: true, clearError: true);
     }
@@ -155,29 +182,35 @@ class SimBenchController extends Notifier<SimBenchState> {
     final trustTier = _resolveTrustTier();
     try {
       final env = await channel.probeEnvironment(trustTier: trustTier);
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
       final presets = await channel.listPresets();
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
       final diag = await channel.getZeroPiiDiagnostics();
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         env: env,
         config: env.config,
-        presets: presets,
+        presets: presets.isEmpty ? kSimBenchBuiltinPresets : presets,
         diagnostics: diag,
       );
     } on MissingPluginException {
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
         presets: kSimBenchBuiltinPresets,
       );
-    } catch (e) {
-      if (!ref.mounted) return;
+    } on PlatformException catch (e) {
+      if (!ref.mounted || seq != _refreshSeq) return;
       state = state.copyWith(
         loading: false,
-        errorMessage: '環境確認に失敗しました: $e',
+        errorMessage: '環境確認に失敗しました (${e.code}): ${e.message ?? ''}',
+      );
+    } catch (_) {
+      if (!ref.mounted || seq != _refreshSeq) return;
+      state = state.copyWith(
+        loading: false,
+        errorMessage: '環境確認に失敗しました',
       );
     }
   }
@@ -187,44 +220,70 @@ class SimBenchController extends Notifier<SimBenchState> {
     state = state.copyWith(selectedCategory: category);
   }
 
-  Future<void> updateConfig(SimBenchConfig next) async {
+  void clearMessages() {
     if (!ref.mounted) return;
+    state = state.copyWith(clearError: true, clearStatus: true);
+  }
+
+  Future<void> updateConfig(SimBenchConfig next) async {
+    if (!ref.mounted || state.busy) return;
+    final previous = state.config;
+    final seq = ++_configSeq;
     state = state.copyWith(config: next, clearError: true);
     final channel = ref.read(simBenchChannelProvider);
     try {
       final saved = await channel.saveConfig(next);
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _configSeq) return;
       state = state.copyWith(
         config: saved,
         statusMessage: '設定を保存しました (${saved.qualityTier.shortLabel})',
       );
     } on MissingPluginException {
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _configSeq) return;
       state = state.copyWith(
         config: next,
         statusMessage: '設定を更新しました (${next.qualityTier.shortLabel})',
       );
-    } catch (e) {
-      if (!ref.mounted) return;
-      state = state.copyWith(errorMessage: '設定保存に失敗しました: $e');
+    } on PlatformException catch (e) {
+      if (!ref.mounted || seq != _configSeq) return;
+      state = state.copyWith(
+        config: previous,
+        errorMessage: '設定保存に失敗しました (${e.code}): ${e.message ?? ''}',
+      );
+    } catch (_) {
+      if (!ref.mounted || seq != _configSeq) return;
+      state = state.copyWith(
+        config: previous,
+        errorMessage: '設定保存に失敗しました',
+      );
     }
   }
 
   Future<bool> launchPreset(String presetId) async {
     if (!ref.mounted || state.busy) return false;
-    final nextCfg = state.config.copyWith(lastPresetId: presetId);
+    final cleanId = presetId.trim();
+    if (cleanId.isEmpty) {
+      state = state.copyWith(errorMessage: 'プリセットIDが指定されていません');
+      return false;
+    }
+    if (state.env != null && !state.env!.allowed) {
+      state = state.copyWith(errorMessage: '保護ゲートにより現在サンドボックス起動は制限されています');
+      return false;
+    }
+    final nextCfg = state.config.copyWith(lastPresetId: cleanId);
     final channel = ref.read(simBenchChannelProvider);
     final trustTier = _resolveTrustTier();
-    state = state.copyWith(busy: true, config: nextCfg, clearError: true, clearStatus: true);
+    state = state.copyWith(busy: true, clearError: true, clearStatus: true);
     try {
       final ok = await channel.launchSandbox(
         trustTier: trustTier,
-        presetId: presetId,
+        presetId: cleanId,
         tier: nextCfg.qualityTier,
       );
       if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
+        config: ok ? nextCfg : state.config,
         statusMessage: ok ? '隔離プロセス (:sim_worker) を起動しました' : null,
         errorMessage: ok ? null : '隔離プロセス (:sim_worker) を起動できませんでした',
       );
@@ -236,15 +295,28 @@ class SimBenchController extends Notifier<SimBenchState> {
         errorMessage: '起動拒否 (${e.code}): ${e.message ?? ''}',
       );
       return false;
-    } catch (e) {
+    } catch (_) {
       if (!ref.mounted) return false;
-      state = state.copyWith(busy: false, errorMessage: '起動エラー: $e');
+      state = state.copyWith(busy: false, errorMessage: '起動エラーが発生しました');
       return false;
     }
   }
 
   Future<bool> importQuarantinedJson(String rawJson) async {
     if (!ref.mounted || state.busy) return false;
+    final trimmed = rawJson.trim();
+    if (trimmed.isEmpty) {
+      state = state.copyWith(errorMessage: '検疫する JSON を入力してください');
+      return false;
+    }
+    if (utf8.encode(trimmed).length > _maxBlueprintJsonBytes) {
+      state = state.copyWith(errorMessage: 'ブループリント JSON が上限（2 MiB）を超過しています');
+      return false;
+    }
+    if (state.env != null && !state.env!.allowed) {
+      state = state.copyWith(errorMessage: '保護ゲートにより検疫取込は制限されています');
+      return false;
+    }
     final channel = ref.read(simBenchChannelProvider);
     final trustTier = _resolveTrustTier();
     final tier = state.config.qualityTier;
@@ -252,7 +324,7 @@ class SimBenchController extends Notifier<SimBenchState> {
     try {
       final ok = await channel.quarantineAndLaunchJson(
         trustTier: trustTier,
-        rawJson: rawJson,
+        rawJson: trimmed,
         tier: tier,
       );
       if (!ref.mounted) return false;
@@ -269,16 +341,33 @@ class SimBenchController extends Notifier<SimBenchState> {
         errorMessage: '検疫拒否 (${e.code}): ${e.message ?? ''}',
       );
       return false;
-    } catch (e) {
+    } catch (_) {
       if (!ref.mounted) return false;
-      state = state.copyWith(busy: false, errorMessage: '検疫エラー: $e');
+      state = state.copyWith(busy: false, errorMessage: '検疫エラーが発生しました');
       return false;
     }
   }
 
   Future<bool> startDualGearExport({String? presetId, String format = 'png'}) async {
     if (!ref.mounted || state.busy) return false;
-    final targetPreset = presetId ?? state.config.lastPresetId;
+    if (state.exportProgressPercent != null) {
+      state = state.copyWith(errorMessage: '現在別の書き出しジョブが進行中です');
+      return false;
+    }
+    if (state.env != null && !state.env!.allowed) {
+      state = state.copyWith(errorMessage: '保護ゲートにより書き出しは制限されています');
+      return false;
+    }
+    final targetPreset = (presetId ?? state.config.lastPresetId).trim();
+    if (targetPreset.isEmpty) {
+      state = state.copyWith(errorMessage: '書き出し対象のプリセットが指定されていません');
+      return false;
+    }
+    final normalizedFormat = format.trim().toLowerCase();
+    if (normalizedFormat != 'png' && normalizedFormat != 'csv') {
+      state = state.copyWith(errorMessage: '未対応の書き出し形式です');
+      return false;
+    }
     final channel = ref.read(simBenchChannelProvider);
     final lockPhysics = state.config.lockAuthoredPhysics;
     state = state.copyWith(
@@ -290,7 +379,7 @@ class SimBenchController extends Notifier<SimBenchState> {
     try {
       final ok = await channel.startDualGearExport(
         presetId: targetPreset,
-        format: format,
+        format: normalizedFormat,
         fps: 24,
         lockAuthoredPhysics: lockPhysics,
       );
@@ -302,12 +391,20 @@ class SimBenchController extends Notifier<SimBenchState> {
         errorMessage: ok ? null : '書き出しジョブを開始できませんでした ($targetPreset)',
       );
       return ok;
-    } catch (e) {
+    } on PlatformException catch (e) {
       if (!ref.mounted) return false;
       state = state.copyWith(
         busy: false,
         clearExportProgress: true,
-        errorMessage: '書き出し開始に失敗しました: $e',
+        errorMessage: '書き出し開始に失敗しました (${e.code}): ${e.message ?? ''}',
+      );
+      return false;
+    } catch (_) {
+      if (!ref.mounted) return false;
+      state = state.copyWith(
+        busy: false,
+        clearExportProgress: true,
+        errorMessage: '書き出し開始に失敗しました',
       );
       return false;
     }
@@ -316,10 +413,18 @@ class SimBenchController extends Notifier<SimBenchState> {
   Future<void> wipeAllData() async {
     if (!ref.mounted || state.busy) return;
     final channel = ref.read(simBenchChannelProvider);
+    _configSeq++;
     state = state.copyWith(busy: true, clearError: true);
     try {
-      await channel.wipeAllData();
+      final ok = await channel.wipeAllData();
       if (!ref.mounted) return;
+      if (!ok) {
+        state = state.copyWith(
+          busy: false,
+          errorMessage: 'SimBench の完全消去が完了できませんでした',
+        );
+        return;
+      }
       state = state.copyWith(
         busy: false,
         clearExportProgress: true,
@@ -327,10 +432,18 @@ class SimBenchController extends Notifier<SimBenchState> {
         diagnostics: const [],
         statusMessage: 'SimBench の暗号鍵・設定・キャッシュを完全消去しました',
       );
-      await refresh(silent: true);
-    } catch (e) {
+      try {
+        await refresh(silent: true);
+      } catch (_) {}
+    } on PlatformException catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(busy: false, errorMessage: '消去エラー: $e');
+      state = state.copyWith(
+        busy: false,
+        errorMessage: '消去エラー (${e.code}): ${e.message ?? ''}',
+      );
+    } catch (_) {
+      if (!ref.mounted) return;
+      state = state.copyWith(busy: false, errorMessage: '消去エラーが発生しました');
     }
   }
 }

@@ -10,7 +10,8 @@ class SsManganChannel {
 
   static const MethodChannel _methods = MethodChannel('io.github.sc8z35a.daytool/ss_mangan');
   static const EventChannel _events = EventChannel('io.github.sc8z35a.daytool/ss_mangan_events');
-  static Stream<Map<String, dynamic>>? _sharedStateEventsStream;
+  static StreamController<Map<String, dynamic>>? _sharedController;
+  static StreamSubscription<dynamic>? _sharedNativeSub;
 
   static Map<String, dynamic> _asStringMap(Map<Object?, Object?> raw) {
     final result = <String, dynamic>{};
@@ -22,26 +23,59 @@ class SsManganChannel {
     return result;
   }
 
+  static Map<Object?, Object?>? _asMap(Object? raw) => raw is Map ? raw : null;
+
+  static List<Object?>? _asList(Object? raw) => raw is List ? raw : null;
+
   Stream<Map<String, dynamic>> stateEvents() {
-    return _sharedStateEventsStream ??= _events
-        .receiveBroadcastStream()
-        .where((e) => e is Map)
-        .map((e) => _asStringMap(e as Map<Object?, Object?>))
-        .asBroadcastStream();
+    var controller = _sharedController;
+    if (controller == null || controller.isClosed) {
+      controller = StreamController<Map<String, dynamic>>.broadcast(
+        onListen: () {
+          if (_sharedNativeSub != null) return;
+          _sharedNativeSub = _events.receiveBroadcastStream().listen(
+            (event) {
+              final ctrl = _sharedController;
+              if (ctrl == null || ctrl.isClosed) return;
+              if (event is Map) {
+                ctrl.add(_asStringMap(event));
+              }
+            },
+            onError: (Object err, StackTrace st) {
+              final ctrl = _sharedController;
+              if (ctrl != null && !ctrl.isClosed) {
+                ctrl.addError(err, st);
+              }
+            },
+          );
+        },
+        onCancel: () {
+          final sub = _sharedNativeSub;
+          _sharedNativeSub = null;
+          if (sub != null) {
+            unawaited(sub.cancel().catchError((_) {}));
+          }
+        },
+      );
+      _sharedController = controller;
+    }
+    return controller.stream;
   }
 
   Future<void> enterShell() async {
-    await _methods.invokeMethod<void>('enterShell');
+    await _methods.invokeMethod<Object?>('enterShell');
   }
 
   Future<void> leaveShell() async {
-    await _methods.invokeMethod<void>('leaveShell');
+    await _methods.invokeMethod<Object?>('leaveShell');
   }
 
   Future<SsManganEnvironment> probeEnvironment({required String trustTier}) async {
-    final raw = await _methods.invokeMapMethod<Object?, Object?>('probeEnvironment', {
-      'trustTier': trustTier,
-    });
+    final raw = _asMap(
+      await _methods.invokeMethod<Object?>('probeEnvironment', {
+        'trustTier': trustTier,
+      }),
+    );
     return SsManganEnvironment.fromMap(raw != null ? _asStringMap(raw) : const {});
   }
 
@@ -58,6 +92,7 @@ class SsManganChannel {
     required bool fingerprintObserverEnabled,
     required String uBlacklistRules,
   }) async {
+    final clampedPort = externalProxyPort.clamp(0, 65535);
     final args = <String, dynamic>{
       'webSearchPresetId': webSearchPreset.id,
       'dohResolverId': dohResolver.id,
@@ -65,7 +100,7 @@ class SsManganChannel {
       'customSearxngUrl': customSearxngUrl.trim(),
       'externalProxyType': externalProxyType.id,
       'externalProxyHost': externalProxyHost.trim(),
-      'externalProxyPort': externalProxyPort,
+      'externalProxyPort': clampedPort,
       'airlockDefaultEnabled': airlockDefaultEnabled,
       'fingerprintObserverEnabled': fingerprintObserverEnabled,
       'uBlacklistRules': uBlacklistRules,
@@ -73,22 +108,26 @@ class SsManganChannel {
     if (braveApiKey != null && braveApiKey.trim().isNotEmpty) {
       args['braveApiKey'] = braveApiKey.trim();
     }
-    final raw = await _methods.invokeMapMethod<Object?, Object?>('saveConfig', args);
-    return SsManganConfig.fromMap(raw != null ? _asStringMap(raw) : const {});
+    try {
+      final raw = _asMap(await _methods.invokeMethod<Object?>('saveConfig', args));
+      return SsManganConfig.fromMap(raw != null ? _asStringMap(raw) : const {});
+    } finally {
+      args.remove('braveApiKey');
+    }
   }
 
   Future<void> launchSession({required String trustTier}) async {
-    await _methods.invokeMethod<void>('launchSession', {
+    await _methods.invokeMethod<Object?>('launchSession', {
       'trustTier': trustTier,
     });
   }
 
   Future<void> wipeAllData() async {
-    await _methods.invokeMethod<void>('wipeAllData');
+    await _methods.invokeMethod<Object?>('wipeAllData');
   }
 
   Future<List<SsManganDiagEntry>> getZeroPiiDiagnostics() async {
-    final raw = await _methods.invokeListMethod<dynamic>('getZeroPiiDiagnostics');
+    final raw = _asList(await _methods.invokeMethod<Object?>('getZeroPiiDiagnostics'));
     if (raw == null) return const [];
     return raw
         .whereType<Map<Object?, Object?>>()
