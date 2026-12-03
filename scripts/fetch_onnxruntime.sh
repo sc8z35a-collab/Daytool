@@ -34,7 +34,9 @@ ACTIVE_TMP_PATHS=()
 cleanup_tmp() {
   local f
   for f in "${ACTIVE_TMP_PATHS[@]:-}"; do
-    [[ -n "${f}" ]] && rm -rf "${f}"
+    if [[ -n "${f}" ]]; then
+      rm -rf "${f}"
+    fi
   done
 }
 trap cleanup_tmp EXIT

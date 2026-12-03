@@ -328,6 +328,33 @@ class TestShellScriptsCycle3(unittest.TestCase):
             txt = (REPO_ROOT / "scripts" / name).read_text(encoding="utf-8")
             self.assertNotRegex(txt, r"(?m)^\s*assert\s+", f"{name} still uses Python assert")
 
+        # EXIT trap must not override exit 0 when ACTIVE_TMP_* is empty (cache hit / --clean)
+        with tempfile.TemporaryDirectory() as td:
+            ort_root = Path(td) / "ort-1.32.0"
+            (ort_root / "include").mkdir(parents=True)
+            (ort_root / "lib/linux-x64").mkdir(parents=True)
+            (ort_root / "lib/android/arm64-v8a").mkdir(parents=True)
+            (ort_root / "lib/android/x86_64").mkdir(parents=True)
+            for rel in (
+                ".verified-1.32.0",
+                "include/onnxruntime_c_api.h",
+                "lib/linux-x64/libonnxruntime.so",
+                "lib/android/arm64-v8a/libonnxruntime.so",
+                "lib/android/x86_64/libonnxruntime.so",
+            ):
+                (ort_root / rel).write_bytes(b"")
+            os.symlink("libonnxruntime.so", ort_root / "lib/linux-x64/libonnxruntime.so.1")
+            env_ort = {**os.environ, "RADIO_ORT_CACHE": td}
+            res = subprocess.run(
+                [str(REPO_ROOT / "scripts/fetch_onnxruntime.sh"), "--print-dir"],
+                env=env_ort,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), str(ort_root))
+
 
 class TestToolsRdpkAndComposerCycle3(unittest.TestCase):
     @classmethod

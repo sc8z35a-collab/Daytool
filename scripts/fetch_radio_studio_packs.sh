@@ -66,7 +66,9 @@ ACTIVE_TMP_FILES=()
 cleanup_tmp() {
   local f
   for f in "${ACTIVE_TMP_FILES[@]:-}"; do
-    [[ -n "${f}" ]] && rm -f "${f}"
+    if [[ -n "${f}" ]]; then
+      rm -f "${f}"
+    fi
   done
 }
 trap cleanup_tmp EXIT

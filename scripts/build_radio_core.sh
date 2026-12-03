@@ -89,7 +89,7 @@ fi
 
 ORT_ARGS=()
 ORT_DIR=""
-if [[ "${RADIO_DISABLE_ONNXRUNTIME:-0}" != "1" ]]; then
+if [[ "${MODE}" != "--verify-only" && "${RADIO_DISABLE_ONNXRUNTIME:-0}" != "1" ]]; then
   if [[ -n "${RADIO_ONNXRUNTIME_DIR:-}" && -f "${RADIO_ONNXRUNTIME_DIR}/include/onnxruntime_c_api.h" ]]; then
     ORT_DIR="${RADIO_ONNXRUNTIME_DIR}"
   else
