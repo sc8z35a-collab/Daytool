@@ -261,17 +261,19 @@ def elf_min_load_align(data: bytes) -> Optional[int]:
     else:
         phoff = struct.unpack_from(endian + "I", data, 0x1C)[0]
         phentsize, phnum = struct.unpack_from(endian + "HH", data, 0x2A)
-    if phentsize < min_phent or phoff >= len(data):
+    if phentsize < min_phent or phnum == 0 or phoff >= len(data):
+        return None
+    if phoff + phnum * phentsize > len(data):
         return None
     aligns = []
     for i in range(phnum):
         off = phoff + i * phentsize
-        if off + min_phent > len(data):
-            break
         p_type = struct.unpack_from(endian + "I", data, off)[0]
         if p_type != 1:  # PT_LOAD
             continue
         p_align = struct.unpack_from(endian + ("Q" if is64 else "I"), data, off + (0x30 if is64 else 0x1C))[0]
+        if p_align == 0 or (p_align & (p_align - 1)) != 0:
+            return None
         aligns.append(p_align)
     return min(aligns) if aligns else None
 
@@ -439,10 +441,19 @@ def audit_module(report: Report, root: Path, module: Path, patterns: list[str]) 
                 data = p.read_bytes()
             except OSError:
                 continue
-            if len(data) < 5 or data[4] != 2:
+            parts_norm = p.as_posix().split("/")
+            in_64_abi = any(
+                parts_norm[i] in ("arm64-v8a", "x86_64")
+                for i in range(len(parts_norm) - 1)
+            )
+            if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2:
+                if in_64_abi:
+                    bad_so.append(f"{rel(root, p)} (invalid/non-64-bit ELF)")
                 continue  # 32-bit ELF: 16 KB pages exist only on 64-bit devices
             align = elf_min_load_align(data)
-            if align is not None and align < 0x4000:
+            if align is None:
+                bad_so.append(f"{rel(root, p)} (corrupt/unaligned PT_LOAD)")
+            elif align < 0x4000 or (align & (align - 1)) != 0:
                 bad_so.append(f"{rel(root, p)} (p_align=0x{align:x})")
     if bad_so:
         report.add(f"sixteen_kb.prebuilt_so[{tag}]", "FAIL", "16 KB 境界に整列していない同梱 .so", "; ".join(bad_so[:10]), tag, "MASVS-CODE-1", "NDK r28+ で再ビルド、または 16 KB 対応版へ更新")
