@@ -48,6 +48,7 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
     @Synchronized
     fun read(): Pair<ReadStatus, PassState> {
         val f = file
+        if (PassSealedFile.isSymlinkSafe(f)) return ReadStatus.INVALID to PassState()
         if (!f.exists()) return ReadStatus.MISSING to PassState()
         var raw: ByteArray? = null
         var body: ByteArray? = null
@@ -81,10 +82,16 @@ class PassStateStore(private val dir: File, private val keys: PassKeystoreManage
     @Synchronized
     fun write(state: PassState) {
         dir.mkdirs()
+        if (PassSealedFile.isSymlinkSafe(file)) {
+            throw SecurityException("Refusing to write PASS state through symlink")
+        }
         val body = encode(state).toString().toByteArray(Charsets.UTF_8)
         var mac: ByteArray? = null
         val tmp = File(dir, "pass_state.seal.${System.nanoTime()}.tmp")
         try {
+            if (PassSealedFile.isSymlinkSafe(tmp)) {
+                throw SecurityException("Refusing to write PASS state temp symlink")
+            }
             mac = keys.seal(body)
             FileOutputStream(tmp).use { out ->
                 out.write(ByteBuffer.allocate(4).putInt(body.size).array())
@@ -156,18 +163,54 @@ object PassSealedFile {
 
     data class SealReadResult(val status: SealReadStatus, val body: ByteArray?)
 
+    private class WipingBuffer(initialCapacity: Int = 4096) {
+        private var buf = ByteArray(initialCapacity)
+        private var count = 0
+
+        fun write(src: ByteArray, off: Int, len: Int) {
+            if (len <= 0) return
+            val needed = count + len
+            if (needed > buf.size) {
+                var newCap = buf.size.coerceAtLeast(1024)
+                while (newCap < needed) {
+                    newCap = if (newCap > Int.MAX_VALUE / 2) needed else newCap * 2
+                }
+                val next = ByteArray(newCap)
+                System.arraycopy(buf, 0, next, 0, count)
+                buf.fill(0)
+                buf = next
+            }
+            System.arraycopy(src, off, buf, count, len)
+            count = needed
+        }
+
+        fun toByteArray(): ByteArray = buf.copyOf(count)
+
+        fun wipe() {
+            buf.fill(0)
+            count = 0
+        }
+    }
+
     internal fun isSymlinkSafe(file: File): Boolean = try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Files.isSymbolicLink(file.toPath())
-        } else {
-            false
+        Files.isSymbolicLink(file.toPath())
+    } catch (_: LinkageError) {
+        // Android API 24-25 lack java.nio.file.Files; use POSIX Os.lstat and fail closed on error.
+        try {
+            val st = android.system.Os.lstat(file.path)
+            android.system.OsConstants.S_ISLNK(st.st_mode)
+        } catch (e: android.system.ErrnoException) {
+            e.errno != android.system.OsConstants.ENOENT
+        } catch (_: Throwable) {
+            true
         }
     } catch (_: Throwable) {
-        false
+        true
     }
 
     internal fun readBounded(file: File, maxBytes: Int): ByteArray? {
-        val out = ByteArrayOutputStream()
+        if (isSymlinkSafe(file)) return null
+        val out = WipingBuffer()
         val buf = ByteArray(16 * 1024)
         var total = 0
         try {
@@ -186,6 +229,7 @@ object PassSealedFile {
             return null
         } finally {
             buf.fill(0)
+            out.wipe()
         }
     }
 
@@ -200,6 +244,10 @@ object PassSealedFile {
     }
 
     internal fun atomicReplace(tmp: File, dest: File) {
+        if (isSymlinkSafe(dest)) {
+            tmp.delete()
+            throw SecurityException("Refusing to replace symlink ${dest.name}")
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 Files.move(
@@ -232,9 +280,15 @@ object PassSealedFile {
 
     fun write(file: File, body: ByteArray, keys: PassKeystoreManager) = synchronized(ioLock) {
         file.parentFile?.mkdirs()
+        if (isSymlinkSafe(file)) {
+            throw SecurityException("Refusing to write sealed PASS file through symlink")
+        }
         var mac: ByteArray? = null
         val tmp = File(file.parentFile, "${file.name}.${System.nanoTime()}.tmp")
         try {
+            if (isSymlinkSafe(tmp)) {
+                throw SecurityException("Refusing to write sealed PASS temp symlink")
+            }
             mac = keys.seal(body)
             FileOutputStream(tmp).use { out ->
                 out.write(body)
@@ -252,8 +306,9 @@ object PassSealedFile {
 
     /** Detailed read distinguishing missing, tampered MAC, and transient Keystore unavailability. */
     fun readDetailed(file: File, keys: PassKeystoreManager): SealReadResult = synchronized(ioLock) {
+        if (isSymlinkSafe(file)) return SealReadResult(SealReadStatus.INVALID, null)
         if (!file.exists()) return SealReadResult(SealReadStatus.MISSING, null)
-        if (!file.isFile || isSymlinkSafe(file)) return SealReadResult(SealReadStatus.INVALID, null)
+        if (!file.isFile) return SealReadResult(SealReadStatus.INVALID, null)
         val raw = readBounded(file, MAX_SEALED_FILE_BYTES)
             ?: return SealReadResult(SealReadStatus.INVALID, null)
         if (raw.size < 33 || raw.size > MAX_SEALED_FILE_BYTES) {

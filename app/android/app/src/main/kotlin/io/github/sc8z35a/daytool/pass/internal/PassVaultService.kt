@@ -46,6 +46,21 @@ class PassVaultService(private val context: Context, private val securityEngine:
             }
             return genesis
         }
+
+        /**
+         * Preserves the verified engraved-log high-water mark when recovery clears a non-log
+         * tamper halt (e.g. clock rollback or state seal tamper); only resets to (0, "") when
+         * a broken log chain was actually quarantined.
+         */
+        internal fun computeClearedTamperLogHead(
+            currentSeq: Long,
+            currentHash: String,
+            quarantined: Boolean,
+        ): Pair<Long, String> = if (quarantined) {
+            0L to ""
+        } else {
+            currentSeq to currentHash
+        }
     }
 
     private data class GateCache(
@@ -200,6 +215,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
     }
 
     fun runGate(): Map<String, Any> {
+        val gateEpoch = lockEpoch.get()
         val nativeErrors = mutableListOf<String>()
         val snap = try {
             securityEngine.inspectDetailedSnapshot()
@@ -280,11 +296,17 @@ class PassVaultService(private val context: Context, private val securityEngine:
             nativeAntiTamperErrors = nativeErrors,
         )
         val res = PassStrictGate.evaluate(facts)
-        gateCache = GateCache(
-            allowed = res.allowed,
-            elapsedMs = if (res.allowed) android.os.SystemClock.elapsedRealtime() else 0L,
-            reasons = res.reasons,
-        )
+        // Epoch-fence gateCache update so a concurrent lock() / security lockdown cannot be
+        // overwritten with a stale `allowed = true` result from an earlier gate run.
+        synchronized(sessionLock) {
+            if (lockEpoch.get() == gateEpoch) {
+                gateCache = GateCache(
+                    allowed = res.allowed,
+                    elapsedMs = if (res.allowed) android.os.SystemClock.elapsedRealtime() else 0L,
+                    reasons = res.reasons,
+                )
+            }
+        }
         return mapOf(
             "allowed" to res.allowed,
             "reasons" to res.reasons,
@@ -648,7 +670,37 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 }
             }
             attemptMarked = false
-            // Verify no concurrent forceLockNow() fired during Argon2id derivation.
+            if (lockEpoch.get() != epoch) {
+                val cur = loadState()
+                saveState(cur.copy(lockout = cur.lockout.copy(attemptInFlight = false)))
+                lock()
+                return mapOf("ok" to false, "error" to "cancelled")
+            }
+            // Success: update lockout state and finish single-use recovery rotation + tamper clear
+            // BEFORE publishing `unlocked = true` so concurrent observers never see an unrotated
+            // or still-tamper-halted unlocked session.
+            st = loadState()
+            st = st.copy(lockout = LockoutPolicy.registerSuccess(st.lockout, clock.now()))
+            saveState(st)
+            var newCode: String? = null
+            if (recovery) {
+                val safeGenesis = normalizeGenesisForRotate(genesis)
+                try {
+                    newCode = rotateRecovery(
+                        pepper = pepper,
+                        seed = seed,
+                        genesis = safeGenesis,
+                        expectedEpoch = epoch,
+                        requireUnlockedSession = false,
+                    )
+                    if (st.tamperHalted) {
+                        clearTamperAfterRecovery(st)
+                    }
+                } catch (t: Throwable) {
+                    lock()
+                    throw t
+                }
+            }
             val acquiredSession = synchronized(sessionLock) {
                 if (lockEpoch.get() == epoch) {
                     unlocked = true
@@ -660,28 +712,8 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 }
             }
             if (!acquiredSession) {
-                val cur = loadState()
-                saveState(cur.copy(lockout = cur.lockout.copy(attemptInFlight = false)))
                 lock()
                 return mapOf("ok" to false, "error" to "cancelled")
-            }
-            // Success
-            st = loadState()
-            st = st.copy(lockout = LockoutPolicy.registerSuccess(st.lockout, clock.now()))
-            saveState(st)
-            var newCode: String? = null
-            if (recovery) {
-                // Rotate single-use recovery code BEFORE clearing tamper-halt so a rotation failure
-                // never clears tamper while leaving the old recovery code reusable. Never overwrite
-                // attestation genesis with 32 zero bytes when attestation is unavailable.
-                val safeGenesis = normalizeGenesisForRotate(genesis)
-                try {
-                    newCode = rotateRecovery(pepper, seed, safeGenesis)
-                } catch (t: Throwable) {
-                    lock()
-                    throw t
-                }
-                if (st.tamperHalted) clearTamperAfterRecovery(st)
             }
             return mapOf("ok" to true, "viaRecovery" to recovery, "newRecoveryCode" to newCode)
         } catch (t: Throwable) {
@@ -699,19 +731,21 @@ class PassVaultService(private val context: Context, private val securityEngine:
 
     private fun clearTamperAfterRecovery(st: PassState) {
         val reason = st.tamperReason
-        try {
-            val v = PassNative.json("logVerify", JSONObject().put("full", false))
-            // Fail-closed: quarantine whenever ok is missing or false.
-            if (!v.optBoolean("ok", false)) {
-                // Keep the broken chain as permanent evidence and start a new one.
-                PassNative.json("logQuarantine")
-            }
+        var quarantined = false
+        val logOk = try {
+            PassNative.json("logVerify", JSONObject().put("full", false)).optBoolean("ok", false)
         } catch (_: Throwable) {
-            try {
-                PassNative.json("logQuarantine")
-            } catch (_: Throwable) {}
+            false
         }
-        val fresh = loadState().copy(tamperHalted = false, tamperReason = "", logSeq = 0, logHash = "")
+        if (!logOk) {
+            // Fail-closed: if log verification failed or threw, quarantine MUST succeed before
+            // clearing tamperHalted so a corrupted chain is never silently accepted.
+            PassNative.json("logQuarantine")
+            quarantined = true
+        }
+        val cur = loadState()
+        val (nextSeq, nextHash) = computeClearedTamperLogHead(cur.logSeq, cur.logHash, quarantined)
+        val fresh = cur.copy(tamperHalted = false, tamperReason = "", logSeq = nextSeq, logHash = nextHash)
         saveState(fresh)
         engrave("AUDIT_TAMPER_UNLOCKED", "PASS", "リカバリーコードで解除: $reason")
     }
@@ -721,7 +755,14 @@ class PassVaultService(private val context: Context, private val securityEngine:
      * [genesis] empty = keep the attestation baseline. [current] is the current master
      * password: the core requires it unless the session came from a recovery sign-in.
      */
-    private fun rotateRecovery(pepper: ByteArray, seed: ByteArray, genesis: ByteArray, current: ByteArray? = null): String {
+    private fun rotateRecovery(
+        pepper: ByteArray,
+        seed: ByteArray,
+        genesis: ByteArray,
+        current: ByteArray? = null,
+        expectedEpoch: Long = lockEpoch.get(),
+        requireUnlockedSession: Boolean = true,
+    ): String {
         val bins = mutableListOf(pepper.copyOf(), seed.copyOf(), genesis.copyOf())
         if (current != null) bins += current.copyOf()
         var signed: ByteArray? = null
@@ -732,6 +773,13 @@ class PassVaultService(private val context: Context, private val securityEngine:
                 *bins.toTypedArray(),
             )
             signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
+            val stillValid = synchronized(sessionLock) {
+                lockEpoch.get() == expectedEpoch && (!requireUnlockedSession || unlocked)
+            }
+            if (!stillValid) {
+                lock()
+                throw PassNativeException("cancelled", "リカバリーコード更新中にロックされました")
+            }
             try {
                 PassSealedFile.write(headerFile, signed, keys)
             } catch (t: Throwable) {
@@ -753,11 +801,21 @@ class PassVaultService(private val context: Context, private val securityEngine:
         var pepper: ByteArray? = null
         var seed: ByteArray? = null
         try {
+            val epoch = lockEpoch.get()
             hdr = header()
             salt = hwSalt(hdr)
             pepper = keys.pepper(salt)
             seed = keys.mldsaSeed()
-            val code = reauthenticated { rotateRecovery(pepper, seed, ByteArray(0), current) }
+            val code = reauthenticated {
+                rotateRecovery(
+                    pepper = pepper,
+                    seed = seed,
+                    genesis = ByteArray(0),
+                    current = current,
+                    expectedEpoch = epoch,
+                    requireUnlockedSession = true,
+                )
+            }
             return mapOf("recoveryCode" to code)
         } finally {
             wipe(current, hdr, salt, pepper, seed)
@@ -772,6 +830,7 @@ class PassVaultService(private val context: Context, private val securityEngine:
         var signed: ByteArray? = null
         val bins = mutableListOf<ByteArray>()
         try {
+            val epoch = lockEpoch.get()
             hdr = header()
             salt = hwSalt(hdr)
             pepper = keys.pepper(salt)
@@ -782,13 +841,24 @@ class PassVaultService(private val context: Context, private val securityEngine:
             if (current != null) bins += current.copyOf()
             val out = reauthenticated { PassNative.json("vaultChangePassword", JSONObject(), *bins.toTypedArray()) }
             signed = PassNative.hexToBytes(out.getString("signedHeaderHex"))
+            val stillValid = synchronized(sessionLock) {
+                lockEpoch.get() == epoch && unlocked
+            }
+            if (!stillValid) {
+                lock()
+                throw PassNativeException("cancelled", "パスワード変更中にロックされました")
+            }
             try {
                 PassSealedFile.write(headerFile, signed, keys)
             } catch (t: Throwable) {
                 lock()
                 throw t
             }
-            viaRecovery = false
+            synchronized(sessionLock) {
+                if (lockEpoch.get() == epoch && unlocked) {
+                    viaRecovery = false
+                }
+            }
             return mapOf("ok" to true)
         } finally {
             bins.forEach { it.fill(0) }

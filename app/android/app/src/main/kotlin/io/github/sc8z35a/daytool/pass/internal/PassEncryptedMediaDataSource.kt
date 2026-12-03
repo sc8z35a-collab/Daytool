@@ -38,6 +38,9 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
+        if (handle <= 0L) {
+            throw IOException("Invalid PASS media stream handle")
+        }
         if (!PassNativeBridge.isAvailable) {
             throw IOException("PASS native library unavailable")
         }
@@ -72,6 +75,7 @@ class PassEncryptedMediaDataSource(private val handle: Long) : BaseDataSource(/*
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
         if (!opened) throw IOException("PASS media data source is not open")
+        if (handle <= 0L) throw IOException("Invalid PASS media stream handle")
         if (!PassNativeBridge.isAvailable) throw IOException("PASS native library unavailable")
         if (offset < 0 || length < 0 || offset > buffer.size - length) {
             throw IndexOutOfBoundsException("Invalid read range: offset=$offset length=$length size=${buffer.size}")
@@ -143,6 +147,7 @@ class PassVideoPlayer(
     }
 
     fun open(streamHandle: Long, softwareOnly: Boolean, startMuted: Boolean, closeStream: (Long) -> Unit): Map<String, Any> {
+        require(streamHandle > 0L) { "Invalid PASS media stream handle: $streamHandle" }
         val selector = MediaCodecSelector { mime, secure, tunneling ->
             val all: List<MediaCodecInfo> = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
             if (softwareOnly) {
@@ -252,30 +257,52 @@ class PassVideoPlayer(
     }
 
     fun play(id: Long) {
-        synchronized(entriesLock) { entries[id]?.player }?.play()
+        val e = synchronized(entriesLock) { entries[id] } ?: return
+        if (e.released.get()) return
+        try {
+            e.player.play()
+        } catch (_: Throwable) {}
     }
 
     fun pause(id: Long) {
-        synchronized(entriesLock) { entries[id]?.player }?.pause()
+        val e = synchronized(entriesLock) { entries[id] } ?: return
+        if (e.released.get()) return
+        try {
+            e.player.pause()
+        } catch (_: Throwable) {}
     }
 
     fun seekTo(id: Long, ms: Long) {
-        synchronized(entriesLock) { entries[id]?.player }?.seekTo(ms.coerceAtLeast(0))
+        val e = synchronized(entriesLock) { entries[id] } ?: return
+        if (e.released.get()) return
+        try {
+            e.player.seekTo(ms.coerceAtLeast(0))
+        } catch (_: Throwable) {}
     }
 
     fun setMuted(id: Long, muted: Boolean) {
-        synchronized(entriesLock) { entries[id]?.player }?.volume = if (muted) 0f else 1f
+        val e = synchronized(entriesLock) { entries[id] } ?: return
+        if (e.released.get()) return
+        try {
+            e.player.volume = if (muted) 0f else 1f
+        } catch (_: Throwable) {}
     }
 
     fun status(id: Long): Map<String, Any> {
-        val p = synchronized(entriesLock) { entries[id]?.player } ?: return mapOf("open" to false)
-        return mapOf(
-            "open" to true,
-            "positionMs" to p.currentPosition.coerceAtLeast(0),
-            "durationMs" to p.duration.coerceAtLeast(0),
-            "playing" to p.isPlaying,
-            "muted" to (p.volume == 0f),
-        )
+        val e = synchronized(entriesLock) { entries[id] } ?: return mapOf("open" to false)
+        if (e.released.get()) return mapOf("open" to false)
+        return try {
+            val p = e.player
+            mapOf(
+                "open" to true,
+                "positionMs" to p.currentPosition.coerceAtLeast(0),
+                "durationMs" to p.duration.coerceAtLeast(0),
+                "playing" to p.isPlaying,
+                "muted" to (p.volume == 0f),
+            )
+        } catch (_: Throwable) {
+            mapOf("open" to false)
+        }
     }
 
     /** Audio leak risk (headset removed / becoming noisy): pause and mute everything. */

@@ -117,6 +117,8 @@ class SecurityEngine(context: Context) {
         val challengeMatched: Boolean = false,
         val appIdMatched: Boolean = false,
         val revoked: Boolean = false,
+        /** True when Keystore/binder threw a transient exception; never permanently cached. */
+        val probeError: Boolean = false,
         val verdict: TeppekiCrypto.AttestationTrustVerdict = TeppekiCrypto.evaluateAttestationTrust(
             record = record,
             chain = chain,
@@ -126,7 +128,22 @@ class SecurityEngine(context: Context) {
         ),
     )
 
-    private val attestationProbe: AttestationProbe by lazy { probeAttestation() }
+    @Volatile
+    private var cachedAttestationProbe: AttestationProbe? = null
+
+    private val attestationProbe: AttestationProbe
+        get() {
+            cachedAttestationProbe?.let { return it }
+            synchronized(attestationProbeLock) {
+                cachedAttestationProbe?.let { return it }
+                val result = probeAttestation()
+                if (!result.probeError) {
+                    cachedAttestationProbe = result
+                }
+                return result
+            }
+        }
+
     private val attestation: TeppekiCrypto.AttestationRecord? get() = attestationProbe.record
 
     /**
@@ -137,17 +154,30 @@ class SecurityEngine(context: Context) {
     private val trustedHardwareAttestation: TeppekiCrypto.AttestationRecord?
         get() = attestationProbe.record?.takeIf { attestationProbe.verdict.hardwareTrusted }
 
-    /** Boot-time properties cannot change while the process runs: read them once. */
-    private val bootProperties: Map<String, String> by lazy {
-        readSystemProperties(
-            listOf(
-                "ro.boot.verifiedbootstate",
-                "ro.boot.flash.locked",
-                "ro.boot.vbmeta.device_state",
-                "ro.debuggable",
-            ),
-        )
-    }
+    @Volatile
+    private var cachedBootProperties: Map<String, String>? = null
+    private val bootPropertiesLock = Any()
+
+    /** Boot-time properties cannot change while the process runs; retry if an earlier read failed/timed out. */
+    private val bootProperties: Map<String, String>
+        get() {
+            cachedBootProperties?.let { return it }
+            synchronized(bootPropertiesLock) {
+                cachedBootProperties?.let { return it }
+                val (props, complete) = readSystemProperties(
+                    listOf(
+                        "ro.boot.verifiedbootstate",
+                        "ro.boot.flash.locked",
+                        "ro.boot.vbmeta.device_state",
+                        "ro.debuggable",
+                    ),
+                )
+                if (complete) {
+                    cachedBootProperties = props
+                }
+                return props
+            }
+        }
 
     companion object {
         const val SYSTEM_NAME = "Secua Z2"
@@ -157,17 +187,33 @@ class SecurityEngine(context: Context) {
         /** Exact count of real checks across the 24 layers (see [runAudit]). */
         const val CHECKPOINT_COUNT = 64
 
+        /** Maximum payload length accepted over the Flutter MethodChannel HMAC bridge (256 KiB chars). */
+        const val MAX_CHANNEL_HMAC_PAYLOAD_CHARS = 256 * 1024
+
         /** Process-wide locks & HMAC key cache shared across MainActivity and broker instances. */
         private val hmacKeyLock = Any()
         private val sealLock = Any()
         private val secuaAuditLock = Any()
         private val attestationProbeLock = Any()
+        private val screenProtectionLock = Any()
 
         @Volatile
         private var cachedHmacKey: SecretKey? = null
 
-        @Volatile
-        private var hmacKeyCreatedThisProcess = false
+        private val hmacKeyCreatedThisProcess = AtomicBoolean(false)
+
+        /**
+         * Process-wide irreversible critical lockdown latch: once any audit or PASS snapshot observes
+         * a `critical` compromise, posture summaries, trust-tier resolution, and FLAG_SECURE remain
+         * locked down for the rest of the process lifetime.
+         */
+        private val criticalLockdownLatched = AtomicBoolean(false)
+
+        fun isCriticalLockdownActive(): Boolean = criticalLockdownLatched.get()
+
+        internal fun latchCriticalLockdown() {
+            criticalLockdownLatched.set(true)
+        }
 
         private const val EXPECTED_PACKAGE = "io.github.sc8z35a.daytool"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -275,6 +321,190 @@ class SecurityEngine(context: Context) {
         private const val ATTESTATION_PROBE_ALIAS = "daytool_attestation_probe_v1"
         private const val MAX_ASSET_READ_BYTES = 4 * 1024 * 1024
         private val HEX_64_REGEX = Regex("^[0-9a-fA-F]{64}$")
+        internal val ROOT_DEX_REGEX = Regex("^classes([2-9]|[1-9][0-9]+)?\\.dex$")
+
+        /**
+         * Reference-counted owner set for `WindowManager.LayoutParams.FLAG_SECURE` so one
+         * subsystem (e.g. RocinTime or MainActivity) clearing its own flag can never disable
+         * protection while PASS or a latched critical lockdown still requires it.
+         */
+        internal class ScreenProtectionPolicy {
+            private val owners = HashSet<String>()
+
+            fun setOwner(owner: String, enabled: Boolean, lockdownActive: Boolean): Boolean {
+                if (enabled) {
+                    owners.add(owner)
+                } else {
+                    owners.remove(owner)
+                }
+                return lockdownActive || owners.isNotEmpty()
+            }
+
+            fun isProtected(lockdownActive: Boolean): Boolean = lockdownActive || owners.isNotEmpty()
+        }
+
+        private val activityScreenPolicies = java.util.WeakHashMap<Activity, ScreenProtectionPolicy>()
+
+        /**
+         * Blocks Dart/MethodChannel callers from using the shared hardware HMAC key as a signing
+         * oracle for Android-internal domains (Secua audit key derivation, sequence high-water mark,
+         * local integrity seal, or keystore probe).
+         */
+        internal fun isReservedInternalHmacPayload(
+            payload: String,
+            packageName: String = EXPECTED_PACKAGE,
+        ): Boolean {
+            if (payload.startsWith("SECUA-Z2-AUDIT-HMAC-KEY-v1:")) return true
+            if (payload.startsWith("secua_audit_seq:")) return true
+            if (payload.startsWith("daytool-ks-probe-")) return true
+            if (payload.startsWith("$EXPECTED_PACKAGE|")) return true
+            if (packageName.isNotEmpty() && payload.startsWith("$packageName|")) return true
+            return false
+        }
+
+        /**
+         * Pure trust-tier resolver so lockdown latching, warning/critical degradation, and
+         * hardware-verified bootloader/bootState requirements are consistently enforced everywhere.
+         */
+        internal fun computePostureTrustTier(
+            installerChannel: String,
+            matchesExpectedPin: Boolean,
+            playConfigured: Boolean,
+            hwTrusted: Boolean,
+            overallSeverity: String,
+            criticalLatched: Boolean,
+            isDebugBuild: Boolean,
+        ): String {
+            if (criticalLatched || overallSeverity != "safe") return "tier_d"
+            if (isDebugBuild) return "tier_c"
+            return when {
+                installerChannel == "google_play" && matchesExpectedPin && playConfigured && hwTrusted -> "tier_a"
+                matchesExpectedPin && hwTrusted -> "tier_b"
+                else -> "tier_c"
+            }
+        }
+
+        /**
+         * Resolves `(deviceLocked, bootState)` for Tier-1 integrity-coupled KDF without ever
+         * fabricating `"VERIFIED"` / `locked=true` when attestation and boot props are unavailable.
+         */
+        internal fun resolveIntegrityKdfContext(
+            hw: TeppekiCrypto.AttestationRecord?,
+            bootProps: Map<String, String>,
+        ): Pair<Boolean, String> {
+            val state = bootProps["ro.boot.verifiedbootstate"].orEmpty().trim().lowercase(Locale.ROOT)
+            val flashLocked = bootProps["ro.boot.flash.locked"].orEmpty().trim()
+            val vbmetaState = bootProps["ro.boot.vbmeta.device_state"].orEmpty().trim().lowercase(Locale.ROOT)
+            val explicitUnlocked = state == "orange" || flashLocked == "0" || vbmetaState == "unlocked"
+            val propBoot = when (state) {
+                "green" -> "VERIFIED"
+                "yellow" -> "SELF_SIGNED"
+                "orange" -> "UNVERIFIED"
+                "red" -> "FAILED"
+                else -> "UNKNOWN"
+            }
+            val propLocked = !explicitUnlocked &&
+                (state == "green" || state == "yellow" || flashLocked == "1" || vbmetaState == "locked")
+            val boot = hw?.bootState?.takeIf { it != TeppekiCrypto.BootState.UNKNOWN }?.name ?: propBoot
+            val locked = when {
+                hw?.deviceLocked != null -> hw.deviceLocked
+                boot == "UNVERIFIED" || boot == "FAILED" || boot == "UNKNOWN" -> false
+                else -> propLocked
+            }
+            return locked to boot
+        }
+
+        /**
+         * Inspects Rust `AntiTamperReport.errors` (and null report when native bridge is loaded)
+         * so `/proc` read errors or JNI probe failures fail closed instead of silently reporting safe.
+         */
+        internal fun findNativeProbeError(
+            nativeProbe: JSONObject?,
+            nativeAvailable: Boolean,
+            vararg tokens: String,
+        ): String? {
+            if (nativeAvailable && nativeProbe == null) return "native_probe_failed"
+            val errors = nativeProbe?.optJSONArray("errors") ?: return null
+            for (i in 0 until errors.length()) {
+                val msg = errors.optString(i, "").trim()
+                if (msg.isEmpty()) continue
+                val lower = msg.lowercase(Locale.ROOT)
+                if (tokens.isEmpty() || tokens.any { lower.contains(it.lowercase(Locale.ROOT)) }) {
+                    return msg
+                }
+            }
+            return null
+        }
+
+        /**
+         * Canonical compact JSON serializer with recursively sorted object keys, matching Dart's
+         * `FileLocalPrefsStore._canonicalPayload` (`daytool-local-prefs-v2:$seq:<json>`) byte-for-byte.
+         */
+        internal fun canonicalizeJsonForLocalPrefs(value: Any?): String {
+            val sb = StringBuilder()
+            appendCanonicalJson(sb, value)
+            return sb.toString()
+        }
+
+        internal fun buildLocalPrefsCanonicalPayload(seq: Long, payload: JSONObject): String =
+            "daytool-local-prefs-v2:$seq:${canonicalizeJsonForLocalPrefs(payload)}"
+
+        private fun appendCanonicalJson(sb: StringBuilder, value: Any?) {
+            when (value) {
+                null, JSONObject.NULL -> sb.append("null")
+                is Boolean -> sb.append(if (value) "true" else "false")
+                is Int, is Long, is Short, is Byte -> sb.append(value.toString())
+                is Number -> {
+                    val d = value.toDouble()
+                    if (d.isFinite()) sb.append(value.toString()) else sb.append("null")
+                }
+                is String -> appendJsonString(sb, value)
+                is JSONObject -> {
+                    val keys = ArrayList<String>()
+                    val it = value.keys()
+                    while (it.hasNext()) keys.add(it.next())
+                    keys.sort()
+                    sb.append('{')
+                    for (i in keys.indices) {
+                        if (i > 0) sb.append(',')
+                        appendJsonString(sb, keys[i])
+                        sb.append(':')
+                        appendCanonicalJson(sb, value.opt(keys[i]))
+                    }
+                    sb.append('}')
+                }
+                is org.json.JSONArray -> {
+                    sb.append('[')
+                    for (i in 0 until value.length()) {
+                        if (i > 0) sb.append(',')
+                        appendCanonicalJson(sb, value.opt(i))
+                    }
+                    sb.append(']')
+                }
+                else -> appendJsonString(sb, value.toString())
+            }
+        }
+
+        private fun appendJsonString(sb: StringBuilder, s: String) {
+            sb.append('"')
+            for (ch in s) {
+                when (ch) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (ch.code < 0x20) {
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+            sb.append('"')
+        }
 
         internal fun onScreenCaptureCallbackChanged(registered: Boolean) {
             if (registered) {
@@ -336,10 +566,20 @@ class SecurityEngine(context: Context) {
             }
         }
 
-        private fun isSymbolicLinkSafe(file: File): Boolean = try {
+        internal fun isSymbolicLinkSafe(file: File): Boolean = try {
             java.nio.file.Files.isSymbolicLink(file.toPath())
+        } catch (_: LinkageError) {
+            // Android API 24-25 lack java.nio.file.Files; use POSIX Os.lstat and fail closed on error.
+            try {
+                val st = android.system.Os.lstat(file.path)
+                android.system.OsConstants.S_ISLNK(st.st_mode)
+            } catch (e: android.system.ErrnoException) {
+                e.errno != android.system.OsConstants.ENOENT
+            } catch (_: Throwable) {
+                true
+            }
         } catch (_: Throwable) {
-            false
+            true
         }
 
         /**
@@ -373,9 +613,14 @@ class SecurityEngine(context: Context) {
             } catch (_: Throwable) {}
         }
 
-        fun setScreenProtection(activity: Activity, enabled: Boolean) {
+        @JvmOverloads
+        fun setScreenProtection(activity: Activity, enabled: Boolean, owner: String = "default") {
             try {
-                if (enabled) {
+                val effectiveEnabled = synchronized(screenProtectionLock) {
+                    val policy = activityScreenPolicies.getOrPut(activity) { ScreenProtectionPolicy() }
+                    policy.setOwner(owner, enabled, criticalLockdownLatched.get())
+                }
+                if (effectiveEnabled) {
                     activity.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 } else {
                     activity.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -516,11 +761,11 @@ class SecurityEngine(context: Context) {
             },
             TeppekiLayer(6, "teppeki_l6_hook_memory", "メモリ・フック注入検知", "メモリ空間・rwxp・フック注入を検査中...") {
                 listOf(
-                    checkInjectedFrameworks(maps.first, nativeProbe),
+                    checkInjectedFrameworks(maps.first, nativeProbe, isDebugBuild),
                     checkFridaSockets(),
                     checkRuntimeHookStack(),
                     checkEnvPreload(),
-                    checkInstrumentationThreads(nativeProbe),
+                    checkInstrumentationThreads(nativeProbe, isDebugBuild),
                     checkInjectorDescriptors(),
                 )
             },
@@ -529,8 +774,8 @@ class SecurityEngine(context: Context) {
                     checkRootBinaries(),
                     checkSuOnPath(),
                     checkRootManagerApps(),
-                    checkRootTraces(maps.second, nativeProbe),
-                    checkRootMounts(nativeProbe),
+                    checkRootTraces(maps.second, nativeProbe, isDebugBuild),
+                    checkRootMounts(nativeProbe, isDebugBuild),
                     checkSelinux(),
                     checkVerifiedBoot(),
                     checkOsBuildType(),
@@ -687,6 +932,7 @@ class SecurityEngine(context: Context) {
         }
 
         if (overallSeverity == "critical") {
+            criticalLockdownLatched.set(true)
             val firstCritical = stepMaps.firstOrNull { it["severity"] == "critical" }
             val criticalReason = firstCritical?.get("id")?.toString() ?: "critical_finding"
             val criticalLayer = firstCritical?.get("layer")?.toString() ?: "L21"
@@ -852,11 +1098,11 @@ class SecurityEngine(context: Context) {
         )
         val hooks = failed(
             listOf(
-                checkInjectedFrameworks(maps.first, nativeProbe),
+                checkInjectedFrameworks(maps.first, nativeProbe, isDebugBuild),
                 checkFridaSockets(),
                 checkRuntimeHookStack(),
                 checkEnvPreload(),
-                checkInstrumentationThreads(nativeProbe),
+                checkInstrumentationThreads(nativeProbe, isDebugBuild),
                 checkInjectorDescriptors(),
             ),
             "warning",
@@ -866,8 +1112,8 @@ class SecurityEngine(context: Context) {
                 checkRootBinaries(),
                 checkSuOnPath(),
                 checkRootManagerApps(),
-                checkRootTraces(maps.second, nativeProbe),
-                checkRootMounts(nativeProbe),
+                checkRootTraces(maps.second, nativeProbe, isDebugBuild),
+                checkRootMounts(nativeProbe, isDebugBuild),
             ),
             "warning",
         )
@@ -882,10 +1128,20 @@ class SecurityEngine(context: Context) {
             } catch (_: Throwable) {}
         }
         val tracerPid = effectivePositiveTracerPid(nativeTracer, procTracer)
+        val debuggerAttached = Debug.isDebuggerConnected() || Debug.waitingForDebugger()
         val probe = attestationProbe
         val hw = trustedHardwareAttestation
-        val trustFailed = (probe.record != null || probe.chain != null || probe.revoked) && !probe.verdict.chainTrusted
+        val trustFailed = ((probe.record != null || probe.chain != null || probe.revoked) && !probe.verdict.chainTrusted) ||
+            probe.probeError
         val bootUnlocked = !checkVerifiedBoot().passed || hw?.deviceLocked == false
+        val hasCriticalSnapshot =
+            (!isDebugBuild && (apk.any { it.severity == "critical" } || debuggerAttached || tracerPid > 0)) ||
+                hooks.any { it.severity == "critical" } ||
+                probe.revoked ||
+                probe.verdict.severity == "critical"
+        if (hasCriticalSnapshot) {
+            criticalLockdownLatched.set(true)
+        }
         val rotHash = if (hw != null) {
             MessageDigest.getInstance("SHA-256").digest(
                 "BPASS26-ROT-v1|locked=${hw.deviceLocked}|boot=${hw.bootState}".toByteArray(Charsets.UTF_8),
@@ -897,7 +1153,7 @@ class SecurityEngine(context: Context) {
             isDebugBuild = isDebugBuild,
             apkTampered = apk.isNotEmpty(),
             apkTamperDetail = apk.joinToString(" / ") { it.detail },
-            debuggerAttached = Debug.isDebuggerConnected() || Debug.waitingForDebugger(),
+            debuggerAttached = debuggerAttached,
             tracerPid = tracerPid,
             usbDebugging = readGlobalSetting(Settings.Global.ADB_ENABLED) == 1,
             wirelessDebugging = readGlobalSetting("adb_wifi_enabled") == 1,
@@ -917,7 +1173,11 @@ class SecurityEngine(context: Context) {
             attestationChain = probe.chain?.name ?: "NONE",
             attestationRevoked = probe.revoked,
             attestationTrustFailed = trustFailed,
-            attestationTrustDetail = if (trustFailed) probe.verdict.detail else "",
+            attestationTrustDetail = when {
+                probe.probeError -> "ハードウェア構成証明の取得に失敗しました（一時エラー／Fail-Close）"
+                trustFailed -> probe.verdict.detail
+                else -> ""
+            },
             rootOfTrustHash = rotHash,
             attestationSerials = probe.serials,
         )
@@ -949,14 +1209,34 @@ class SecurityEngine(context: Context) {
         val isDebugBuild = BuildConfig.DEBUG
         val signing = inspectSigningCertificates()
         val installer = resolveInstallerChannel()
-        val baselineFindings = listOf(
-            checkApkSignature(signing, isDebugBuild),
-            checkPackageAndDistribution(installer, signing, isDebugBuild),
-        )
-        val effectiveSeverity = baselineFindings
+        val baselineFindings = buildList {
+            add(checkApkSignature(signing, isDebugBuild))
+            add(checkPackageAndDistribution(installer, signing, isDebugBuild))
+            add(checkDebuggerAttached(isDebugBuild))
+            add(checkSelinux())
+            add(checkVerifiedBoot())
+            add(checkDeviceLockPosture())
+            add(checkAttestationChain())
+            add(checkAttestedBootloader())
+            add(checkAttestedBootState())
+            val tamperFlag = File(context.filesDir, SEAL_TAMPER_FLAG_NAME)
+            if (tamperFlag.exists() || isSymbolicLinkSafe(tamperFlag)) {
+                add(
+                    Finding(
+                        passed = false,
+                        severity = if (isDebugBuild) "warning" else "critical",
+                        detail = "ローカル完全性シール改ざん痕跡",
+                    ),
+                )
+            }
+        }
+        var effectiveSeverity = baselineFindings
             .maxByOrNull { severityRank(it.severity) }
             ?.severity
             ?: "safe"
+        if (criticalLockdownLatched.get()) {
+            effectiveSeverity = "critical"
+        }
         val trustTier = resolveTrustTier(installer, signing, overallSeverity = effectiveSeverity)
         return mapOf(
             "isDebugBuild" to isDebugBuild,
@@ -980,21 +1260,16 @@ class SecurityEngine(context: Context) {
     }
 
     /**
-     * Computes hardware-backed HMAC-SHA256 hex digest using non-exportable Android Keystore key.
+     * Computes raw 32-byte hardware-backed HMAC-SHA256 using the non-exportable Android Keystore
+     * key without allocating immutable hex Strings (callers must wipe the returned ByteArray).
      */
-    fun computeIntegrityHmac(payload: String): String {
-        val input = payload.toByteArray(Charsets.UTF_8)
+    private fun computeIntegrityHmacBytes(input: ByteArray): ByteArray {
         for (attempt in 0..1) {
             val secretKey = getOrCreateHmacKey()
             try {
                 val mac = Mac.getInstance("HmacSHA256")
                 mac.init(secretKey)
-                val bytes = mac.doFinal(input)
-                try {
-                    return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
-                } finally {
-                    bytes.fill(0)
-                }
+                return mac.doFinal(input)
             } catch (e: InvalidKeyException) {
                 if (attempt == 0) {
                     synchronized(hmacKeyLock) { cachedHmacKey = null }
@@ -1010,6 +1285,21 @@ class SecurityEngine(context: Context) {
             }
         }
         throw IllegalStateException("Failed to compute integrity HMAC")
+    }
+
+    /**
+     * Computes hardware-backed HMAC-SHA256 hex digest using non-exportable Android Keystore key.
+     */
+    fun computeIntegrityHmac(payload: String): String {
+        val input = payload.toByteArray(Charsets.UTF_8)
+        var bytes: ByteArray? = null
+        return try {
+            bytes = computeIntegrityHmacBytes(input)
+            bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
+        } finally {
+            input.fill(0)
+            bytes?.fill(0)
+        }
     }
 
     /**
@@ -1039,7 +1329,7 @@ class SecurityEngine(context: Context) {
      * pure-Kotlin HKDF-SHA256 implementation in [TeppekiCrypto.derivePersistentKey].
      */
     fun derivePersistentSubkey(ikmHex: String, domain: String): String? {
-        if (ikmHex.length < 32 || ikmHex.length % 2 != 0 || domain.isBlank()) return null
+        if (ikmHex.length < 32 || ikmHex.length > 512 || ikmHex.length % 2 != 0 || domain.isBlank()) return null
         if (!ikmHex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
         val domainUtf8Len = domain.toByteArray(Charsets.UTF_8).size
         if (domainUtf8Len == 0 || domainUtf8Len > 128) return null
@@ -1051,10 +1341,9 @@ class SecurityEngine(context: Context) {
         var derived: ByteArray? = null
         return try {
             val signing = inspectSigningCertificates()
-            val hw = trustedHardwareAttestation
-            val pin = signing.sha256Hex.ifEmpty { "unknown" }
-            val locked = hw?.deviceLocked ?: checkVerifiedBoot().passed
-            val boot = hw?.bootState?.name ?: if (locked) "VERIFIED" else "UNVERIFIED"
+            val pin = signing.sha256Hex
+            if (pin.isBlank()) return null
+            val (locked, boot) = resolveIntegrityKdfContext(trustedHardwareAttestation, bootProperties)
             val nativeDerived = if (PassNativeBridge.isAvailable) {
                 // Rust JNI take_bytes() zeroes the Java ByteArray in place; pass an isolated copy
                 // so any fallback to TeppekiCrypto never sees an all-zero IKM.
@@ -1078,13 +1367,17 @@ class SecurityEngine(context: Context) {
     }
 
     /**
-     * Derives a 32-byte hardware-backed audit HMAC key in memory (never written to disk).
+     * Derives a 32-byte hardware-backed audit HMAC key in memory (never written to disk or String).
      */
-    private fun secuaAuditHmacKeyBytes(): ByteArray? = try {
-        val hex = computeIntegrityHmac("SECUA-Z2-AUDIT-HMAC-KEY-v1:${context.packageName}")
-        PassNative.hexToBytes(hex)
-    } catch (_: Throwable) {
-        null
+    private fun secuaAuditHmacKeyBytes(): ByteArray? {
+        val label = "SECUA-Z2-AUDIT-HMAC-KEY-v1:${context.packageName}".toByteArray(Charsets.UTF_8)
+        return try {
+            computeIntegrityHmacBytes(label)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            label.fill(0)
+        }
     }
 
     /**
@@ -1102,6 +1395,7 @@ class SecurityEngine(context: Context) {
         val key = secuaAuditHmacKeyBytes() ?: return null
         try {
             val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
+            if (isSymbolicLinkSafe(auditFile)) return null
             val jsonStr = PassNativeBridge.nativeSecuaAuditAppend(
                 path = auditFile.absolutePath,
                 hmacKey = key,
@@ -1139,12 +1433,15 @@ class SecurityEngine(context: Context) {
      */
     fun verifySecuaAuditChain(expectedPassAnchorHex: String = ""): Map<String, Any> = synchronized(secuaAuditLock) {
         val auditFile = File(context.filesDir, SECUA_AUDIT_FILE_NAME)
+        val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
         if (!auditFile.exists()) {
-            val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
-            if (seqFile.exists()) {
+            if (seqFile.exists() || isSymbolicLinkSafe(seqFile)) {
                 return mapOf("ok" to false, "count" to 0L, "breakReason" to "audit_file_deleted")
             }
             return mapOf("ok" to true, "count" to 0L, "lastHashHex" to "", "lastPassAnchorHex" to "")
+        }
+        if (!auditFile.isFile || isSymbolicLinkSafe(auditFile)) {
+            return mapOf("ok" to false, "count" to 0L, "breakReason" to "audit_file_tampered")
         }
         if (!PassNativeBridge.isAvailable) {
             return mapOf("ok" to false, "count" to 0L, "breakReason" to "native_unavailable")
@@ -1153,8 +1450,7 @@ class SecurityEngine(context: Context) {
             ?: return mapOf("ok" to false, "count" to 0L, "breakReason" to "hmac_key_unavailable")
         try {
             var minSeq = 0L
-            val seqFile = File(context.filesDir, SECUA_AUDIT_SEQ_FILE_NAME)
-            if (seqFile.exists()) {
+            if (seqFile.exists() || isSymbolicLinkSafe(seqFile)) {
                 if (!seqFile.isFile || isSymbolicLinkSafe(seqFile) || seqFile.length() !in 1L..256L) {
                     return mapOf("ok" to false, "count" to 0L, "breakReason" to "seq_marker_tampered")
                 }
@@ -1166,6 +1462,8 @@ class SecurityEngine(context: Context) {
                 } else {
                     return mapOf("ok" to false, "count" to 0L, "breakReason" to "seq_marker_tampered")
                 }
+            } else if (auditFile.length() > 0L) {
+                return mapOf("ok" to false, "count" to 0L, "breakReason" to "seq_marker_deleted")
             }
             val raw = PassNativeBridge.nativeSecuaAuditVerify(
                 path = auditFile.absolutePath,
@@ -1337,7 +1635,7 @@ class SecurityEngine(context: Context) {
                         if (index == 0 && name == "AndroidManifest.xml" && entry.crc > 0L) {
                             hasManifest = true
                         }
-                        if (name.startsWith("classes") && name.endsWith(".dex")) {
+                        if (ROOT_DEX_REGEX.matches(name)) {
                             dexCount++
                             if (entry.crc <= 0L || entry.size <= 0L) brokenDex = true
                         }
@@ -1421,6 +1719,16 @@ class SecurityEngine(context: Context) {
                 detail = "外部プロセスからの ptrace 監視を検知 (TracerPid=$effectiveTracer)",
             )
         }
+        if (!isDebugBuild) {
+            val probeErr = findNativeProbeError(nativeProbe, PassNativeBridge.isAvailable, "status")
+            if (probeErr != null) {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ネイティブ TracerPid 検査に失敗しました（Fail-Close: $probeErr）",
+                )
+            }
+        }
         return Finding(passed = true, severity = "safe", detail = "TracerPid=0（正常）")
     }
 
@@ -1475,7 +1783,11 @@ class SecurityEngine(context: Context) {
         return hookToken to rootToken
     }
 
-    private fun checkInjectedFrameworks(hookToken: String?, nativeProbe: JSONObject? = null): Finding {
+    private fun checkInjectedFrameworks(
+        hookToken: String?,
+        nativeProbe: JSONObject? = null,
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+    ): Finding {
         if (hookToken != null) {
             return Finding(
                 passed = false,
@@ -1498,6 +1810,16 @@ class SecurityEngine(context: Context) {
                 severity = "critical",
                 detail = "実行可能な匿名メモリ/memfd 注入を検知 (${memAnomalies.optString(0)})",
             )
+        }
+        if (!isDebugBuild) {
+            val probeErr = findNativeProbeError(nativeProbe, PassNativeBridge.isAvailable, "maps")
+            if (probeErr != null) {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ネイティブメモリ空間検査に失敗しました（Fail-Close: $probeErr）",
+                )
+            }
         }
         return Finding(passed = true, severity = "safe", detail = "不正注入ライブラリなし")
     }
@@ -1606,7 +1928,10 @@ class SecurityEngine(context: Context) {
     }
 
     /** Frida's agent runs its own threads ("gum-js-loop", "frida-…") inside the hooked process. */
-    private fun checkInstrumentationThreads(nativeProbe: JSONObject? = null): Finding {
+    private fun checkInstrumentationThreads(
+        nativeProbe: JSONObject? = null,
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+    ): Finding {
         val nativeThreads = nativeProbe?.optJSONArray("suspiciousThreads")
         if (nativeThreads != null && nativeThreads.length() > 0) {
             return Finding(
@@ -1630,6 +1955,16 @@ class SecurityEngine(context: Context) {
         }
         if (hit != null) {
             return Finding(passed = false, severity = "critical", detail = "解析ツールのスレッドを検知 ($hit)")
+        }
+        if (!isDebugBuild) {
+            val probeErr = findNativeProbeError(nativeProbe, PassNativeBridge.isAvailable, "task")
+            if (probeErr != null) {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ネイティブスレッド検査に失敗しました（Fail-Close: $probeErr）",
+                )
+            }
         }
         return Finding(passed = true, severity = "safe", detail = "不審なスレッドなし")
     }
@@ -1721,7 +2056,11 @@ class SecurityEngine(context: Context) {
         return Finding(passed = true, severity = "safe", detail = "Root 管理アプリなし")
     }
 
-    private fun checkRootTraces(rootToken: String?, nativeProbe: JSONObject? = null): Finding {
+    private fun checkRootTraces(
+        rootToken: String?,
+        nativeProbe: JSONObject? = null,
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+    ): Finding {
         if (rootToken != null) {
             return Finding(passed = false, severity = "warning", detail = "Root 環境のモジュール痕跡を検出 ($rootToken)")
         }
@@ -1733,11 +2072,24 @@ class SecurityEngine(context: Context) {
                 detail = "ネイティブ直接検査で Root モジュール痕跡を検出 (${nativeRoots.optString(0)})",
             )
         }
+        if (!isDebugBuild) {
+            val probeErr = findNativeProbeError(nativeProbe, PassNativeBridge.isAvailable, "maps")
+            if (probeErr != null) {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ネイティブ Root 痕跡検査に失敗しました（Fail-Close: $probeErr）",
+                )
+            }
+        }
         return Finding(passed = true, severity = "safe", detail = "Root モジュールの痕跡なし")
     }
 
     /** Magisk / KernelSU / APatch overlay mounts inspected via /proc/self/mounts and Rust /proc/self/mountinfo. */
-    private fun checkRootMounts(nativeProbe: JSONObject? = null): Finding {
+    private fun checkRootMounts(
+        nativeProbe: JSONObject? = null,
+        isDebugBuild: Boolean = BuildConfig.DEBUG,
+    ): Finding {
         val nativeMounts = nativeProbe?.optJSONArray("mountHits")
         if (nativeMounts != null && nativeMounts.length() > 0) {
             return Finding(
@@ -1759,6 +2111,16 @@ class SecurityEngine(context: Context) {
         }
         if (hit != null) {
             return Finding(passed = false, severity = "warning", detail = "Root のマウント痕跡を検出")
+        }
+        if (!isDebugBuild) {
+            val probeErr = findNativeProbeError(nativeProbe, PassNativeBridge.isAvailable, "mountinfo")
+            if (probeErr != null) {
+                return Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ネイティブ mountinfo 検査に失敗しました（Fail-Close: $probeErr）",
+                )
+            }
         }
         return Finding(passed = true, severity = "safe", detail = "Root のマウント痕跡なし")
     }
@@ -1944,22 +2306,46 @@ class SecurityEngine(context: Context) {
         val sealFile = File(context.filesDir, SEAL_FILE_NAME)
         val initMarker = File(context.filesDir, SEAL_INIT_MARKER_NAME)
         val tamperFlag = File(context.filesDir, SEAL_TAMPER_FLAG_NAME)
-        val canonical = "${context.packageName}|$signingSha256"
         val isDebugBuild = BuildConfig.DEBUG
+        if (signingSha256.isBlank()) {
+            return Finding(
+                passed = false,
+                severity = if (isDebugBuild) "warning" else "critical",
+                detail = "署名ダイジェストが空のためローカル完全性シールを検証できません（Fail-Close）",
+            )
+        }
+        val canonical = "${context.packageName}|$signingSha256"
         try {
-            File(context.filesDir, LEGACY_SEAL_FILE_NAME).delete()
+            if (isSymbolicLinkSafe(sealFile) || isSymbolicLinkSafe(initMarker) || isSymbolicLinkSafe(tamperFlag)) {
+                return Finding(
+                    passed = false,
+                    severity = if (isDebugBuild) "warning" else "critical",
+                    detail = "ローカル完全性シール領域にシンボリックリンクを検知しました（Fail-Close）",
+                )
+            }
+            val legacySeal = File(context.filesDir, LEGACY_SEAL_FILE_NAME)
+            if (!isSymbolicLinkSafe(legacySeal)) {
+                legacySeal.delete()
+            }
             val mac = computeIntegrityHmac(canonical)
-            if (hmacKeyCreatedThisProcess) {
-                // Keystore key was freshly generated (clean install or OS credential clear):
-                // establish a fresh baseline and clear stale flags.
-                writeTextAtomic(sealFile, mac)
-                writeTextAtomic(initMarker, "v2")
-                tamperFlag.delete()
-                hmacKeyCreatedThisProcess = false
-                return Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
+            if (hmacKeyCreatedThisProcess.getAndSet(false)) {
+                if (!initMarker.exists() && !tamperFlag.exists() && !sealFile.exists()) {
+                    // Genuine clean install: no prior seal or tamper markers exist.
+                    writeTextAtomic(sealFile, mac)
+                    writeTextAtomic(initMarker, "v2")
+                    return Finding(passed = true, severity = "safe", detail = "暗号完全性シールを初期化・検証済")
+                }
+                // Keystore HMAC key was regenerated while seal/init/tamper state already existed:
+                // NEVER self-heal or erase tamper evidence.
+                writeTextAtomic(tamperFlag, "key_regenerated:${System.currentTimeMillis()}")
+                return Finding(
+                    passed = false,
+                    severity = if (isDebugBuild) "warning" else "critical",
+                    detail = "Keystore 完全性鍵の再生成と既存シール状態の不整合を検知しました（Fail-Close）",
+                )
             }
             if (!sealFile.exists()) {
-                if (initMarker.exists()) {
+                if (initMarker.exists() || tamperFlag.exists()) {
                     // Seal was deleted after initialization -> tamper evidence, do NOT self-heal.
                     writeTextAtomic(tamperFlag, "seal_deleted:${System.currentTimeMillis()}")
                     return Finding(
@@ -1977,6 +2363,14 @@ class SecurityEngine(context: Context) {
                     passed = false,
                     severity = if (isDebugBuild) "warning" else "critical",
                     detail = "過去のローカル完全性シール改ざん痕跡が残存しています（Fail-Close）",
+                )
+            }
+            if (!sealFile.isFile || sealFile.length() !in 1L..256L) {
+                writeTextAtomic(tamperFlag, "seal_size_invalid:${System.currentTimeMillis()}")
+                return Finding(
+                    passed = false,
+                    severity = if (isDebugBuild) "warning" else "critical",
+                    detail = "ローカル完全性シールのサイズ異常を検知しました（Fail-Close）",
                 )
             }
             val stored = sealFile.readText(Charsets.UTF_8).trim()
@@ -2172,20 +2566,55 @@ class SecurityEngine(context: Context) {
 
     private fun checkSealedLocalPrefs(): Finding {
         val prefs = File(context.filesDir, "daytool_local_prefs.json")
-        if (!prefs.exists()) {
+        if (!prefs.exists() && !isSymbolicLinkSafe(prefs)) {
             return Finding(passed = true, severity = "safe", detail = "ローカル設定 HMAC 封印準備済")
         }
         return try {
             if (!prefs.isFile || isSymbolicLinkSafe(prefs) || prefs.length() > 512L * 1024L) {
-                return Finding(passed = false, severity = "warning", detail = "ローカル設定ファイルのサイズ異常（Fail-Close）")
+                return Finding(passed = false, severity = "warning", detail = "ローカル設定ファイルのサイズまたはリンク異常（Fail-Close）")
             }
             val obj = JSONObject(prefs.readText(Charsets.UTF_8))
-            val mac = obj.optString("mac", "").trim()
-            val sealed = obj.optInt("v", 0) == 2 && HEX_64_REGEX.matches(mac)
-            if (sealed) {
-                Finding(passed = true, severity = "safe", detail = "ローカル設定 JSON の HMAC v2 封印を確認")
+            val versionVal = obj.opt("v")
+            if (versionVal is Int && versionVal == 2) {
+                val seqRaw = obj.opt("seq")
+                val seq = when (seqRaw) {
+                    is Int -> seqRaw.toLong()
+                    is Long -> seqRaw
+                    else -> -1L
+                }
+                val payload = obj.optJSONObject("payload")
+                val mac = obj.optString("mac", "").trim()
+                if (seq < 1L || payload == null || !HEX_64_REGEX.matches(mac)) {
+                    return Finding(
+                        passed = false,
+                        severity = "warning",
+                        detail = "ローカル設定 JSON の HMAC v2 エンベロープが破損しています（Fail-Close）",
+                    )
+                }
+                val canonical = buildLocalPrefsCanonicalPayload(seq, payload)
+                if (verifyIntegrityHmac(canonical, mac)) {
+                    Finding(passed = true, severity = "safe", detail = "ローカル設定 JSON の HMAC v2 署名を検証済")
+                } else {
+                    Finding(
+                        passed = false,
+                        severity = "warning",
+                        detail = "ローカル設定 JSON の HMAC v2 検証に失敗しました（改ざんの可能性／Fail-Close）",
+                    )
+                }
+            } else if (obj.has("v") || obj.has("mac") || obj.has("seq") || obj.has("payload")) {
+                Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "ローカル設定 JSON の封印エンベロープ改変・ダウングレードを検知しました（Fail-Close）",
+                )
+            } else if (obj.opt("cloudSyncEnabled") == false) {
+                Finding(passed = true, severity = "safe", detail = "旧ローカル設定（安全側設定）を検出（次回読込時に HMAC v2 へ移行）")
             } else {
-                Finding(passed = true, severity = "safe", detail = "旧ローカル設定を検出（次回読込時に HMAC v2 へ自動移行）")
+                Finding(
+                    passed = false,
+                    severity = "warning",
+                    detail = "未封印のローカル設定で安全側以外の設定値を検知しました（Fail-Close）",
+                )
             }
         } catch (_: Throwable) {
             Finding(passed = false, severity = "warning", detail = "ローカル設定ファイルの形式異常（Fail-Close）")
@@ -2265,8 +2694,14 @@ class SecurityEngine(context: Context) {
                     Finding(passed = false, severity = "warning", detail = "プラグイン manifest.json が空です")
                 }
             }
-        } catch (_: Throwable) {
+        } catch (_: java.io.FileNotFoundException) {
             Finding(passed = true, severity = "safe", detail = "プラグイン資産検証は Dart ルートピン側で強制")
+        } catch (t: Throwable) {
+            Finding(
+                passed = false,
+                severity = "warning",
+                detail = "プラグイン manifest.json の読込検証に失敗しました（Fail-Close: ${t.javaClass.simpleName}）",
+            )
         }
     }
 
@@ -2359,15 +2794,19 @@ class SecurityEngine(context: Context) {
         signing: SigningInfoSummary,
         overallSeverity: String,
     ): String {
-        if (overallSeverity == "critical" || overallSeverity == "warning") return "tier_d"
-        if (BuildConfig.DEBUG) return "tier_c"
-        val hwTrusted = trustedHardwareAttestation != null
-        val playConfigured = playIntegrity.isConfigured()
-        return when {
-            installerInfo.first == "google_play" && signing.matchesExpectedPin && playConfigured && hwTrusted -> "tier_a"
-            signing.matchesExpectedPin && hwTrusted -> "tier_b"
-            else -> "tier_c"
-        }
+        val hw = trustedHardwareAttestation
+        val hwTrusted = hw != null &&
+            hw.deviceLocked == true &&
+            (hw.bootState == TeppekiCrypto.BootState.VERIFIED || hw.bootState == TeppekiCrypto.BootState.SELF_SIGNED)
+        return computePostureTrustTier(
+            installerChannel = installerInfo.first,
+            matchesExpectedPin = signing.matchesExpectedPin,
+            playConfigured = playIntegrity.isConfigured(),
+            hwTrusted = hwTrusted,
+            overallSeverity = overallSeverity,
+            criticalLatched = criticalLockdownLatched.get(),
+            isDebugBuild = BuildConfig.DEBUG,
+        )
     }
 
     private fun checkTrustTierPosture(
@@ -2382,9 +2821,14 @@ class SecurityEngine(context: Context) {
             "tier_c" -> "Tier-C（オフライン完結／ローカル24層検証済）"
             else -> "Tier-D（縮退／隔離モード）"
         }
+        val effectiveSeverity = when {
+            tier != "tier_d" -> "safe"
+            criticalLockdownLatched.get() || runningSeverity == "critical" -> "critical"
+            else -> "warning"
+        }
         return Finding(
             passed = tier != "tier_d",
-            severity = if (tier == "tier_d") runningSeverity else "safe",
+            severity = effectiveSeverity,
             detail = "信頼ティア判定: $label",
         )
     }
@@ -2422,12 +2866,13 @@ class SecurityEngine(context: Context) {
                 java.math.BigInteger(1, it.serialNumber.toByteArray()).toString(16).lowercase(Locale.ROOT)
             }
             val signingSha256 = inspectSigningCertificates().sha256Hex
+            val signingOk = BuildConfig.DEBUG || signingSha256.isNotBlank()
             val challengeOk = record != null && TeppekiCrypto.matchesChallenge(record, challenge)
-            val appIdOk = record != null && TeppekiCrypto.matchesApplicationId(
+            val appIdOk = signingOk && record != null && TeppekiCrypto.matchesApplicationId(
                 record = record,
-                expectedPackage = context.packageName,
+                expectedPackage = EXPECTED_PACKAGE,
                 expectedSigningSha256 = signingSha256,
-                requirePresent = false,
+                requirePresent = record.attestationVersion >= 2,
             )
             val revoked = TeppekiCrypto.isCertificateRevoked(serials, revokedAttestationSerials)
             AttestationProbe(
@@ -2439,7 +2884,7 @@ class SecurityEngine(context: Context) {
                 revoked = revoked,
             )
         } catch (_: Throwable) {
-            AttestationProbe(record = null, chain = null)
+            AttestationProbe(record = null, chain = null, probeError = true)
         } finally {
             challenge.fill(0)
             try {
@@ -2456,6 +2901,13 @@ class SecurityEngine(context: Context) {
      */
     private fun checkAttestationChain(): Finding {
         val probe = attestationProbe
+        if (probe.probeError) {
+            return Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェア構成証明の取得に失敗しました（一時エラー／Fail-Close）",
+            )
+        }
         val v = probe.verdict
         if (probe.record == null && probe.chain == null && !probe.revoked) {
             return Finding(passed = true, severity = "safe", detail = v.detail)
@@ -2469,6 +2921,13 @@ class SecurityEngine(context: Context) {
 
     private fun checkAttestationLevel(): Finding {
         val probe = attestationProbe
+        if (probe.probeError) {
+            return Finding(
+                passed = false,
+                severity = "warning",
+                detail = "ハードウェア構成証明の取得に失敗しました（一時エラー／Fail-Close）",
+            )
+        }
         val record = probe.record
         return when {
             record == null -> Finding(passed = true, severity = "safe", detail = "この端末ではハードウェア証明を取得できません")
@@ -2574,6 +3033,9 @@ class SecurityEngine(context: Context) {
 
     private fun writeTextAtomic(file: File, content: String) {
         file.parentFile?.mkdirs()
+        if (isSymbolicLinkSafe(file)) {
+            throw SecurityException("Refusing to write security state through symlink")
+        }
         val payload = content.toByteArray(Charsets.UTF_8)
         val pid = try {
             android.os.Process.myPid()
@@ -2582,6 +3044,9 @@ class SecurityEngine(context: Context) {
         }
         val tmp = File(file.parentFile, "${file.name}.$pid.${System.nanoTime()}.tmp")
         try {
+            if (isSymbolicLinkSafe(tmp)) {
+                throw SecurityException("Refusing to write security temp file through symlink")
+            }
             java.io.FileOutputStream(tmp, false).use { fos ->
                 fos.write(payload)
                 fos.flush()
@@ -2590,6 +3055,9 @@ class SecurityEngine(context: Context) {
                 } catch (_: Throwable) {}
             }
             if (!tmp.renameTo(file)) {
+                if (isSymbolicLinkSafe(file)) {
+                    throw SecurityException("Refusing to overwrite security symlink")
+                }
                 java.io.FileOutputStream(file, false).use { fos ->
                     fos.write(payload)
                     fos.flush()
@@ -2627,7 +3095,7 @@ class SecurityEngine(context: Context) {
                 ).setIsStrongBoxBacked(true).build()
                 sbGenerator.init(sbSpec)
                 val sbKey = sbGenerator.generateKey()
-                hmacKeyCreatedThisProcess = true
+                hmacKeyCreatedThisProcess.set(true)
                 return sbKey
             } catch (_: Throwable) {
                 // Device lacks StrongBox -> fall back to TEE AndroidKeyStore
@@ -2640,7 +3108,7 @@ class SecurityEngine(context: Context) {
         ).build()
         teeGenerator.init(teeSpec)
         val teeKey = teeGenerator.generateKey()
-        hmacKeyCreatedThisProcess = true
+        hmacKeyCreatedThisProcess.set(true)
         return teeKey
     }
 
@@ -2668,10 +3136,11 @@ class SecurityEngine(context: Context) {
     }
 
     private fun inspectSigningCertificates(): SigningInfoSummary {
+        val hasConfiguredPins = BuildConfig.EXPECTED_SIGNING_SHA256_LIST.isNotBlank()
         val expectedPins = BuildConfig.EXPECTED_SIGNING_SHA256_LIST
             .split(',')
             .map { normalizeHex(it) }
-            .filter { it.length == 64 }
+            .filter { HEX_64_REGEX.matches(it) }
             .toSet()
 
         return try {
@@ -2722,7 +3191,7 @@ class SecurityEngine(context: Context) {
                 subjectDn = firstSubject,
                 isDebugCert = anyDebug,
                 matchesExpectedPin = allMatchedPin,
-                hasExpectedPinsConfigured = expectedPins.isNotEmpty(),
+                hasExpectedPinsConfigured = hasConfiguredPins,
             )
         } catch (_: Throwable) {
             SigningInfoSummary(
@@ -2730,7 +3199,7 @@ class SecurityEngine(context: Context) {
                 subjectDn = "",
                 isDebugCert = false,
                 matchesExpectedPin = false,
-                hasExpectedPinsConfigured = expectedPins.isNotEmpty(),
+                hasExpectedPinsConfigured = hasConfiguredPins,
             )
         }
     }
@@ -2743,12 +3212,11 @@ class SecurityEngine(context: Context) {
                 val src = context.packageManager.getInstallSourceInfo(context.packageName)
                 installing = src.installingPackageName ?: ""
                 val initiating = src.initiatingPackageName ?: ""
-                val originating = src.originatingPackageName ?: ""
                 // On Android 11+, `adb install -i com.android.vending` can spoof installingPackageName
-                // while initiatingPackageName remains com.android.shell (or empty). Require Play as
-                // initiator or originator alongside installer.
+                // and arbitrary sideloaders can set originatingPackageName; require Play as BOTH
+                // installing and initiating package.
                 verifiedPlayOrigin = installing == "com.android.vending" &&
-                    (initiating == "com.android.vending" || originating == "com.android.vending")
+                    initiating == "com.android.vending"
             } else {
                 @Suppress("DEPRECATION")
                 installing = context.packageManager.getInstallerPackageName(context.packageName) ?: ""
@@ -2787,12 +3255,22 @@ class SecurityEngine(context: Context) {
         }
     }
 
+    private fun destroyProcessCompat(process: Process) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            process.destroyForcibly()
+        } else {
+            process.destroy()
+        }
+    }
+
     /**
      * Reads system properties with the `getprop` tool (public, unlike the hidden
-     * SystemProperties API). Unreadable or missing properties are left out.
+     * SystemProperties API). Returns `(values, complete)` where `complete` is false
+     * if interrupted or any lookup timed out so transient failures are never memoized.
      */
-    private fun readSystemProperties(keys: List<String>): Map<String, String> {
+    private fun readSystemProperties(keys: List<String>): Pair<Map<String, String>, Boolean> {
         val values = HashMap<String, String>()
+        var complete = true
         for (key in keys) {
             var process: Process? = null
             try {
@@ -2800,12 +3278,12 @@ class SecurityEngine(context: Context) {
                 try {
                     process.outputStream.close()
                 } catch (_: Throwable) {}
-                val captured = arrayOfNulls<String>(1)
+                val captured = java.util.concurrent.atomic.AtomicReference<String?>(null)
                 val procRef = process
                 val readerThread = Thread {
                     try {
                         val bytes = readStreamBounded(procRef.inputStream, 8 * 1024)
-                        captured[0] = bytes.toString(Charsets.UTF_8).trim()
+                        captured.set(bytes.toString(Charsets.UTF_8).trim())
                     } catch (_: Throwable) {}
                 }.apply {
                     isDaemon = true
@@ -2818,14 +3296,16 @@ class SecurityEngine(context: Context) {
                     !readerThread.isAlive
                 }
                 if (!exited) {
-                    process.destroyForcibly()
+                    complete = false
+                    destroyProcessCompat(process)
                     readerThread.join(100L)
                     continue
                 }
                 readerThread.join(200L)
-                val value = captured[0].orEmpty()
+                val value = captured.get().orEmpty()
                 if (value.isNotEmpty()) values[key] = value
             } catch (_: InterruptedException) {
+                complete = false
                 Thread.currentThread().interrupt()
                 break
             } catch (_: Throwable) {
@@ -2842,12 +3322,12 @@ class SecurityEngine(context: Context) {
                         p.errorStream.close()
                     } catch (_: Throwable) {}
                     try {
-                        p.destroyForcibly()
+                        destroyProcessCompat(p)
                     } catch (_: Throwable) {}
                 }
             }
         }
-        return values
+        return values to complete
     }
 
     private fun normalizeHex(raw: String): String =

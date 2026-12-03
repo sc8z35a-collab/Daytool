@@ -39,9 +39,15 @@ class RocinTimeForegroundService : Service() {
         const val EXTRA_SUBTITLE = "subtitle"
         const val EXTRA_PROGRESS = "progress"
         private const val EXTRA_GENERATION = "session_generation"
+        private const val MAX_TITLE_CHARS = 120
+        private const val MAX_SUBTITLE_CHARS = 240
+        private val CONTROL_CHARS = Regex("[\\u0000-\\u001F\\u007F]")
 
         private val sessionGeneration = AtomicLong(0L)
         private val notificationLock = Any()
+
+        internal fun sanitizeNotifText(raw: String, maxChars: Int): String =
+            CONTROL_CHARS.replace(raw, " ").trim().take(maxChars)
 
         @Volatile
         var isForegroundActive: Boolean = false
@@ -103,6 +109,8 @@ class RocinTimeForegroundService : Service() {
             subtitle: String,
             progress: Int,
         ): Notification {
+            val safeTitle = sanitizeNotifText(title, MAX_TITLE_CHARS).ifEmpty { "Rocin'Time" }
+            val safeSubtitle = sanitizeNotifText(subtitle, MAX_SUBTITLE_CHARS)
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 setPackage(context.packageName)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -116,8 +124,8 @@ class RocinTimeForegroundService : Service() {
             val clamped = progress.coerceIn(0, 100)
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat_daytool_export)
-                .setContentTitle(title)
-                .setContentText(if (subtitle.isNotBlank()) "$subtitle  •  $clamped%" else "$clamped%")
+                .setContentTitle(safeTitle)
+                .setContentText(if (safeSubtitle.isNotBlank()) "$safeSubtitle  •  $clamped%" else "$clamped%")
                 .setContentIntent(contentPi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
@@ -138,26 +146,30 @@ class RocinTimeForegroundService : Service() {
         }
 
         fun startSafely(context: Context, title: String, subtitle: String): Boolean {
+            val gen = sessionGeneration.incrementAndGet()
             return try {
                 ensureChannel(context)
-                val gen = sessionGeneration.incrementAndGet()
                 val intent = Intent(context, RocinTimeForegroundService::class.java).apply {
                     action = ACTION_START
-                    putExtra(EXTRA_TITLE, title)
-                    putExtra(EXTRA_SUBTITLE, subtitle)
+                    putExtra(EXTRA_TITLE, sanitizeNotifText(title, MAX_TITLE_CHARS))
+                    putExtra(EXTRA_SUBTITLE, sanitizeNotifText(subtitle, MAX_SUBTITLE_CHARS))
                     putExtra(EXTRA_PROGRESS, 0)
                     putExtra(EXTRA_GENERATION, gen)
                 }
                 val started = context.startService(intent) != null
                 if (!started) {
                     synchronized(notificationLock) {
-                        isForegroundActive = false
+                        if (sessionGeneration.get() == gen) {
+                            isForegroundActive = false
+                        }
                     }
                 }
                 started
             } catch (t: Throwable) {
                 synchronized(notificationLock) {
-                    isForegroundActive = false
+                    if (sessionGeneration.get() == gen) {
+                        isForegroundActive = false
+                    }
                 }
                 CrashRecorder.recordNonFatal(context, "rocintime_fgs_start_fallback", t)
                 false
@@ -179,12 +191,12 @@ class RocinTimeForegroundService : Service() {
             sessionGeneration.incrementAndGet()
             synchronized(notificationLock) {
                 isForegroundActive = false
+                runCatching { context.stopService(Intent(context, RocinTimeForegroundService::class.java)) }
                 runCatching {
                     val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                     nm?.cancel(NOTIFICATION_ID)
                 }
             }
-            runCatching { context.stopService(Intent(context, RocinTimeForegroundService::class.java)) }
         }
     }
 
@@ -223,12 +235,18 @@ class RocinTimeForegroundService : Service() {
                     true
                 } catch (t: Throwable) {
                     isForegroundActive = false
+                    runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+                    runCatching {
+                        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                        nm?.cancel(NOTIFICATION_ID)
+                    }
                     CrashRecorder.recordNonFatal(this, "rocintime_fgs_promote_failed", t)
                     false
                 }
             }
         }
         if (!promoted) {
+            releaseWakeLock()
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -236,7 +254,7 @@ class RocinTimeForegroundService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun handleTimeout(startId: Int, fgsType: Int) {
+    private fun handleTimeout(@Suppress("UNUSED_PARAMETER") startId: Int, fgsType: Int) {
         sessionGeneration.incrementAndGet()
         try {
             if (RocinTimeNativeBridge.isLoaded) {
@@ -253,7 +271,8 @@ class RocinTimeForegroundService : Service() {
                 }
             }
             releaseWakeLock()
-            runCatching { stopSelf(startId) }
+            // Always stop unconditionally on FGS timeout so a newer startId cannot suppress stopSelf.
+            runCatching { stopSelf() }
         }
     }
 

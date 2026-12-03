@@ -70,7 +70,29 @@ class PassVaultChannelHandler(
 
         internal fun safeIntArg(call: MethodCall, key: String, default: Int, minVal: Int = Int.MIN_VALUE, maxVal: Int = Int.MAX_VALUE): Int {
             val raw = call.argument<Any?>(key) as? Number ?: return default
+            if (raw is Double && !raw.isFinite()) return default
+            if (raw is Float && !raw.isFinite()) return default
             return raw.toLong().coerceIn(minVal.toLong(), maxVal.toLong()).toInt()
+        }
+
+        /**
+         * Three-state atomic handoff coordinating a worker thread waiting on a main-thread action
+         * (videoOpen, secretCopy, shareCapsule) so timeouts never cause double-close, leaked
+         * players/guards, or post-timeout clipboard writes.
+         */
+        internal class MainThreadHandoff {
+            companion object {
+                const val PENDING = 0
+                const val COMPLETED = 1
+                const val CANCELLED = 2
+            }
+
+            private val state = java.util.concurrent.atomic.AtomicInteger(PENDING)
+
+            fun isPending(): Boolean = state.get() == PENDING
+            fun tryComplete(): Boolean = state.compareAndSet(PENDING, COMPLETED)
+            fun tryCancel(): Boolean = state.compareAndSet(PENDING, CANCELLED)
+            fun isCompleted(): Boolean = state.get() == COMPLETED
         }
     }
 
@@ -201,24 +223,28 @@ class PassVaultChannelHandler(
     // ---------------------------------------------------------------------------------
 
     fun onUserInteraction() {
-        if (!passActive || disposed.get()) return
+        if ((!passActive && !vault.unlocked) || disposed.get()) return
         main.removeCallbacks(idleLock)
         main.postDelayed(idleLock, IDLE_LOCK_MS)
     }
 
-    /** Synchronous instant lock. Safe to call any time; does nothing outside PASS. */
+    /**
+     * Synchronous instant lock. Always increments the vault lockEpoch and wipes native keys so
+     * an in-flight Argon2id unlock/createVault can never complete after pause/stop/security lockdown.
+     */
     fun forceLockNow(reason: String) {
-        if (!passActive && !vault.unlocked) return
+        val wasActiveOrUnlocked = passActive || vault.unlocked
         main.removeCallbacks(idleLock)
+        media.onLocked()
+        try {
+            vault.lock()
+        } catch (_: Throwable) {}
+        if (!wasActiveOrUnlocked) return
         if (Looper.myLooper() == Looper.getMainLooper()) {
             clipboard.clearIfOurs()
         } else {
             main.post { clipboard.clearIfOurs() }
         }
-        media.onLocked()
-        try {
-            vault.lock()
-        } catch (_: Throwable) {}
         player.disposeAll()
         audioGuard.stop()
         setKeepScreenOn(false)
@@ -247,7 +273,9 @@ class PassVaultChannelHandler(
                 } catch (_: Throwable) {}
             }
         }
-        main.removeCallbacksAndMessages(null)
+        // Only remove idleLock (never removeCallbacksAndMessages(null)) so posted ByteArray
+        // zeroization callbacks and pending MethodChannel replies still execute cleanly.
+        main.removeCallbacks(idleLock)
         if (screenOffRegistered) {
             screenOffRegistered = false
             try {
@@ -270,7 +298,10 @@ class PassVaultChannelHandler(
     }
 
     private fun applyWindowProtection(on: Boolean, keepSecure: Boolean) {
-        SecurityEngine.setScreenProtection(activity, on || keepSecure)
+        SecurityEngine.setScreenProtection(activity, on, owner = "pass")
+        if (!on && keepSecure) {
+            SecurityEngine.setScreenProtection(activity, true, owner = "main")
+        }
         SecurityEngine.applyAccessibilityPrivacy(activity, on)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             try {
@@ -322,7 +353,7 @@ class PassVaultChannelHandler(
                 try {
                     val value = block()
                     if (wipeSensitiveBytesOnReply && value is ByteArray) {
-                        main.post {
+                        val posted = main.post {
                             try {
                                 if (!vault.unlocked || !passActive || disposed.get()) {
                                     result.error("locked", "PASS はロックされています", null)
@@ -332,6 +363,10 @@ class PassVaultChannelHandler(
                             } finally {
                                 value.fill(0)
                             }
+                        }
+                        if (!posted) {
+                            value.fill(0)
+                            result.error("disposed", "Main looper unavailable", null)
                         }
                     } else {
                         result.success(value)
@@ -391,7 +426,7 @@ class PassVaultChannelHandler(
     }
 
     private fun requireUnlocked() {
-        if (!vault.unlocked) throw PassNativeException("locked", "PASS はロックされています")
+        if (!vault.unlocked || !passActive) throw PassNativeException("locked", "PASS はロックされています")
     }
 
     private fun closeNativeStreamSafely(handle: Long) {
@@ -470,19 +505,53 @@ class PassVaultChannelHandler(
                 val pw = bytes(call, "password") ?: ByteArray(0)
                 val kdf = call.argument<Map<*, *>>("kdf")
                 background(result, onReject = { pw.fill(0) }) {
-                    vault.createVault(pw, kdf)
+                    if (!passActive || disposed.get()) {
+                        pw.fill(0)
+                        throw PassNativeException("locked", "PASS 画面がアクティブではありません")
+                    }
+                    val out = vault.createVault(pw, kdf)
+                    if (!passActive || disposed.get()) {
+                        forceLockNow("inactive_after_create")
+                    } else {
+                        onUserInteraction()
+                    }
+                    out
                 }
             }
             "unlock" -> {
                 val pw = bytes(call, "password") ?: ByteArray(0)
                 background(result, onReject = { pw.fill(0) }) {
-                    vault.unlock(pw, recovery = false).also { if (it["ok"] == true) afterSignIn() }
+                    if (!passActive || disposed.get()) {
+                        pw.fill(0)
+                        return@background mapOf("ok" to false, "error" to "cancelled")
+                    }
+                    val res = vault.unlock(pw, recovery = false)
+                    if (res["ok"] == true) {
+                        if (!passActive || disposed.get()) {
+                            forceLockNow("inactive_after_unlock")
+                            return@background mapOf("ok" to false, "error" to "cancelled")
+                        }
+                        afterSignIn()
+                    }
+                    res
                 }
             }
             "unlockWithRecovery" -> {
                 val code = bytes(call, "code") ?: ByteArray(0)
                 background(result, onReject = { code.fill(0) }) {
-                    vault.unlock(code, recovery = true).also { if (it["ok"] == true) afterSignIn() }
+                    if (!passActive || disposed.get()) {
+                        code.fill(0)
+                        return@background mapOf("ok" to false, "error" to "cancelled")
+                    }
+                    val res = vault.unlock(code, recovery = true)
+                    if (res["ok"] == true) {
+                        if (!passActive || disposed.get()) {
+                            forceLockNow("inactive_after_unlock")
+                            return@background mapOf("ok" to false, "error" to "cancelled")
+                        }
+                        afterSignIn()
+                    }
+                    res
                 }
             }
             "rotateRecovery" -> {
@@ -511,13 +580,45 @@ class PassVaultChannelHandler(
 
             // --- password entries ----------------------------------------------------
             "secretsList" -> background(result) { requireUnlocked(); nativeArray("secretsList") }
-            "secretReveal" -> background(result) {
-                requireUnlocked()
-                val out = PassNative.call("secretReveal", JSONObject().put("id", call.argument<String>("id")))
+            "secretReveal" -> {
+                val id = call.argument<String>("id")
+                val task = CancelableTask(
+                    runBody = {
+                        try {
+                            requireUnlocked()
+                            val out = PassNative.call("secretReveal", JSONObject().put("id", id))
+                            val text = try {
+                                String(out, Charsets.UTF_8)
+                            } finally {
+                                out.fill(0)
+                            }
+                            val posted = main.post {
+                                if (!vault.unlocked || !passActive || disposed.get()) {
+                                    result.error("locked", "PASS はロックされています", null)
+                                } else {
+                                    result.success(text)
+                                }
+                            }
+                            if (!posted) {
+                                result.error("disposed", "Main looper unavailable", null)
+                            }
+                        } catch (e: PassNativeException) {
+                            result.error(e.code, e.message, null)
+                        } catch (e: SecurityException) {
+                            result.error("forbidden", e.message, null)
+                        } catch (e: Throwable) {
+                            if (e is InterruptedException) Thread.currentThread().interrupt()
+                            result.error("failed", e.message ?: e.javaClass.simpleName, null)
+                        }
+                    },
+                    onCancel = {
+                        result.error("disposed", "PASS handler disposed", null)
+                    },
+                )
                 try {
-                    String(out, Charsets.UTF_8)
-                } finally {
-                    out.fill(0)
+                    serial.execute(task)
+                } catch (_: Throwable) {
+                    task.cancel()
                 }
             }
             "secretCopy" -> background(result) {
@@ -528,23 +629,40 @@ class PassVaultChannelHandler(
                 } finally {
                     out.fill(0)
                 }
+                val handoff = MainThreadHandoff()
                 val copied = AtomicBoolean(false)
                 val locked = AtomicBoolean(false)
                 val latch = CountDownLatch(1)
                 val posted = main.post {
                     try {
+                        if (!handoff.isPending()) return@post
                         if (vault.unlocked && passActive && !disposed.get()) {
-                            copied.set(clipboard.copy(text, "PASS"))
+                            if (handoff.tryComplete()) {
+                                copied.set(clipboard.copy(text, "PASS"))
+                            }
                         } else {
                             locked.set(true)
+                            handoff.tryCancel()
                         }
                     } finally {
                         latch.countDown()
                     }
                 }
-                if (!posted) throw IllegalStateException("Main looper unavailable for secretCopy")
-                if (!latch.await(SECRET_COPY_TIMEOUT_SEC, TimeUnit.SECONDS)) {
-                    throw IllegalStateException("Clipboard copy timed out")
+                if (!posted) {
+                    handoff.tryCancel()
+                    throw IllegalStateException("Main looper unavailable for secretCopy")
+                }
+                val completed = try {
+                    latch.await(SECRET_COPY_TIMEOUT_SEC, TimeUnit.SECONDS)
+                } catch (ie: InterruptedException) {
+                    handoff.tryCancel()
+                    Thread.currentThread().interrupt()
+                    throw ie
+                }
+                if (!completed) {
+                    if (handoff.tryCancel()) {
+                        throw IllegalStateException("Clipboard copy timed out")
+                    }
                 }
                 if (locked.get()) throw PassNativeException("locked", "PASS はロックされています")
                 copied.get()
@@ -641,7 +759,7 @@ class PassVaultChannelHandler(
                 media.estimate(rawPaths)
             }
             "importStart" -> {
-                if (!vault.unlocked) {
+                if (!vault.unlocked || !passActive) {
                     result.error("locked", "PASS はロックされています", null)
                 } else {
                     val paths = (call.argument<List<*>>("paths") ?: emptyList<Any?>()).mapNotNull { it as? String }
@@ -683,35 +801,36 @@ class PassVaultChannelHandler(
                 val id = call.argument<String>("id") ?: ""
                 val st = PassNative.json("streamOpen", JSONObject().put("id", id))
                 val handle = st.getLong("handle")
-                val streamOwnedByPlayer = AtomicBoolean(false)
-                val cancelled = AtomicBoolean(false)
+                val handoff = MainThreadHandoff()
+                val openedRef = AtomicReference<Map<String, Any>?>(null)
                 try {
                     val settings = PassNative.json("settingsGet")
                     val latch = CountDownLatch(1)
-                    val openedRef = AtomicReference<Map<String, Any>?>(null)
                     val failureRef = AtomicReference<Throwable?>(null)
                     val posted = main.post {
                         try {
-                            if (cancelled.get() || disposed.get() || !vault.unlocked || activity.isDestroyed) {
+                            if (!handoff.isPending() || disposed.get() || !vault.unlocked || !passActive || activity.isDestroyed) {
                                 failureRef.set(PassNativeException("locked", "PASS はロックされています"))
+                                return@post
+                            }
+                            val res = player.open(handle, settings.optBoolean("softwareDecode"), settings.optBoolean("autoMute", true)) { h ->
+                                try {
+                                    serial.execute { closeNativeStreamSafely(h) }
+                                } catch (_: Throwable) {
+                                    closeNativeStreamSafely(h)
+                                }
+                            }
+                            // Atomically hand stream ownership to player ONLY if worker has not timed out/cancelled.
+                            if (handoff.tryComplete()) {
+                                openedRef.set(res)
+                                try {
+                                    audioGuard.start()
+                                } catch (_: Throwable) {}
                             } else {
-                                val res = player.open(handle, settings.optBoolean("softwareDecode"), settings.optBoolean("autoMute", true)) { h ->
-                                    try {
-                                        serial.execute { closeNativeStreamSafely(h) }
-                                    } catch (_: Throwable) {
-                                        closeNativeStreamSafely(h)
-                                    }
-                                }
-                                if (cancelled.get() || disposed.get()) {
-                                    (res["textureId"] as? Number)?.toLong()?.let { player.dispose(it) }
-                                    failureRef.set(IllegalStateException("Video player open cancelled"))
-                                } else {
-                                    openedRef.set(res)
-                                    streamOwnedByPlayer.set(true)
-                                    try {
-                                        audioGuard.start()
-                                    } catch (_: Throwable) {}
-                                }
+                                // Worker cancelled concurrently: player.dispose owns closing the handle once.
+                                (res["textureId"] as? Number)?.toLong()?.let { player.dispose(it) }
+                                if (!player.isOpen()) audioGuard.stop()
+                                failureRef.set(IllegalStateException("Video player open cancelled"))
                             }
                         } catch (t: Throwable) {
                             failureRef.set(t)
@@ -720,18 +839,15 @@ class PassVaultChannelHandler(
                         }
                     }
                     if (!posted) {
-                        cancelled.set(true)
                         throw IllegalStateException("Main looper unavailable for videoOpen")
                     }
                     val completed = try {
                         latch.await(VIDEO_OPEN_TIMEOUT_SEC, TimeUnit.SECONDS)
                     } catch (ie: InterruptedException) {
-                        cancelled.set(true)
                         Thread.currentThread().interrupt()
                         throw ie
                     }
                     if (!completed) {
-                        cancelled.set(true)
                         throw IllegalStateException("Video player open timed out")
                     }
                     failureRef.get()?.let { throw it }
@@ -741,9 +857,13 @@ class PassVaultChannelHandler(
                         "softwareDecode" to settings.optBoolean("softwareDecode"),
                     )
                 } catch (t: Throwable) {
-                    cancelled.set(true)
-                    if (!streamOwnedByPlayer.get()) {
+                    if (handoff.tryCancel()) {
+                        // Main thread never completed player.open -> worker still exclusively owns handle.
                         closeNativeStreamSafely(handle)
+                    } else if (handoff.isCompleted()) {
+                        // Main thread completed player.open right before timeout/failure -> tear down player.
+                        (openedRef.get()?.get("textureId") as? Number)?.toLong()?.let { player.dispose(it) }
+                        if (!player.isOpen()) audioGuard.stop()
                     }
                     throw t
                 }
@@ -853,7 +973,7 @@ class PassVaultChannelHandler(
                                 throw IllegalStateException("バックアップ出力先ファイル名の採番上限を超えました")
                             }
                             dest = File(dir, io.github.sc8z35a.daytool.pass.internal.PathPolicy.numberedName("BucketPASS2026_backup_$stamp.bpass26", n++))
-                        } while (dest.exists())
+                        } while (dest.exists() || PassSealedFile.isSymlinkSafe(dest))
                         createCapsule(call, dest, "backup", null, mp, pp, mpc, ppc)
                     } finally {
                         wipeAll(mp, pp, mpc, ppc)
@@ -867,7 +987,7 @@ class PassVaultChannelHandler(
                 val ppc = bytes(call, "passphraseConfirm")
                 background(result, onReject = { wipeAll(mp, pp, mpc, ppc) }) {
                     var dest: File? = null
-                    var launched = false
+                    val handoff = MainThreadHandoff()
                     try {
                         requireUnlocked()
                         cleanCapsuleCache()
@@ -882,16 +1002,18 @@ class PassVaultChannelHandler(
                             clipData = ClipData.newRawUri("PASS Capsule", uri)
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
+                        val chooser = Intent.createChooser(send, "暗号化カプセル (.bpass26) を共有").apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
                         val launchError = AtomicReference<Throwable?>(null)
                         val latch = CountDownLatch(1)
                         val posted = main.post {
                             try {
-                                if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
+                                if (!handoff.isPending() || disposed.get() || !vault.unlocked || !passActive || activity.isFinishing || activity.isDestroyed) {
                                     launchError.set(IllegalStateException("画面が終了したため共有できません"))
-                                } else {
+                                } else if (handoff.tryComplete()) {
                                     // The share sheet pauses the app: PASS locks (by design).
-                                    activity.startActivity(Intent.createChooser(send, "暗号化カプセル (.bpass26) を共有"))
-                                    launched = true
+                                    activity.startActivity(chooser)
                                 }
                             } catch (t: Throwable) {
                                 launchError.set(t)
@@ -905,8 +1027,8 @@ class PassVaultChannelHandler(
                         launchError.get()?.let { throw it }
                         rep
                     } catch (t: Throwable) {
-                        if (!launched) {
-                            runCatching { dest?.delete() }
+                        if (handoff.tryCancel()) {
+                            runCatching { dest?.takeIf { !PassSealedFile.isSymlinkSafe(it) }?.delete() }
                         }
                         throw t
                     } finally {
@@ -921,6 +1043,9 @@ class PassVaultChannelHandler(
                     try {
                         requireUnlocked()
                         val f = browser.resolve(call.argument<String>("path") ?: "")
+                        if (!f.isFile || PassSealedFile.isSymlinkSafe(f)) {
+                            throw PassNativeException("invalid_input", "バックアップファイルではありません")
+                        }
                         nativeJson("backupVerify", JSONObject().put("path", f.path), mp, pp)
                     } finally {
                         wipeAll(mp, pp)
@@ -934,6 +1059,9 @@ class PassVaultChannelHandler(
                     try {
                         requireUnlocked()
                         val f = browser.resolve(call.argument<String>("path") ?: "")
+                        if (!f.isFile || PassSealedFile.isSymlinkSafe(f)) {
+                            throw PassNativeException("invalid_input", "バックアップファイルではありません")
+                        }
                         val label = "復元 " + SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                         nativeJson("backupRestore", JSONObject().put("path", f.path).put("label", label), mp, pp)
                     } finally {
@@ -963,8 +1091,12 @@ class PassVaultChannelHandler(
         masterPasswordConfirm: ByteArray?,
         passphraseConfirm: ByteArray?,
     ): Any? {
+        if (PassSealedFile.isSymlinkSafe(dest)) {
+            throw SecurityException("出力先にシンボリックリンクは指定できません")
+        }
         val (header, pepper) = vault.headerAndPepper()
         var pepperCopy: ByteArray? = null
+        var nativeInvoked = false
         try {
             val args = JSONObject().put("dest", dest.path).put("kind", kind)
             if (mediaIds != null) args.put("mediaIds", JSONArray(mediaIds))
@@ -982,6 +1114,7 @@ class PassVaultChannelHandler(
             }
             pepperCopy = pepper.copyOf()
             return vault.withReauth {
+                nativeInvoked = true
                 nativeJson(
                     "backupCreate",
                     args,
@@ -994,7 +1127,9 @@ class PassVaultChannelHandler(
                 )
             }
         } catch (t: Throwable) {
-            runCatching { dest.delete() }
+            if (nativeInvoked && !PassSealedFile.isSymlinkSafe(dest)) {
+                runCatching { dest.delete() }
+            }
             throw t
         } finally {
             wipeAll(header, pepper, pepperCopy)

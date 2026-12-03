@@ -424,27 +424,31 @@ object CrashRecorder {
     fun drainCashDrivePendingExits(context: Context): List<org.json.JSONObject> {
         synchronized(fileLock) {
             val f = File(File(appCtx(context).filesDir, CASH_DRIVE_CRASH_DIR), CASH_DRIVE_PENDING_EXITS_FILE)
-            if (!f.exists()) return emptyList()
-            val out = mutableListOf<org.json.JSONObject>()
-            try {
-                f.bufferedReader(Charsets.UTF_8).use { reader ->
-                    var linesRead = 0
-                    while (linesRead < MAX_PENDING_EXIT_LINES) {
-                        val line = reader.readLine() ?: break
-                        linesRead++
-                        val trimmed = line.trim()
-                        if (trimmed.isNotEmpty()) {
-                            runCatching { org.json.JSONObject(trimmed) }.getOrNull()?.let(out::add)
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-                // Fall through to remove corrupt/oversized queue file so it cannot stall future drains.
-            } finally {
-                runCatching { f.delete() }
-            }
-            return out
+            return drainPendingExitsFromFile(f)
         }
+    }
+
+    internal fun drainPendingExitsFromFile(f: File): List<org.json.JSONObject> {
+        if (!f.exists()) return emptyList()
+        val out = mutableListOf<org.json.JSONObject>()
+        try {
+            if (!f.isFile || isSymbolicLinkSafe(f)) return emptyList()
+            val bounded = readSafe(f, MAX_READ_SAFE_BYTES)
+            var linesRead = 0
+            for (rawLine in bounded.lineSequence()) {
+                if (linesRead >= MAX_PENDING_EXIT_LINES) break
+                linesRead++
+                val trimmed = rawLine.trim()
+                if (trimmed.isNotEmpty()) {
+                    runCatching { org.json.JSONObject(trimmed) }.getOrNull()?.let(out::add)
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall through to remove corrupt/oversized queue file so it cannot stall future drains.
+        } finally {
+            runCatching { f.delete() }
+        }
+        return out
     }
 
     fun resetExportStageLog(context: Context, header: String) {
@@ -505,13 +509,31 @@ object CrashRecorder {
                     }
                     writeSync(f, existing + entry, append = false)
                 }
-                try {
-                    java.io.RandomAccessFile(lockFile, "rw").use { raf ->
-                        raf.channel.lock().use {
-                            doUpdate()
-                        }
-                    }
+                if (isSymbolicLinkSafe(lockFile)) {
+                    throw SecurityException("Refusing to open diagnostic lock symlink")
+                }
+                var raf: java.io.RandomAccessFile? = null
+                var lock: java.nio.channels.FileLock? = null
+                val lockAcquired = try {
+                    val opened = java.io.RandomAccessFile(lockFile, "rw")
+                    raf = opened
+                    lock = opened.channel.lock()
+                    true
                 } catch (_: Throwable) {
+                    runCatching { lock?.close() }
+                    runCatching { raf?.close() }
+                    raf = null
+                    lock = null
+                    false
+                }
+                if (lockAcquired) {
+                    try {
+                        doUpdate()
+                    } finally {
+                        runCatching { lock?.close() }
+                        runCatching { raf?.close() }
+                    }
+                } else {
                     doUpdate()
                 }
             } catch (_: Throwable) {}
@@ -758,10 +780,11 @@ object CrashRecorder {
                     unreadFile.delete()
                 }
             } catch (_: Throwable) {}
-            // Clean up stale atomic-write .tmp leftovers in filesDir.
+            // Clean up stale atomic-write .tmp leftovers owned by CrashRecorder only so we never
+            // delete in-flight temp files belonging to SecurityEngine, vaults, or Flutter plugins.
             try {
                 dir.listFiles()?.forEach { f ->
-                    if (f.isFile && f.name.endsWith(".tmp") && f.lastModified() in 1 until tmpCutoff) {
+                    if (f.isFile && isOwnedRootTempFile(f.name) && f.lastModified() in 1 until tmpCutoff) {
                         f.delete()
                     }
                 }
@@ -785,10 +808,31 @@ object CrashRecorder {
         }
     }
 
-    private fun isSymbolicLinkSafe(file: File): Boolean = try {
+    private val OWNED_ROOT_TMP_PREFIXES = listOf(
+        "$CRASH_FILE.",
+        "$CRASH_UNREAD_FLAG.",
+        "$EXPORT_STAGE_FILE.",
+        "$NON_FATAL_FILE.",
+        "$LAST_EXIT_TS_FILE.",
+    )
+
+    internal fun isOwnedRootTempFile(name: String): Boolean =
+        name.endsWith(".tmp") && OWNED_ROOT_TMP_PREFIXES.any { name.startsWith(it) }
+
+    internal fun isSymbolicLinkSafe(file: File): Boolean = try {
         java.nio.file.Files.isSymbolicLink(file.toPath())
+    } catch (_: LinkageError) {
+        // Android API 24-25 lack java.nio.file.Files; use POSIX Os.lstat and fail closed on error.
+        try {
+            val st = android.system.Os.lstat(file.path)
+            android.system.OsConstants.S_ISLNK(st.st_mode)
+        } catch (e: android.system.ErrnoException) {
+            e.errno != android.system.OsConstants.ENOENT
+        } catch (_: Throwable) {
+            true
+        }
     } catch (_: Throwable) {
-        false
+        true
     }
 
     private fun writeSync(file: File, content: String, append: Boolean, redact: Boolean = true) {
@@ -843,7 +887,7 @@ object CrashRecorder {
 
     private fun readSafe(file: File, maxBytes: Int = MAX_READ_SAFE_BYTES): String {
         return try {
-            if (!file.exists() || !file.isFile) return ""
+            if (!file.exists() || !file.isFile || isSymbolicLinkSafe(file)) return ""
             java.io.RandomAccessFile(file, "r").use { raf ->
                 val actualLen = raf.length()
                 if (actualLen <= 0L) return ""
@@ -865,17 +909,38 @@ object CrashRecorder {
                         start++
                     }
                 }
-                String(buf, start, (offset - start).coerceAtLeast(0), Charsets.UTF_8)
+                val slice = if (start == 0 && offset == buf.size) {
+                    buf
+                } else if (start < offset) {
+                    buf.copyOfRange(start, offset)
+                } else {
+                    return ""
+                }
+                val validLen = trimTrailingIncompleteUtf8(slice)
+                String(slice, 0, validLen, Charsets.UTF_8)
             }
         } catch (_: Throwable) {
             ""
         }
     }
 
-    private fun stackTraceOf(t: Throwable): String {
-        val sw = StringWriter()
-        t.printStackTrace(PrintWriter(sw))
-        return safeTakeChars(sw.toString(), MAX_STACK_TRACE_CHARS)
+    internal fun stackTraceOf(t: Throwable): String {
+        val sb = StringBuilder(minOf(4096, MAX_STACK_TRACE_CHARS))
+        val limit = MAX_STACK_TRACE_CHARS
+        val boundedWriter = object : java.io.Writer() {
+            override fun write(cbuf: CharArray, off: Int, len: Int) {
+                if (len <= 0 || sb.length >= limit) return
+                val take = minOf(len, limit - sb.length)
+                sb.append(cbuf, off, take)
+            }
+
+            override fun flush() {}
+            override fun close() {}
+        }
+        val pw = PrintWriter(boundedWriter)
+        t.printStackTrace(pw)
+        pw.flush()
+        return safeTakeChars(sb.toString(), MAX_STACK_TRACE_CHARS)
     }
 
     private fun timestamp(): String = formatTimestamp(System.currentTimeMillis())

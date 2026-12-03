@@ -98,17 +98,25 @@ object PassThumbnailer {
         }
     }
 
+    internal fun computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxEdge: Int = MAX_EDGE): Pair<Int, Int> {
+        require(srcWidth > 0 && srcHeight > 0 && maxEdge > 0) { "Invalid thumbnail dimensions" }
+        val maxDim = maxOf(srcWidth, srcHeight)
+        val scale = minOf(1.0, maxEdge.toDouble() / maxDim.toDouble())
+        val targetW = kotlin.math.round(srcWidth * scale).toInt().coerceIn(1, maxEdge)
+        val targetH = kotlin.math.round(srcHeight * scale).toInt().coerceIn(1, maxEdge)
+        return targetW to targetH
+    }
+
     private fun encode(src: Bitmap, exifOrientation: Int): ByteArray? {
         var out: Bitmap? = null
         val buf = WipingByteArrayOutputStream()
         try {
-            val maxDim = maxOf(src.width, src.height)
-            if (src.width <= 0 || src.height <= 0 || maxDim <= 0) return null
-            val rawScale = minOf(1f, MAX_EDGE.toFloat() / maxDim)
-            val minSafeScale = 1f / minOf(src.width, src.height).toFloat()
-            val scale = maxOf(rawScale, minSafeScale).coerceAtMost(1f)
+            if (src.width <= 0 || src.height <= 0) return null
+            val (targetW, targetH) = computeScaledDimensions(src.width, src.height, MAX_EDGE)
+            val scaleX = targetW.toFloat() / src.width.toFloat()
+            val scaleY = targetH.toFloat() / src.height.toFloat()
             val m = Matrix().apply {
-                postScale(scale, scale)
+                postScale(scaleX, scaleY)
                 when (exifOrientation) {
                     ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> postScale(-1f, 1f)
                     ExifInterface.ORIENTATION_ROTATE_180 -> postRotate(180f)
