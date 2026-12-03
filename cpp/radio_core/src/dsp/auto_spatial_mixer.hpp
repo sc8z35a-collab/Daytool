@@ -5,6 +5,7 @@
 #include "../synth/radio_synth_core.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 namespace daytool::radio {
@@ -65,12 +66,14 @@ private:
         }
 
         void push(float x) noexcept {
-            buf[write_idx] = x;
+            buf[write_idx] = std::isfinite(x) ? x : 0.0f;
             write_idx = (write_idx + 1U) % MaxLen;
         }
 
         float readTap(uint32_t delay_samples) const noexcept {
-            const uint32_t d = (delay_samples >= MaxLen) ? (MaxLen - 1U) : delay_samples;
+            const uint32_t d = (delay_samples == 0U)
+                ? 1U
+                : ((delay_samples >= MaxLen) ? (MaxLen - 1U) : delay_samples);
             const uint32_t idx = (write_idx + MaxLen - d) % MaxLen;
             return buf[idx];
         }

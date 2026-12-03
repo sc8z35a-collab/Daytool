@@ -43,6 +43,17 @@ enum SsManganProxyType {
       values.firstWhere((e) => e.id == id, orElse: () => SsManganProxyType.none);
 }
 
+int _ssmNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is int) return raw < 0 ? fallback : raw;
+  if (raw is double) {
+    if (!raw.isFinite || raw < 0) return fallback;
+    return raw.toInt();
+  }
+  return fallback;
+}
+
+String _ssmStr(Object? raw, [String fallback = '']) => raw is String ? raw : fallback;
+
 @immutable
 class SsManganConfig {
   const SsManganConfig({
@@ -77,20 +88,24 @@ class SsManganConfig {
 
   factory SsManganConfig.fromMap(Map<String, dynamic> map) {
     return SsManganConfig(
-      webSearchPreset: SsManganWebPreset.fromId(map['webSearchPresetId']?.toString()),
-      dohResolver: SsManganDohPreset.fromId(map['dohResolverId']?.toString()),
+      webSearchPreset: SsManganWebPreset.fromId(_ssmStr(map['webSearchPresetId'])),
+      dohResolver: SsManganDohPreset.fromId(_ssmStr(map['dohResolverId'])),
       hasBraveByok: map['hasBraveByok'] == true,
-      braveApiKeyMasked: map['braveApiKeyMasked']?.toString() ?? '',
-      customSearxngUrl: map['customSearxngUrl']?.toString() ?? '',
-      externalProxyType: SsManganProxyType.fromId(map['externalProxyType']?.toString()),
-      externalProxyHost: map['externalProxyHost']?.toString() ?? '',
-      externalProxyPort: (map['externalProxyPort'] as num?)?.toInt() ?? 0,
+      braveApiKeyMasked: _ssmStr(map['braveApiKeyMasked']),
+      customSearxngUrl: _ssmStr(map['customSearxngUrl']),
+      externalProxyType: SsManganProxyType.fromId(_ssmStr(map['externalProxyType'])),
+      externalProxyHost: _ssmStr(map['externalProxyHost']),
+      externalProxyPort: _ssmNonNegInt(map['externalProxyPort'], 0).clamp(0, 65535),
       hasExternalProxy: map['hasExternalProxy'] == true,
       airlockDefaultEnabled: map['airlockDefaultEnabled'] != false,
       fingerprintObserverEnabled: map['fingerprintObserverEnabled'] != false,
-      uBlacklistRules: map['uBlacklistRules']?.toString() ?? '',
+      uBlacklistRules: _ssmStr(map['uBlacklistRules']),
     );
   }
+
+  static final RegExp _hostnameLabelRe = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
+  static final RegExp _numericLikeRe = RegExp(r'^(0x[0-9a-f]+|[0-9]+)$');
+  static final RegExp _ctrlOrSpaceRe = RegExp(r'[\s\x00-\x1F\x7F]');
 
   static bool _isBlockedIpv4Octets(int a, int b, int c, int d) {
     if (a == 0) return true; // 0.0.0.0/8
@@ -111,7 +126,9 @@ class SsManganConfig {
 
   static bool _isBlockedHost(String rawHost) {
     final host = rawHost.toLowerCase();
-    if (host.isEmpty || host.endsWith('.')) return true;
+    if (host.isEmpty || host.startsWith('.') || host.endsWith('.') || host.contains('..')) {
+      return true;
+    }
 
     // IPv6 literal (Uri.host may keep or strip brackets depending on platform/Dart version)
     final unbracketed = (host.startsWith('[') && host.endsWith(']'))
@@ -126,7 +143,24 @@ class SsManganConfig {
         if (isLoopback) return true; // ::1
         if ((bytes[0] & 0xfe) == 0xfc) return true; // fc00::/7 ULA
         if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return true; // fe80::/10 link-local
+        if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0) return true; // fec0::/10 site-local
         if (bytes[0] == 0xff) return true; // ff00::/8 multicast
+        // Discard-only 0100::/64
+        if (bytes[0] == 0x01 && bytes[1] == 0x00 && bytes.sublist(2, 8).every((b) => b == 0)) {
+          return true;
+        }
+        // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+        if (bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b) {
+          if (bytes.sublist(4, 12).every((b) => b == 0)) return true;
+          if (bytes[4] == 0x00 && bytes[5] == 0x01) return true;
+        }
+        // 6to4 2002::/16 (can embed private IPv4 in bytes[2..5])
+        if (bytes[0] == 0x20 && bytes[1] == 0x02) return true;
+        // Teredo 2001:0000::/32 and Documentation 2001:db8::/32
+        if (bytes[0] == 0x20 && bytes[1] == 0x01) {
+          if (bytes[2] == 0x00 && bytes[3] == 0x00) return true;
+          if (bytes[2] == 0x0d && bytes[3] == 0xb8) return true;
+        }
         // IPv4-mapped ::ffff:a.b.c.d
         final isV4Mapped =
             bytes.take(10).every((b) => b == 0) && bytes[10] == 0xff && bytes[11] == 0xff;
@@ -152,9 +186,7 @@ class SsManganConfig {
 
     final parts = host.split('.');
     // Block numeric-only IPv4 forms (including octal/hex/shortened IPv4 literals)
-    final allNumericLike = parts.every(
-      (p) => RegExp(r'^(0x[0-9a-f]+|[0-9]+)$').hasMatch(p),
-    );
+    final allNumericLike = parts.every(_numericLikeRe.hasMatch);
     if (allNumericLike) {
       if (parts.length != 4) return true;
       final octets = <int>[];
@@ -166,6 +198,11 @@ class SsManganConfig {
       }
       return _isBlockedIpv4Octets(octets[0], octets[1], octets[2], octets[3]);
     }
+
+    // Reject non-RFC1123 host labels (underscores, brackets, control chars, etc.)
+    if (!parts.every(_hostnameLabelRe.hasMatch)) {
+      return true;
+    }
     return false;
   }
 
@@ -176,7 +213,7 @@ class SsManganConfig {
     if (!trimmed.startsWith('https://') || trimmed.length > 512) return false;
     if (trimmed.contains('@') ||
         trimmed.contains('\\') ||
-        RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(trimmed)) {
+        _ctrlOrSpaceRe.hasMatch(trimmed)) {
       return false;
     }
     final uri = Uri.tryParse(trimmed);
@@ -197,10 +234,11 @@ class SsManganConfig {
   /// Client-side validation mirroring Kotlin `SsManganGatePolicy.isValidExternalProxy`.
   static bool isValidExternalProxy(SsManganProxyType type, String host, int port) {
     if (type == SsManganProxyType.none) return true;
+    if (port < 1 || port > 65535) return false;
     final clean = host.trim();
     if (clean.isEmpty ||
         clean.length > 253 ||
-        RegExp(r'[\s\x00-\x1F\x7F]').hasMatch(clean) ||
+        _ctrlOrSpaceRe.hasMatch(clean) ||
         clean.contains('://') ||
         clean.contains('/') ||
         clean.contains('\\') ||
@@ -209,7 +247,38 @@ class SsManganConfig {
         clean.contains('@')) {
       return false;
     }
-    return port >= 1 && port <= 65535;
+    final lower = clean.toLowerCase();
+    // Bracketed or bare IPv6 literal (e.g. ::1 or [::1])
+    if (lower.startsWith('[') || lower.endsWith(']') || lower.contains(':')) {
+      final isBracketed = lower.startsWith('[') && lower.endsWith(']');
+      if ((lower.startsWith('[') || lower.endsWith(']')) && !isBracketed) {
+        return false;
+      }
+      final candidate = isBracketed ? lower.substring(1, lower.length - 1) : lower;
+      // Reject embedded host:port strings like "127.0.0.1:9050" or "proxy.local:8080"
+      if (!candidate.contains(':')) return false;
+      try {
+        Uri.parseIPv6Address(candidate);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (lower.startsWith('.') || lower.endsWith('.') || lower.contains('..')) {
+      return false;
+    }
+    final parts = lower.split('.');
+    final allNumericLike = parts.every(_numericLikeRe.hasMatch);
+    if (allNumericLike) {
+      if (parts.length != 4) return false;
+      for (final p in parts) {
+        if (p.length > 1 && p.startsWith('0')) return false;
+        final v = int.tryParse(p);
+        if (v == null || v < 0 || v > 255) return false;
+      }
+      return true;
+    }
+    return parts.every(_hostnameLabelRe.hasMatch);
   }
 }
 
@@ -248,7 +317,11 @@ class SsManganEnvironment {
   factory SsManganEnvironment.fromMap(Map<String, dynamic> map) {
     final rawReasons = map['reasons'];
     final reasons = rawReasons is List
-        ? rawReasons.map((e) => e.toString()).toList(growable: false)
+        ? rawReasons
+            .where((e) => e != null)
+            .map((e) => e.toString())
+            .where((s) => s.isNotEmpty)
+            .toList(growable: false)
         : const <String>[];
     final cfgRaw = map['config'];
     final config = cfgRaw is Map
@@ -258,10 +331,10 @@ class SsManganEnvironment {
           })
         : const SsManganConfig();
     return SsManganEnvironment(
-      apiLevel: (map['apiLevel'] as num?)?.toInt() ?? 0,
-      minRequiredApi: (map['minRequiredApi'] as num?)?.toInt() ?? 36,
+      apiLevel: _ssmNonNegInt(map['apiLevel'], 0),
+      minRequiredApi: _ssmNonNegInt(map['minRequiredApi'], 36),
       is64Bit: map['is64Bit'] == true,
-      trustTier: map['trustTier']?.toString() ?? 'tier_c',
+      trustTier: _ssmStr(map['trustTier'], 'tier_c'),
       platformSupported: map['platformSupported'] == true,
       isolationVerified: map['isolationVerified'] == true,
       egressVerified: map['egressVerified'] == true,
@@ -269,7 +342,7 @@ class SsManganEnvironment {
       deviceLockSecure: map['deviceLockSecure'] == true,
       launchAllowed: map['launchAllowed'] == true,
       reasons: reasons,
-      isolationDetailJa: map['isolationDetailJa']?.toString() ?? '',
+      isolationDetailJa: _ssmStr(map['isolationDetailJa']),
       config: config,
     );
   }
@@ -292,10 +365,10 @@ class SsManganDiagEntry {
 
   factory SsManganDiagEntry.fromMap(Map<String, dynamic> map) {
     return SsManganDiagEntry(
-      timestampMs: (map['timestampMs'] as num?)?.toInt() ?? 0,
-      code: map['code']?.toString() ?? 'UNKNOWN',
-      durationMs: ((map['latencyMs'] ?? map['durationMs']) as num?)?.toInt() ?? 0,
-      count: ((map['metricValue'] ?? map['count']) as num?)?.toInt() ?? 0,
+      timestampMs: _ssmNonNegInt(map['timestampMs'], 0),
+      code: _ssmStr(map['code'], 'UNKNOWN'),
+      durationMs: _ssmNonNegInt(map['latencyMs'] ?? map['durationMs'], 0),
+      count: _ssmNonNegInt(map['metricValue'] ?? map['count'], 0),
     );
   }
 }

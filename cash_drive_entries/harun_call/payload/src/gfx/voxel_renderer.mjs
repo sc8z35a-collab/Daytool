@@ -106,7 +106,9 @@ export class VoxelRenderer {
     this.qualityTier = 0; // 0=Ultra, 1=High, 2=Balanced, 3=LowThermal
     this.qualityOverride = "auto";
     this.frameTimes = new Float32Array(60);
+    this.frameTimesScratch = new Float32Array(60);
     this.frameCursor = 0;
+    this.frameSampleCount = 0;
     this.frameP95Ms = 6.0;
     this.hostEffectiveFps = 120;
     this.frameCounter = 0;
@@ -116,7 +118,16 @@ export class VoxelRenderer {
     this.voxelRawBytes = null;
     this.voxelVbo = null;
     this.voxelVao = null;
+    this.debrisCubeVbo = null;
+    this.debrisInstVbo = null;
+    this.debrisVao = null;
+    this.fsVao = null;
+    this.hudVbo = null;
+    this.hudVao = null;
     this.fontTex = null;
+    this._resizeObserver = null;
+    this._onContextLost = null;
+    this._onContextRestored = null;
 
     // Programs & FBOs
     this.progs = {};
@@ -126,6 +137,7 @@ export class VoxelRenderer {
 
     // Zero-GC Debris Pool (4,096 physical cubes — Q20:A)
     this.debrisCount = 0;
+    this.debrisWriteCursor = 0;
     this.debrisInstData = new Float32Array(MAX_DEBRIS * DEBRIS_STRIDE);
     this.debrisVel = new Float32Array(MAX_DEBRIS * 3);
     this.debrisHome = new Float32Array(MAX_DEBRIS * 3);
@@ -133,7 +145,7 @@ export class VoxelRenderer {
     this.debrisRebuilding = false;
     this.debrisRebuildTimer = 0;
 
-    // Reusable matrices
+    // Reusable matrices & light uniform buffers (zero-GC at 120Hz)
     this.mProj = mat4Create();
     this.mView = mat4Create();
     this.mVP = mat4Create();
@@ -145,6 +157,8 @@ export class VoxelRenderer {
     this.mModel = mat4Create();
     this.partMatsFlat = new Float32Array(5 * 16);
     this.mTmp = mat4Create();
+    this.lightPosRad = new Float32Array(40);
+    this.lightColInt = new Float32Array(40);
 
     // Camera & visual state
     this.shakeAmp = 0;
@@ -182,14 +196,16 @@ export class VoxelRenderer {
     }
     this.gl = gl;
 
-    this.canvas.addEventListener("webglcontextlost", (e) => {
+    this._onContextLost = (e) => {
       e.preventDefault();
       this.contextLost = true;
-    });
-    this.canvas.addEventListener("webglcontextrestored", () => {
+    };
+    this._onContextRestored = () => {
       this.contextLost = false;
       this._rebuildGpuState().catch(() => {});
-    });
+    };
+    this.canvas.addEventListener("webglcontextlost", this._onContextLost);
+    this.canvas.addEventListener("webglcontextrestored", this._onContextRestored);
 
     // Display-P3 wide color gamut (WebView Android 104+ — Q18:A)
     try {
@@ -243,7 +259,47 @@ export class VoxelRenderer {
     };
   }
 
+  _deleteGpuObjects() {
+    const gl = this.gl;
+    if (!gl) return;
+    this._deleteFbos();
+    for (const p of Object.values(this.progs)) {
+      if (p?.prog) gl.deleteProgram(p.prog);
+    }
+    this.progs = {};
+    for (const buf of [this.voxelVbo, this.debrisCubeVbo, this.debrisInstVbo, this.hudVbo]) {
+      if (buf) gl.deleteBuffer(buf);
+    }
+    this.voxelVbo = this.debrisCubeVbo = this.debrisInstVbo = this.hudVbo = null;
+    for (const vao of [this.voxelVao, this.debrisVao, this.fsVao, this.hudVao]) {
+      if (vao) gl.deleteVertexArray(vao);
+    }
+    this.voxelVao = this.debrisVao = this.fsVao = this.hudVao = null;
+    if (this.fontTex) {
+      gl.deleteTexture(this.fontTex);
+      this.fontTex = null;
+    }
+  }
+
+  dispose() {
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
+    if (this.canvas && this._onContextLost) {
+      this.canvas.removeEventListener("webglcontextlost", this._onContextLost);
+      this._onContextLost = null;
+    }
+    if (this.canvas && this._onContextRestored) {
+      this.canvas.removeEventListener("webglcontextrestored", this._onContextRestored);
+      this._onContextRestored = null;
+    }
+    this._deleteGpuObjects();
+    this.gl = null;
+  }
+
   async _rebuildGpuState() {
+    this._deleteGpuObjects();
     await this._compileAllProgramsParallel(null);
     await this._loadFontTexture("gen/font_atlas.png");
     this._setupGeometryBuffers();
@@ -300,16 +356,27 @@ export class VoxelRenderer {
     }
 
     // Step 4: Verify LINK_STATUS only after completion, cache uniform locations, eagerly delete shader handles
-    for (const item of compiled) {
-      if (!gl.getProgramParameter(item.prog, gl.LINK_STATUS)) {
-        const log = gl.getProgramInfoLog(item.prog);
-        const vsLog = gl.getShaderInfoLog(item.vs);
-        const fsLog = gl.getShaderInfoLog(item.fs);
-        throw new Error(`Shader link failed (${item.name}): ${log}\nVS:${vsLog}\nFS:${fsLog}`);
+    try {
+      for (const item of compiled) {
+        if (!gl.getProgramParameter(item.prog, gl.LINK_STATUS)) {
+          const log = gl.getProgramInfoLog(item.prog);
+          const vsLog = gl.getShaderInfoLog(item.vs);
+          const fsLog = gl.getShaderInfoLog(item.fs);
+          throw new Error(`Shader link failed (${item.name}): ${log}\nVS:${vsLog}\nFS:${fsLog}`);
+        }
       }
-      gl.deleteShader(item.vs);
-      gl.deleteShader(item.fs);
-      this.progs[item.name] = this._wrapProgram(item.prog);
+      for (const item of compiled) {
+        gl.deleteShader(item.vs);
+        gl.deleteShader(item.fs);
+        this.progs[item.name] = this._wrapProgram(item.prog);
+      }
+    } catch (err) {
+      for (const item of compiled) {
+        gl.deleteShader(item.vs);
+        gl.deleteShader(item.fs);
+        gl.deleteProgram(item.prog);
+      }
+      throw err;
     }
   }
 
@@ -422,6 +489,10 @@ export class VoxelRenderer {
   }
 
   _setupResizeObserver() {
+    if (this._resizeObserver) {
+      this._resizeObserver.disconnect();
+      this._resizeObserver = null;
+    }
     const updateSize = (w, h) => {
       if (w < 64 || h < 64) return;
       if (w === this.devW && h === this.devH) return;
@@ -458,6 +529,7 @@ export class VoxelRenderer {
       } catch {
         ro.observe(this.canvas);
       }
+      this._resizeObserver = ro;
     }
   }
 
@@ -528,6 +600,11 @@ export class VoxelRenderer {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
       gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2]);
       this.fbos.gbuf = { fbo, rt0, rt1, rt2, depth, textures: [rt0, rt1, rt2, depth], w: virtW, h: virtH };
+      if (this.floatFboSupported && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        this.floatFboSupported = false;
+        this._allocateFramebuffers();
+        return;
+      }
     }
 
     // 4. HDR Lit Scene FBO
@@ -537,6 +614,11 @@ export class VoxelRenderer {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
       this.fbos.hdr = { fbo, tex, textures: [tex], w: virtW, h: virtH };
+      if (this.floatFboSupported && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        this.floatFboSupported = false;
+        this._allocateFramebuffers();
+        return;
+      }
     }
 
     // 5. 2D Radiance Cascades GI Ping-Pong FBOs
@@ -606,11 +688,14 @@ export class VoxelRenderer {
     const cap = this.qualityTier === 0 ? MAX_DEBRIS : this.qualityTier === 1 ? 2048 : this.qualityTier === 2 ? 1024 : 320;
     const cells = ch.debris;
     for (let i = 0; i < cells.length; i++) {
-      if (this.debrisCount >= cap) {
-        // Ring overwrite oldest particle
-        this.debrisCount = Math.floor(cap * 0.5);
+      let idx;
+      if (this.debrisCount < cap) {
+        idx = this.debrisCount++;
+      } else {
+        // Ring overwrite oldest particle without truncating active pool count
+        idx = this.debrisWriteCursor % cap;
+        this.debrisWriteCursor = (idx + 1) % cap;
       }
-      const idx = this.debrisCount++;
       const [cx, cy, cz, r, g, b, em] = cells[i];
       const wx = ox + cx * 0.65;
       const wy = oy + cy * 0.65;
@@ -647,10 +732,13 @@ export class VoxelRenderer {
     const cap = this.qualityTier >= 3 ? 256 : MAX_DEBRIS;
     for (let i = 0; i < count && this.debrisCount < cap; i++) {
       const idx = this.debrisCount++;
+      const sx = ox + ((i % 7) - 3) * 0.9;
+      const sy = oy + ((i % 5) - 2) * 0.9;
+      const sz = oz + (((i * 3) % 7) - 3) * 0.8;
       const base = idx * DEBRIS_STRIDE;
-      this.debrisInstData[base] = ox + ((i % 7) - 3) * 0.9;
-      this.debrisInstData[base + 1] = oy + ((i % 5) - 2) * 0.9;
-      this.debrisInstData[base + 2] = oz + (((i * 3) % 7) - 3) * 0.8;
+      this.debrisInstData[base] = sx;
+      this.debrisInstData[base + 1] = sy;
+      this.debrisInstData[base + 2] = sz;
       this.debrisInstData[base + 3] = 0.45;
       this.debrisInstData[base + 4] = rgb[0];
       this.debrisInstData[base + 5] = rgb[1];
@@ -665,6 +753,9 @@ export class VoxelRenderer {
       this.debrisVel[vb] = Math.cos(ang) * (6 + (i % 5) * 2);
       this.debrisVel[vb + 1] = 8 + (i % 6) * 2.5;
       this.debrisVel[vb + 2] = Math.sin(ang) * (6 + (i % 5) * 2);
+      this.debrisHome[vb] = sx;
+      this.debrisHome[vb + 1] = sy;
+      this.debrisHome[vb + 2] = sz;
       this.debrisLife[idx] = 1.9;
     }
   }
@@ -679,9 +770,12 @@ export class VoxelRenderer {
   }
 
   _updateQualityTier(frameMs) {
-    if (frameMs > 0) {
+    if (Number.isFinite(frameMs) && frameMs > 0) {
       this.frameTimes[this.frameCursor] = frameMs;
       this.frameCursor = (this.frameCursor + 1) % this.frameTimes.length;
+      if (this.frameSampleCount < this.frameTimes.length) {
+        this.frameSampleCount++;
+      }
     }
     let nextTier = this.qualityTier;
     if (this.qualityOverride === "ultra") {
@@ -690,9 +784,13 @@ export class VoxelRenderer {
       nextTier = 1;
     } else if (this.qualityOverride === "performance") {
       nextTier = 2;
-    } else if (this.frameCounter % 30 === 0) {
-      const sorted = Float32Array.from(this.frameTimes).sort();
-      this.frameP95Ms = sorted[56] || 6.0;
+    } else if (this.frameCounter % 30 === 0 && this.frameSampleCount > 0) {
+      const n = this.frameSampleCount;
+      const slice = this.frameTimesScratch.subarray(0, n);
+      for (let i = 0; i < n; i++) slice[i] = this.frameTimes[i];
+      slice.sort();
+      const p95Idx = Math.min(n - 1, Math.floor((n - 1) * 0.95));
+      this.frameP95Ms = slice[p95Idx] || 6.0;
       if (this.hostEffectiveFps <= 60) {
         nextTier = 3;
       } else if (this.frameP95Ms > 8.1) {
@@ -707,7 +805,9 @@ export class VoxelRenderer {
       this.qualityTier = nextTier;
       if (prevBase !== nextBase) {
         this.vpInfo = computeIntegerVirtualViewport(this.devW, this.devH, nextBase);
-        this._allocateFramebuffers();
+        if (this.gl && !this.contextLost) {
+          this._allocateFramebuffers();
+        }
       }
     }
   }
@@ -1132,34 +1232,43 @@ export class VoxelRenderer {
     gl.uniform1f(p.u.uShadowEnabled, this.qualityTier < 3 ? 1.0 : 0.0);
 
     // Pack up to 10 dynamic point lights (4 palace lanterns + center character aura + burst lights)
-    const posRad = new Float32Array(40);
-    const colInt = new Float32Array(40);
+    const posRad = this.lightPosRad;
+    const colInt = this.lightColInt;
+    posRad.fill(0);
+    colInt.fill(0);
     let lc = 0;
     const flicker = 0.92 + 0.08 * Math.sin(state.timeSec * 11.0);
-    const lanterns = [
-      [-16, 18.5, -10],
-      [16, 18.5, -10],
-      [-18, 18.5, 4],
-      [18, 18.5, 4],
-    ];
-    for (const [lx, ly, lz] of lanterns) {
-      posRad.set([lx, ly, lz, 32], lc * 4);
-      const warm = isCryoPreset ? [0.22, 0.82, 1.0] : [1.0, 0.64, 0.18];
-      colInt.set([warm[0], warm[1], warm[2], 2.0 * flicker], lc * 4);
+    const warmR = isCryoPreset ? 0.22 : 1.0;
+    const warmG = isCryoPreset ? 0.82 : 0.64;
+    const warmB = isCryoPreset ? 1.0 : 0.18;
+    const lanternIntensity = 2.0 * flicker;
+    const writeLight = (x, y, z, r, cr, cg, cb, intensity) => {
+      const o = lc * 4;
+      posRad[o] = x;
+      posRad[o + 1] = y;
+      posRad[o + 2] = z;
+      posRad[o + 3] = r;
+      colInt[o] = cr;
+      colInt[o + 1] = cg;
+      colInt[o + 2] = cb;
+      colInt[o + 3] = intensity;
       lc++;
-    }
+    };
+    writeLight(-16, 18.5, -10, 32, warmR, warmG, warmB, lanternIntensity);
+    writeLight(16, 18.5, -10, 32, warmR, warmG, warmB, lanternIntensity);
+    writeLight(-18, 18.5, 4, 32, warmR, warmG, warmB, lanternIntensity);
+    writeLight(18, 18.5, 4, 32, warmR, warmG, warmB, lanternIntensity);
+
     // Summon center aura light
     const el = state.activeSummon?.element || "gold";
-    posRad.set([0, 11, 2, 28], lc * 4);
-    const ac = el === "cryo" ? [0.2, 0.9, 1.0] : el === "heat" ? [1.0, 0.35, 0.1] : [1.0, 0.82, 0.28];
-    colInt.set([ac[0], ac[1], ac[2], 1.85 + state.voiceEnv * 1.4], lc * 4);
-    lc++;
+    const acR = el === "cryo" ? 0.2 : 1.0;
+    const acG = el === "cryo" ? 0.9 : el === "heat" ? 0.35 : 0.82;
+    const acB = el === "cryo" ? 1.0 : el === "heat" ? 0.1 : 0.28;
+    writeLight(0, 11, 2, 28, acR, acG, acB, 1.85 + state.voiceEnv * 1.4);
 
     for (const fl of this.flashLights) {
       if (lc >= 10) break;
-      posRad.set([fl.x, fl.y, fl.z, fl.r], lc * 4);
-      colInt.set([fl.col[0], fl.col[1], fl.col[2], fl.intensity * (fl.life / 0.45)], lc * 4);
-      lc++;
+      writeLight(fl.x, fl.y, fl.z, fl.r, fl.col[0], fl.col[1], fl.col[2], fl.intensity * (fl.life / 0.45));
     }
 
     gl.uniform1i(p.u.uLightCount, lc);
@@ -1176,9 +1285,19 @@ export class VoxelRenderer {
 
   _runRadianceCascadesPass() {
     const gl = this.gl;
-    if (this.qualityTier >= 2) return this.fbos.gi0.tex;
+    const invalidateGbufTail = () => {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.gbuf.fbo);
+      gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT2, gl.DEPTH_ATTACHMENT]);
+    };
+    if (this.qualityTier >= 2) {
+      invalidateGbufTail();
+      return this.fbos.gi0.tex;
+    }
     // Tier 1 runs GI every 2nd frame for 120Hz budget discipline
-    if (this.qualityTier === 1 && (this.frameCounter & 1) === 1) return this.fbos.gi0.tex;
+    if (this.qualityTier === 1 && (this.frameCounter & 1) === 1) {
+      invalidateGbufTail();
+      return this.fbos.gi0.tex;
+    }
 
     const cascades = this.qualityTier === 0 ? 4 : 2;
     const p = this.progs.rcgi;
@@ -1204,8 +1323,7 @@ export class VoxelRenderer {
     }
 
     // Discard remaining G-Buffer depth & emissive tiles after GI finishes
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbos.gbuf.fbo);
-    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR_ATTACHMENT2, gl.DEPTH_ATTACHMENT]);
+    invalidateGbufTail();
     return this.fbos[`gi${readIdx}`].tex;
   }
 
@@ -1260,17 +1378,20 @@ export class VoxelRenderer {
     const glyphs = FONT_METRICS.glyphs;
     const atlas = FONT_METRICS.atlasSize;
     const cell = FONT_METRICS.cellSize;
+    if (!(atlas > 0) || !(cell > 0)) return;
     const ratio = scalePx / cell;
+    const spaceGlyph = glyphs[" "];
+    const fallbackAdv = spaceGlyph ? spaceGlyph[2] : 14;
     let totalW = 0;
     for (const ch of text) {
-      const m = glyphs[ch] || glyphs[" "];
-      totalW += (m ? m[2] : 16) * ratio;
+      const m = glyphs[ch];
+      totalW += (m ? m[2] : fallbackAdv) * ratio;
     }
     let penX = centerX - totalW * 0.5;
     for (const ch of text) {
       const m = glyphs[ch];
       if (!m) {
-        penX += 14 * ratio;
+        penX += fallbackAdv * ratio;
         continue;
       }
       const [gx, gy, adv] = m;

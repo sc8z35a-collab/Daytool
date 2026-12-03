@@ -30,12 +30,18 @@ _DROP_CONTENT_TAGS = frozenset({"script", "style", "noscript", "template", "svg"
 _BOILERPLATE_TAGS = frozenset({"nav", "footer", "aside"})
 _BLOCK_TAGS = frozenset({"p", "div", "section", "article", "main", "blockquote", "li", "tr", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "pre"})
 
+_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _HIDDEN_STYLE_RE = re.compile(
-    r"(?i)(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?(?:\s*;|\s*$)|"
-    r"font-size\s*:\s*0(?:px|em|rem|%)?(?:\s*;|\s*$)|"
+    r"(?i)(display\s*:\s*none\b|visibility\s*:\s*(?:hidden|collapse)\b|"
+    r"opacity\s*:\s*0(?:\.0+)?(?:\s*!important)?(?:\s*;|\s*$)|"
+    r"font-size\s*:\s*0(?:px|em|rem|pt|%)?(?:\s*!important)?(?:\s*;|\s*$)|"
     r"(?:left|top|text-indent)\s*:\s*-\d{4,}px|"
-    r"clip\s*:\s*rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\))"
+    r"clip\s*:\s*rect\(\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*,?\s*0(?:px)?\s*\)|"
+    r"clip-path\s*:\s*inset\(\s*100%\s*\)|"
+    r"transform\s*:\s*scale\(\s*0(?:\.0+)?\s*(?:,\s*0(?:\.0+)?\s*)?\)|"
+    r"color\s*:\s*(?:transparent|rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)))"
 )
+_MAX_PDF_TEXT_CHARS = 2 * 1024 * 1024
 
 _SPA_ROOT_RE = re.compile(
     r'(?i)(<div\s+id=["\'](?:root|app|__next|__nuxt)["\']\s*>\s*</div>|'
@@ -64,12 +70,29 @@ def _is_hidden_attrs(attrs_map: dict[str, str]) -> bool:
     if attrs_map.get("aria-hidden", "").strip().lower() == "true":
         return True
     style = attrs_map.get("style", "")
-    if style and _HIDDEN_STYLE_RE.search(style):
-        return True
+    if style:
+        cleaned_style = _CSS_COMMENT_RE.sub("", style)
+        if _HIDDEN_STYLE_RE.search(cleaned_style):
+            return True
     cls = attrs_map.get("class", "").lower().split()
     if any(c in {"sr-only", "visually-hidden", "d-none", "hidden"} for c in cls):
         return True
     return False
+
+
+def _markdown_code_fence(code_text: str) -> str:
+    longest = 0
+    for m in re.finditer(r"`+", code_text):
+        longest = max(longest, len(m.group(0)))
+    return "`" * max(3, longest + 1)
+
+
+def _escape_md_link_label(label: str) -> str:
+    return label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _escape_md_link_url(url: str) -> str:
+    return url.replace("(", "%28").replace(")", "%29").replace(" ", "%20")
 
 
 class _SafeMarkdownHTMLParser(HTMLParser):
@@ -81,7 +104,7 @@ class _SafeMarkdownHTMLParser(HTMLParser):
         self.title_parts: list[str] = []
         self._in_title = False
 
-        self._skip_depth = 0
+        self._skip_stack: list[str] = []
         self.hidden_nodes_stripped = 0
 
         self._parts: list[str] = []
@@ -110,29 +133,100 @@ class _SafeMarkdownHTMLParser(HTMLParser):
     def _current_length(self) -> int:
         return sum(len(p) for p in self._parts)
 
+    def _flush_heading(self) -> None:
+        if self._heading_level is None:
+            return
+        heading_text = _collapse_ws("".join(self._heading_buf))
+        if heading_text:
+            self._parts.append("\n\n")
+            offset = self._current_length()
+            prefix = "#" * self._heading_level
+            self._parts.append(f"{prefix} {heading_text}\n\n")
+            self.outline.append(
+                {
+                    "index": len(self.outline),
+                    "level": self._heading_level,
+                    "text": heading_text,
+                    "offset": offset,
+                }
+            )
+        self._heading_level = None
+        self._heading_buf = []
+
+    def _flush_pre(self) -> None:
+        if not self._in_pre:
+            return
+        code_text = "".join(self._code_buf).strip("\n")
+        if code_text:
+            self.code_blocks.append({"lang": self._code_lang, "code": code_text})
+            fence = _markdown_code_fence(code_text)
+            self._parts.append(f"\n\n{fence}{self._code_lang}\n{code_text}\n{fence}\n\n")
+        self._in_pre = False
+        self._code_lang = ""
+        self._code_buf = []
+
+    def _flush_link(self) -> None:
+        if self._in_a_href is None:
+            return
+        label = _collapse_ws("".join(self._a_text_buf)) or self._in_a_href
+        if self._in_a_href not in self._seen_links and len(self.links) < 500:
+            self._seen_links.add(self._in_a_href)
+            self.links.append({"text": label[:200], "url": self._in_a_href})
+        if not self._in_cell and self._heading_level is None:
+            self._parts.append(f"[{_escape_md_link_label(label)}]({_escape_md_link_url(self._in_a_href)})")
+        elif self._in_cell:
+            self._cell_buf.append(label)
+        elif self._heading_level is not None:
+            self._heading_buf.append(label)
+        self._in_a_href = None
+        self._a_text_buf = []
+
+    def _flush_table(self) -> None:
+        if self._in_cell:
+            cell = _collapse_ws("".join(self._cell_buf))
+            self._cur_row.append(cell)
+            self._in_cell = False
+            self._cell_buf = []
+        if self._in_table:
+            if any(c for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._cur_row = []
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+                self._parts.append("\n\n" + _render_markdown_table(self._cur_table) + "\n\n")
+            self._in_table = False
+            self._cur_table = []
+
+    def close(self) -> None:
+        super().close()
+        self._flush_link()
+        self._flush_heading()
+        self._flush_pre()
+        self._flush_table()
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attrs_map = {k.lower(): (v or "") for k, v in attrs}
 
-        if self._skip_depth > 0:
+        if self._skip_stack:
             if t not in _VOID_TAGS:
-                self._skip_depth += 1
+                self._skip_stack.append(t)
             return
 
         if t in _DROP_CONTENT_TAGS:
             if t not in _VOID_TAGS:
-                self._skip_depth = 1
+                self._skip_stack.append(t)
             return
 
         if _is_hidden_attrs(attrs_map):
             self.hidden_nodes_stripped += 1
             if t not in _VOID_TAGS:
-                self._skip_depth = 1
+                self._skip_stack.append(t)
             return
 
         if not self._full_dom and t in _BOILERPLATE_TAGS:
             if t not in _VOID_TAGS:
-                self._skip_depth = 1
+                self._skip_stack.append(t)
             return
 
         if t == "title":
@@ -140,11 +234,13 @@ class _SafeMarkdownHTMLParser(HTMLParser):
             return
 
         if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._flush_heading()
             self._heading_level = int(t[1])
             self._heading_buf = []
             return
 
         if t == "pre":
+            self._flush_pre()
             self._in_pre = True
             self._code_lang = ""
             self._code_buf = []
@@ -158,22 +254,36 @@ class _SafeMarkdownHTMLParser(HTMLParser):
             return
 
         if t == "a":
+            self._flush_link()
             href = attrs_map.get("href", "").strip()
-            if href and not href.lower().startswith(("javascript:", "data:", "vbscript:", "mailto:")):
+            if href and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in href):
                 abs_url = urllib.parse.urljoin(self._base_url, href)
-                if abs_url.startswith(("http://", "https://")):
+                try:
+                    scheme = urllib.parse.urlsplit(abs_url).scheme.lower()
+                except ValueError:
+                    scheme = ""
+                if scheme in ("http", "https"):
                     self._in_a_href = abs_url
                     self._a_text_buf = []
             return
 
         if t == "table":
+            self._flush_table()
             self._in_table = True
             self._cur_table = []
             return
         if t == "tr" and self._in_table:
+            if self._in_cell:
+                self._cur_row.append(_collapse_ws("".join(self._cell_buf)))
+                self._in_cell = False
+                self._cell_buf = []
+            if any(c for c in self._cur_row):
+                self._cur_table.append(self._cur_row)
             self._cur_row = []
             return
         if t in ("td", "th") and self._in_table:
+            if self._in_cell:
+                self._cur_row.append(_collapse_ws("".join(self._cell_buf)))
             self._in_cell = True
             self._cell_buf = []
             return
@@ -191,9 +301,14 @@ class _SafeMarkdownHTMLParser(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if self._skip_depth > 0:
-            if t not in _VOID_TAGS:
-                self._skip_depth -= 1
+        if self._skip_stack:
+            if t not in _VOID_TAGS and t in self._skip_stack:
+                # Pop back to matching tag so unclosed inner tags don't swallow the document
+                # and stray closing tags can never exit a hidden/dropped block prematurely.
+                for idx in range(len(self._skip_stack) - 1, -1, -1):
+                    if self._skip_stack[idx] == t:
+                        del self._skip_stack[idx:]
+                        break
             return
 
         if t == "title":
@@ -201,47 +316,15 @@ class _SafeMarkdownHTMLParser(HTMLParser):
             return
 
         if t in ("h1", "h2", "h3", "h4", "h5", "h6") and self._heading_level is not None:
-            heading_text = _collapse_ws("".join(self._heading_buf))
-            if heading_text:
-                self._parts.append("\n\n")
-                offset = self._current_length()
-                prefix = "#" * self._heading_level
-                self._parts.append(f"{prefix} {heading_text}\n\n")
-                self.outline.append(
-                    {
-                        "index": len(self.outline),
-                        "level": self._heading_level,
-                        "text": heading_text,
-                        "offset": offset,
-                    }
-                )
-            self._heading_level = None
-            self._heading_buf = []
+            self._flush_heading()
             return
 
         if t == "pre" and self._in_pre:
-            code_text = "".join(self._code_buf).strip("\n")
-            if code_text:
-                self.code_blocks.append({"lang": self._code_lang, "code": code_text})
-                self._parts.append(f"\n\n```{self._code_lang}\n{code_text}\n```\n\n")
-            self._in_pre = False
-            self._code_lang = ""
-            self._code_buf = []
+            self._flush_pre()
             return
 
         if t == "a" and self._in_a_href is not None:
-            label = _collapse_ws("".join(self._a_text_buf)) or self._in_a_href
-            if self._in_a_href not in self._seen_links and len(self.links) < 500:
-                self._seen_links.add(self._in_a_href)
-                self.links.append({"text": label[:200], "url": self._in_a_href})
-            if not self._in_cell and self._heading_level is None:
-                self._parts.append(f"[{label}]({self._in_a_href})")
-            elif self._in_cell:
-                self._cell_buf.append(label)
-            elif self._heading_level is not None:
-                self._heading_buf.append(label)
-            self._in_a_href = None
-            self._a_text_buf = []
+            self._flush_link()
             return
 
         if t in ("td", "th") and self._in_cell:
@@ -252,24 +335,24 @@ class _SafeMarkdownHTMLParser(HTMLParser):
             return
 
         if t == "tr" and self._in_table:
+            if self._in_cell:
+                self._cur_row.append(_collapse_ws("".join(self._cell_buf)))
+                self._in_cell = False
+                self._cell_buf = []
             if any(c for c in self._cur_row):
                 self._cur_table.append(self._cur_row)
             self._cur_row = []
             return
 
         if t == "table" and self._in_table:
-            if self._cur_table:
-                self.tables.append(self._cur_table)
-                self._parts.append("\n\n" + _render_markdown_table(self._cur_table) + "\n\n")
-            self._in_table = False
-            self._cur_table = []
+            self._flush_table()
             return
 
         if t in _BLOCK_TAGS:
             self._parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth > 0:
+        if self._skip_stack:
             return
         if self._in_title:
             self.title_parts.append(data)
@@ -363,16 +446,46 @@ def extract_html(raw_html: str, base_url: str, *, full_dom: bool = False) -> Ext
     title_clean, title_warns, title_uni = sanitize_untrusted_text(title_raw)
     md_clean, md_warns, md_uni = sanitize_untrusted_text(md_raw)
 
-    # Also sanitize outline, links, and code blocks
-    warnings_set = list(dict.fromkeys([*title_warns, *md_warns]))
+    # Also sanitize outline, links, tables, and code blocks while preserving injection warnings
+    all_warnings: list[str] = [*title_warns, *md_warns]
     total_uni = title_uni + md_uni
 
-    outline = _recompute_outline_offsets(md_clean, parser.outline)
+    sanitized_outline_raw: list[dict[str, Any]] = []
+    for item in parser.outline:
+        h_clean, h_warn, h_uni = sanitize_untrusted_text(str(item.get("text", "")))
+        all_warnings.extend(h_warn)
+        total_uni += h_uni
+        sanitized_outline_raw.append({**item, "text": h_clean})
+    outline = _recompute_outline_offsets(md_clean, sanitized_outline_raw)
+
     clean_links: list[dict[str, str]] = []
     for lk in parser.links:
-        t_clean, _, u_cnt = sanitize_untrusted_text(lk["text"])
+        t_clean, l_warn, u_cnt = sanitize_untrusted_text(lk["text"])
+        all_warnings.extend(l_warn)
         total_uni += u_cnt
         clean_links.append({"text": t_clean, "url": lk["url"]})
+
+    clean_tables: list[list[list[str]]] = []
+    for tbl in parser.tables[:50]:
+        c_tbl: list[list[str]] = []
+        for row in tbl:
+            c_row: list[str] = []
+            for cell in row:
+                c_cell, c_warn, c_uni = sanitize_untrusted_text(cell)
+                all_warnings.extend(c_warn)
+                total_uni += c_uni
+                c_row.append(c_cell)
+            c_tbl.append(c_row)
+        clean_tables.append(c_tbl)
+
+    clean_code_blocks: list[dict[str, str]] = []
+    for cb in parser.code_blocks[:100]:
+        c_code, cb_warn, cb_uni = sanitize_untrusted_text(cb["code"])
+        all_warnings.extend(cb_warn)
+        total_uni += cb_uni
+        clean_code_blocks.append({"lang": cb["lang"], "code": c_code})
+
+    warnings_set = list(dict.fromkeys(all_warnings))
 
     needs_js = False
     if len(md_clean) < 280 and (_SPA_ROOT_RE.search(raw_html[:32_000]) is not None or raw_html.count("<script") >= 4):
@@ -383,8 +496,8 @@ def extract_html(raw_html: str, base_url: str, *, full_dom: bool = False) -> Ext
         markdown=md_clean,
         outline=outline,
         links=clean_links,
-        tables=parser.tables[:50],
-        code_blocks=parser.code_blocks[:100],
+        tables=clean_tables,
+        code_blocks=clean_code_blocks,
         hidden_nodes_stripped=parser.hidden_nodes_stripped,
         unicode_chars_stripped=total_uni,
         injection_warnings=warnings_set,
@@ -397,18 +510,19 @@ def extract_pdf_bytes(pdf_bytes: bytes, source_url: str) -> ExtractedDocument:
     text = ""
     pdftotext = shutil.which("pdftotext")
     if pdftotext:
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as tf:
-            tf.write(pdf_bytes)
-            tf.flush()
+        with tempfile.TemporaryDirectory(prefix="muse_pdf_") as td:
+            pdf_path = Path(td) / "input.pdf"
+            pdf_path.write_bytes(pdf_bytes)
             try:
                 proc = subprocess.run(
-                    [pdftotext, "-layout", tf.name, "-"],
+                    [pdftotext, "-layout", str(pdf_path), "-"],
                     capture_output=True,
                     timeout=15,
                     check=False,
                 )
                 if proc.returncode == 0:
-                    text = proc.stdout.decode("utf-8", errors="replace")
+                    raw_out = proc.stdout[: _MAX_PDF_TEXT_CHARS * 2]
+                    text = raw_out.decode("utf-8", errors="replace")[:_MAX_PDF_TEXT_CHARS]
             except (OSError, subprocess.SubprocessError):
                 text = ""
 
@@ -420,7 +534,7 @@ def extract_pdf_bytes(pdf_bytes: bytes, source_url: str) -> ExtractedDocument:
         if not text.strip():
             text = "[PDF text extraction unavailable: install poppler-utils (pdftotext) for full PDF parsing]"
 
-    cleaned, warns, uni = sanitize_untrusted_text(_normalize_markdown(text))
+    cleaned, warns, uni = sanitize_untrusted_text(_normalize_markdown(text[:_MAX_PDF_TEXT_CHARS]))
     return ExtractedDocument(
         title=Path(urllib.parse.urlsplit(source_url).path).name or "PDF Document",
         markdown=cleaned,

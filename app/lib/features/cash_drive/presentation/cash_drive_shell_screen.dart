@@ -29,6 +29,8 @@ class CashDriveShellScreen extends ConsumerStatefulWidget {
 class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   late final CashDriveChannel _channel;
+  bool _openingCapsules = false;
+  bool _dialogActive = false;
 
   @override
   void initState() {
@@ -47,16 +49,56 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
     required String title,
     required String hint,
     required bool requireMinLength,
-  }) {
-    if (!mounted) return Future.value(null);
-    return showDialog<String>(
-      context: context,
-      builder: (_) => _CashDrivePassphraseDialog(
-        title: title,
-        hint: hint,
-        requireMinLength: requireMinLength,
-      ),
-    );
+  }) async {
+    if (!mounted || _dialogActive) return null;
+    _dialogActive = true;
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (_) => _CashDrivePassphraseDialog(
+          title: title,
+          hint: hint,
+          requireMinLength: requireMinLength,
+        ),
+      );
+    } finally {
+      _dialogActive = false;
+    }
+  }
+
+  Future<bool> _confirmWipeEntry(CashDriveEntry entry) async {
+    if (!mounted || _dialogActive) return false;
+    _dialogActive = true;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          scrollable: true,
+          title: const Text(
+            '作品データを暗号消去しますか？',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+          ),
+          content: Text(
+            '「${entry.title}」のセーブデータ・壊れ方標本・ソルトを完全消去します。この操作は元に戻せません。',
+            style: const TextStyle(fontSize: 12.5, height: 1.5),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dlgCtx).pop(false),
+              child: const Text('キャンセル'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: DaytoolColors.danger),
+              onPressed: () => Navigator.of(dlgCtx).pop(true),
+              child: const Text('暗号消去'),
+            ),
+          ],
+        ),
+      );
+      return confirmed == true;
+    } finally {
+      _dialogActive = false;
+    }
   }
 
   bool _isMusePluginModule(CashDriveEntry entry) =>
@@ -64,6 +106,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
       entry.entrypoint == 'muse_browser_plugin';
 
   void _openMusePluginModule(CashDriveEntry entry) {
+    if (!mounted) return;
     Navigator.of(context).push(
       DaytoolPageRoute<void>(
         builder: (_) => MuseBrowserPluginScreen(entry: entry),
@@ -72,6 +115,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
   }
 
   Future<void> _showEntryDetailSheet(CashDriveEntry entry) async {
+    if (!mounted) return;
     final ctrl = ref.read(cashDriveControllerProvider.notifier);
     await showModalBottomSheet<void>(
       context: context,
@@ -88,7 +132,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
             final isMusePlugin = _isMusePluginModule(entry);
             final canOpenMusePlugin =
                 isMusePlugin && st.manifestVerified && !rt.quarantined && (st.env?.catalogReadable ?? true);
-            final canLaunch = (st.env?.executionAllowed ?? false) && !rt.quarantined;
+            final canLaunch = st.manifestVerified && (st.env?.executionAllowed ?? false) && !rt.quarantined;
 
             return SafeArea(
               child: DraggableScrollableSheet(
@@ -215,11 +259,13 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                                 ),
                               ),
                             ),
-                            if (entry.capabilities.failureCapsule && rt.capsuleCount > 0)
+                            if (entry.capabilities.failureCapsule && rt.capsuleCount > 0) ...[
+                              const SizedBox(width: 8),
                               OutlinedButton(
                                 onPressed: () => _showFailureCapsulesDialog(entry.id),
                                 child: const Text('標本一覧'),
                               ),
+                            ],
                           ],
                         ),
                       ),
@@ -254,7 +300,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                               ? null
                               : () {
                                   Navigator.of(sheetCtx).pop();
-                                  ctrl.launchEntry(entry);
+                                  unawaited(ctrl.launchEntry(entry));
                                 },
                           icon: const Icon(Icons.play_arrow_rounded, size: 18),
                           label: Text(
@@ -277,7 +323,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                                       hint: 'Argon2id + 二重 AEAD で暗号化して SAF 経由で書き出します。',
                                       requireMinLength: true,
                                     );
-                                    if (pw != null) {
+                                    if (pw != null && mounted) {
                                       await ctrl.exportSnapshot(entry.id, pw);
                                     }
                                   },
@@ -293,7 +339,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                                       hint: 'ゼロ権限 isolatedProcess で検査後に復号・復元します。',
                                       requireMinLength: false,
                                     );
-                                    if (pw != null) {
+                                    if (pw != null && mounted) {
                                       await ctrl.importSnapshot(entryId: entry.id, passphrase: pw);
                                     }
                                   },
@@ -303,7 +349,12 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                           OutlinedButton.icon(
                             onPressed: st.busy
                                 ? null
-                                : () => ctrl.wipeEntryData(entry.id),
+                                : () async {
+                                    final confirmed = await _confirmWipeEntry(entry);
+                                    if (confirmed && mounted) {
+                                      await ctrl.wipeEntryData(entry.id);
+                                    }
+                                  },
                             icon: const Icon(Icons.delete_forever_outlined, size: 16),
                             label: const Text('暗号消去'),
                           ),
@@ -321,48 +372,68 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
   }
 
   Future<void> _showFailureCapsulesDialog(String entryId) async {
-    final capsules = await ref.read(cashDriveControllerProvider.notifier).listFailureCapsules(entryId);
-    if (!mounted) return;
-    await showDialog<void>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        scrollable: true,
-        title: const Text(
-          '壊れ方標本箱（ゼロ PII）',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-        ),
-        content: capsules.isEmpty
-            ? const Text('保存された標本はありません。', style: TextStyle(fontSize: 12.5))
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final c in capsules)
-                    Container(
-                      margin: const EdgeInsets.only(bottom: 8),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: DaytoolColors.surface,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: DaytoolColors.border, width: 0.75),
-                      ),
-                      child: Text(
-                        'ID: ${c.capsuleId}\n'
-                        '原因: ${c.exitReason} · ${c.effectiveFps}Hz\n'
-                        'イベント: ${c.eventCount}件 · ${c.sizeBytes} B · seed=${c.seedHex}',
-                        style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, height: 1.45),
-                      ),
-                    ),
-                ],
-              ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(),
-            child: const Text('閉じる'),
+    if (!mounted || _openingCapsules) return;
+    _openingCapsules = true;
+    try {
+      final List<CashDriveFailureCapsule> capsules;
+      try {
+        capsules = await ref.read(cashDriveControllerProvider.notifier).listFailureCapsules(entryId);
+      } catch (_) {
+        if (!mounted) return;
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(
+              backgroundColor: DaytoolColors.danger,
+              content: Text('壊れ方標本の読み込みに失敗しました'),
+            ),
+          );
+        return;
+      }
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          scrollable: true,
+          title: const Text(
+            '壊れ方標本箱（ゼロ PII）',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
           ),
-        ],
-      ),
-    );
+          content: capsules.isEmpty
+              ? const Text('保存された標本はありません。', style: TextStyle(fontSize: 12.5))
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final c in capsules)
+                      Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: DaytoolColors.surface,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: DaytoolColors.border, width: 0.75),
+                        ),
+                        child: Text(
+                          'ID: ${c.capsuleId}\n'
+                          '原因: ${c.exitReason} · ${c.effectiveFps}Hz\n'
+                          'イベント: ${c.eventCount}件 · ${c.sizeBytes} B · seed=${c.seedHex}',
+                          style: DaytoolTheme.monoNumeric.copyWith(fontSize: 11, height: 1.45),
+                        ),
+                      ),
+                  ],
+                ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(dlgCtx).pop(),
+              child: const Text('閉じる'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      _openingCapsules = false;
+    }
   }
 
   @override
@@ -375,8 +446,8 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
       cashDriveControllerProvider.select((s) => s.statusMessage),
       (prev, next) {
         if (next == null || next == prev || !mounted) return;
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
           ..showSnackBar(SnackBar(content: Text(next)));
       },
     );
@@ -384,8 +455,8 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
       cashDriveControllerProvider.select((s) => s.errorMessage),
       (prev, next) {
         if (next == null || next == prev || !mounted) return;
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
           ..showSnackBar(
             SnackBar(
               backgroundColor: DaytoolColors.danger,
@@ -425,7 +496,7 @@ class _CashDriveShellScreenState extends ConsumerState<CashDriveShellScreen> {
                       hint: 'ゼロ権限 isolatedProcess で事前検疫した上で、暗号化セーブを復元します。',
                       requireMinLength: false,
                     );
-                    if (pw != null) {
+                    if (pw != null && mounted) {
                       await ctrl.importSnapshot(passphrase: pw);
                     }
                   },
@@ -784,22 +855,30 @@ class _EntryCard extends StatelessWidget {
                 Expanded(
                   child: Text(
                     entry.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700),
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: DaytoolColors.surface,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: DaytoolColors.border, width: 0.7),
-                  ),
-                  child: Text(
-                    runtimeState.quarantined ? '自動隔離中' : entry.status.labelJa,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600,
-                      color: runtimeState.quarantined ? DaytoolColors.danger : DaytoolColors.ink,
+                const SizedBox(width: 8),
+                Flexible(
+                  flex: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: DaytoolColors.surface,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: DaytoolColors.border, width: 0.7),
+                    ),
+                    child: Text(
+                      runtimeState.quarantined ? '自動隔離中' : entry.status.labelJa,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                        color: runtimeState.quarantined ? DaytoolColors.danger : DaytoolColors.ink,
+                      ),
                     ),
                   ),
                 ),
@@ -901,6 +980,7 @@ class _CashDrivePassphraseDialogState extends State<_CashDrivePassphraseDialog> 
   void _close([String? value]) {
     if (_closed || !(ModalRoute.of(context)?.isCurrent ?? false)) return;
     _closed = true;
+    _ctrl.clear();
     Navigator.of(context).pop(value);
   }
 
@@ -931,7 +1011,14 @@ class _CashDrivePassphraseDialogState extends State<_CashDrivePassphraseDialog> 
             obscureText: true,
             enableSuggestions: false,
             autocorrect: false,
+            maxLength: 256,
+            onChanged: (_) {
+              if (_validationError != null) {
+                setState(() => _validationError = null);
+              }
+            },
             decoration: InputDecoration(
+              counterText: '',
               labelText: 'スナップショット用パスフレーズ',
               errorText: _validationError,
             ),
@@ -947,7 +1034,7 @@ class _CashDrivePassphraseDialogState extends State<_CashDrivePassphraseDialog> 
           key: const ValueKey('cdsave_passphrase_confirm_btn'),
           onPressed: () {
             final v = _ctrl.text;
-            if (v.isEmpty || (widget.requireMinLength && v.length < 8)) {
+            if (v.trim().isEmpty || (widget.requireMinLength && v.length < 8)) {
               setState(() {
                 _validationError = widget.requireMinLength
                     ? '8 文字以上のパスフレーズを入力してください'

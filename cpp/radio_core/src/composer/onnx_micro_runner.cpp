@@ -75,7 +75,7 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
     if (impl_ == nullptr) return false;
     impl_->release();
 
-    if (pack_root_dir.empty()) {
+    if (pack_root_dir.empty() || pack_root_dir.find('\0') != std::string::npos) {
         return false;
     }
 
@@ -99,20 +99,28 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
               "radio_ultra_int4.onnx",
               "radio_symbolic.onnx"};
 
+    constexpr std::uintmax_t kMaxOnnxModelBytes = 128ULL * 1024ULL * 1024ULL;
     std::filesystem::path chosen;
     for (const char* name : candidates) {
         const std::filesystem::path p = root / name;
-        if (std::filesystem::is_regular_file(p, ec) && !std::filesystem::is_symlink(p, ec)) {
-            chosen = p;
-            break;
-        }
+        ec.clear();
+        if (!std::filesystem::is_regular_file(p, ec) || ec) continue;
+        ec.clear();
+        if (std::filesystem::is_symlink(p, ec) || ec) continue;
+        ec.clear();
+        const std::uintmax_t sz = std::filesystem::file_size(p, ec);
+        if (ec || sz == 0U || sz > kMaxOnnxModelBytes) continue;
+        chosen = p;
+        break;
     }
     if (chosen.empty()) {
         return false;
     }
 
 #if defined(RADIO_ENABLE_ONNXRUNTIME)
-    impl_->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+    const OrtApiBase* api_base = OrtGetApiBase();
+    if (api_base == nullptr) return false;
+    impl_->api = api_base->GetApi(ORT_API_VERSION);
     if (impl_->api == nullptr) return false;
 
     OrtStatus* st = impl_->api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "daytool_radio", &impl_->env);
@@ -153,14 +161,18 @@ bool OnnxMicroRunner::loadModelIfPresent(const std::string& pack_root_dir, bool 
         return false;
     }
 
-    // Detect whether the loaded model exports all 3 symbolic heads (pitch, duration, velocity).
+    // Validate model has >= 1 input and >= 1 output, and detect 3-head models.
+    size_t in_count = 0;
     size_t out_count = 0;
-    OrtStatus* st_cnt = impl_->api->SessionGetOutputCount(impl_->session, &out_count);
-    if (st_cnt == nullptr) {
-        impl_->has_multi_heads = (out_count >= 3);
-    } else {
-        impl_->api->ReleaseStatus(st_cnt);
+    OrtStatus* st_in_cnt = impl_->api->SessionGetInputCount(impl_->session, &in_count);
+    OrtStatus* st_out_cnt = impl_->api->SessionGetOutputCount(impl_->session, &out_count);
+    if (st_in_cnt != nullptr || st_out_cnt != nullptr || in_count < 1U || out_count < 1U) {
+        if (st_in_cnt != nullptr) impl_->api->ReleaseStatus(st_in_cnt);
+        if (st_out_cnt != nullptr) impl_->api->ReleaseStatus(st_out_cnt);
+        impl_->release();
+        return false;
     }
+    impl_->has_multi_heads = (out_count >= 3U);
 
     impl_->onnx_loaded = true;
     impl_->loaded_path = chosen.string();
@@ -184,11 +196,13 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
     out_logits.velocity_logits = {-0.8f, 0.4f, 0.9f, 0.1f};
     out_logits.instrument_logits.fill(-6.0f);
 
+    const uint32_t safe_step = step_in_bar_16th % 16U;
+
     // 1. Scale & functional chord priors
     for (int i = 0; i < 7; ++i) {
         out_logits.pitch_class_logits[bar.scale_pcs[i] % 12U] = 0.6f;
     }
-    const bool strong_beat = ((step_in_bar_16th % 4U) == 0U);
+    const bool strong_beat = ((safe_step % 4U) == 0U);
     const float chord_boost = strong_beat ? 2.4f : 1.15f;
     for (int i = 0; i < 4; ++i) {
         const uint8_t pc = bar.chord.tones[i] % 12U;
@@ -198,8 +212,11 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
     // 2. Voice-leading smoothness + melodic contour momentum (prevents chaotic leaps & flat drones)
     const uint8_t prev_pc = prev_midi_note % 12U;
     if (role == TrackRole::Lead) {
-        hidden_contour_ = 0.72f * hidden_contour_ +
-                          0.28f * std::sin(0.3927f * static_cast<float>((bar.bar_index * 16ULL) + step_in_bar_16th));
+        const uint64_t wrapped_step = ((bar.bar_index % 1024ULL) * 16ULL) + static_cast<uint64_t>(safe_step);
+        const float base_contour = std::isfinite(hidden_contour_) ? std::clamp(hidden_contour_, -1.0f, 1.0f) : 0.0f;
+        const float next_contour = 0.72f * base_contour +
+                                   0.28f * std::sin(0.39269908f * static_cast<float>(wrapped_step));
+        hidden_contour_ = std::isfinite(next_contour) ? std::clamp(next_contour, -1.0f, 1.0f) : 0.0f;
         for (uint8_t pc = 0; pc < 12; ++pc) {
             int diff = static_cast<int>(pc) - static_cast<int>(prev_pc);
             if (diff > 6) diff -= 12;
@@ -238,7 +255,7 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
     }
 
     // 3. Duration & velocity dynamics shaped by macro energy and tier richness
-    const float e = bar.energy;
+    const float e = std::isfinite(bar.energy) ? std::clamp(bar.energy, 0.0f, 1.0f) : 0.5f;
     out_logits.velocity_logits = {
         1.2f - 2.2f * e,
         0.9f - 0.5f * e,
@@ -260,12 +277,14 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
 
     // 4. Station & section-aware instrument preference logits (will be masked by Idea #2 Ensemble Pit)
     const StationProfile& st = stationProfile(bar.station_id);
+    const uint32_t safe_section = std::min<uint32_t>(static_cast<uint32_t>(bar.section), 4U);
     auto boostGroup = [&](const uint8_t* ids, std::size_t count, float base_logit) {
+        if (ids == nullptr || count == 0U) return;
         for (std::size_t i = 0; i < count; ++i) {
             const uint8_t id = ids[i];
             if (id < 64U) {
                 // Rotate subtle ensemble color across macro sections
-                const float sec_bias = ((static_cast<uint32_t>(bar.section) + i) % count == 0U) ? 0.85f : 0.0f;
+                const float sec_bias = ((safe_section + i) % count == 0U) ? 0.85f : 0.0f;
                 out_logits.instrument_logits[id] = base_logit + sec_bias;
             }
         }
@@ -277,21 +296,26 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
         case TrackRole::Bass:    boostGroup(st.bass_instruments, 2, 2.4f); break;
         case TrackRole::Perc:    boostGroup(st.perc_instruments, 2, 2.0f); break;
         case TrackRole::Pad:     boostGroup(st.pad_instruments, 2, 2.0f); break;
+        default:                 boostGroup(st.lead_instruments, 4, 2.0f); break;
     }
 
 #if defined(RADIO_ENABLE_ONNXRUNTIME)
     // Real ONNX Runtime INT8 neural residual logit modulation when a compatible `.onnx` is loaded.
     // Runs strictly on the non-RT Composer thread; output is clamped and masked downstream by Idea #2 Pit.
-    if (impl_ != nullptr && impl_->onnx_loaded && impl_->session != nullptr && impl_->api != nullptr) {
+    if (impl_ != nullptr && impl_->onnx_loaded && impl_->session != nullptr &&
+        impl_->api != nullptr && impl_->mem_info != nullptr) {
+        const uint32_t safe_station = bar.station_id % kStationCount;
+        const uint32_t safe_role = std::min<uint32_t>(static_cast<uint32_t>(role), 4U);
+        const float safe_bpm = std::isfinite(bar.bpm) ? std::clamp(bar.bpm, 40.0f, 240.0f) : 84.0f;
         float features[8] = {
-            static_cast<float>(bar.station_id) / 5.0f,
-            static_cast<float>(bar.section) / 4.0f,
-            bar.energy,
-            static_cast<float>(step_in_bar_16th) / 16.0f,
-            static_cast<float>(bar.chord.root_pc) / 12.0f,
+            static_cast<float>(safe_station) / 5.0f,
+            static_cast<float>(safe_section) / 4.0f,
+            e,
+            static_cast<float>(safe_step) / 16.0f,
+            static_cast<float>(bar.chord.root_pc % 12U) / 12.0f,
             static_cast<float>(prev_pc) / 12.0f,
-            static_cast<float>(role) / 4.0f,
-            bar.bpm / 140.0f
+            static_cast<float>(safe_role) / 4.0f,
+            safe_bpm / 140.0f
         };
         const int64_t dims[2] = {1, 8};
         OrtValue* in_tensor = nullptr;
@@ -333,8 +357,8 @@ void OnnxMicroRunner::inferStepLogits(const BarPlan& bar,
                 }
                 float* data = nullptr;
                 OrtStatus* st_data = impl_->api->GetTensorMutableData(val, reinterpret_cast<void**>(&data));
-                if (st_data != nullptr) {
-                    impl_->api->ReleaseStatus(st_data);
+                if (st_data != nullptr || data == nullptr) {
+                    if (st_data != nullptr) impl_->api->ReleaseStatus(st_data);
                     return nullptr;
                 }
                 return data;

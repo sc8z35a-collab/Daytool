@@ -16,9 +16,10 @@ Tier 3: Human Handoff (`HUMAN_HANDOFF_REQUIRED`) whenever CAPTCHA, Cloudflare Ch
 
 from __future__ import annotations
 
-import gzip
+import codecs
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -66,6 +67,9 @@ BLOCKED_TRACKER_PATTERNS: tuple[str, ...] = (
     "adservice.google.",
 )
 
+_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?([a-zA-Z0-9._-]+)", re.IGNORECASE)
+_MAX_ACT_STEPS = 25
+
 
 @dataclass
 class FetchOutcome:
@@ -92,16 +96,68 @@ def _build_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def _decompress_body(raw: bytes, content_encoding: str) -> bytes:
-    enc = content_encoding.lower().strip()
-    if enc == "gzip":
-        return gzip.decompress(raw)
-    if enc == "deflate":
+def _decompress_bounded(raw: bytes, wbits: int, max_bytes: int) -> bytes:
+    decomp = zlib.decompressobj(wbits)
+    out = bytearray()
+    mv = memoryview(raw)
+    step = 65_536
+    for off in range(0, len(mv), step):
+        remaining = max_bytes - len(out)
+        if remaining <= 0:
+            break
+        chunk = decomp.decompress(mv[off : off + step], remaining)
+        out.extend(chunk)
+        if decomp.unconsumed_tail:
+            break
+    if len(out) < max_bytes:
+        tail = decomp.flush(max_bytes - len(out))
+        out.extend(tail[: max_bytes - len(out)])
+    return bytes(out)
+
+
+def _decompress_body(raw: bytes, content_encoding: str, *, max_bytes: int = 10 * 1024 * 1024) -> bytes:
+    if not raw or not content_encoding:
+        return raw[:max_bytes]
+    encodings = [e.strip().lower() for e in content_encoding.split(",") if e.strip()]
+    data = raw
+    cap = max(1024, int(max_bytes))
+    for enc in reversed(encodings):
+        if enc in ("identity", ""):
+            continue
         try:
-            return zlib.decompress(raw)
-        except zlib.error:
-            return zlib.decompress(raw, -zlib.MAX_WBITS)
-    return raw
+            if enc in ("gzip", "x-gzip"):
+                data = _decompress_bounded(data, 16 + zlib.MAX_WBITS, cap)
+            elif enc == "deflate":
+                try:
+                    data = _decompress_bounded(data, zlib.MAX_WBITS, cap)
+                except zlib.error:
+                    data = _decompress_bounded(data, -zlib.MAX_WBITS, cap)
+        except (zlib.error, OSError, EOFError):
+            return raw[:cap]
+    return data[:cap]
+
+
+def _decode_response_text(raw_bytes: bytes, content_type: str) -> str:
+    m = _CHARSET_RE.search(content_type or "")
+    if m:
+        candidate = m.group(1).strip()
+        try:
+            codecs.lookup(candidate)
+            return raw_bytes.decode(candidate, errors="replace")
+        except LookupError:
+            pass
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _validate_output_artifact_path(path_str: str | None) -> str | None:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if p.is_symlink():
+        raise ValueError(f"REFUSING_SYMLINK_OUTPUT:{path_str}")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path_str):
+        raise ValueError("CONTROL_CHAR_IN_OUTPUT_PATH")
+    return str(p)
 
 
 def detect_chromium_binary() -> str | None:
@@ -120,9 +176,12 @@ def detect_chromium_binary() -> str | None:
 
 def is_playwright_available(cfg: PluginConfig) -> tuple[bool, str | None]:
     """Check whether Playwright is importable in current Python or `.venv-browser`."""
-    venv_py = cfg.home_dir / ".venv-browser" / "bin" / "python"
-    if venv_py.is_file():
-        return True, str(venv_py)
+    venv_dir = cfg.home_dir / ".venv-browser"
+    venv_py = venv_dir / "bin" / "python"
+    if venv_py.is_file() and os.access(venv_py, os.X_OK):
+        has_pkg = any(venv_dir.glob("lib/python*/site-packages/playwright/__init__.py"))
+        if has_pkg:
+            return True, str(venv_py)
     try:
         import playwright  # noqa: F401
 
@@ -199,12 +258,21 @@ class HybridBrowserEngine:
         # 3. Tier 1: Fast HTTP/TLS retrieval (unless explicit --mode browser)
         if effective_mode in {"auto", "http"}:
             outcome = self._fetch_tier1_http(validated.url, allow_local_host=allow_local_host)
+            if not outcome.ok and outcome.error.startswith("SSRF_REDIRECT_BLOCKED:"):
+                self._telemetry.log("open_blocked_ssrf_redirect", url=validated.url, reason=outcome.error)
+                return {
+                    "ok": False,
+                    "status": "SSRF_BLOCKED",
+                    "error": outcome.error,
+                    "status_code": outcome.status_code,
+                    "url": validated.url,
+                }
             if outcome.ok:
                 ctype = outcome.content_type.lower()
                 if "application/pdf" in ctype or outcome.final_url.lower().endswith(".pdf"):
                     doc = extract_pdf_bytes(outcome.raw_bytes, outcome.final_url)
                 else:
-                    raw_text = outcome.raw_bytes.decode("utf-8", errors="replace")
+                    raw_text = _decode_response_text(outcome.raw_bytes, outcome.content_type)
                     handoff = detect_human_handoff(
                         status_code=outcome.status_code,
                         url=outcome.final_url,
@@ -231,14 +299,15 @@ class HybridBrowserEngine:
                     doc = extract_html(raw_text, outcome.final_url, full_dom=full_dom)
                     if effective_mode == "auto" and doc.needs_js_rendering:
                         escalated_from_http = True
-            elif effective_mode == "http":
-                self._cb.record_failure(validated.hostname)
+            elif effective_mode == "http" or outcome.status_code in (401, 404):
+                if outcome.status_code not in (401, 404):
+                    self._cb.record_failure(validated.hostname)
                 return {
                     "ok": False,
                     "status": "FETCH_FAILED",
                     "error": outcome.error,
                     "status_code": outcome.status_code,
-                    "url": validated.url,
+                    "url": outcome.final_url,
                 }
 
         # 4. Tier 2: Real Chromium browser rendering (explicit browser mode OR SPA escalation OR Tier-1 non-4xx error)
@@ -262,7 +331,7 @@ class HybridBrowserEngine:
             else:
                 br_outcome = self._fetch_tier2_chromium(validated.url, allow_local_host=allow_local_host)
                 if br_outcome.ok:
-                    raw_html = br_outcome.raw_bytes.decode("utf-8", errors="replace")
+                    raw_html = _decode_response_text(br_outcome.raw_bytes, br_outcome.content_type)
                     handoff = detect_human_handoff(
                         status_code=br_outcome.status_code,
                         url=br_outcome.final_url,
@@ -297,7 +366,14 @@ class HybridBrowserEngine:
                         "url": validated.url,
                     }
 
-        assert outcome is not None and doc is not None
+        if outcome is None or doc is None:
+            return {
+                "ok": False,
+                "status": "FETCH_FAILED",
+                "error": outcome.error if outcome else "NO_FETCH_RESULT",
+                "status_code": outcome.status_code if outcome else 0,
+                "url": validated.url,
+            }
         self._cb.record_success(validated.hostname)
 
         cached = self._cache.put_page(
@@ -366,7 +442,11 @@ class HybridBrowserEngine:
                     raw = resp.read(self._cfg.max_response_bytes + 1)
                     if len(raw) > self._cfg.max_response_bytes:
                         raw = raw[: self._cfg.max_response_bytes]
-                    body = _decompress_body(raw, hdrs.get("content-encoding", ""))
+                    body = _decompress_body(
+                        raw,
+                        hdrs.get("content-encoding", ""),
+                        max_bytes=self._cfg.max_response_bytes,
+                    )
                     return FetchOutcome(
                         ok=True,
                         status_code=status,
@@ -378,10 +458,16 @@ class HybridBrowserEngine:
                     )
             except urllib.error.HTTPError as exc:
                 status = int(exc.code)
+                final_url = str(exc.geturl() or url)
                 hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
                 body = b""
                 try:
-                    body = exc.read(min(262_144, self._cfg.max_response_bytes))
+                    raw_err = exc.read(min(262_144, self._cfg.max_response_bytes))
+                    body = _decompress_body(
+                        raw_err,
+                        hdrs.get("content-encoding", ""),
+                        max_bytes=min(262_144, self._cfg.max_response_bytes),
+                    )
                 except Exception:  # noqa: BLE001
                     pass
                 finally:
@@ -392,16 +478,16 @@ class HybridBrowserEngine:
                 # Check CAPTCHA/auth handoff BEFORE treating 403/429 as transient retry
                 handoff = detect_human_handoff(
                     status_code=status,
-                    url=url,
+                    url=final_url,
                     title="",
-                    raw_html_or_text=body.decode("utf-8", errors="replace"),
+                    raw_html_or_text=_decode_response_text(body, hdrs.get("content-type", "")),
                     headers=hdrs,
                 )
                 if handoff.required:
                     return FetchOutcome(
                         ok=True,
                         status_code=status,
-                        final_url=url,
+                        final_url=final_url,
                         content_type=hdrs.get("content-type", "text/html"),
                         raw_bytes=body,
                         headers=hdrs,
@@ -412,7 +498,7 @@ class HybridBrowserEngine:
                 return FetchOutcome(
                     ok=False,
                     status_code=status,
-                    final_url=url,
+                    final_url=final_url,
                     content_type=hdrs.get("content-type", ""),
                     raw_bytes=body,
                     headers=hdrs,
@@ -464,6 +550,7 @@ class HybridBrowserEngine:
             return self._run_direct_chromium(
                 url=url,
                 chrome_bin=chrome_bin,
+                allow_local_host=allow_local_host,
                 screenshot_path=screenshot_path,
                 pdf_path=pdf_path,
             )
@@ -498,6 +585,7 @@ class HybridBrowserEngine:
             "profile_dir": str(self._cfg.profile_dir) if self._cfg.persistent_profile else "",
             "timeout_ms": self._cfg.browser_timeout_sec * 1000,
             "proxy_url": None if allow_local_host else muse_env.sentinel_proxy_url,
+            "allow_local_host": bool(allow_local_host),
             "block_trackers": self._cfg.block_trackers_and_media,
             "blocked_patterns": list(BLOCKED_TRACKER_PATTERNS),
             "user_agent": self._cfg.user_agent,
@@ -548,6 +636,7 @@ class HybridBrowserEngine:
         *,
         url: str,
         chrome_bin: str,
+        allow_local_host: bool = False,
         screenshot_path: str | None = None,
         pdf_path: str | None = None,
     ) -> FetchOutcome:
@@ -564,7 +653,7 @@ class HybridBrowserEngine:
         ]
         if self._cfg.persistent_profile:
             args.append(f"--user-data-dir={self._cfg.profile_dir}")
-        if muse_env.sentinel_proxy_url:
+        if muse_env.sentinel_proxy_url and not allow_local_host:
             args.append(f"--proxy-server={muse_env.sentinel_proxy_url}")
         if screenshot_path:
             args.append(f"--screenshot={screenshot_path}")
@@ -612,6 +701,31 @@ class HybridBrowserEngine:
         except SSRFBlockedError as exc:
             return {"ok": False, "status": "SSRF_BLOCKED", "error": exc.reason, "url": url}
 
+        try:
+            self._cb.check(validated.hostname)
+        except CircuitOpenError as exc:
+            return {"ok": False, "status": "CIRCUIT_OPEN", "error": str(exc), "url": validated.url}
+
+        if not isinstance(steps, list) or len(steps) > _MAX_ACT_STEPS:
+            return {
+                "ok": False,
+                "status": "INVALID_STEPS",
+                "error": f"STEPS_MUST_BE_LIST_MAX_{_MAX_ACT_STEPS}",
+                "url": validated.url,
+            }
+        if any(not isinstance(st, dict) for st in steps):
+            return {
+                "ok": False,
+                "status": "INVALID_STEPS",
+                "error": "EACH_STEP_MUST_BE_OBJECT",
+                "url": validated.url,
+            }
+        try:
+            safe_screenshot = _validate_output_artifact_path(screenshot_path)
+            safe_pdf = _validate_output_artifact_path(pdf_path)
+        except ValueError as exc:
+            return {"ok": False, "status": "INVALID_OUTPUT_PATH", "error": str(exc), "url": validated.url}
+
         ok_ram, avail_mb = has_headroom_for_browser(self._cfg.min_available_ram_mb_for_browser)
         if not ok_ram:
             return {
@@ -624,13 +738,15 @@ class HybridBrowserEngine:
             validated.url,
             allow_local_host=allow_local_host,
             steps=steps,
-            screenshot_path=screenshot_path,
-            pdf_path=pdf_path,
+            screenshot_path=safe_screenshot,
+            pdf_path=safe_pdf,
         )
         if not outcome.ok:
+            self._cb.record_failure(validated.hostname)
             return {"ok": False, "status": "ACT_FAILED", "error": outcome.error, "url": validated.url}
 
-        raw_html = outcome.raw_bytes.decode("utf-8", errors="replace")
+        self._cb.record_success(validated.hostname)
+        raw_html = _decode_response_text(outcome.raw_bytes, outcome.content_type)
         handoff = detect_human_handoff(
             status_code=outcome.status_code,
             url=outcome.final_url,
@@ -659,14 +775,14 @@ class HybridBrowserEngine:
         return {
             "ok": True,
             "status": "OK",
-            "screenshot_path": screenshot_path,
-            "pdf_path": pdf_path,
+            "screenshot_path": safe_screenshot,
+            "pdf_path": safe_pdf,
             **sliced,
         }
 
 
 _PLAYWRIGHT_SUBPROCESS_SCRIPT = r"""
-import json, sys, urllib.parse
+import ipaddress, json, socket, sys, urllib.parse
 from playwright.sync_api import sync_playwright
 
 cfg = json.loads(sys.stdin.read())
@@ -674,9 +790,20 @@ url = cfg["url"]
 timeout_ms = int(cfg["timeout_ms"])
 blocked = tuple(cfg.get("blocked_patterns") or [])
 block_trackers = bool(cfg.get("block_trackers", True))
+allow_local_host = bool(cfg.get("allow_local_host", False))
 profile_dir = cfg.get("profile_dir") or ""
 chrome_bin = cfg.get("chrome_bin") or None
 proxy_url = cfg.get("proxy_url") or None
+
+FORBIDDEN_HOSTS = {
+    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
+    "hatch-egress-proxy", "metadata.google.internal", "metadata",
+    "instance-data", "metadata.azure.internal",
+}
+FORBIDDEN_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".cashdrive.invalid", ".invalid")
+SENTINEL_NET = ipaddress.ip_network("198.18.0.0/15")
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 
 launch_args = [
     "--disable-gpu",
@@ -694,9 +821,45 @@ if chrome_bin:
 if proxy_url:
     launch_kwargs["proxy"] = {"server": proxy_url}
 
+def is_ssrf_url(raw_url):
+    try:
+        p = urllib.parse.urlsplit(raw_url)
+    except ValueError:
+        return True
+    sch = p.scheme.lower()
+    if sch in ("about", "blob"):
+        return False
+    if sch not in ("http", "https"):
+        return True
+    if "\\" in p.netloc or p.username is not None or p.password is not None:
+        return True
+    host = (p.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in FORBIDDEN_HOSTS or any(host.endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
+        if allow_local_host and host in ("localhost", "127.0.0.1", "::1"):
+            return False
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            elif ip in NAT64_NET:
+                return True
+        if allow_local_host and ip.is_loopback:
+            return False
+        if isinstance(ip, ipaddress.IPv4Address) and (ip in SENTINEL_NET or ip in CGNAT_NET):
+            return True
+        if (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+            return True
+    except ValueError:
+        pass
+    return False
+
 def should_abort(req):
     u = req.url.lower()
-    if not u.startswith(("http://", "https://", "about:", "blob:")):
+    if is_ssrf_url(req.url):
         return True
     if block_trackers:
         if req.resource_type in ("media", "font"):
@@ -731,7 +894,9 @@ try:
         except Exception:
             pass
 
-        for step in cfg.get("steps") or []:
+        for step in (cfg.get("steps") or [])[:25]:
+            if not isinstance(step, dict):
+                continue
             act = str(step.get("action", "")).lower()
             if act == "wait":
                 page.wait_for_timeout(min(10000, max(50, int(step.get("ms", 500)))))

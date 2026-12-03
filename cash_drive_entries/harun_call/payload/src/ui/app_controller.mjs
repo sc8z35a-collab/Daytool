@@ -63,6 +63,11 @@ class HarunCallApp {
     // Touch flick tracker per pointerId
     this.activePointers = new Map();
     this.heartbeatInterval = null;
+    this._heartbeatInFlight = false;
+    this._startingStage = false;
+    this._savingReplay = false;
+    this._shatterTimeout = null;
+    this._replayCompleted = false;
   }
 
   async boot() {
@@ -103,8 +108,16 @@ class HarunCallApp {
 
     // Periodic thermal / effectiveFps heartbeat polling (every 2s, zero host change!)
     this.heartbeatInterval = setInterval(async () => {
-      const res = await this.rpc.heartbeat();
-      this.renderer.setHostEffectiveFps(res.effectiveFps);
+      if (document.hidden || this._heartbeatInFlight) return;
+      this._heartbeatInFlight = true;
+      try {
+        const res = await this.rpc.heartbeat();
+        this.renderer.setHostEffectiveFps(res.effectiveFps);
+      } catch {
+        // Keep rendering cleanly if host heartbeat transiently fails
+      } finally {
+        this._heartbeatInFlight = false;
+      }
     }, 2000);
 
     // Pause cleanly on Android onPause / background switch (Android 17 audio hardening)
@@ -124,7 +137,37 @@ class HarunCallApp {
     $("loaderStatus").textContent = statusText;
   }
 
+  _clearPendingPointerTimers() {
+    for (const st of this.activePointers.values()) {
+      if (st.deferTimer) clearTimeout(st.deferTimer);
+    }
+    this.activePointers.clear();
+  }
+
+  _resetDefaultPadLabels() {
+    const defaults = ["あっ", "らー", "や", "な"];
+    const pads = document.querySelectorAll(".syllable-pad");
+    pads.forEach((el) => {
+      const idx = Number(el.dataset.pad);
+      el.classList.remove("cue-gold", "cue-cryo", "pressed");
+      const kanaEl = el.querySelector(".pad-kana");
+      if (kanaEl && idx >= 0 && idx < defaults.length) {
+        kanaEl.textContent = defaults[idx];
+      }
+    });
+  }
+
   _switchMode(nextMode) {
+    if (this.mode === "calib" && nextMode !== "calib") {
+      this._stopCalibMetronome();
+    }
+    if (this._shatterTimeout && nextMode !== "bestiary") {
+      clearTimeout(this._shatterTimeout);
+      this._shatterTimeout = null;
+    }
+    if (nextMode !== "play") {
+      this._clearPendingPointerTimers();
+    }
     this.mode = nextMode;
     for (const id of ["screenLoader", "screenMenu", "screenPlay", "screenPause", "screenResult", "screenBestiary", "screenReplays", "screenCalib"]) {
       $(id).classList.remove("active");
@@ -150,6 +193,7 @@ class HarunCallApp {
   }
 
   _renderMenuUI() {
+    if (!this.save) return;
     const diffGrid = $("diffGrid");
     diffGrid.textContent = "";
     for (const d of Object.values(DIFFICULTIES)) {
@@ -209,34 +253,41 @@ class HarunCallApp {
   }
 
   async _startStage(stageId, difficultyId) {
-    await this.audio.unlock();
-    if (this.audio.coreBuffers.size === 0) await this.audio.loadCorePack();
+    if (this._startingStage || !this.save) return;
+    this._startingStage = true;
+    try {
+      await this.audio.unlock();
+      if (this.audio.coreBuffers.size === 0) await this.audio.loadCorePack();
 
-    const st = STAGES.find((s) => s.id === stageId) || STAGES[0];
-    this._switchMode("loader");
-    this._setLoader(0.45, `${st.titleJa} の音声＆譜面を展開中...`);
-    await this.audio.loadStagePack(st.audioPack);
-    const hb = await this.rpc.heartbeat();
+      const st = STAGES.find((s) => s.id === stageId) || STAGES[0];
+      this._switchMode("loader");
+      this._setLoader(0.45, `${st.titleJa} の音声＆譜面を展開中...`);
+      await this.audio.loadStagePack(st.audioPack);
+      const hb = await this.rpc.heartbeat();
 
-    this.sim = new HarunCallSimulation({
-      stageId: st.id,
-      difficultyId,
-      seedHex: hb.seedHex,
-    });
-    this.fixedAcc = 0;
-    this.bubbleText = "あっらーやな！で呼んでみよ！";
-    this.bubbleCryo = false;
-    this.playerBubbleText = "";
-    this.judgeText = "";
-    this.renderer.orbitYaw = 0;
-    this.renderer.injectThermalBurst(0.5, 0.5, 0.6, 0.35);
+      this.sim = new HarunCallSimulation({
+        stageId: st.id,
+        difficultyId,
+        seedHex: hb.seedHex,
+      });
+      this.fixedAcc = 0;
+      this.bubbleText = "あっらーやな！で呼んでみよ！";
+      this.bubbleCryo = false;
+      this.playerBubbleText = "";
+      this.judgeText = "";
+      this.renderer.orbitYaw = 0;
+      this.renderer.injectThermalBurst(0.5, 0.5, 0.6, 0.35);
+      this._resetDefaultPadLabels();
 
-    $("hudStageLabel").textContent = `${st.id.toUpperCase()} · ${st.bpm} BPM`;
-    $("diagOverlay").classList.toggle("hidden", !this.save.settings.showDiagnostics);
+      $("hudStageLabel").textContent = `${st.id.toUpperCase()} · ${st.bpm} BPM`;
+      $("diagOverlay").classList.toggle("hidden", !this.save.settings.showDiagnostics);
 
-    this._switchMode("play");
-    this.audio.startBgm(st.bgmId, 0);
-    this.audio.playSfx("sfx_golden_gong");
+      this._switchMode("play");
+      this.audio.startBgm(st.bgmId, 0);
+      this.audio.playSfx("sfx_golden_gong");
+    } finally {
+      this._startingStage = false;
+    }
   }
 
   _openPause() {
@@ -322,6 +373,7 @@ class HarunCallApp {
 
   // --- 360 Bestiary Viewer (Q38:A) ---
   _openBestiary() {
+    if (!this.save) return;
     this._tapSfx("sfx_ui_tap");
     this.bestiaryList = [];
     for (const cid of CHARACTER_ORDER) {
@@ -341,16 +393,25 @@ class HarunCallApp {
       }
     }
     for (const h of this.save.bestiary.hybrids || []) {
+      if (!h || typeof h !== "object") continue;
+      const rawParts = h.parts && typeof h.parts === "object" ? h.parts : {};
+      const safeParts = {
+        body: CHARACTERS[rawParts.body] ? rawParts.body : "harun",
+        head: CHARACTERS[rawParts.head] ? rawParts.head : "harun",
+        accessory: CHARACTERS[rawParts.accessory] ? rawParts.accessory : "harun",
+        prop: CHARACTERS[rawParts.prop] ? rawParts.prop : "harun",
+        jaw: CHARACTERS[rawParts.jaw] ? rawParts.jaw : "harun",
+      };
       this.bestiaryList.push({
-        id: h.hybridId,
+        id: h.hybridId || `hyb_${safeParts.head}_${safeParts.body}`,
         isHybrid: true,
-        nameJa: `[変異] ${h.nameJa}`,
-        lineJa: h.lineJa,
-        bio: `音韻ドリフトで誕生したハイブリッド変異体（頭:${CHARACTERS[h.parts.head]?.shortJa} × 体:${CHARACTERS[h.parts.body]?.shortJa} × 飾:${CHARACTERS[h.parts.accessory]?.shortJa}）`,
-        voicePrimary: CHARACTERS[h.parts.head]?.voices?.[0] || "v_harun_1",
-        voiceSecondary: CHARACTERS[h.parts.body]?.voices?.[0] || "v_netsusama_1",
-        parts: h.parts,
-        element: CHARACTERS[h.parts.body]?.element || "gold",
+        nameJa: `[変異] ${h.nameJa || "ハイブリッド"}`,
+        lineJa: h.lineJa || "呼んだ？",
+        bio: `音韻ドリフトで誕生したハイブリッド変異体（頭:${CHARACTERS[safeParts.head].shortJa} × 体:${CHARACTERS[safeParts.body].shortJa} × 飾:${CHARACTERS[safeParts.accessory].shortJa}）`,
+        voicePrimary: CHARACTERS[safeParts.head].voices[0] || "v_harun_1",
+        voiceSecondary: CHARACTERS[safeParts.body].voices[0] || "v_netsusama_1",
+        parts: safeParts,
+        element: CHARACTERS[safeParts.body].element || "gold",
       });
     }
     this.bestiaryIdx = 0;
@@ -387,6 +448,7 @@ class HarunCallApp {
 
   // --- 64 KiB Chaos Replay Theater (Novel Idea #3) ---
   _openReplays() {
+    if (!this.save) return;
     this._tapSfx("sfx_ui_tap");
     const list = $("replayList");
     list.textContent = "";
@@ -436,6 +498,7 @@ class HarunCallApp {
     this.replayData = parsedReplay;
     this.replayCursor = 0;
     this.replaySlow = false;
+    this._replayCompleted = false;
     $("btnReplaySlow").textContent = "0.5x スロー";
     this.renderer.orbitYaw = 0;
     this._switchMode("replay_watch");
@@ -444,12 +507,14 @@ class HarunCallApp {
 
   // --- Audio Sync Calibration (Q25:A) ---
   _openCalib() {
+    if (!this.save) return;
     this._tapSfx("sfx_ui_tap");
     this._renderCalibUI();
     this._switchMode("calib");
   }
 
   _renderCalibUI() {
+    if (!this.save) return;
     $("calibOffsetVal").textContent = `${this.save.settings.audioOffsetMs} ms`;
     $("calibHardwareInfo").textContent =
       `AudioContext 報告遅延: 約 ${this.audio.getReportedOutputLatencyMs()} ms · 音声キャッシュ: ${(this.audio.estimatedDecodedBytes / 1048576).toFixed(1)} MB`;
@@ -484,6 +549,21 @@ class HarunCallApp {
     }
   }
 
+  _shouldDeferTapForFlick() {
+    if (!this.sim) return false;
+    if (this.sim.misSummonActive || this.sim.heat >= 75) return true;
+    const goodSec = this.sim.difficulty.goodMs / 1000;
+    for (let i = this.sim.nextNoteCursor; i < Math.min(this.sim.chart.notes.length, this.sim.nextNoteCursor + 4); i++) {
+      const n = this.sim.chart.notes[i];
+      if (n.judged) continue;
+      if (Math.abs(this.sim.songSec - n.targetSec) <= goodSec * 1.4 && n.isPhraseEnd) {
+        return true;
+      }
+      break;
+    }
+    return false;
+  }
+
   // --- Event Wiring ---
   _bindEvents() {
     $("btnStartStage").addEventListener("click", () => this._startStage(this.selectedStageId, this.selectedDiffId));
@@ -494,6 +574,7 @@ class HarunCallApp {
     $("btnGuideOk").addEventListener("click", async () => {
       this._tapSfx("sfx_ui_tap");
       $("screenGuide").classList.remove("active");
+      if (!this.save) return;
       this.save.settings.tutorialDone = true;
       await this.store.writePartition("settings.v1", this.save.settings).catch(() => {});
     });
@@ -513,13 +594,18 @@ class HarunCallApp {
       this._switchMode("menu");
     });
     $("btnSaveReplay").addEventListener("click", async () => {
-      if (!this.lastSummary?.replayJson) return;
-      this.save.replays.items.unshift(this.lastSummary.replayJson);
-      this.save.replays.items = this.save.replays.items.slice(0, 4);
-      await this.store.writePartition("replays.v1", this.save.replays).catch(() => {});
+      if (this._savingReplay || !this.save || !this.lastSummary?.replayJson) return;
+      this._savingReplay = true;
       $("btnSaveReplay").disabled = true;
-      $("btnSaveReplay").textContent = "暗号化 KV へ保存済！";
-      this._tapSfx("sfx_unlock");
+      try {
+        this.save.replays.items.unshift(this.lastSummary.replayJson);
+        this.save.replays.items = this.save.replays.items.slice(0, 4);
+        await this.store.writePartition("replays.v1", this.save.replays).catch(() => {});
+        $("btnSaveReplay").textContent = "暗号化 KV へ保存済！";
+        this._tapSfx("sfx_unlock");
+      } finally {
+        this._savingReplay = false;
+      }
     });
 
     // Bestiary Viewer controls
@@ -539,7 +625,11 @@ class HarunCallApp {
       if (!item) return;
       this.audio.playSfx("sfx_shatter");
       this.renderer.spawnCharacterShatter(item.parts.head, 0, 0, 0, 1.0, true);
-      setTimeout(() => this.audio.playSfx("sfx_rebuild"), 920);
+      if (this._shatterTimeout) clearTimeout(this._shatterTimeout);
+      this._shatterTimeout = setTimeout(() => {
+        this._shatterTimeout = null;
+        if (this.mode === "bestiary") this.audio.playSfx("sfx_rebuild");
+      }, 920);
     });
     $("btnLightCycle").addEventListener("click", () => {
       this.lightIdx = (this.lightIdx + 1) % this.lightPresets.length;
@@ -598,6 +688,7 @@ class HarunCallApp {
     // Calibration controls
     $("btnOpenCalib").addEventListener("click", () => this._openCalib());
     const nudge = (d) => {
+      if (!this.save) return;
       this.save.settings.audioOffsetMs = Math.max(-250, Math.min(250, this.save.settings.audioOffsetMs + d));
       this.audio.setCalibrationOffsetMs(this.save.settings.audioOffsetMs);
       this._renderCalibUI();
@@ -621,7 +712,7 @@ class HarunCallApp {
       }
     });
     $("btnCalibTap").addEventListener("click", () => {
-      if (!this.calibLastBeatMs) return;
+      if (!this.calibLastBeatMs || !this.save) return;
       let delta = performance.now() - this.calibLastBeatMs;
       if (delta > 250) delta -= 500;
       this.calibSamples.push(delta);
@@ -633,8 +724,10 @@ class HarunCallApp {
     });
     $("btnCalibSave").addEventListener("click", async () => {
       this._stopCalibMetronome();
-      this.save.settings.showDiagnostics = $("chkDiag").checked;
-      await this.store.writePartition("settings.v1", this.save.settings).catch(() => {});
+      if (this.save) {
+        this.save.settings.showDiagnostics = $("chkDiag").checked;
+        await this.store.writePartition("settings.v1", this.save.settings).catch(() => {});
+      }
       this._switchMode("menu");
     });
 
@@ -646,20 +739,37 @@ class HarunCallApp {
         if (this.mode !== "play" || !this.sim) return;
         padEl.classList.add("pressed");
         padEl.setPointerCapture?.(e.pointerId);
-        this.activePointers.set(e.pointerId, {
+        const deferForFlick = this._shouldDeferTapForFlick();
+        const st = {
           padIdx,
           startY: e.clientY,
-          firedFlick: false,
-        });
-        // Immediate tap registration on non-flick or early hit
-        this._firePadTap(padIdx, "none");
+          fired: !deferForFlick,
+          deferTimer: null,
+        };
+        if (deferForFlick) {
+          // Allow brief 75ms window to recognize down/up flick before committing neutral tap
+          st.deferTimer = setTimeout(() => {
+            st.deferTimer = null;
+            if (!st.fired && this.mode === "play") {
+              st.fired = true;
+              this._firePadTap(st.padIdx, "none");
+            }
+          }, 75);
+        } else {
+          this._firePadTap(padIdx, "none");
+        }
+        this.activePointers.set(e.pointerId, st);
       });
       padEl.addEventListener("pointermove", (e) => {
         const st = this.activePointers.get(e.pointerId);
-        if (!st || st.firedFlick || this.mode !== "play") return;
+        if (!st || st.fired || this.mode !== "play") return;
         const dy = e.clientY - st.startY;
         if (Math.abs(dy) >= 26) {
-          st.firedFlick = true;
+          if (st.deferTimer) {
+            clearTimeout(st.deferTimer);
+            st.deferTimer = null;
+          }
+          st.fired = true;
           const flick = dy > 0 ? "down" : "up";
           this.audio.playSfx(flick === "down" ? "sfx_flick_down" : "sfx_flick_up");
           this._firePadTap(st.padIdx, flick);
@@ -667,7 +777,18 @@ class HarunCallApp {
       });
       const release = (e) => {
         padEl.classList.remove("pressed");
-        this.activePointers.delete(e.pointerId);
+        const st = this.activePointers.get(e.pointerId);
+        if (st) {
+          if (st.deferTimer) {
+            clearTimeout(st.deferTimer);
+            st.deferTimer = null;
+          }
+          if (!st.fired && this.mode === "play") {
+            st.fired = true;
+            this._firePadTap(st.padIdx, "none");
+          }
+          this.activePointers.delete(e.pointerId);
+        }
       };
       padEl.addEventListener("pointerup", release);
       padEl.addEventListener("pointercancel", release);
@@ -830,8 +951,17 @@ class HarunCallApp {
         this.fixedAcc -= FIXED_DT;
       }
       this._processSimEvents();
-      $("replayStatusText").textContent =
-        `再現中 SCORE ${this.sim.score} · COMBO ${this.sim.combo} · ドラッグで 360° 回転`;
+      if (this.sim.finished) {
+        if (!this._replayCompleted) {
+          this._replayCompleted = true;
+          this.audio.stopBgm();
+        }
+        $("replayStatusText").textContent =
+          `再現完了 SCORE ${this.sim.score} · MAX COMBO ${this.sim.maxCombo} · ドラッグで 360° 回転`;
+      } else {
+        $("replayStatusText").textContent =
+          `再現中 SCORE ${this.sim.score} · COMBO ${this.sim.combo} · ドラッグで 360° 回転`;
+      }
     }
 
     // Prepare render state

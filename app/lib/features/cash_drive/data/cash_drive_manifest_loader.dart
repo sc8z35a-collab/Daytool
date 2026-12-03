@@ -29,6 +29,18 @@ class CashDriveManifestLoader {
 
   final AssetBundle? _bundle;
 
+  static final RegExp _hex64Re = RegExp(r'^[0-9a-fA-F]{64}$');
+
+  static bool _isSafeAssetPath(String rawPath) {
+    final path = rawPath.trim();
+    if (path.isEmpty || path.startsWith('/') || path.contains('\\')) {
+      return false;
+    }
+    if (RegExp(r'[\x00-\x1F\x7F]').hasMatch(path)) return false;
+    final segments = path.split('/');
+    return !segments.any((s) => s.isEmpty || s == '.' || s == '..');
+  }
+
   Future<CashDriveManifestResult> loadAndVerify({
     String expectedSha256 = kExpectedCashDriveManifestSha256,
     int expectedEntryCount = kExpectedCashDriveEntryCount,
@@ -45,12 +57,12 @@ class CashDriveManifestLoader {
         expectedSha256: expectedSha256,
         expectedEntryCount: expectedEntryCount,
       );
-    } catch (e) {
-      return CashDriveManifestResult(
+    } catch (_) {
+      return const CashDriveManifestResult(
         verified: false,
         actualSha256: '',
-        entries: const [],
-        errorMessage: 'マニフェスト読込エラー（Fail-Close）: $e',
+        entries: [],
+        errorMessage: 'マニフェスト読込エラー（Fail-Close）',
       );
     }
   }
@@ -62,12 +74,21 @@ class CashDriveManifestLoader {
     int expectedEntryCount = kExpectedCashDriveEntryCount,
   }) {
     final actualSha = sha256.convert(bytes).toString().toLowerCase();
-    if (expectedSha256.length != 64 || actualSha != expectedSha256.toLowerCase()) {
+    final normalizedPin = expectedSha256.trim().toLowerCase();
+    if (!_hex64Re.hasMatch(normalizedPin) || actualSha != normalizedPin) {
       return CashDriveManifestResult(
         verified: false,
         actualSha256: actualSha,
         entries: const [],
         errorMessage: 'SHA-256 ルートピン不一致を検知しました（Fail-Close）',
+      );
+    }
+    if (expectedEntryCount < 0) {
+      return CashDriveManifestResult(
+        verified: false,
+        actualSha256: actualSha,
+        entries: const [],
+        errorMessage: '期待作品件数が不正です (expected=$expectedEntryCount)',
       );
     }
 
@@ -81,7 +102,12 @@ class CashDriveManifestLoader {
           errorMessage: 'マニフェスト JSON 形式不正',
         );
       }
-      final schemaVersion = (decoded['schemaVersion'] as num?)?.toInt() ?? 0;
+      final rawSchema = decoded['schemaVersion'];
+      final schemaVersion = rawSchema is int
+          ? rawSchema
+          : (rawSchema is num && rawSchema.isFinite && rawSchema == rawSchema.truncateToDouble())
+              ? rawSchema.toInt()
+              : 0;
       if (schemaVersion != 1) {
         return CashDriveManifestResult(
           verified: false,
@@ -99,8 +125,8 @@ class CashDriveManifestLoader {
           errorMessage: 'entries 配列が欠落しています',
         );
       }
-      final hex64 = RegExp(r'^[0-9a-fA-F]{64}$');
       final entries = <CashDriveEntry>[];
+      final seenIds = <String>{};
       for (final item in rawEntries) {
         if (item is! Map) {
           return CashDriveManifestResult(
@@ -110,14 +136,21 @@ class CashDriveManifestLoader {
             errorMessage: 'entries に不正な非オブジェクト要素が含まれています',
           );
         }
-        final map = item.map((k, v) => MapEntry(k.toString(), v));
+        final map = <String, dynamic>{};
+        item.forEach((k, v) {
+          if (k != null) map[k.toString()] = v;
+        });
         final entry = CashDriveEntry.fromJson(map);
-        if (entry.id.trim().isEmpty || !hex64.hasMatch(entry.packageInfo.sha256.trim())) {
+        final cleanId = entry.id.trim();
+        if (cleanId.isEmpty ||
+            !seenIds.add(cleanId) ||
+            !_hex64Re.hasMatch(entry.packageInfo.sha256.trim()) ||
+            !_isSafeAssetPath(entry.packageInfo.assetPath)) {
           return CashDriveManifestResult(
             verified: false,
             actualSha256: actualSha,
             entries: const [],
-            errorMessage: 'マニフェスト作品の ID または SHA-256 が不正です',
+            errorMessage: 'マニフェスト作品の ID・アセットパスまたは SHA-256 が不正です',
           );
         }
         entries.add(entry);
@@ -135,12 +168,12 @@ class CashDriveManifestLoader {
         actualSha256: actualSha,
         entries: List<CashDriveEntry>.unmodifiable(entries),
       );
-    } catch (e) {
+    } catch (_) {
       return CashDriveManifestResult(
         verified: false,
         actualSha256: actualSha,
         entries: const [],
-        errorMessage: 'マニフェスト解析失敗: $e',
+        errorMessage: 'マニフェスト解析失敗（Fail-Close）',
       );
     }
   }

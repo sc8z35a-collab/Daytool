@@ -35,10 +35,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -85,16 +87,17 @@ def encode_png_rgb_bytepack(raw_bytes: bytes) -> bytes:
     rgba[2::4] = padded[2::3]
     rgba[3::4] = b"\xff" * (width * height)
 
-    img = Image.frombytes("RGBA", (width, height), bytes(rgba))
     buf = io.BytesIO()
-    img.save(buf, format="PNG", compress_level=9, optimize=False)
+    with Image.frombytes("RGBA", (width, height), bytes(rgba)) as img:
+        img.save(buf, format="PNG", compress_level=9, optimize=False)
     return buf.getvalue()
 
 
 def decode_png_rgb_bytepack(png_bytes: bytes) -> bytes:
     """Self-test decoder matching the WebView Canvas extraction algorithm."""
-    img = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
-    rgba = img.tobytes()
+    with Image.open(io.BytesIO(png_bytes)) as src_img:
+        with src_img.convert("RGBA") as img:
+            rgba = img.tobytes()
     rgb = bytearray((len(rgba) // 4) * 3)
     rgb[0::3] = rgba[0::4]
     rgb[1::3] = rgba[1::4]
@@ -187,6 +190,10 @@ FACES = [
 ]
 
 
+def _clamp_u8(v: int) -> int:
+    return max(0, min(255, int(v)))
+
+
 class VoxelCanvas:
     def __init__(self) -> None:
         self.voxels: dict[tuple[int, int, int], tuple[int, int, int, int, int, int, int, int]] = {}
@@ -205,14 +212,14 @@ class VoxelCanvas:
         part: int = PART_BODY,
     ) -> None:
         self.voxels[(int(x), int(y), int(z))] = (
-            rgb[0],
-            rgb[1],
-            rgb[2],
-            metal,
-            rough,
-            emissive,
-            trans,
-            part,
+            _clamp_u8(rgb[0]),
+            _clamp_u8(rgb[1]),
+            _clamp_u8(rgb[2]),
+            _clamp_u8(metal),
+            _clamp_u8(rough),
+            _clamp_u8(emissive),
+            _clamp_u8(trans),
+            max(0, min(15, int(part))),
         )
 
     def box(
@@ -226,15 +233,21 @@ class VoxelCanvas:
         rgb: tuple[int, int, int],
         **kw: Any,
     ) -> None:
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
-                for z in range(z0, z1 + 1):
+        lx, hx = (x0, x1) if x0 <= x1 else (x1, x0)
+        ly, hy = (y0, y1) if y0 <= y1 else (y1, y0)
+        lz, hz = (z0, z1) if z0 <= z1 else (z1, z0)
+        for x in range(lx, hx + 1):
+            for y in range(ly, hy + 1):
+                for z in range(lz, hz + 1):
                     self.set(x, y, z, rgb, **kw)
 
     def delete_box(self, x0: int, y0: int, z0: int, x1: int, y1: int, z1: int) -> None:
-        for x in range(x0, x1 + 1):
-            for y in range(y0, y1 + 1):
-                for z in range(z0, z1 + 1):
+        lx, hx = (x0, x1) if x0 <= x1 else (x1, x0)
+        ly, hy = (y0, y1) if y0 <= y1 else (y1, y0)
+        lz, hz = (z0, z1) if z0 <= z1 else (z1, z0)
+        for x in range(lx, hx + 1):
+            for y in range(ly, hy + 1):
+                for z in range(lz, hz + 1):
                     self.voxels.pop((x, y, z), None)
 
 
@@ -326,6 +339,8 @@ def mesh_voxels(
                 vx = (x + cx) * scale_fixed
                 vy = (y + cy) * scale_fixed
                 vz = (z + cz) * scale_fixed
+                if not (-32768 <= vx <= 32767 and -32768 <= vy <= 32767 and -32768 <= vz <= 32767):
+                    raise ValueError(f"Voxel vertex coordinate exceeds int16 range: ({vx}, {vy}, {vz})")
                 flags = ((part & 0xF) << 8) | ((n_idx & 0x7) << 4) | (aos[idx] & 0x3)
                 verts.extend(
                     struct.pack(
@@ -804,56 +819,57 @@ def build_font_assets() -> dict[str, bytes]:
     atlas_size = 1024
     cell = 32  # 32x32 grid -> up to 1024 glyphs
     cols = atlas_size // cell
-    assert len(glyphs) <= cols * cols, f"Too many glyphs ({len(glyphs)}) for 1024x1024 atlas"
+    if len(glyphs) > cols * cols:
+        raise ValueError(f"Too many glyphs ({len(glyphs)}) for 1024x1024 atlas")
 
     font_path = _find_jp_font()
     font = ImageFont.truetype(font_path, 22)
 
-    fill_layer = Image.new("L", (atlas_size, atlas_size), 0)
-    fill_draw = ImageDraw.Draw(fill_layer)
-    metrics: dict[str, list[int]] = {}
+    with contextlib.ExitStack() as stack:
+        fill_layer = stack.enter_context(Image.new("L", (atlas_size, atlas_size), 0))
+        fill_draw = ImageDraw.Draw(fill_layer)
+        metrics: dict[str, list[int]] = {}
 
-    for idx, ch in enumerate(glyphs):
-        gx = (idx % cols) * cell
-        gy = (idx // cols) * cell
-        bbox = font.getbbox(ch)
-        if bbox is None:
-            adv = 12
-        else:
-            w = bbox[2] - bbox[0]
-            h = bbox[3] - bbox[1]
-            ox = gx + max(2, (cell - w) // 2) - bbox[0]
-            oy = gy + max(2, (cell - h) // 2) - bbox[1]
-            fill_draw.text((ox, oy), ch, fill=255, font=font)
-            adv = min(cell - 2, max(10, w + 4))
-        metrics[ch] = [gx, gy, adv]
+        for idx, ch in enumerate(glyphs):
+            gx = (idx % cols) * cell
+            gy = (idx // cols) * cell
+            bbox = font.getbbox(ch)
+            if bbox is None:
+                adv = 12
+            else:
+                w = bbox[2] - bbox[0]
+                h = bbox[3] - bbox[1]
+                ox = gx + max(2, (cell - w) // 2) - bbox[0]
+                oy = gy + max(2, (cell - h) // 2) - bbox[1]
+                fill_draw.text((ox, oy), ch, fill=255, font=font)
+                adv = min(cell - 2, max(10, w + 4))
+            metrics[ch] = [gx, gy, adv]
 
-    # Voxel-quantize glyph edges on a 2px block grid for crisp 2D voxel readability
-    small = fill_layer.resize((atlas_size // 2, atlas_size // 2), Image.Resampling.BILINEAR)
-    quant = small.point(lambda p: 255 if p >= 112 else 0).resize(
-        (atlas_size, atlas_size), Image.Resampling.NEAREST
-    )
-    outline = quant.filter(ImageFilter.MaxFilter(5))
-    glow = quant.filter(ImageFilter.GaussianBlur(radius=2.2))
+        # Voxel-quantize glyph edges on a 2px block grid for crisp 2D voxel readability
+        small = stack.enter_context(
+            fill_layer.resize((atlas_size // 2, atlas_size // 2), Image.Resampling.BILINEAR)
+        )
+        quant_small = stack.enter_context(small.point(lambda p: 255 if p >= 112 else 0))
+        quant = stack.enter_context(
+            quant_small.resize((atlas_size, atlas_size), Image.Resampling.NEAREST)
+        )
+        outline = stack.enter_context(quant.filter(ImageFilter.MaxFilter(5)))
+        glow = stack.enter_context(quant.filter(ImageFilter.GaussianBlur(radius=2.2)))
 
-    # Pack RGBA: R=voxel fill, G=outline mask, B=glow SDF halo, A=max(outline, glow)
-    r_b = quant.tobytes()
-    g_b = outline.tobytes()
-    b_b = glow.tobytes()
-    a_b = bytes(max(g_b[i], b_b[i]) for i in range(len(r_b)))
-    atlas_img = Image.merge(
-        "RGBA",
-        (
-            Image.frombytes("L", (atlas_size, atlas_size), r_b),
-            Image.frombytes("L", (atlas_size, atlas_size), g_b),
-            Image.frombytes("L", (atlas_size, atlas_size), b_b),
-            Image.frombytes("L", (atlas_size, atlas_size), a_b),
-        ),
-    )
+        # Pack RGBA: R=voxel fill, G=outline mask, B=glow SDF halo, A=max(outline, glow)
+        r_b = quant.tobytes()
+        g_b = outline.tobytes()
+        b_b = glow.tobytes()
+        a_b = bytes(max(g_b[i], b_b[i]) for i in range(len(r_b)))
+        r_img = stack.enter_context(Image.frombytes("L", (atlas_size, atlas_size), r_b))
+        g_img = stack.enter_context(Image.frombytes("L", (atlas_size, atlas_size), g_b))
+        b_img = stack.enter_context(Image.frombytes("L", (atlas_size, atlas_size), b_b))
+        a_img = stack.enter_context(Image.frombytes("L", (atlas_size, atlas_size), a_b))
+        atlas_img = stack.enter_context(Image.merge("RGBA", (r_img, g_img, b_img, a_img)))
 
-    buf = io.BytesIO()
-    atlas_img.save(buf, format="PNG", compress_level=9, optimize=False)
-    png_bytes = buf.getvalue()
+        buf = io.BytesIO()
+        atlas_img.save(buf, format="PNG", compress_level=9, optimize=False)
+        png_bytes = buf.getvalue()
 
     meta_obj = {"atlasSize": atlas_size, "cellSize": cell, "glyphs": metrics}
     mjs_text = (
@@ -959,11 +975,23 @@ def _encode_wav_to_opus(wav_path: Path, ogg_path: Path, *, channels: int, bitrat
             str(ogg_path),
         ]
     )
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, timeout=60)
     return ogg_path.read_bytes()
 
 
+def _sample_to_i16(sample: float) -> int:
+    if not isinstance(sample, (int, float)) or not math.isfinite(sample):
+        return 0
+    return max(-32767, min(32767, int(sample * 32767.0)))
+
+
 def _write_pcm_wav(path: Path, samples_l: list[float], samples_r: list[float] | None, sr: int) -> None:
+    if sr <= 0:
+        raise ValueError(f"Sample rate must be positive, got {sr}")
+    if samples_r is not None and len(samples_l) != len(samples_r):
+        raise ValueError(
+            f"Stereo channel length mismatch: left={len(samples_l)} right={len(samples_r)}"
+        )
     with wave.open(str(path), "wb") as wf:
         ch = 2 if samples_r is not None else 1
         wf.setnchannels(ch)
@@ -972,31 +1000,42 @@ def _write_pcm_wav(path: Path, samples_l: list[float], samples_r: list[float] | 
         buf = bytearray()
         if samples_r is None:
             for s in samples_l:
-                v = max(-32767, min(32767, int(s * 32767.0)))
-                buf.extend(struct.pack("<h", v))
+                buf.extend(struct.pack("<h", _sample_to_i16(s)))
         else:
             for sl, sr_val in zip(samples_l, samples_r):
-                vl = max(-32767, min(32767, int(sl * 32767.0)))
-                vr = max(-32767, min(32767, int(sr_val * 32767.0)))
-                buf.extend(struct.pack("<hh", vl, vr))
+                buf.extend(struct.pack("<hh", _sample_to_i16(sl), _sample_to_i16(sr_val)))
         wf.writeframes(bytes(buf))
 
 
+def _validate_clip_id(clip_id: str) -> str:
+    if not clip_id or "/" in clip_id or "\\" in clip_id or ".." in clip_id or clip_id.startswith("."):
+        raise ValueError(f"Invalid clip_id: {clip_id!r}")
+    return clip_id
+
+
 def _synth_voice_clip(tmp_dir: Path, clip_id: str, text: str, speed: int, pitch: int, af: str) -> bytes:
+    _validate_clip_id(clip_id)
     # Support drop-in replacement from src_assets/voices/<clip_id>.ogg|.wav
+    override_root = VOICES_OVERRIDE_DIR.resolve()
     for ext in (".ogg", ".wav"):
         override = VOICES_OVERRIDE_DIR / f"{clip_id}{ext}"
+        if override.is_symlink():
+            raise ValueError(f"Refusing symlink voice override: {override}")
         if override.is_file():
+            resolved = override.resolve()
+            if override_root not in resolved.parents:
+                raise ValueError(f"Voice override escapes root directory: {override}")
             if ext == ".ogg":
-                return override.read_bytes()
+                return resolved.read_bytes()
             out_ogg = tmp_dir / f"{clip_id}.ogg"
-            return _encode_wav_to_opus(override, out_ogg, channels=1, bitrate="36k", sr=24000)
+            return _encode_wav_to_opus(resolved, out_ogg, channels=1, bitrate="36k", sr=24000)
 
     raw_wav = tmp_dir / f"{clip_id}.wav"
     out_ogg = tmp_dir / f"{clip_id}.ogg"
     subprocess.run(
-        ["espeak-ng", "-v", "ja", "-s", str(speed), "-p", str(pitch), "-w", str(raw_wav), text],
+        ["espeak-ng", "-v", "ja", "-s", str(speed), "-p", str(pitch), "-w", str(raw_wav), "--", text],
         check=True,
+        timeout=60,
     )
     return _encode_wav_to_opus(raw_wav, out_ogg, channels=1, bitrate="32k", sr=24000, af=af)
 
@@ -1300,6 +1339,29 @@ def build_all() -> dict[str, bytes]:
     return generated
 
 
+def _write_bytes_atomic(target: Path, data: bytes) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink: {target}")
+    parent = target.parent
+    if parent.is_symlink():
+        raise ValueError(f"Refusing symlink output directory: {parent}")
+    parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Deterministic asset builder for harun_call")
     parser.add_argument(
@@ -1318,13 +1380,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.check:
         errors: list[str] = []
-        existing = {p.name for p in GEN_DIR.iterdir() if p.is_file()} if GEN_DIR.is_dir() else set()
+        if GEN_DIR.is_symlink():
+            errors.append(f"Refusing symlink generated directory: {GEN_DIR}")
+            existing: set[str] = set()
+        elif GEN_DIR.is_dir():
+            existing = set()
+            for p in GEN_DIR.iterdir():
+                if p.is_symlink():
+                    errors.append(f"Refusing symlink in generated directory: {p}")
+                elif p.is_file():
+                    existing.add(p.name)
+        else:
+            existing = set()
         expected = set(artifacts.keys())
         if existing != expected:
             errors.append(f"Unexpected gen files: found={sorted(existing)} expected={sorted(expected)}")
         for name, data in sorted(artifacts.items()):
             path = GEN_DIR / name
-            if not path.is_file() or path.read_bytes() != data:
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
                 errors.append(f"Stale or mismatched generated asset: {path}")
         if errors:
             for e in errors:
@@ -1334,12 +1407,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] harun_call assets verified deterministically ({len(artifacts)} files, {total_kb:.1f} KiB)")
         return 0
 
+    if GEN_DIR.is_symlink():
+        print(f"[ERROR] Refusing symlink generated directory: {GEN_DIR}", file=sys.stderr)
+        return 1
     GEN_DIR.mkdir(parents=True, exist_ok=True)
     for old in GEN_DIR.iterdir():
+        if old.is_symlink():
+            print(f"[ERROR] Refusing symlink in generated directory: {old}", file=sys.stderr)
+            return 1
         if old.is_file() and old.name not in artifacts:
             old.unlink()
     for name, data in sorted(artifacts.items()):
-        (GEN_DIR / name).write_bytes(data)
+        _write_bytes_atomic(GEN_DIR / name, data)
 
     total_kb = sum(len(b) for b in artifacts.values()) / 1024.0
     digest = hashlib.sha256(

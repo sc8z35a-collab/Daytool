@@ -30,10 +30,10 @@
       },
       "package": {
         "assetPath": "assets/cash_drive/entries/harun_call.cdpak",
-        "sizeBytes": 2048123,
-        "uncompressedBytes": 5315539,
+        "sizeBytes": 2052985,
+        "uncompressedBytes": 5337120,
         "fileCount": 24,
-        "sha256": "10ea09354d83f8c57fbef104faaa56461df4c48cccb2a7b802eea793043c346b"
+        "sha256": "0294da7401dc23dd4fac93a64365096806c5ddc97f00bd96ec746637c06715b0"
       }
     },
     {
@@ -65,10 +65,10 @@
       },
       "package": {
         "assetPath": "assets/cash_drive/entries/muse_browser_plugin.cdpak",
-        "sizeBytes": 52175,
-        "uncompressedBytes": 159572,
+        "sizeBytes": 60420,
+        "uncompressedBytes": 192636,
         "fileCount": 17,
-        "sha256": "d1943004daf7dfb29355f7bf3ca691ab665cc375e2c4e8329e6df5a6d9747304"
+        "sha256": "40d0269539a83de802ee79daffcd3495da49a8fc182f3a9c4b0747e1d3b2135b"
       }
     }
   ]

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -28,37 +30,73 @@ class RocinTimeChannel {
   final bool _useDefaultEvents;
   Stream<RocinTimeProgressEvent>? _localProgressStream;
 
+  static Map<Object?, Object?> _asMap(Object? raw) =>
+      raw is Map<Object?, Object?> ? raw : const <Object?, Object?>{};
+
+  Stream<RocinTimeProgressEvent> _createManagedStream({required bool isShared}) {
+    StreamSubscription<dynamic>? upstream;
+    late final StreamController<RocinTimeProgressEvent> controller;
+    controller = StreamController<RocinTimeProgressEvent>.broadcast(
+      onListen: () {
+        upstream ??= _events.receiveBroadcastStream().listen(
+          (e) {
+            if (e is Map && !controller.isClosed) {
+              controller.add(RocinTimeProgressEvent.fromMap(e));
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (!controller.isClosed) {
+              controller.addError(err, st);
+            }
+          },
+        );
+      },
+      onCancel: () {
+        final sub = upstream;
+        upstream = null;
+        if (sub != null) {
+          unawaited(sub.cancel());
+        }
+        if (isShared) {
+          if (identical(_sharedProgressStream, controller.stream)) {
+            _sharedProgressStream = null;
+          }
+        } else {
+          if (identical(_localProgressStream, controller.stream)) {
+            _localProgressStream = null;
+          }
+        }
+        if (!controller.isClosed) {
+          unawaited(controller.close());
+        }
+      },
+    );
+    return controller.stream;
+  }
+
   Stream<RocinTimeProgressEvent> progressEvents() {
     if (_useDefaultEvents) {
-      return _sharedProgressStream ??= _events
-          .receiveBroadcastStream()
-          .where((e) => e is Map)
-          .map((e) => RocinTimeProgressEvent.fromMap(e as Map<Object?, Object?>))
-          .asBroadcastStream();
+      return _sharedProgressStream ??= _createManagedStream(isShared: true);
     }
-    return _localProgressStream ??= _events
-        .receiveBroadcastStream()
-        .where((e) => e is Map)
-        .map((e) => RocinTimeProgressEvent.fromMap(e as Map<Object?, Object?>))
-        .asBroadcastStream();
+    return _localProgressStream ??= _createManagedStream(isShared: false);
   }
 
   Future<RocinTimeEnvironment> checkEnvironment() async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('checkEnvironment');
-    return RocinTimeEnvironment.fromMap(res ?? const {});
+    final res = await _method.invokeMethod<Object?>('checkEnvironment');
+    return RocinTimeEnvironment.fromMap(_asMap(res));
   }
 
   Future<void> enterRocinTime() async {
-    await _method.invokeMethod<bool>('enterRocinTime');
+    await _method.invokeMethod<Object?>('enterRocinTime');
   }
 
   Future<void> leaveRocinTime() async {
-    await _method.invokeMethod<bool>('leaveRocinTime');
+    await _method.invokeMethod<Object?>('leaveRocinTime');
   }
 
   Future<List<RocinTimePickedFile>> pickMediaFiles() async {
-    final raw = await _method.invokeMethod<List<Object?>>('pickMediaFiles');
-    if (raw == null) return const [];
+    final raw = await _method.invokeMethod<Object?>('pickMediaFiles');
+    if (raw is! List) return const [];
     return raw
         .whereType<Map<Object?, Object?>>()
         .map(RocinTimePickedFile.fromMap)
@@ -66,8 +104,8 @@ class RocinTimeChannel {
   }
 
   Future<List<RocinTimePickedFile>> pickCapsuleZips() async {
-    final raw = await _method.invokeMethod<List<Object?>>('pickCapsuleZips');
-    if (raw == null) return const [];
+    final raw = await _method.invokeMethod<Object?>('pickCapsuleZips');
+    if (raw is! List) return const [];
     return raw
         .whereType<Map<Object?, Object?>>()
         .map(RocinTimePickedFile.fromMap)
@@ -75,26 +113,30 @@ class RocinTimeChannel {
   }
 
   Future<RocinTimeCompatReport> diagnoseMediaCompat(String uri, int entryType) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('diagnoseMediaCompat', {
+    final res = await _method.invokeMethod<Object?>('diagnoseMediaCompat', {
       'uri': uri,
       'entryType': entryType,
     });
-    return RocinTimeCompatReport.fromMap(res ?? const {});
+    return RocinTimeCompatReport.fromMap(_asMap(res));
   }
 
   Future<RocinTimeQuorum> fetchQuorumRound({String? customRelay}) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('fetchQuorumRound', {
+    final res = await _method.invokeMethod<Object?>('fetchQuorumRound', {
       if (customRelay != null && customRelay.trim().isNotEmpty) 'customRelay': customRelay.trim(),
     });
-    return RocinTimeQuorum.fromMap(res ?? const {});
+    return RocinTimeQuorum.fromMap(_asMap(res));
   }
 
   Future<String> fetchBeaconSignature(int round, {String? customRelay}) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('fetchBeaconSignature', {
-      'round': round,
-      if (customRelay != null && customRelay.trim().isNotEmpty) 'customRelay': customRelay.trim(),
-    });
-    return (res?['signatureHex'] as String?) ?? '';
+    final res = _asMap(
+      await _method.invokeMethod<Object?>('fetchBeaconSignature', {
+        'round': round,
+        if (customRelay != null && customRelay.trim().isNotEmpty)
+          'customRelay': customRelay.trim(),
+      }),
+    );
+    final rawSig = res['signatureHex'];
+    return rawSig is String ? rawSig.trim() : '';
   }
 
   Future<bool> verifyRecoveryQuiz({
@@ -103,12 +145,12 @@ class RocinTimeChannel {
     required List<String> answers,
   }) async {
     try {
-      final ok = await _method.invokeMethod<bool>('verifyRecoveryQuiz', {
+      final ok = await _method.invokeMethod<Object?>('verifyRecoveryQuiz', {
         'sheet': sheet,
         'indices': indices,
         'answers': answers,
       });
-      return ok ?? false;
+      return ok == true;
     } on MissingPluginException {
       return verifyRecoveryQuizLocal(sheet, indices, answers);
     }
@@ -125,7 +167,7 @@ class RocinTimeChannel {
     bool sanitizeMedia = true,
   }) async {
     try {
-      final res = await _method.invokeMethod<Map<Object?, Object?>>('sealCapsule', {
+      final res = await _method.invokeMethod<Object?>('sealCapsule', {
         if (inlineText != null && inlineText.isNotEmpty) 'inlineText': inlineText,
         'inlineTextName': inlineTextName,
         'mediaUris': mediaUris,
@@ -135,31 +177,31 @@ class RocinTimeChannel {
         'sanitizeMedia': sanitizeMedia,
         if (passphrase != null && passphrase.isNotEmpty) 'passphrase': passphrase,
       });
-      return RocinTimeSealResult.fromMap(res ?? const {});
+      return RocinTimeSealResult.fromMap(_asMap(res));
     } finally {
       passphrase?.fillRange(0, passphrase.length, 0);
     }
   }
 
   Future<bool> requestDeleteOriginals(List<String> uris) async {
-    final ok = await _method.invokeMethod<bool>('requestDeleteOriginals', {
+    final ok = await _method.invokeMethod<Object?>('requestDeleteOriginals', {
       'uris': uris,
     });
-    return ok ?? false;
+    return ok == true;
   }
 
   Future<RocinTimeHealthSummary> inspectCapsuleHealth(String uri) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('inspectCapsuleHealth', {
+    final res = await _method.invokeMethod<Object?>('inspectCapsuleHealth', {
       'uri': uri,
     });
-    return RocinTimeHealthSummary.fromMap(res ?? const {});
+    return RocinTimeHealthSummary.fromMap(_asMap(res));
   }
 
   Future<RocinTimeScrubResult> scrubRepairCapsules(List<String> uris) async {
-    final res = await _method.invokeMethod<Map<Object?, Object?>>('scrubRepairCapsules', {
+    final res = await _method.invokeMethod<Object?>('scrubRepairCapsules', {
       'uris': uris,
     });
-    return RocinTimeScrubResult.fromMap(res ?? const {});
+    return RocinTimeScrubResult.fromMap(_asMap(res));
   }
 
   Future<RocinTimeUnlockResult> unlockCapsules({
@@ -169,19 +211,19 @@ class RocinTimeChannel {
     List<String>? recoveryLines,
   }) async {
     try {
-      final res = await _method.invokeMethod<Map<Object?, Object?>>('unlockCapsules', {
+      final res = await _method.invokeMethod<Object?>('unlockCapsules', {
         'uris': uris,
         'sigHex': sigHex,
         if (passphrase != null && passphrase.isNotEmpty) 'passphrase': passphrase,
         if (recoveryLines != null && recoveryLines.isNotEmpty) 'recoveryLines': recoveryLines,
       });
-      return RocinTimeUnlockResult.fromMap(res ?? const {});
+      return RocinTimeUnlockResult.fromMap(_asMap(res));
     } finally {
       passphrase?.fillRange(0, passphrase.length, 0);
     }
   }
 
   Future<void> cancelOperation() async {
-    await _method.invokeMethod<bool>('cancelOperation');
+    await _method.invokeMethod<Object?>('cancelOperation');
   }
 }

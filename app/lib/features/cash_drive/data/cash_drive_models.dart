@@ -55,6 +55,48 @@ enum CashDriveFramePacingMode {
       values.firstWhere((e) => e.id == raw, orElse: () => CashDriveFramePacingMode.auto);
 }
 
+String _cdStr(Object? raw, [String fallback = '']) {
+  if (raw is String) return raw;
+  return fallback;
+}
+
+bool _cdBool(Object? raw, [bool fallback = false]) {
+  if (raw is bool) return raw;
+  return fallback;
+}
+
+int _cdNonNegInt(Object? raw, [int fallback = 0]) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final v = raw.toInt();
+  return v < 0 ? 0 : v;
+}
+
+int _cdPositiveInt(Object? raw, int fallback, {int? max}) {
+  if (raw is! num || !raw.isFinite) return fallback;
+  final v = raw.toInt();
+  if (v <= 0) return fallback;
+  if (max != null && v > max) return max;
+  return v;
+}
+
+Map<String, dynamic> _cdMap(Object? raw) {
+  if (raw is! Map) return const <String, dynamic>{};
+  final out = <String, dynamic>{};
+  raw.forEach((k, v) {
+    if (k != null) out[k.toString()] = v;
+  });
+  return out;
+}
+
+List<String> _cdStringList(Object? raw) {
+  if (raw is! List) return const <String>[];
+  return raw
+      .where((e) => e != null)
+      .map((e) => e.toString().trim())
+      .where((e) => e.isNotEmpty)
+      .toList(growable: false);
+}
+
 @immutable
 class CashDrivePostMortem {
   const CashDrivePostMortem({
@@ -68,13 +110,10 @@ class CashDrivePostMortem {
   final int shelvedYear;
 
   factory CashDrivePostMortem.fromJson(Map<String, dynamic> json) {
-    final rawIssues = json['knownIssues'];
     return CashDrivePostMortem(
-      summary: (json['summary'] as String? ?? '').trim(),
-      knownIssues: rawIssues is List
-          ? rawIssues.map((e) => e.toString().trim()).where((e) => e.isNotEmpty).toList()
-          : const [],
-      shelvedYear: (json['shelvedYear'] as num?)?.toInt() ?? 2026,
+      summary: _cdStr(json['summary']).trim(),
+      knownIssues: _cdStringList(json['knownIssues']),
+      shelvedYear: _cdPositiveInt(json['shelvedYear'], 2026, max: 9999),
     );
   }
 }
@@ -99,12 +138,12 @@ class CashDriveCapabilities {
 
   factory CashDriveCapabilities.fromJson(Map<String, dynamic> json) {
     return CashDriveCapabilities(
-      wasm: json['wasm'] as bool? ?? false,
-      failureCapsule: json['failureCapsule'] as bool? ?? false,
-      targetFps: (json['targetFps'] as num?)?.toInt() ?? 60,
-      orientation: json['orientation'] as String? ?? 'adaptive',
-      maxMemoryMb: (json['maxMemoryMb'] as num?)?.toInt() ?? 256,
-      maxSaveMb: (json['maxSaveMb'] as num?)?.toInt() ?? 16,
+      wasm: _cdBool(json['wasm']),
+      failureCapsule: _cdBool(json['failureCapsule']),
+      targetFps: _cdPositiveInt(json['targetFps'], 60, max: 240),
+      orientation: _cdStr(json['orientation'], 'adaptive'),
+      maxMemoryMb: _cdPositiveInt(json['maxMemoryMb'], 256, max: 8192),
+      maxSaveMb: _cdPositiveInt(json['maxSaveMb'], 16, max: 1024),
     );
   }
 }
@@ -127,11 +166,11 @@ class CashDrivePackageInfo {
 
   factory CashDrivePackageInfo.fromJson(Map<String, dynamic> json) {
     return CashDrivePackageInfo(
-      assetPath: json['assetPath'] as String? ?? '',
-      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
-      uncompressedBytes: (json['uncompressedBytes'] as num?)?.toInt() ?? 0,
-      fileCount: (json['fileCount'] as num?)?.toInt() ?? 0,
-      sha256: json['sha256'] as String? ?? '',
+      assetPath: _cdStr(json['assetPath']),
+      sizeBytes: _cdNonNegInt(json['sizeBytes']),
+      uncompressedBytes: _cdNonNegInt(json['uncompressedBytes']),
+      fileCount: _cdNonNegInt(json['fileCount']),
+      sha256: _cdStr(json['sha256']),
     );
   }
 }
@@ -168,24 +207,18 @@ class CashDriveEntry {
 
   factory CashDriveEntry.fromJson(Map<String, dynamic> json) {
     return CashDriveEntry(
-      id: json['id'] as String? ?? '',
-      title: json['title'] as String? ?? '',
-      version: json['version'] as String? ?? '0.1.0',
-      category: CashDriveCategory.fromId(json['category'] as String? ?? ''),
-      runtime: CashDriveRuntime.fromId(json['runtime'] as String? ?? ''),
-      status: CashDriveEntryStatus.fromId(json['status'] as String? ?? ''),
-      license: json['license'] as String? ?? '',
-      thirdPartyNotices: json['thirdPartyNotices'] as String? ?? '',
-      entrypoint: json['entrypoint'] as String? ?? '',
-      postMortem: CashDrivePostMortem.fromJson(
-        (json['postMortem'] as Map?)?.cast<String, dynamic>() ?? const {},
-      ),
-      capabilities: CashDriveCapabilities.fromJson(
-        (json['capabilities'] as Map?)?.cast<String, dynamic>() ?? const {},
-      ),
-      packageInfo: CashDrivePackageInfo.fromJson(
-        (json['package'] as Map?)?.cast<String, dynamic>() ?? const {},
-      ),
+      id: _cdStr(json['id']),
+      title: _cdStr(json['title']),
+      version: _cdStr(json['version'], '0.1.0'),
+      category: CashDriveCategory.fromId(_cdStr(json['category'])),
+      runtime: CashDriveRuntime.fromId(_cdStr(json['runtime'])),
+      status: CashDriveEntryStatus.fromId(_cdStr(json['status'])),
+      license: _cdStr(json['license']),
+      thirdPartyNotices: _cdStr(json['thirdPartyNotices']),
+      entrypoint: _cdStr(json['entrypoint']),
+      postMortem: CashDrivePostMortem.fromJson(_cdMap(json['postMortem'])),
+      capabilities: CashDriveCapabilities.fromJson(_cdMap(json['capabilities'])),
+      packageInfo: CashDrivePackageInfo.fromJson(_cdMap(json['package'])),
     );
   }
 }
@@ -227,22 +260,23 @@ class CashDriveEntryRuntimeState {
   final int capsuleCount;
 
   factory CashDriveEntryRuntimeState.fromMap(Map<String, dynamic> map) {
+    final epitaph = _cdStr(map['epitaphJa']);
     return CashDriveEntryRuntimeState(
-      entryId: map['entryId'] as String? ?? '',
-      launchCount: (map['launchCount'] as num?)?.toInt() ?? 0,
-      totalSurvivalMs: (map['totalSurvivalMs'] as num?)?.toInt() ?? 0,
-      abnormalExitCount: (map['abnormalExitCount'] as num?)?.toInt() ?? 0,
-      memoryLimiterKills: (map['memoryLimiterKills'] as num?)?.toInt() ?? 0,
-      thermalThrottleHits: (map['thermalThrottleHits'] as num?)?.toInt() ?? 0,
-      quarantineCount: (map['quarantineCount'] as num?)?.toInt() ?? 0,
-      quarantined: map['quarantined'] as bool? ?? false,
-      peakRssKb: (map['peakRssKb'] as num?)?.toInt() ?? 0,
-      lastExitReason: map['lastExitReason'] as String? ?? '',
-      lastLaunchedAtMs: (map['lastLaunchedAtMs'] as num?)?.toInt() ?? 0,
-      pacingMode: CashDriveFramePacingMode.fromId(map['pacingMode'] as String?),
-      epitaphJa: map['epitaphJa'] as String? ?? '未起動（生存記録なし）',
-      saveSizeBytes: (map['saveSizeBytes'] as num?)?.toInt() ?? 0,
-      capsuleCount: (map['capsuleCount'] as num?)?.toInt() ?? 0,
+      entryId: _cdStr(map['entryId']),
+      launchCount: _cdNonNegInt(map['launchCount']),
+      totalSurvivalMs: _cdNonNegInt(map['totalSurvivalMs']),
+      abnormalExitCount: _cdNonNegInt(map['abnormalExitCount']),
+      memoryLimiterKills: _cdNonNegInt(map['memoryLimiterKills']),
+      thermalThrottleHits: _cdNonNegInt(map['thermalThrottleHits']),
+      quarantineCount: _cdNonNegInt(map['quarantineCount']),
+      quarantined: _cdBool(map['quarantined']),
+      peakRssKb: _cdNonNegInt(map['peakRssKb']),
+      lastExitReason: _cdStr(map['lastExitReason']),
+      lastLaunchedAtMs: _cdNonNegInt(map['lastLaunchedAtMs']),
+      pacingMode: CashDriveFramePacingMode.fromId(_cdStr(map['pacingMode'])),
+      epitaphJa: epitaph.isEmpty ? '未起動（生存記録なし）' : epitaph,
+      saveSizeBytes: _cdNonNegInt(map['saveSizeBytes']),
+      capsuleCount: _cdNonNegInt(map['capsuleCount']),
     );
   }
 }
@@ -271,14 +305,14 @@ class CashDriveFailureCapsule {
 
   factory CashDriveFailureCapsule.fromMap(Map<String, dynamic> map) {
     return CashDriveFailureCapsule(
-      capsuleId: map['capsuleId'] as String? ?? '',
-      entryId: map['entryId'] as String? ?? '',
-      createdAtMs: (map['createdAtMs'] as num?)?.toInt() ?? 0,
-      seedHex: map['seedHex'] as String? ?? '',
-      exitReason: map['exitReason'] as String? ?? '',
-      effectiveFps: (map['effectiveFps'] as num?)?.toInt() ?? 60,
-      eventCount: (map['eventCount'] as num?)?.toInt() ?? 0,
-      sizeBytes: (map['sizeBytes'] as num?)?.toInt() ?? 0,
+      capsuleId: _cdStr(map['capsuleId']),
+      entryId: _cdStr(map['entryId']),
+      createdAtMs: _cdNonNegInt(map['createdAtMs']),
+      seedHex: _cdStr(map['seedHex']),
+      exitReason: _cdStr(map['exitReason']),
+      effectiveFps: _cdPositiveInt(map['effectiveFps'], 60, max: 240),
+      eventCount: _cdNonNegInt(map['eventCount']),
+      sizeBytes: _cdNonNegInt(map['sizeBytes']),
     );
   }
 }
@@ -320,23 +354,22 @@ class CashDriveEnvironment {
   final String isolationDetailJa;
 
   factory CashDriveEnvironment.fromMap(Map<String, dynamic> map) {
-    final rawReasons = map['reasons'];
     return CashDriveEnvironment(
-      apiLevel: (map['apiLevel'] as num?)?.toInt() ?? 0,
-      minRequiredApi: (map['minRequiredApi'] as num?)?.toInt() ?? 36,
-      is64Bit: map['is64Bit'] as bool? ?? false,
-      trustTier: map['trustTier'] as String? ?? 'tier_c',
-      platformSupported: map['platformSupported'] as bool? ?? false,
-      catalogReadable: map['catalogReadable'] as bool? ?? true,
-      executionAllowed: map['executionAllowed'] as bool? ?? false,
-      reasons: rawReasons is List ? rawReasons.map((e) => e.toString()).toList() : const [],
-      manifestPinVerified: map['manifestPinVerified'] as bool? ?? false,
-      manifestSha256: map['manifestSha256'] as String? ?? '',
-      mainProcessWebViewDisabled: map['mainProcessWebViewDisabled'] as bool? ?? false,
-      runnerProcessVerified: map['runnerProcessVerified'] as bool? ?? false,
-      brokerServiceVerified: map['brokerServiceVerified'] as bool? ?? false,
-      quarantineIsolatedProcessVerified: map['quarantineIsolatedProcessVerified'] as bool? ?? false,
-      isolationDetailJa: map['isolationDetailJa'] as String? ?? '',
+      apiLevel: _cdNonNegInt(map['apiLevel']),
+      minRequiredApi: _cdPositiveInt(map['minRequiredApi'], 36, max: 999),
+      is64Bit: _cdBool(map['is64Bit']),
+      trustTier: _cdStr(map['trustTier'], 'tier_c'),
+      platformSupported: _cdBool(map['platformSupported']),
+      catalogReadable: _cdBool(map['catalogReadable'], true),
+      executionAllowed: _cdBool(map['executionAllowed']),
+      reasons: _cdStringList(map['reasons']),
+      manifestPinVerified: _cdBool(map['manifestPinVerified']),
+      manifestSha256: _cdStr(map['manifestSha256']),
+      mainProcessWebViewDisabled: _cdBool(map['mainProcessWebViewDisabled']),
+      runnerProcessVerified: _cdBool(map['runnerProcessVerified']),
+      brokerServiceVerified: _cdBool(map['brokerServiceVerified']),
+      quarantineIsolatedProcessVerified: _cdBool(map['quarantineIsolatedProcessVerified']),
+      isolationDetailJa: _cdStr(map['isolationDetailJa']),
     );
   }
 }

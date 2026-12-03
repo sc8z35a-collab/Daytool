@@ -43,6 +43,7 @@ struct RuntimeRegion {
 struct RuntimeInstrument {
     RdpkInstrumentDesc desc{};
     bool               ready{false};
+    int32_t            mapped_file_index{-1};
     uint32_t           first_region{0};
     uint32_t           region_count{0};
     uint64_t           body_start_addr{0};

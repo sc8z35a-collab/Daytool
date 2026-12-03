@@ -28,6 +28,16 @@ SENTINEL_GATEWAY_NET = ipaddress.ip_network("198.19.0.0/30")
 SENTINEL_SYNTHETIC_DNS_NET = ipaddress.ip_network("198.18.0.0/16")
 CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED_NET = ipaddress.ip_network("::ffff:0:0:0/96")
+_IPV4_COMPAT_NET = ipaddress.ip_network("::/96")
+_SIXTOFOUR_NET = ipaddress.ip_network("2002::/16")
+_TEREDO_NET = ipaddress.ip_network("2001::/32")
+_ALT_IPV4_LITERAL_RE = re.compile(
+    r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)){0,3}$",
+    re.IGNORECASE,
+)
 
 FORBIDDEN_HOSTNAMES = frozenset(
     {
@@ -54,10 +64,10 @@ FORBIDDEN_HOSTNAME_SUFFIXES = (
 
 # Unicode smuggling / hidden text control ranges:
 # - Bidi overrides/isolates (Trojan Source / prompt smuggling)
-# - Zero-width joiners/spaces
+# - Zero-width joiners/spaces, soft hyphen, invisible formatting chars, variation selectors
 # - Unicode Tag Block U+E0000..U+E007F (invisible ASCII smuggling)
 _DANGEROUS_UNICODE_RE = re.compile(
-    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\U000e0000-\U000e007f]"
+    r"[\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
 )
 
 # OWASP LLM01 indirect prompt-injection & Muse-specific hijack signatures
@@ -162,21 +172,49 @@ def read_meminfo_mb() -> tuple[int, int, int]:
     """Return (total_mb, available_mb, swap_total_mb) from /proc/meminfo."""
     total = avail = swap = 0
     try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            key = parts[0].rstrip(":")
+        lines = Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return total, avail, swap
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        key = parts[0].rstrip(":")
+        if key not in ("MemTotal", "MemAvailable", "SwapTotal"):
+            continue
+        try:
             val_kb = int(parts[1])
-            if key == "MemTotal":
-                total = val_kb // 1024
-            elif key == "MemAvailable":
-                avail = val_kb // 1024
-            elif key == "SwapTotal":
-                swap = val_kb // 1024
-    except (OSError, ValueError):
-        pass
+        except ValueError:
+            continue
+        if key == "MemTotal":
+            total = val_kb // 1024
+        elif key == "MemAvailable":
+            avail = val_kb // 1024
+        elif key == "SwapTotal":
+            swap = val_kb // 1024
     return total, avail, swap
+
+
+def _has_sentinel_nameserver(resolv_conf_text: str) -> bool:
+    for raw_line in resolv_conf_text.splitlines():
+        line = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].lower() == "nameserver" and parts[1] == "198.19.0.1":
+            return True
+    return False
+
+
+def _is_sentinel_proxy_url(proxy: str | None) -> bool:
+    if not proxy:
+        return False
+    candidate = proxy if "://" in proxy else f"http://{proxy}"
+    try:
+        host = (urllib.parse.urlsplit(candidate).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    return host in {"hatch-egress-proxy", "198.19.0.1"}
 
 
 def detect_muse_environment(
@@ -202,8 +240,8 @@ def detect_muse_environment(
         except OSError:
             resolv_conf_text = ""
 
-    has_sentinel_dns = "198.19.0.1" in resolv_conf_text
-    has_sentinel_proxy = bool(proxy and ("hatch-egress-proxy" in proxy or "198.19.0.1" in proxy))
+    has_sentinel_dns = _has_sentinel_nameserver(resolv_conf_text)
+    has_sentinel_proxy = _is_sentinel_proxy_url(proxy)
     sentinel_synthetic = has_sentinel_dns or has_sentinel_proxy
 
     has_hatch = Path("/home/hatch").is_dir()
@@ -229,9 +267,17 @@ def detect_muse_environment(
 def ensure_loopback_no_proxy(env: dict[str, str] | None = None) -> dict[str, str]:
     """Ensure local loopback traffic (SearXNG 127.0.0.1) bypasses Sentinel HTTP_PROXY."""
     target = dict(os.environ if env is None else env)
-    existing = [x.strip() for x in (target.get("NO_PROXY") or target.get("no_proxy") or "").split(",") if x.strip()]
+    existing: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_var in (target.get("NO_PROXY") or "", target.get("no_proxy") or ""):
+        for item in raw_var.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned.lower() not in seen_lower:
+                seen_lower.add(cleaned.lower())
+                existing.append(cleaned)
     for host in ("127.0.0.1", "localhost", "::1"):
-        if host not in existing:
+        if host.lower() not in seen_lower:
+            seen_lower.add(host.lower())
             existing.append(host)
     joined = ",".join(existing)
     target["NO_PROXY"] = joined
@@ -241,8 +287,16 @@ def ensure_loopback_no_proxy(env: dict[str, str] | None = None) -> dict[str, str
 
 def _unwrap_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     ip = ipaddress.ip_address(raw_ip.split("%", 1)[0])
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _IPV4_TRANSLATED_NET:
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        if ip in _IPV4_COMPAT_NET and ip not in (
+            ipaddress.IPv6Address("::"),
+            ipaddress.IPv6Address("::1"),
+        ):
+            return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return ip
 
 
@@ -250,6 +304,21 @@ def _is_disallowed_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) 
     if isinstance(ip, ipaddress.IPv4Address):
         if ip in SENTINEL_GATEWAY_NET or ip in CGNAT_NET or ip in BENCHMARK_NET:
             return True
+    elif isinstance(ip, ipaddress.IPv6Address):
+        if (
+            ip in _NAT64_WELL_KNOWN_NET
+            or ip in _NAT64_LOCAL_NET
+            or ip in _IPV4_TRANSLATED_NET
+            or ip in _SIXTOFOUR_NET
+            or ip in _TEREDO_NET
+        ):
+            return True
+        if ip.sixtofour is not None and _is_disallowed_public_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None:
+            srv, cli = ip.teredo
+            if _is_disallowed_public_ip(srv) or _is_disallowed_public_ip(cli):
+                return True
     return (
         (not ip.is_global)
         or ip.is_private
@@ -261,12 +330,38 @@ def _is_disallowed_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) 
     )
 
 
-def _is_literal_ip(hostname: str) -> bool:
+def _parse_literal_ip(hostname: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     try:
-        _unwrap_ip(hostname)
-        return True
+        return _unwrap_ip(hostname)
     except ValueError:
-        return False
+        pass
+    # Detect alternate IPv4 literal forms (hex 0x7f000001, octal 0177.0.0.1, integer 2130706433, 127.1)
+    if _ALT_IPV4_LITERAL_RE.fullmatch(hostname):
+        try:
+            packed = socket.inet_aton(hostname)
+            return ipaddress.IPv4Address(packed)
+        except OSError:
+            pass
+    return None
+
+
+def _is_literal_ip(hostname: str) -> bool:
+    return _parse_literal_ip(hostname) is not None
+
+
+def _normalize_hostname(raw_host: str, cleaned_url: str) -> str:
+    host = raw_host.strip().lower().rstrip(".")
+    if not host:
+        raise SSRFBlockedError("MISSING_HOSTNAME", url=cleaned_url)
+    # Normalize Unicode/fullwidth/IDNA hostnames before forbidden & literal IP checks
+    if any(ord(c) > 0x7F for c in host):
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError as exc:
+            raise SSRFBlockedError("INVALID_IDNA_HOSTNAME", url=cleaned_url) from exc
+    if not host or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in host):
+        raise SSRFBlockedError("INVALID_HOSTNAME", url=cleaned_url)
+    return host
 
 
 def validate_url_and_resolve(
@@ -290,24 +385,28 @@ def validate_url_and_resolve(
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in cleaned):
         raise SSRFBlockedError("CONTROL_CHAR_IN_URL", url=cleaned)
 
-    parsed = urllib.parse.urlsplit(cleaned)
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+    except ValueError as exc:
+        raise SSRFBlockedError("MALFORMED_URL", url=cleaned) from exc
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise SSRFBlockedError(f"SCHEME_BLOCKED:{scheme or 'none'}", url=cleaned)
+    if "\\" in parsed.netloc:
+        raise SSRFBlockedError("BACKSLASH_IN_NETLOC", url=cleaned)
     if parsed.username is not None or parsed.password is not None:
         raise SSRFBlockedError("CREDENTIALS_IN_URL_BLOCKED", url=cleaned)
 
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
-        raise SSRFBlockedError("MISSING_HOSTNAME", url=cleaned)
+    hostname = _normalize_hostname(parsed.hostname or "", cleaned)
     try:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        raw_port = parsed.port
     except ValueError as exc:
         raise SSRFBlockedError("INVALID_PORT", url=cleaned) from exc
+    port = (443 if scheme == "https" else 80) if raw_port is None else raw_port
     if not (1 <= port <= 65535):
         raise SSRFBlockedError("PORT_OUT_OF_RANGE", url=cleaned)
 
-    is_literal = _is_literal_ip(hostname)
+    literal_ip = _parse_literal_ip(hostname)
     if sentinel_synthetic_dns is None:
         sentinel_synthetic_dns = detect_muse_environment().sentinel_synthetic_dns
 
@@ -319,8 +418,8 @@ def validate_url_and_resolve(
             raise SSRFBlockedError(f"FORBIDDEN_HOSTNAME:{hostname}", url=cleaned)
 
     # Literal IP check (never allow literal synthetic 198.18.x.y or Sentinel 198.19.x.y!)
-    if is_literal:
-        ip = _unwrap_ip(hostname)
+    if literal_ip is not None:
+        ip = literal_ip
         if allow_local_host and ip.is_loopback:
             return ValidatedUrl(
                 url=cleaned,
@@ -366,7 +465,10 @@ def validate_url_and_resolve(
     used_sentinel_synth = False
     validated_ips: list[str] = []
     for raw_addr in resolved_list:
-        ip = _unwrap_ip(raw_addr)
+        try:
+            ip = _unwrap_ip(str(raw_addr))
+        except ValueError as exc:
+            raise SSRFBlockedError(f"INVALID_RESOLVED_IP:{raw_addr}", url=cleaned) from exc
         if isinstance(ip, ipaddress.IPv4Address) and ip in SENTINEL_GATEWAY_NET:
             raise SSRFBlockedError(f"SENTINEL_GATEWAY_BLOCKED:{ip}", url=cleaned)
         if allow_local_host and ip.is_loopback:
@@ -394,6 +496,17 @@ def validate_url_and_resolve(
     )
 
 
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization"})
+
+
+def _url_origin(raw_url: str) -> tuple[str, str, int]:
+    p = urllib.parse.urlsplit(raw_url)
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").lower().rstrip(".")
+    port = (443 if scheme == "https" else 80) if p.port is None else p.port
+    return scheme, host, port
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Re-validates every HTTP redirect hop against the SSRF policy (Q3:A)."""
 
@@ -406,7 +519,7 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolver: Callable[[str, int], Iterable[str]] | None = None,
     ) -> None:
         super().__init__()
-        self._max_redirects = max_redirects
+        self._max_redirects = max(0, int(max_redirects))
         self._allow_local_host = allow_local_host
         self._sentinel_synthetic_dns = sentinel_synthetic_dns
         self._resolver = resolver
@@ -420,6 +533,13 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 except Exception:  # noqa: BLE001
                     pass
             raise SSRFBlockedError(f"MAX_REDIRECTS_EXCEEDED:{self._max_redirects}", url=newurl)
+        if not isinstance(newurl, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in newurl):
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise SSRFBlockedError("CONTROL_CHAR_IN_REDIRECT", url=str(newurl))
         resolved_url = urllib.parse.urljoin(req.full_url, newurl)
         try:
             validate_url_and_resolve(
@@ -436,7 +556,19 @@ class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                     pass
             raise
         self.redirect_chain.append(resolved_url)
-        return super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_url)
+        if new_req is not None:
+            try:
+                if _url_origin(req.full_url) != _url_origin(resolved_url):
+                    for h in list(new_req.headers.keys()):
+                        if h.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                            new_req.remove_header(h)
+                    for h in list(new_req.unredirected_hdrs.keys()):
+                        if h.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                            new_req.unredirected_hdrs.pop(h, None)
+            except ValueError:
+                pass
+        return new_req
 
 
 def strip_dangerous_unicode(text: str) -> tuple[str, int]:
@@ -461,6 +593,9 @@ def sanitize_untrusted_text(text: str) -> tuple[str, list[str], int]:
     return cleaned, warnings, removed_unicode
 
 
+_HEX_NONCE_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+
+
 def wrap_untrusted_content(
     content: str,
     *,
@@ -468,8 +603,15 @@ def wrap_untrusted_content(
     nonce: str | None = None,
 ) -> tuple[str, str]:
     """Wrap external web content in a random per-call 96-bit nonce boundary (Q2:A)."""
-    tok = nonce or secrets.token_hex(12)
-    safe_source = source_url.replace('"', "%22").replace("\n", "").replace("\r", "")
+    tok = nonce if (isinstance(nonce, str) and _HEX_NONCE_RE.fullmatch(nonce)) else secrets.token_hex(12)
+    clean_source, _ = strip_dangerous_unicode(str(source_url))
+    safe_source = (
+        clean_source.replace('"', "%22")
+        .replace("<", "%3C")
+        .replace(">", "%3E")
+        .replace("\n", "")
+        .replace("\r", "")
+    )
     safe_body = content.replace(tok, "[REDACTED_NONCE_COLLISION]")
     wrapped = (
         f'<<<UNTRUSTED_WEB_CONTENT nonce="{tok}" source="{safe_source}" '
@@ -490,7 +632,7 @@ def detect_human_handoff(
 ) -> HumanHandoffNotice:
     """Detect CAPTCHA / anti-bot / auth gates without ever bypassing them (Q1:A)."""
     hdrs = {k.lower(): v for k, v in (headers or {}).items()}
-    if hdrs.get("cf-mitigated", "").lower() == "challenge":
+    if hdrs.get("cf-mitigated", "").strip().lower() == "challenge":
         return HumanHandoffNotice(
             required=True,
             reason="Cloudflare challenge header (cf-mitigated: challenge) detected.",
@@ -508,7 +650,10 @@ def detect_human_handoff(
             guidance_ja=f"HTTP {status_code} の認証壁を検出しました。認証情報は自動注入しないため、ユーザー承認または手動ログインで対応してください。",
         )
 
-    sample = f"{title}\n{raw_html_or_text[:16_000]}"
+    if len(raw_html_or_text) > 65_536:
+        sample = f"{title}\n{raw_html_or_text[:49_152]}\n{raw_html_or_text[-16_384:]}"
+    else:
+        sample = f"{title}\n{raw_html_or_text}"
     for category, pattern in _CAPTCHA_HTML_PATTERNS:
         if pattern.search(sample):
             # Avoid false positives on large technical articles that merely discuss CAPTCHA
@@ -521,13 +666,13 @@ def detect_human_handoff(
                     guidance_ja=f"サイト側の人間確認（{category}）を検出しました。回避は行わないため、URL をユーザーへ引き継ぎます。",
                 )
 
-    if status_code == 403 and _LOGIN_WALL_RE.search(sample):
+    if status_code in (403, 429) and _LOGIN_WALL_RE.search(sample):
         return HumanHandoffNotice(
             required=True,
-            reason="HTTP 403 login/access wall detected.",
+            reason=f"HTTP {status_code} login/access wall detected.",
             category="auth_wall",
             url=url,
-            guidance_ja="ログインまたはアクセス権限が必要なページ（HTTP 403）のため、ユーザー操作へ引き継ぎます。",
+            guidance_ja=f"ログインまたはアクセス権限が必要なページ（HTTP {status_code}）のため、ユーザー操作へ引き継ぎます。",
         )
 
     return HumanHandoffNotice(

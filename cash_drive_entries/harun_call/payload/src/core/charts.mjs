@@ -26,19 +26,23 @@ export function generateStageChart(stageId, difficultyId, prng, endlessStartBar 
   const stage = STAGES.find((s) => s.id === stageId) || STAGES[0];
   const diff = DIFFICULTIES[difficultyId] || DIFFICULTIES.normal;
 
-  const baseBpm = stage.endless ? stage.bpm + Math.floor(endlessStartBar / 16) * 8 : stage.bpm;
+  const safeStartBar = Math.max(0, Number.isFinite(endlessStartBar) ? Math.floor(endlessStartBar) : 0);
+  const safeEndlessBars = Math.max(2, Number.isFinite(endlessBars) ? Math.floor(endlessBars) : 16);
+
+  const rawBpm = stage.endless ? stage.bpm + Math.floor(safeStartBar / 16) * 8 : stage.bpm;
+  const baseBpm = Math.max(40, Math.min(300, rawBpm));
   const beatSec = 60 / baseBpm;
-  const totalBars = stage.endless ? endlessBars : Math.floor(stage.durationSec / (beatSec * 4));
+  const totalBars = stage.endless ? safeEndlessBars : Math.floor(stage.durationSec / (beatSec * 4));
   const notes = [];
-  let nextId = endlessStartBar * 16 + 1;
+  let nextId = safeStartBar * 16 + 1;
 
   // Phrase cadence: every 2 bars (8 beats) -> 4 beats player call + 4 beats character response
   // At expert/chaos or later stages, denser double-time phrases appear!
-  const leadInBeats = stage.endless && endlessStartBar > 0 ? 0 : 4;
+  const leadInBeats = stage.endless && safeStartBar > 0 ? 0 : 4;
   let goldStreak = 0;
 
   for (let bar = 0; bar < totalBars; bar += 2) {
-    const absBar = endlessStartBar + bar;
+    const absBar = safeStartBar + bar;
     const phraseStartBeat = leadInBeats + bar * 4;
 
     // Decide phrase intent deterministically:
@@ -72,6 +76,7 @@ export function generateStageChart(stageId, difficultyId, prng, endlessStartBar 
     for (let s = 0; s < 4; s++) {
       const isFinal = s === 3;
       const targetBeat = phraseStartBeat + s * spacingBeats;
+      const assistFlick = isFinal ? tpl.flick : "none";
       const requiredFlick = isFinal ? (diff.flickAssist ? "none" : tpl.flick) : "none";
       notes.push({
         id: nextId++,
@@ -83,6 +88,7 @@ export function generateStageChart(stageId, difficultyId, prng, endlessStartBar 
         pad: tpl.pads[s],
         intent,
         requiredFlick,
+        assistFlick,
         targetSec: targetBeat * beatSec,
         responseSec: (phraseStartBeat + 4 * spacingBeats + 0.5) * beatSec,
         judged: false,
@@ -91,12 +97,13 @@ export function generateStageChart(stageId, difficultyId, prng, endlessStartBar 
     }
   }
 
+  const tailBeats = stage.endless && safeStartBar > 0 ? 0 : 2;
   return {
     stageId: stage.id,
     difficultyId: diff.id,
     bpm: baseBpm,
     beatSec,
-    totalDurationSec: (leadInBeats + totalBars * 4 + 2) * beatSec,
+    totalDurationSec: (leadInBeats + totalBars * 4 + tailBeats) * beatSec,
     notes,
   };
 }

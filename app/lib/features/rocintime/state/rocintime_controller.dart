@@ -143,8 +143,13 @@ final rocinTimeControllerProvider =
 
 class RocinTimeController extends Notifier<RocinTimeState> {
   static final RegExp _sigHex96Re = RegExp(r'^[0-9a-fA-F]{96}$');
+  static final RegExp _ctrlOrSpaceRe = RegExp(r'[\x00-\x1F\x7F\s]');
+  static final RegExp _ctrlRe = RegExp(r'[\x00-\x1F\x7F]');
+  static final RegExp _ipv4Re = RegExp(r'^\d{1,3}(?:\.\d{1,3}){3}$');
 
   StreamSubscription<RocinTimeProgressEvent>? _sub;
+  bool _initStarted = false;
+  int _envSeq = 0;
   bool _picking = false;
   bool _verifyingQuiz = false;
 
@@ -160,7 +165,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
     });
     _sub = ch.progressEvents().listen(
       (evt) {
-        if (!ref.mounted) return;
+        if (!ref.mounted || !state.busy) return;
         state = state.copyWith(progress: evt);
       },
       onError: (_) {},
@@ -170,6 +175,8 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   Future<void> _init() async {
+    if (_initStarted) return;
+    _initStarted = true;
     final ch = _ch;
     try {
       await ch.enterRocinTime();
@@ -180,14 +187,15 @@ class RocinTimeController extends Notifier<RocinTimeState> {
 
   Future<void> refreshEnvironment() async {
     if (!ref.mounted) return;
+    final seq = ++_envSeq;
     final ch = _ch;
     state = state.copyWith(loadingEnv: true, clearError: true);
     try {
       final env = await ch.checkEnvironment();
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _envSeq) return;
       state = state.copyWith(env: env, loadingEnv: false);
     } catch (e) {
-      if (!ref.mounted) return;
+      if (!ref.mounted || seq != _envSeq) return;
       state = state.copyWith(
         loadingEnv: false,
         error: _friendlyError(e),
@@ -196,7 +204,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   void setTab(RocinTimeTab tab) {
-    if (!ref.mounted || state.busy) return;
+    if (!ref.mounted || state.busy || _picking) return;
     state = state.copyWith(tab: tab, clearError: true, clearNotice: true);
   }
 
@@ -220,7 +228,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   void removePickedMedia(int index) {
-    if (!ref.mounted || state.busy) return;
+    if (!ref.mounted || state.busy || _picking) return;
     if (index < 0 || index >= state.pickedMedia.length) return;
     final list = [...state.pickedMedia]..removeAt(index);
     state = state.copyWith(pickedMedia: list);
@@ -234,9 +242,11 @@ class RocinTimeController extends Notifier<RocinTimeState> {
     try {
       final picked = await ch.pickMediaFiles();
       if (!ref.mounted || picked.isEmpty) return;
+      final existingUris = state.pickedMedia.map((e) => e.uri).toSet();
       final diagnosed = <RocinTimePickedFile>[];
       for (final f in picked) {
         if (!ref.mounted) return;
+        if (f.uri.isEmpty || !existingUris.add(f.uri)) continue;
         try {
           final rep = await ch.diagnoseMediaCompat(f.uri, f.entryType);
           if (!ref.mounted) return;
@@ -251,7 +261,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
           diagnosed.add(f);
         }
       }
-      if (!ref.mounted) return;
+      if (!ref.mounted || state.busy || diagnosed.isEmpty) return;
       state = state.copyWith(pickedMedia: [...state.pickedMedia, ...diagnosed]);
     } catch (e) {
       if (!ref.mounted) return;
@@ -262,7 +272,16 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   Future<void> fetchQuorum({String? customRelay}) async {
-    if (!ref.mounted || state.busy) return;
+    if (!ref.mounted || state.busy || _picking) return;
+    if (state.env != null && !state.env!.secuaZ1Allowed) {
+      state = state.copyWith(error: '保護ゲートにより現在この操作は制限されています');
+      return;
+    }
+    final (relayOk, normalizedRelay) = _validateOptionalPublicHttpsRelay(customRelay);
+    if (!relayOk) {
+      state = state.copyWith(error: 'カスタムリレーは公開 https:// ホストURLを指定してください');
+      return;
+    }
     final ch = _ch;
     state = state.copyWith(
       busy: true,
@@ -271,8 +290,15 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       clearNotice: true,
     );
     try {
-      final q = await ch.fetchQuorumRound(customRelay: customRelay);
+      final q = await ch.fetchQuorumRound(customRelay: normalizedRelay);
       if (!ref.mounted) return;
+      if (q.currentRound <= 0 || q.unlockRound <= q.currentRound) {
+        state = state.copyWith(
+          busy: false,
+          error: '取得した drand ラウンド情報が不正です',
+        );
+        return;
+      }
       state = state.copyWith(
         busy: false,
         quorum: q,
@@ -290,9 +316,13 @@ class RocinTimeController extends Notifier<RocinTimeState> {
     Uint8List? passphrase,
   }) async {
     try {
-      if (!ref.mounted || state.busy) return false;
+      if (!ref.mounted || state.busy || _picking) return false;
+      if (state.env != null && !state.env!.secuaZ1Allowed) {
+        state = state.copyWith(error: '保護ゲートにより封印はブロックされています');
+        return false;
+      }
       final q = state.quorum;
-      if (q == null) {
+      if (q == null || q.currentRound <= 0) {
         state = state.copyWith(error: '先に drand quicknet の現在ラウンド検証を実行してください');
         return false;
       }
@@ -310,6 +340,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       }
 
       final ch = _ch;
+      final safeName = sanitizeInlineTextName(inlineTextName);
       final mediaUris = state.pickedMedia.map((e) => e.uri).toList(growable: false);
       final timelockOnly = state.timelockOnly;
       final ackRisk = state.ackTimelockOnlyRisk;
@@ -328,7 +359,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       try {
         final res = await ch.sealCapsule(
           inlineText: inlineText,
-          inlineTextName: inlineTextName,
+          inlineTextName: safeName,
           mediaUris: mediaUris,
           currentRound: q.currentRound,
           timelockOnly: timelockOnly,
@@ -398,7 +429,7 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   Future<void> requestDeleteOriginals() async {
-    if (!ref.mounted || state.busy) return;
+    if (!ref.mounted || state.busy || !state.quizConfirmed) return;
     final uris = state.sealResult?.sourceMediaUris ?? const [];
     if (uris.isEmpty) return;
     final ch = _ch;
@@ -442,14 +473,23 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       state = state.copyWith(busy: false, healthSummary: summary);
     } catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(busy: false, error: _friendlyError(e));
+      state = state.copyWith(
+        busy: false,
+        healthFiles: const [],
+        clearHealthSummary: true,
+        error: _friendlyError(e),
+      );
     } finally {
       _picking = false;
     }
   }
 
   Future<void> scrubRepairSelected() async {
-    if (!ref.mounted || state.busy || state.healthFiles.isEmpty) return;
+    if (!ref.mounted || state.busy || _picking || state.healthFiles.isEmpty) return;
+    if (state.env != null && !state.env!.secuaZ1Allowed) {
+      state = state.copyWith(error: '保護ゲートにより修復はブロックされています');
+      return;
+    }
     final ch = _ch;
     final uris = state.healthFiles.map((e) => e.uri).toList(growable: false);
     state = state.copyWith(
@@ -494,7 +534,12 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       state = state.copyWith(busy: false, unlockSummary: summary);
     } catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(busy: false, error: _friendlyError(e));
+      state = state.copyWith(
+        busy: false,
+        unlockFiles: const [],
+        clearUnlockSummary: true,
+        error: _friendlyError(e),
+      );
     } finally {
       _picking = false;
     }
@@ -506,10 +551,19 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   Future<void> fetchSignatureForUnlock({String? customRelay}) async {
-    if (!ref.mounted || state.busy) return;
+    if (!ref.mounted || state.busy || _picking) return;
+    if (state.env != null && !state.env!.secuaZ1Allowed) {
+      state = state.copyWith(error: '保護ゲートにより署名取得はブロックされています');
+      return;
+    }
     final round = state.unlockSummary?.unlockRound;
     if (round == null || round <= 0) {
       state = state.copyWith(error: '先に解錠対象のカプセルZIPを選択してください');
+      return;
+    }
+    final (relayOk, normalizedRelay) = _validateOptionalPublicHttpsRelay(customRelay);
+    if (!relayOk) {
+      state = state.copyWith(error: 'カスタムリレーは公開 https:// ホストURLを指定してください');
       return;
     }
     final ch = _ch;
@@ -519,8 +573,15 @@ class RocinTimeController extends Notifier<RocinTimeState> {
       clearError: true,
     );
     try {
-      final sigHex = await ch.fetchBeaconSignature(round, customRelay: customRelay);
+      final sigHex = (await ch.fetchBeaconSignature(round, customRelay: normalizedRelay)).trim();
       if (!ref.mounted) return;
+      if (!_sigHex96Re.hasMatch(sigHex)) {
+        state = state.copyWith(
+          busy: false,
+          error: '取得したビーコン署名の形式が不正です（96桁HEXが必要です）',
+        );
+        return;
+      }
       state = state.copyWith(
         busy: false,
         unlockSigHex: sigHex,
@@ -532,20 +593,36 @@ class RocinTimeController extends Notifier<RocinTimeState> {
     }
   }
 
-  Future<void> unlockSelected({
+  Future<bool> unlockSelected({
     Uint8List? passphrase,
     List<String>? recoveryLines,
   }) async {
     try {
-      if (!ref.mounted || state.busy) return;
+      if (!ref.mounted || state.busy || _picking) return false;
+      if (state.env != null && !state.env!.secuaZ1Allowed) {
+        state = state.copyWith(error: '保護ゲートにより解錠はブロックされています');
+        return false;
+      }
       if (state.unlockFiles.isEmpty) {
         state = state.copyWith(error: '解錠対象のカプセルZIPを選択してください');
-        return;
+        return false;
       }
       final sig = state.unlockSigHex.trim();
       if (!_sigHex96Re.hasMatch(sig)) {
         state = state.copyWith(error: '48バイト（96桁HEX）の drand quicknet 署名を入力または取得してください');
-        return;
+        return false;
+      }
+      final needsSecret = state.unlockSummary?.isTwoFactor == true;
+      final normalizedLines = recoveryLines?.map((l) => l.trim()).toList(growable: false);
+      if (needsSecret) {
+        final hasPassphrase = passphrase != null && passphrase.isNotEmpty;
+        final hasFourLines = normalizedLines != null &&
+            normalizedLines.length == 4 &&
+            normalizedLines.every((l) => l.isNotEmpty);
+        if (!hasPassphrase && !hasFourLines) {
+          state = state.copyWith(error: '2要素保護カプセルの解錠にはパスフレーズまたは4行リカバリーシートが必要です');
+          return false;
+        }
       }
       final ch = _ch;
       final uris = state.unlockFiles.map((e) => e.uri).toList(growable: false);
@@ -562,18 +639,20 @@ class RocinTimeController extends Notifier<RocinTimeState> {
           uris: uris,
           sigHex: sig,
           passphrase: passphrase,
-          recoveryLines: recoveryLines,
+          recoveryLines: normalizedLines,
         );
-        if (!ref.mounted) return;
+        if (!ref.mounted) return false;
         state = state.copyWith(
           busy: false,
           clearProgress: true,
           unlockResult: res,
           notice: '${res.extractedFiles.length} 件のファイルを復元・保存しました',
         );
+        return true;
       } catch (e) {
-        if (!ref.mounted) return;
+        if (!ref.mounted) return false;
         state = state.copyWith(busy: false, clearProgress: true, error: _friendlyError(e));
+        return false;
       }
     } finally {
       passphrase?.fillRange(0, passphrase.length, 0);
@@ -581,10 +660,62 @@ class RocinTimeController extends Notifier<RocinTimeState> {
   }
 
   Future<void> cancelCurrent() async {
-    if (!ref.mounted) return;
+    if (!ref.mounted || !state.busy) return;
     try {
       await _ch.cancelOperation();
+      if (!ref.mounted) return;
+      state = state.copyWith(notice: '処理の中止を要求しました');
+    } on PlatformException catch (e) {
+      if (!ref.mounted) return;
+      state = state.copyWith(error: _friendlyError(e));
     } catch (_) {}
+  }
+
+  static String sanitizeInlineTextName(String raw) {
+    final cleaned = raw
+        .trim()
+        .replaceAll(_ctrlRe, '')
+        .replaceAll('/', '_')
+        .replaceAll('\\', '_')
+        .replaceAll('..', '_');
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') {
+      return 'letter_2036.txt';
+    }
+    return cleaned.length > 128 ? cleaned.substring(0, 128) : cleaned;
+  }
+
+  static bool isValidCustomRelayUrl(String raw) {
+    final (ok, _) = _validateOptionalPublicHttpsRelay(raw);
+    return ok;
+  }
+
+  static (bool, String?) _validateOptionalPublicHttpsRelay(String? raw) {
+    if (raw == null) return (true, null);
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return (true, null);
+    if (_ctrlOrSpaceRe.hasMatch(trimmed)) return (false, null);
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        uri.scheme != 'https' ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasFragment ||
+        (uri.hasPort && (uri.port <= 0 || uri.port > 65535))) {
+      return (false, null);
+    }
+    final host = uri.host.toLowerCase();
+    if (host == 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host.contains(':') ||
+        _ipv4Re.hasMatch(host) ||
+        host.startsWith('.') ||
+        host.endsWith('.') ||
+        host.contains('..')) {
+      return (false, null);
+    }
+    return (true, trimmed);
   }
 
   List<int> _pickThreeDistinctBlockIndices() {
@@ -600,6 +731,12 @@ class RocinTimeController extends Notifier<RocinTimeState> {
     if (e is PlatformException) {
       return e.message?.isNotEmpty == true ? '${e.code}: ${e.message}' : e.code;
     }
-    return e.toString();
+    if (e is TimeoutException) {
+      return '処理がタイムアウトしました';
+    }
+    if (e is FormatException) {
+      return 'データ形式が不正です';
+    }
+    return '処理中にエラーが発生しました';
   }
 }
