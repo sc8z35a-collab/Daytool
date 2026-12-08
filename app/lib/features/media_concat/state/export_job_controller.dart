@@ -52,12 +52,14 @@ class ExportJobState {
 
   /// Percentage derived directly from `processedBytes / totalEstimatedBytes`.
   int get bytePercent {
+    final safeProgress = progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
     if (totalEstimatedBytes <= 0) {
-      final safeProgress = progress.isFinite ? progress.clamp(0.0, 1.0) : 0.0;
-      return (safeProgress * 100).round();
+      final raw = (safeProgress * 100).round().clamp(0, 100);
+      return safeProgress < 1.0 && raw >= 100 ? 99 : raw;
     }
     final ratio = (processedBytes / totalEstimatedBytes).clamp(0.0, 1.0);
-    return (ratio * 100).round().clamp(0, 100);
+    final raw = (ratio * 100).round().clamp(0, 100);
+    return safeProgress < 1.0 && raw >= 100 ? 99 : raw;
   }
 
   ExportJobState copyWith({
@@ -391,7 +393,11 @@ class ExportJobController extends Notifier<ExportJobState> {
         return await finishPrePipelineCancelled('after device_spec', clips: clips);
       }
 
-      final codecCap = spec?.capabilityFor(settings.format.videoCodec);
+      final effectiveFps = settings.resolveFpsRange(deviceSpec: spec).clampFps(settings.fps);
+      final effectiveSettings = effectiveFps == settings.fps
+          ? settings
+          : settings.copyWith(fps: effectiveFps);
+      final codecCap = spec?.capabilityFor(effectiveSettings.format.videoCodec);
       final wAlign =
           (codecCap != null && codecCap.widthAlignment >= 2 && codecCap.widthAlignment <= 16)
               ? codecCap.widthAlignment
@@ -400,16 +406,40 @@ class ExportJobController extends Notifier<ExportJobState> {
           (codecCap != null && codecCap.heightAlignment >= 2 && codecCap.heightAlignment <= 16)
               ? codecCap.heightAlignment
               : 2;
-      final align = wAlign >= hAlign ? wAlign : hAlign;
-      final dims = settings.resolveDimensionsForClips(clips, alignment: align);
+      final rawAlign = wAlign >= hAlign ? wAlign : hAlign;
+      final align = rawAlign.isOdd ? rawAlign * 2 : rawAlign;
+      final dims = effectiveSettings.resolveDimensionsForClips(clips, alignment: align);
+
+      // Recompute calibration against the resolved DeviceSpec & encoder instead of stale cold-start SW profile.
+      var effectiveCalibration = calibration;
+      try {
+        final resolvedEncoder = CodecSelector.select(
+          format: effectiveSettings.format,
+          dimensions: dims,
+          fps: effectiveSettings.fps,
+          videoBitrateBps: effectiveSettings.effectiveVideoBitrateBps(dims),
+          deviceSpec: spec,
+          forceSoftware: !effectiveSettings.preferHardwareEncoder,
+          resolutionId: effectiveSettings.resolutionPreset.id,
+        );
+        final logs = await db.getExportLogs();
+        effectiveCalibration = SizeCalibrationProfile.fromLogs(
+          logs: logs,
+          encoderBackend: resolvedEncoder.backend.id,
+          videoCodec: effectiveSettings.format.videoCodec,
+          container: effectiveSettings.format.container,
+          audioCodecId: effectiveSettings.effectiveAudioCodec.id,
+          defaultAudioCodecId: effectiveSettings.format.defaultAudioCodec.id,
+        );
+      } catch (_) {}
 
       final result = await pipeline.execute(
         clips: clips,
-        settings: settings,
+        settings: effectiveSettings,
         dimensions: dims,
         deviceSpec: spec,
         overrideFilenamePattern: overrideFilenamePattern,
-        calibration: calibration,
+        calibration: effectiveCalibration,
         onStage: (stage, detail) => safeStage(stage, detail),
         onProgress: (snap) {
           if (!ref.mounted) return;
@@ -455,7 +485,7 @@ class ExportJobController extends Notifier<ExportJobState> {
         sessionStore: sessionStore,
         sync: syncService,
         result: result,
-        settings: settings,
+        settings: effectiveSettings,
         startedAtMs: startedAtMs,
         finishedAtMs: finishedAtMs,
       );

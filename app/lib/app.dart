@@ -54,12 +54,26 @@ class _DaytoolAppState extends ConsumerState<DaytoolApp> {
   Widget build(BuildContext context) {
     final mediaConcatBuilder = widget.mediaConcatBuilder;
     final deviceInfoBuilder = widget.deviceInfoBuilder;
-    // A critical finding wipes the stored session: drop the in-memory copy too, so the
-    // app asks for sign-in instead of showing a hub whose sync silently never works.
+    // A critical finding wipes the stored session: drop the in-memory copy directly
+    // without re-reading disk, so a failed storage delete can never re-authenticate.
     ref.listen<bool>(
       securityControllerProvider.select((s) => s.tokensQuarantined),
       (previous, next) {
-        if (next && previous != true) ref.invalidate(authControllerProvider);
+        if (next && previous != true) {
+          ref.read(authControllerProvider.notifier).quarantineInMemorySession();
+        }
+      },
+    );
+    // Startup fails closed (cloudSyncBlocked=true) until the initial audit completes.
+    // Once cleared to safe while authenticated, resume sync automatically.
+    ref.listen<bool>(
+      securityControllerProvider.select((s) => s.cloudSyncBlocked),
+      (previous, next) {
+        if (previous == true &&
+            !next &&
+            ref.read(authControllerProvider).isAuthenticated) {
+          unawaited(ref.read(syncServiceProvider).syncIfPossible(force: false));
+        }
       },
     );
     // The lockdown only replaces the home screen. Screens, sheets and dialogs opened on

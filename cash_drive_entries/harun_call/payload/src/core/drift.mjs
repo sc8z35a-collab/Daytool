@@ -167,7 +167,7 @@ export function resolvePhoneticDrift({ dx, dy, targetIntent, actualFlick, heat, 
 }
 
 function makeCanonical(charId, kind, dx, dy, prng) {
-  const c = CHARACTERS[charId] || CHARACTERS.harun;
+  const c = Object.hasOwn(CHARACTERS, charId) ? CHARACTERS[charId] : CHARACTERS.harun;
   const lineJa = prng ? prng.pick(c.lines) : c.lines[0];
   const voicePrimary = prng ? prng.pick(c.voices) : c.voices[0];
   return {

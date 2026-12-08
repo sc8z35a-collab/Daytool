@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart' as crypto;
@@ -78,20 +79,30 @@ class DatabaseKeyManager {
   final DatabaseSeedStore _seedStore;
   final SecurityChannel? _securityChannel;
   Future<String>? _inFlightKey;
+  bool? _inFlightAllowCreate;
 
-  Future<String> getOrCreateKeyHex() {
+  Future<String> getOrCreateKeyHex({bool allowCreate = true}) {
     final existing = _inFlightKey;
-    if (existing != null) return existing;
-    final next = _getOrCreateKeyHexInternal();
+    if (existing != null && _inFlightAllowCreate == allowCreate) return existing;
+    final next = _getOrCreateKeyHexInternal(allowCreate: allowCreate);
     _inFlightKey = next;
+    _inFlightAllowCreate = allowCreate;
     return next.whenComplete(() {
-      if (identical(_inFlightKey, next)) _inFlightKey = null;
+      if (identical(_inFlightKey, next)) {
+        _inFlightKey = null;
+        _inFlightAllowCreate = null;
+      }
     });
   }
 
-  Future<String> _getOrCreateKeyHexInternal() async {
+  Future<String> _getOrCreateKeyHexInternal({required bool allowCreate}) async {
     var seedHex = (await _seedStore.read(_seedKey))?.trim();
     if (seedHex == null || !isValidHex64(seedHex)) {
+      if (!allowCreate) {
+        throw const EncryptedDatabaseException(
+          'Existing encrypted database master seed is missing or corrupted (Fail-Close).',
+        );
+      }
       final rng = Random.secure();
       final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
       try {
@@ -177,9 +188,33 @@ void migratePlaintextToEncryptedIfNeeded({
       'Plaintext and encrypted database paths must be distinct.',
     );
   }
+  if (FileSystemEntity.isLinkSync(plaintextFile.path) ||
+      FileSystemEntity.isLinkSync(encryptedFile.path)) {
+    throw const EncryptedDatabaseException(
+      'Refusing to migrate database through symbolic link.',
+    );
+  }
   if (encryptedFile.existsSync()) {
-    _secureDeleteSqliteSet(plaintextFile);
-    return;
+    final encLen = encryptedFile.lengthSync();
+    final plainExists = plaintextFile.existsSync();
+    if (encLen == 0 && plainExists && plaintextFile.lengthSync() > 0) {
+      // Remove empty stub left by an aborted open and proceed migrating plaintext.
+      _secureDeleteSqliteSet(encryptedFile);
+    } else if (encLen > 0) {
+      if (plainExists) {
+        // Verify the encrypted DB actually opens with `keyHex` before deleting plaintext.
+        final verifyDb = sqlite.sqlite3.open(encryptedFile.path);
+        try {
+          applyDatabaseKey(verifyDb, keyHex);
+        } finally {
+          verifyDb.close();
+        }
+      }
+      _secureDeleteSqliteSet(plaintextFile);
+      return;
+    } else {
+      return;
+    }
   }
   if (!plaintextFile.existsSync()) {
     return;
@@ -238,8 +273,10 @@ void _secureDeleteSqliteSet(File base) {
       if (f.existsSync()) {
         final len = f.lengthSync();
         if (len > 0) {
-          final raf = f.openSync(mode: FileMode.writeOnly);
+          // Open without O_TRUNC (`append` + seek 0) so existing blocks are overwritten in place.
+          final raf = f.openSync(mode: FileMode.append);
           try {
+            raf.setPositionSync(0);
             final zeros = List<int>.filled(len < 65536 ? len : 65536, 0);
             var remaining = len;
             while (remaining > 0) {
@@ -288,16 +325,31 @@ QueryExecutor openEncryptedAppDatabase({
   final dirFn = directoryProvider ?? getApplicationDocumentsDirectory;
   return LazyDatabase(() async {
     final dir = await dirFn();
-    final keyHex = await manager.getOrCreateKeyHex();
     final legacyPlaintext = File(p.join(dir.path, 'daytool_local.sqlite'));
     final encryptedFile = File(p.join(dir.path, 'daytool_local_enc.sqlite'));
+    if (FileSystemEntity.isLinkSync(legacyPlaintext.path) ||
+        FileSystemEntity.isLinkSync(encryptedFile.path)) {
+      throw const EncryptedDatabaseException(
+        'Refusing to open database through symbolic link.',
+      );
+    }
     await encryptedFile.parent.create(recursive: true);
 
-    migratePlaintextToEncryptedIfNeeded(
-      plaintextFile: legacyPlaintext,
-      encryptedFile: encryptedFile,
-      keyHex: keyHex,
-    );
+    final existingEncDb =
+        await encryptedFile.exists() && await encryptedFile.length() > 0;
+    final keyHex = await manager.getOrCreateKeyHex(allowCreate: !existingEncDb);
+
+    if (await legacyPlaintext.exists()) {
+      final plainPath = legacyPlaintext.path;
+      final encPath = encryptedFile.path;
+      await Isolate.run(
+        () => migratePlaintextToEncryptedIfNeeded(
+          plaintextFile: File(plainPath),
+          encryptedFile: File(encPath),
+          keyHex: keyHex,
+        ),
+      );
+    }
 
     return NativeDatabase.createInBackground(
       encryptedFile,

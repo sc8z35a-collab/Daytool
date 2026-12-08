@@ -1,10 +1,14 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import '../../core/config/app_config.dart';
 import '../../core/network/api_client.dart';
 import '../../core/providers.dart';
+import '../../core/security/security_controller.dart';
 import 'auth_models.dart';
+import 'session_store.dart';
 
 enum AuthStatus {
   loading,
@@ -119,10 +123,31 @@ class AuthController extends Notifier<AuthState> {
     return const AuthState(status: AuthStatus.loading);
   }
 
+  /// Immediately drops the in-memory session and resets background sync without
+  /// reading disk (invoked on Secua Z2 critical token quarantine).
+  void quarantineInMemorySession() {
+    _opEpoch++;
+    _signingOut = false;
+    if (ref.mounted && ref.read(syncServiceProvider.exists)) {
+      unawaited(ref.read(syncServiceProvider).resetForSignOut().catchError((_) {}));
+    }
+    if (ref.mounted) {
+      state = const AuthState(status: AuthStatus.unauthenticated);
+    }
+  }
+
   /// Restores locally persisted session immediately without requiring network.
   /// Even if offline or Refresh Token later expires, local tools stay unlocked.
   Future<void> _restoreSession(Ref opRef, int epoch) async {
     if (!opRef.mounted || epoch != _opEpoch) return;
+    // Never re-authenticate from disk while Secua Z2 quarantine or lockdown is active.
+    if (opRef.read(securityControllerProvider.exists)) {
+      final sec = opRef.read(securityControllerProvider);
+      if (sec.tokensQuarantined || sec.lockedDown) {
+        state = const AuthState(status: AuthStatus.unauthenticated);
+        return;
+      }
+    }
     final store = opRef.read(sessionStoreProvider);
     final db = opRef.read(appDatabaseProvider);
     final syncService = opRef.read(syncServiceProvider);
@@ -136,6 +161,13 @@ class AuthController extends Notifier<AuthState> {
       existing = null;
     }
     if (!opRef.mounted || epoch != _opEpoch) return;
+    if (opRef.read(securityControllerProvider.exists)) {
+      final sec = opRef.read(securityControllerProvider);
+      if (sec.tokensQuarantined || sec.lockedDown) {
+        state = const AuthState(status: AuthStatus.unauthenticated);
+        return;
+      }
+    }
     if (existing != null) {
       state = AuthState(
         status: AuthStatus.authenticated,
@@ -197,7 +229,14 @@ class AuthController extends Notifier<AuthState> {
       await store.writeSession(session);
       if (!opRef.mounted || epoch != _opEpoch) {
         try {
-          await store.clearSession();
+          if (store is AtomicSessionStore) {
+            await store.clearSessionIfMatching(
+              expectedUserId: session.user.id,
+              expectedRefreshToken: session.refreshToken,
+            );
+          } else {
+            await store.clearSession();
+          }
         } catch (_) {}
         return false;
       }
@@ -230,7 +269,7 @@ class AuthController extends Notifier<AuthState> {
       if (!opRef.mounted || epoch != _opEpoch) return false;
       state = state.copyWith(
         busy: false,
-        errorMessage: '認証に失敗しました: $e',
+        errorMessage: '認証に失敗しました (${e.runtimeType})',
       );
       return false;
     }
@@ -242,19 +281,43 @@ class AuthController extends Notifier<AuthState> {
     _signingOut = true;
     final opRef = ref;
     final epoch = ++_opEpoch;
-    final current = state.session;
+    final inMemory = state.session;
     final store = opRef.read(sessionStoreProvider);
     final api = opRef.read(apiClientProvider);
     final google = opRef.read(googleTokenFetcherProvider);
+    final syncService =
+        opRef.read(syncServiceProvider.exists) ? opRef.read(syncServiceProvider) : null;
     state = state.copyWith(busy: true, clearError: true);
 
     try {
-      if (current != null && api.isConfigured) {
+      // Read the latest rotated session from secure storage before clearing so
+      // /v1/auth/logout revokes the active refresh token rather than a stale pre-rotation copy.
+      AuthSession? latestSession;
+      try {
+        latestSession = await store.readSession();
+      } catch (_) {}
+      latestSession ??= inMemory;
+
+      // Immediately stop background sync and wipe local credentials BEFORE network logout
+      // so killing the app offline or during a slow request never leaves the user signed in.
+      if (syncService != null) {
+        try {
+          await syncService.resetForSignOut();
+        } catch (_) {}
+      }
+
+      try {
+        await store.clearSession();
+      } catch (_) {
+        // Proceed with remote revocation & unauthenticated state even if Keystore delete fails.
+      }
+
+      if (latestSession != null && api.isConfigured) {
         try {
           await api.logout(
-            accessToken: current.accessToken,
-            deviceId: current.deviceId,
-            refreshToken: current.refreshToken,
+            accessToken: latestSession.accessToken,
+            deviceId: latestSession.deviceId,
+            refreshToken: latestSession.refreshToken,
           );
         } catch (_) {
           // Proceed with local sign-out even if offline
@@ -264,12 +327,6 @@ class AuthController extends Notifier<AuthState> {
       try {
         await google.signOut();
       } catch (_) {}
-
-      try {
-        await store.clearSession();
-      } catch (_) {
-        // The server side was already revoked above; never leave the user stuck signed in.
-      }
     } finally {
       _signingOut = false;
       if (opRef.mounted && epoch == _opEpoch) {

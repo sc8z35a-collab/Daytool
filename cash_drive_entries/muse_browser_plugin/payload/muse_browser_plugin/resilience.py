@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import random
 import sqlite3
 import time
@@ -48,25 +49,56 @@ class DomainCircuitBreaker:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._db_path = db_path
-        self._threshold = max(1, failure_threshold)
-        self._cooldown_sec = max(5, cooldown_sec)
+        safe_thresh = (
+            int(failure_threshold)
+            if isinstance(failure_threshold, (int, float))
+            and not isinstance(failure_threshold, bool)
+            and math.isfinite(failure_threshold)
+            else 3
+        )
+        safe_cooldown = (
+            int(cooldown_sec)
+            if isinstance(cooldown_sec, (int, float))
+            and not isinstance(cooldown_sec, bool)
+            and math.isfinite(cooldown_sec)
+            else 60
+        )
+        self._threshold = max(1, safe_thresh)
+        self._cooldown_sec = max(5, safe_cooldown)
         self._clock = clock or time.time
         self._init_schema()
 
     @contextlib.contextmanager
     def _connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        if self._db_path.parent.is_symlink():
+            raise OSError(f"Refusing symlinked circuit-breaker directory: {self._db_path.parent}")
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        sidecars = (
+            self._db_path,
+            Path(f"{self._db_path}-wal"),
+            Path(f"{self._db_path}-shm"),
+        )
+        for p in sidecars:
+            if p.is_symlink():
+                raise OSError(f"Refusing symlinked circuit-breaker database file: {p}")
         conn = sqlite3.connect(str(self._db_path), timeout=5.0, isolation_level=None if immediate else "")
         try:
             conn.execute("PRAGMA busy_timeout=5000;")
             conn.execute("PRAGMA journal_mode=WAL;")
+            for p in sidecars:
+                try:
+                    if p.exists() and not p.is_symlink():
+                        os.chmod(p, 0o600)
+                except OSError:
+                    pass
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     yield conn
                     conn.execute("COMMIT")
                 except Exception:
-                    conn.execute("ROLLBACK")
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
                     raise
             else:
                 with conn:

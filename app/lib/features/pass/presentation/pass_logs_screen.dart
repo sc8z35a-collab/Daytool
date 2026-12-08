@@ -47,6 +47,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   int _verifySeq = 0;
   int _archivesSeq = 0;
   String? _error;
+  String? _loadMoreError;
   Timer? _debounce;
 
   PassLogVerify? _quick;
@@ -78,9 +79,17 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
     _debounce?.cancel();
     _query.clear();
     _entries.clear();
+    _total = 0;
+    _loading = false;
+    _loadingMore = false;
+    _noMore = false;
+    _error = null;
+    _loadMoreError = null;
     _archives = null;
     _quick = null;
     _full = null;
+    _fullRunning = false;
+    _verifyError = null;
     _archivesLoading = false;
     _archivesError = null;
     if (!_disposing && mounted) setState(() {});
@@ -105,6 +114,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
       _loadingMore = false;
       _noMore = false;
       _error = null;
+      _loadMoreError = null;
     });
     try {
       final page = await ref.read(passChannelProvider).logsList(
@@ -132,10 +142,14 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
     }
   }
 
-  Future<void> _loadMore() async {
+  Future<void> _loadMore({bool manualRetry = false}) async {
     if (_loading || _loadingMore || _noMore || _entries.length >= _total) return;
+    if (!manualRetry && _loadMoreError != null) return;
     final seq = _querySeq;
-    setState(() => _loadingMore = true);
+    setState(() {
+      _loadingMore = true;
+      _loadMoreError = null;
+    });
     try {
       final page = await ref.read(passChannelProvider).logsList(
             offset: _entries.length,
@@ -146,6 +160,7 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
           );
       if (mounted && seq == _querySeq) {
         setState(() {
+          _total = page.total;
           if (page.entries.isEmpty) {
             _noMore = true;
           } else {
@@ -155,7 +170,11 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
         });
       }
     } catch (e) {
-      if (mounted && seq == _querySeq) showPassSnack(context, passErrorMessage(e));
+      if (mounted && seq == _querySeq) {
+        final msg = passErrorMessage(e);
+        setState(() => _loadMoreError = msg);
+        showPassSnack(context, msg);
+      }
     } finally {
       if (mounted && seq == _querySeq) setState(() => _loadingMore = false);
     }
@@ -317,6 +336,10 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
   }
 
   Widget _logList() {
+    final hasStatusItem = _loading || _error != null || _entries.isEmpty;
+    final hasFooter = !hasStatusItem && (_loadingMore || _loadMoreError != null);
+    // Items: 0=verifyBadge, 1=search, 2=filters, then either 1 status item OR countHeader + entries (+ optional footer)
+    final itemCount = hasStatusItem ? 4 : 4 + _entries.length + (hasFooter ? 1 : 0);
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
         if (n.metrics.axis == Axis.vertical && n.metrics.pixels > n.metrics.maxScrollExtent - 300) {
@@ -324,61 +347,91 @@ class _PassLogsScreenState extends ConsumerState<PassLogsScreen> {
         }
         return false;
       },
-      child: ListView(
+      child: ListView.builder(
         padding: const EdgeInsets.only(bottom: 24),
-        children: [
-          Padding(padding: const EdgeInsets.fromLTRB(12, 10, 12, 6), child: _verifyBadge()),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: PassSecureTextField(
-              controller: _query,
-              hint: '結果・対象で検索',
-              fieldKey: const ValueKey('pass_log_search'),
-              prefixIcon: const Icon(Icons.search_rounded, size: 18),
-              showImeHeader: false,
-              onChanged: _onQueryChanged,
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Row(
-              children: [
-                for (final t in PassLogType.values)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: FilterChip(
-                      key: ValueKey('pass_log_filter_${t.id}'),
-                      label: Text(t.labelJa, style: const TextStyle(fontSize: 11.5)),
-                      selected: _types.contains(t),
-                      onSelected: (v) {
-                        _debounce?.cancel();
-                        setState(() => v ? _types.add(t) : _types.remove(t));
-                        unawaited(_reload());
-                      },
+        itemCount: itemCount,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return Padding(padding: const EdgeInsets.fromLTRB(12, 10, 12, 6), child: _verifyBadge());
+          }
+          if (index == 1) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: PassSecureTextField(
+                controller: _query,
+                hint: '結果・対象で検索',
+                fieldKey: const ValueKey('pass_log_search'),
+                prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                showImeHeader: false,
+                onChanged: _onQueryChanged,
+              ),
+            );
+          }
+          if (index == 2) {
+            return SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  for (final t in PassLogType.values)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: FilterChip(
+                        key: ValueKey('pass_log_filter_${t.id}'),
+                        label: Text(t.labelJa, style: const TextStyle(fontSize: 11.5)),
+                        selected: _types.contains(t),
+                        onSelected: (v) {
+                          _debounce?.cancel();
+                          setState(() => v ? _types.add(t) : _types.remove(t));
+                          unawaited(_reload());
+                        },
+                      ),
                     ),
-                  ),
-              ],
-            ),
-          ),
-          if (_loading)
-            const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)))
-          else if (_error != null)
-            Padding(padding: const EdgeInsets.all(12), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger))
-          else if (_entries.isEmpty)
-            const Padding(
+                ],
+              ),
+            );
+          }
+          if (hasStatusItem) {
+            if (_loading) {
+              return const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator(strokeWidth: 2, color: DaytoolColors.ink)));
+            }
+            if (_error != null) {
+              return Padding(padding: const EdgeInsets.all(12), child: PassBanner(icon: Icons.error_outline, text: _error!, color: DaytoolColors.danger));
+            }
+            return const Padding(
               padding: EdgeInsets.all(28),
               child: Text('記録はまだありません', textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: DaytoolColors.inkMuted)),
-            )
-          else ...[
-            Padding(
+            );
+          }
+          if (index == 3) {
+            return Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
               child: Text('$_total 件（新しい順）', style: const TextStyle(fontSize: 11, color: DaytoolColors.inkMuted)),
+            );
+          }
+          final entryIdx = index - 4;
+          if (entryIdx < _entries.length) {
+            return _entryTile(_entries[entryIdx]);
+          }
+          if (_loadingMore) {
+            return const Padding(padding: EdgeInsets.all(12), child: Center(child: CircularProgressIndicator(strokeWidth: 2)));
+          }
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                PassBanner(icon: Icons.error_outline, text: _loadMoreError ?? '読み込みに失敗しました', color: DaytoolColors.danger),
+                const SizedBox(height: 6),
+                OutlinedButton(
+                  key: const ValueKey('pass_logs_retry_more'),
+                  onPressed: () => unawaited(_loadMore(manualRetry: true)),
+                  child: const Text('続きを再読み込み'),
+                ),
+              ],
             ),
-            for (final e in _entries) _entryTile(e),
-            if (_loadingMore) const Padding(padding: EdgeInsets.all(12), child: Center(child: CircularProgressIndicator(strokeWidth: 2))),
-          ],
-        ],
+          );
+        },
       ),
     );
   }

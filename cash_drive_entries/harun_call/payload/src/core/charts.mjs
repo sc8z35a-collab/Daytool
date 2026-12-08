@@ -24,7 +24,7 @@ const CALL_PHRASES = Object.freeze({
  */
 export function generateStageChart(stageId, difficultyId, prng, endlessStartBar = 0, endlessBars = 16) {
   const stage = STAGES.find((s) => s.id === stageId) || STAGES[0];
-  const diff = DIFFICULTIES[difficultyId] || DIFFICULTIES.normal;
+  const diff = Object.hasOwn(DIFFICULTIES, difficultyId) ? DIFFICULTIES[difficultyId] : DIFFICULTIES.normal;
 
   const safeStartBar = Math.max(0, Number.isFinite(endlessStartBar) ? Math.floor(endlessStartBar) : 0);
   const safeEndlessBars = Math.max(2, Number.isFinite(endlessBars) ? Math.floor(endlessBars) : 16);

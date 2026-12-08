@@ -97,6 +97,89 @@ function withSecurityAndCors(response: Response, request: Request, env: Env): Re
   });
 }
 
+function parseIpv4(raw: string): [number, number, number, number] | null {
+  const parts = raw.split('.');
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null;
+    const val = Number.parseInt(part, 10);
+    if (val > 255) return null;
+    octets.push(val);
+  }
+  return octets as [number, number, number, number];
+}
+
+function parseIpv6Hextets(part: string, allowTrailingIpv4: boolean): number[] | null {
+  if (part === '') return [];
+  const segs = part.split(':');
+  const out: number[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    if (i === segs.length - 1 && allowTrailingIpv4 && seg.includes('.')) {
+      const v4 = parseIpv4(seg);
+      if (!v4) return null;
+      out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      continue;
+    }
+    if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) return null;
+    out.push(Number.parseInt(seg, 16));
+  }
+  return out;
+}
+
+/**
+ * Validates and canonicalizes a client IP for rate-limit bucketing:
+ * - IPv4 -> canonical dotted-quad
+ * - IPv4-mapped IPv6 (::ffff:a.b.c.d) -> canonical IPv4 (shares bucket with IPv4)
+ * - IPv6 -> canonical /64 network prefix (blocks interface-ID rotation & casing bypasses)
+ */
+function normalizeClientIpForRateLimit(ip: string): string | null {
+  if (ip.length === 0 || ip.length > 45 || /[\s\x00-\x1f\x7f]/.test(ip)) {
+    return null;
+  }
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    return `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`;
+  }
+  if (!ip.includes(':') || !/^[0-9a-fA-F:.]+$/.test(ip)) {
+    return null;
+  }
+  if ((ip.startsWith(':') && !ip.startsWith('::')) || (ip.endsWith(':') && !ip.endsWith('::'))) {
+    return null;
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  let groups: number[];
+  if (halves.length === 1) {
+    const parsed = parseIpv6Hextets(halves[0]!, true);
+    if (!parsed || parsed.length !== 8) return null;
+    groups = parsed;
+  } else {
+    const left = parseIpv6Hextets(halves[0]!, false);
+    const right = parseIpv6Hextets(halves[1]!, true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    groups = [...left, ...new Array<number>(missing).fill(0), ...right];
+  }
+  // IPv4-mapped IPv6 (::ffff:0:0/96) shares bucket with its IPv4 address
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+  }
+  // Bucket IPv6 by canonical /64 prefix to prevent residential /64 interface-ID rotation
+  return `${groups[0]!.toString(16)}:${groups[1]!.toString(16)}:${groups[2]!.toString(16)}:${groups[3]!.toString(16)}::/64`;
+}
+
 /**
  * Secua Z2 / TEPPEKI L20: per-IP rate limiting on auth and sync endpoints.
  * Fails closed (503) when the limiter throws so an error cannot silently bypass
@@ -109,14 +192,15 @@ async function enforceRateLimit(
   errorMessage: string,
 ): Promise<void> {
   const rawIp = request.headers.get('cf-connecting-ip');
-  const ip = rawIp?.trim();
-  if (!ip || !limiter) return;
-  if (ip.length > 128 || /[\s\x00-\x1f\x7f]/.test(ip)) {
+  if (rawIp === null) return;
+  const normalizedIp = normalizeClientIpForRateLimit(rawIp.trim());
+  if (!normalizedIp) {
     throw new HttpError(400, 'INVALID_CLIENT_IP', 'Malformed client IP header.');
   }
+  if (!limiter) return;
   let allowed: boolean;
   try {
-    allowed = (await limiter.limit({ key: `${route}:${ip}` })).success;
+    allowed = (await limiter.limit({ key: `${route}:${normalizedIp}` })).success;
   } catch (err) {
     console.error('Rate limiter unavailable (fail-close):', sanitizeErrorForLog(err));
     throw new HttpError(
@@ -198,8 +282,9 @@ export async function routeRequest(
       return withSecurityAndCors(await handleSync(request, env), request, env);
     }
 
+    const safeMethod = request.method.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 16);
     const safePath = path.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 128);
-    throw new HttpError(404, 'NOT_FOUND', `Route ${request.method} ${safePath} not found.`);
+    throw new HttpError(404, 'NOT_FOUND', `Route ${safeMethod} ${safePath} not found.`);
   } catch (err) {
     if (err instanceof HttpError) {
       return withSecurityAndCors(

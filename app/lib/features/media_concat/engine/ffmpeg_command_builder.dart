@@ -27,8 +27,8 @@ class FfmpegCommandBuilder {
     FitMode? overrideFitMode,
   }) {
     final clip = segment.clip;
-    final w = math.max(2, dimensions.width);
-    final h = math.max(2, dimensions.height);
+    final w = math.max(2, dimensions.width & ~1);
+    final h = math.max(2, dimensions.height & ~1);
     final fps = math.max(1, settings.fps);
     final safeFrames = math.max(1, segment.allocatedFrames);
     final safeAudioSamples = math.max(1, segment.exactAudioSamples);
@@ -297,8 +297,8 @@ class FfmpegCommandBuilder {
             'setsar=1,format=$targetPixFmt[vout]';
       case FitMode.blur:
         final minSide = math.min(width, height);
-        final lumaRadius = math.min(20, math.max(1, minSide ~/ 4));
-        final chromaRadius = math.min(10, math.max(1, minSide ~/ 8));
+        final lumaRadius = math.min(20, math.min(minSide ~/ 2, math.max(0, minSide ~/ 4)));
+        final chromaRadius = math.min(10, math.min(minSide ~/ 4, math.max(0, minSide ~/ 8)));
         return '$preChain;'
             '[vpre]split=2[bg][fg];'
             '[bg]scale=$width:$height:force_original_aspect_ratio=increase:flags=bilinear,'

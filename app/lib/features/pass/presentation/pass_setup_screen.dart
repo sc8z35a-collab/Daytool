@@ -33,6 +33,7 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   bool _addingWord = false;
   bool _generating = false;
   bool _creating = false;
+  int _genSeq = 0;
   final _password = PassSecureBuffer();
   final _confirm = PassSecureBuffer();
   PassJudgeWatcher? _watcher;
@@ -58,12 +59,24 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
   }
 
   void _wipe() {
+    _genSeq++;
     _practiceTimer?.cancel();
     _password.clear();
     _confirm.clear();
     _wordController.clear();
     _recoveryCode = null;
-    if (mounted) setState(() => _judge = null);
+    if (_ctrl.backOverride == _practiceBack || _ctrl.backOverride == _blockRecoveryBack) {
+      _ctrl.backOverride = null;
+    }
+    if (mounted) {
+      setState(() {
+        _judge = null;
+        _generating = false;
+        if (_step == _SetupStep.recoveryCode) {
+          _step = _SetupStep.practice;
+        }
+      });
+    }
   }
 
   void _rebuild() {
@@ -225,7 +238,17 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
             _SetupStep.password => _passwordStep(),
             _SetupStep.confirm => _confirmStep(),
             _SetupStep.creating => _creatingStep(),
-            _SetupStep.recoveryCode => const <Widget>[],
+            _SetupStep.recoveryCode => [
+                  const PassBanner(
+                    icon: Icons.info_outline,
+                    text: '画面の保護によりリカバリーコードの表示を終了しました。設定画面から再発行できます。',
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    onPressed: _startPractice,
+                    child: const Text('次へ'),
+                  ),
+                ],
             _SetupStep.practice => _practiceStep(passState.busy),
           },
         ],
@@ -343,17 +366,20 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
           generating: _generating,
           onGenerate: () async {
             if (_generating) return;
+            final seq = ++_genSeq;
             setState(() {
               _generating = true;
               _error = null;
             });
             try {
               final pw = await ref.read(passChannelProvider).generatePassword();
-              if (mounted && pw.isNotEmpty) _password.setText(pw);
+              if (mounted && seq == _genSeq && _step == _SetupStep.password && pw.isNotEmpty) {
+                _password.setText(pw);
+              }
             } catch (e) {
-              if (mounted) setState(() => _error = passErrorMessage(e));
+              if (mounted && seq == _genSeq) setState(() => _error = passErrorMessage(e));
             } finally {
-              if (mounted) setState(() => _generating = false);
+              if (mounted && seq == _genSeq) setState(() => _generating = false);
             }
           },
         ),
@@ -364,9 +390,10 @@ class _PassSetupScreenState extends ConsumerState<PassSetupScreen> {
             key: const ValueKey('pass_setup_keypad'),
             buffer: _password,
             submitLabel: '次へ（確認入力）',
-            submitEnabled: _judge?.canRegister ?? false,
+            submitEnabled: !_generating && (_judge?.canRegister ?? false),
             onSubmit: () {
-              if (!(_judge?.canRegister ?? false)) return;
+              if (_generating || !(_judge?.canRegister ?? false)) return;
+              _genSeq++;
               _confirm.clear();
               setState(() => _step = _SetupStep.confirm);
             },

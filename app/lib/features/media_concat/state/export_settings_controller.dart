@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/platform/device_spec_channel.dart';
 import '../../../core/providers.dart';
 import '../../device_info/device_info_screen.dart';
 import '../../export_logs/export_logs_screen.dart';
@@ -22,6 +23,15 @@ class ExportSettingsController extends Notifier<ExportSettings> {
   @override
   ExportSettings build() {
     ref.onDispose(() => _persistTimer?.cancel());
+    ref.listen<AsyncValue<DeviceSpec>>(deviceSpecProvider, (_, next) {
+      final spec = next.asData?.value;
+      if (spec == null || !ref.mounted) return;
+      final range = state.resolveFpsRange(deviceSpec: spec);
+      final clamped = range.clampFps(state.fps);
+      if (clamped != state.fps) {
+        state = state.copyWith(fps: clamped);
+      }
+    });
     // The user's filename pattern survives app restarts (everything else starts fresh).
     Future.microtask(_restorePersistedFilenamePattern);
     // Forced defaults on fresh session: H.264 (MP4), Auto aspect ratio, FHD (1080p)
@@ -240,6 +250,7 @@ final activePredictedEncoderProvider = Provider<SelectedEncoder>((ref) {
     videoBitrateBps: settings.effectiveVideoBitrateBps(dims),
     deviceSpec: spec,
     forceSoftware: !settings.preferHardwareEncoder,
+    resolutionId: settings.resolutionPreset.id,
   );
 });
 

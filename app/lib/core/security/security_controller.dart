@@ -75,6 +75,7 @@ class SecurityState {
 ///   and engages the Security Lockdown screen.
 class SecurityController extends Notifier<SecurityState> {
   StreamSubscription<SecurityAuditProgressEvent>? _progressSub;
+  SecurityAuditCancelToken _cancelToken = SecurityAuditCancelToken();
   bool _disposed = false;
   int _auditEpoch = 0;
 
@@ -82,16 +83,23 @@ class SecurityController extends Notifier<SecurityState> {
   SecurityState build() {
     _disposed = false;
     _auditEpoch++;
+    _cancelToken = SecurityAuditCancelToken();
     _silentInFlight = null;
     _forcedInFlight = null;
     ref.onDispose(() {
       _disposed = true;
       _auditEpoch++;
+      _cancelToken.cancel();
       unawaited(_progressSub?.cancel());
       _progressSub = null;
     });
     Future.microtask(() => unawaited(runSilentCheck().catchError((_) => _abortedAuditReport('サイレント監査で予期しないエラーが発生しました'))));
-    return const SecurityState();
+    // Fail-closed until the initial native audit completes so startup auto-sync
+    // cannot transmit tokens on a compromised device while the audit is running.
+    return const SecurityState(
+      level: SecurityThreatLevel.warning,
+      cloudSyncBlocked: true,
+    );
   }
 
   static SecurityAuditReport _abortedAuditReport(String reason) =>
@@ -148,16 +156,41 @@ class SecurityController extends Notifier<SecurityState> {
   /// key store must not hold up the audit (the row is informational).
   Future<AuditSessionFacts> _sessionFacts() async {
     if (_disposed || !ref.mounted) return AuditSessionFacts.none;
-    try {
-      final session = await ref
-          .read(sessionStoreProvider)
-          .readSession()
-          .timeout(const Duration(seconds: 3));
-      if (session == null) return AuditSessionFacts.none;
-      return AuditSessionFacts(signedIn: true, deviceBound: session.deviceBound);
-    } catch (_) {
-      return AuditSessionFacts.none;
+    final token = _cancelToken;
+    final completer = Completer<AuditSessionFacts>();
+    Timer? timer;
+    late void Function() onCancel;
+
+    void finish(AuditSessionFacts facts) {
+      timer?.cancel();
+      timer = null;
+      token.removeListener(onCancel);
+      if (!completer.isCompleted) {
+        completer.complete(facts);
+      }
     }
+
+    onCancel = () => finish(AuditSessionFacts.none);
+    token.addListener(onCancel);
+    timer = Timer(const Duration(seconds: 3), () => finish(AuditSessionFacts.none));
+
+    try {
+      unawaited(
+        ref.read(sessionStoreProvider).readSession().then<void>(
+          (session) {
+            if (session == null) {
+              finish(AuditSessionFacts.none);
+            } else {
+              finish(AuditSessionFacts(signedIn: true, deviceBound: session.deviceBound));
+            }
+          },
+          onError: (Object _, StackTrace _) => finish(AuditSessionFacts.none),
+        ),
+      );
+    } catch (_) {
+      finish(AuditSessionFacts.none);
+    }
+    return completer.future;
   }
 
   Future<SecurityAuditReport> _runSilentCheck() async {
@@ -170,6 +203,7 @@ class SecurityController extends Notifier<SecurityState> {
           _abortedAuditReport('監査が既に進行中です');
     }
     final epoch = ++_auditEpoch;
+    final token = _cancelToken;
     final channel = ref.read(securityChannelProvider);
     final session = await _sessionFacts();
     if (_disposed || !ref.mounted || epoch != _auditEpoch || state.auditing) {
@@ -177,7 +211,10 @@ class SecurityController extends Notifier<SecurityState> {
     }
     SecurityAuditReport report;
     try {
-      report = await channel.runQuickSilentAudit(session: session);
+      report = await SecurityChannel.runWithCancelToken(
+        token,
+        () => channel.runQuickSilentAudit(session: session),
+      );
     } catch (e) {
       report = _abortedAuditReport('サイレント監査に失敗しました (${e.runtimeType})');
     }
@@ -206,6 +243,7 @@ class SecurityController extends Notifier<SecurityState> {
     }
 
     final epoch = ++_auditEpoch;
+    final token = _cancelToken;
     final channel = ref.read(securityChannelProvider);
     state = state.copyWith(
       auditing: true,
@@ -236,7 +274,10 @@ class SecurityController extends Notifier<SecurityState> {
       }
       SecurityAuditReport report;
       try {
-        report = await channel.runFullAudit(stepDelayMs: stepDelayMs, session: session);
+        report = await SecurityChannel.runWithCancelToken(
+          token,
+          () => channel.runFullAudit(stepDelayMs: stepDelayMs, session: session),
+        );
       } catch (e) {
         report = _abortedAuditReport('強制監査の実行に失敗しました (${e.runtimeType})');
       }
@@ -264,6 +305,23 @@ class SecurityController extends Notifier<SecurityState> {
         report.totalChecks > 0 ? report.totalChecks : SecuaZ1.layerCount;
 
     if (report.isCritical) {
+      // Immediately engage lockdown, cloud block, and token quarantine BEFORE awaiting
+      // storage/channel mitigations so no outbound traffic or epoch race can bypass them.
+      state = state.copyWith(
+        level: SecurityThreatLevel.critical,
+        auditing: false,
+        currentStepIndex: resolvedTotal,
+        totalSteps: resolvedTotal,
+        lastReport: report,
+        lockedDown: true,
+        cloudSyncBlocked: true,
+        tokensQuarantined: true,
+        mitigationSummary: const [
+          'クラウド通信およびトークン送信を完全遮断しました',
+          'アプリを安全なロックダウン状態へ移行しました',
+        ],
+      );
+
       // Layer 5 Active Intrusion Countermeasures:
       // 1. Quarantine & wipe cached session tokens so attacker cannot harvest JWT/Refresh tokens
       try {
@@ -273,34 +331,29 @@ class SecurityController extends Notifier<SecurityState> {
         mitigations.add('メモリ上の認証セッションを即時隔離しました（端末鍵ストレージ消去は保留）');
       }
 
-      if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
+      if (_disposed || !ref.mounted) return;
 
       // 2. Enforce OS FLAG_SECURE screen blackout / screenshot & screen-record block
-      var screenProtected = false;
+      var screenProtected = state.screenProtected;
       try {
         await channel.setScreenProtection(true);
         screenProtected = true;
         mitigations.add('画面キャプチャ・録画防止 (FLAG_SECURE) を強制有効化しました');
-      } catch (_) {}
+      } catch (_) {
+        screenProtected = false;
+      }
 
       // 3. Halt all outbound cloud sync / API requests
       mitigations.add('クラウド通信およびトークン送信を完全遮断しました');
       mitigations.add('アプリを安全なロックダウン状態へ移行しました');
 
-      if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
-      state = state.copyWith(
-        level: SecurityThreatLevel.critical,
-        auditing: false,
-        currentStepIndex: resolvedTotal,
-        totalSteps: resolvedTotal,
-        lastReport: report,
-        lockedDown: true,
-        cloudSyncBlocked: true,
-        screenProtected: screenProtected,
-        // Always signal token quarantine so in-memory auth state is invalidated even if storage wipe threw.
-        tokensQuarantined: true,
-        mitigationSummary: mitigations,
-      );
+      if (_disposed || !ref.mounted) return;
+      if (state.lockedDown && state.level == SecurityThreatLevel.critical) {
+        state = state.copyWith(
+          screenProtected: screenProtected,
+          mitigationSummary: mitigations,
+        );
+      }
       return;
     }
 
@@ -309,9 +362,11 @@ class SecurityController extends Notifier<SecurityState> {
       // Restrict cloud token traffic while preserving local offline media editing.
       // FLAG_SECURE stays off: blocking screenshots app-wide on rooted phones protects
       // nothing (no secret is on screen) and breaks normal use. Only lockdown sets it.
+      var nextScreenProtected = state.screenProtected;
       if (state.screenProtected) {
         try {
           await channel.setScreenProtection(false);
+          nextScreenProtected = false;
         } catch (_) {}
       }
       mitigations.add('クラウド同期・認証トークン送信を一時遮断しました');
@@ -326,7 +381,7 @@ class SecurityController extends Notifier<SecurityState> {
         lastReport: report,
         lockedDown: false,
         cloudSyncBlocked: true,
-        screenProtected: false,
+        screenProtected: nextScreenProtected,
         tokensQuarantined: false,
         mitigationSummary: mitigations,
       );
@@ -334,9 +389,11 @@ class SecurityController extends Notifier<SecurityState> {
     }
 
     // Safe environment
+    var nextScreenProtected = state.screenProtected;
     if (state.screenProtected) {
       try {
         await channel.setScreenProtection(false);
+        nextScreenProtected = false;
       } catch (_) {}
     }
     if (_disposed || !ref.mounted || epoch != _auditEpoch) return;
@@ -348,7 +405,7 @@ class SecurityController extends Notifier<SecurityState> {
       lastReport: report,
       lockedDown: false,
       cloudSyncBlocked: false,
-      screenProtected: false,
+      screenProtected: nextScreenProtected,
       tokensQuarantined: false,
       mitigationSummary: const [],
     );
