@@ -50,10 +50,16 @@ class CashDriveBrokerService : Service() {
 
         private const val MAX_PENDING_NONCES = 64
 
+        const val KEY_REQ_ID = "req_id"
+        const val KEY_KV_VALUE_BYTES = "kv_value_bytes"
+        const val KEY_KV_VALUE_FD = "kv_value_fd"
+        private const val INLINE_KV_BYTES_LIMIT = 128 * 1024
+
         private data class PendingSession(
             val entryId: String,
             val expiresAtElapsedMs: Long,
             val failureCapsuleEnabled: Boolean,
+            val epoch: Long,
         )
 
         private data class ActiveSession(
@@ -63,6 +69,8 @@ class CashDriveBrokerService : Service() {
             val deathRecipient: IBinder.DeathRecipient?,
         )
 
+        private val sessionLock = Any()
+        private val killEpoch = java.util.concurrent.atomic.AtomicLong(0L)
         private val rng = SecureRandom()
         private val pendingNonces = ConcurrentHashMap<String, PendingSession>()
         private val activeSessions = ConcurrentHashMap<String, ActiveSession>()
@@ -72,21 +80,30 @@ class CashDriveBrokerService : Service() {
         /** Issues a single-use 128-bit session nonce valid for 15 seconds. */
         fun issueLaunchNonce(entryId: String, failureCapsuleEnabled: Boolean): String {
             require(CashDriveGatePolicy.isValidEntryId(entryId))
-            val nowElapsed = android.os.SystemClock.elapsedRealtime()
-            pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
-            while (pendingNonces.size >= MAX_PENDING_NONCES) {
-                val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
-                    ?: break
-                pendingNonces.remove(oldestKey)
+            if (SecurityEngine.isCriticalLockdownActive()) {
+                throw SecurityException("CRITICAL_LOCKDOWN_ACTIVE")
             }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
             val bytes = ByteArray(16).also(rng::nextBytes)
             val nonce = bytes.joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
             bytes.fill(0)
-            pendingNonces[nonce] = PendingSession(
-                entryId = entryId,
-                expiresAtElapsedMs = nowElapsed + CashDriveGatePolicy.SESSION_NONCE_TTL_MS,
-                failureCapsuleEnabled = failureCapsuleEnabled,
-            )
+            synchronized(sessionLock) {
+                if (SecurityEngine.isCriticalLockdownActive()) {
+                    throw SecurityException("CRITICAL_LOCKDOWN_ACTIVE")
+                }
+                pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
+                while (pendingNonces.size >= MAX_PENDING_NONCES) {
+                    val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
+                        ?: break
+                    pendingNonces.remove(oldestKey)
+                }
+                pendingNonces[nonce] = PendingSession(
+                    entryId = entryId,
+                    expiresAtElapsedMs = nowElapsed + CashDriveGatePolicy.SESSION_NONCE_TTL_MS,
+                    failureCapsuleEnabled = failureCapsuleEnabled,
+                    epoch = killEpoch.get(),
+                )
+            }
             return nonce
         }
 
@@ -97,15 +114,46 @@ class CashDriveBrokerService : Service() {
 
         /** Secua Z2 L21 active kill-switch: instructs all connected `:cash_drive` runners to exit immediately. */
         fun terminateAllActiveRunners(reason: String) {
-            pendingNonces.clear()
-            for ((nonce, session) in activeSessions.entries.toList()) {
+            val snapshot: List<ActiveSession>
+            synchronized(sessionLock) {
+                killEpoch.incrementAndGet()
+                pendingNonces.clear()
+                snapshot = activeSessions.values.toList()
+                activeSessions.clear()
+            }
+            for (session in snapshot) {
                 runCatching {
                     val killMsg = Message.obtain(null, MSG_FORCE_TERMINATE).apply {
                         data = Bundle().apply { putString(KEY_REASON, reason) }
                     }
                     session.clientMessenger.send(killMsg)
                 }
-                activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+                unlinkSessionDeath(session)
+            }
+            notifyStateChanged()
+        }
+
+        /** Terminates any pending or active `:cash_drive` runners bound to [entryId] prior to wipe or snapshot import. */
+        fun terminateSessionsForEntry(entryId: String, reason: String) {
+            val snapshot: List<ActiveSession>
+            synchronized(sessionLock) {
+                pendingNonces.entries.removeIf { it.value.entryId == entryId }
+                val matchedKeys = activeSessions.entries
+                    .filter { it.value.entryId == entryId }
+                    .map { it.key }
+                snapshot = matchedKeys.mapNotNull { activeSessions.remove(it) }
+            }
+            for (session in snapshot) {
+                runCatching {
+                    val killMsg = Message.obtain(null, MSG_FORCE_TERMINATE).apply {
+                        data = Bundle().apply { putString(KEY_REASON, reason) }
+                    }
+                    session.clientMessenger.send(killMsg)
+                }
+                unlinkSessionDeath(session)
+            }
+            if (snapshot.isNotEmpty()) {
+                notifyStateChanged()
             }
         }
 
@@ -144,6 +192,79 @@ class CashDriveBrokerService : Service() {
         serviceMessenger = Messenger(workerHandler)
     }
 
+    private fun readKvValueFromBundle(data: Bundle): String? {
+        data.classLoader = android.os.ParcelFileDescriptor::class.java.classLoader
+        val pfd = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            data.getParcelable(KEY_KV_VALUE_FD, android.os.ParcelFileDescriptor::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            data.getParcelable(KEY_KV_VALUE_FD)
+        }
+        if (pfd != null) {
+            pfd.use { fd ->
+                val bos = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                val max = CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES
+                try {
+                    java.io.FileInputStream(fd.fileDescriptor).use { fis ->
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n
+                            if (total > max) return null
+                            bos.write(buf, 0, n)
+                        }
+                    }
+                } finally {
+                    buf.fill(0)
+                }
+                return String(bos.toByteArray(), Charsets.UTF_8)
+            }
+        }
+        val rawBytes = data.getByteArray(KEY_KV_VALUE_BYTES)
+        if (rawBytes != null) {
+            if (rawBytes.size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES) return null
+            return String(rawBytes, Charsets.UTF_8)
+        }
+        val str = data.getString(KEY_KV_VALUE, "").orEmpty()
+        if (str.length > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES ||
+            str.toByteArray(Charsets.UTF_8).size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES
+        ) {
+            return null
+        }
+        return str
+    }
+
+    private fun attachKvValueToBundle(bundle: Bundle, value: String?): android.os.ParcelFileDescriptor? {
+        if (value == null) return null
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= INLINE_KV_BYTES_LIMIT) {
+            bundle.putByteArray(KEY_KV_VALUE_BYTES, bytes)
+            return null
+        }
+        val pipe = android.os.ParcelFileDescriptor.createPipe()
+        val readEnd = pipe[0]
+        val writeEnd = pipe[1]
+        bundle.putParcelable(KEY_KV_VALUE_FD, readEnd)
+        Thread({
+            try {
+                android.os.ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { os ->
+                    os.write(bytes)
+                    os.flush()
+                }
+            } catch (_: Throwable) {
+            } finally {
+                bytes.fill(0)
+            }
+        }, "cashdrive-kv-pipe").apply {
+            isDaemon = true
+            start()
+        }
+        return readEnd
+    }
+
     private fun handleBrokerMessage(msg: Message) {
         if (msg.sendingUid != android.os.Process.myUid()) return
         val data = msg.peekData() ?: return
@@ -153,16 +274,22 @@ class CashDriveBrokerService : Service() {
         when (msg.what) {
             MSG_HANDSHAKE -> {
                 val entryId = data.getString(KEY_ENTRY_ID, "").orEmpty()
-                val pending = pendingNonces.remove(nonce)
                 val nowElapsed = android.os.SystemClock.elapsedRealtime()
                 val nowWall = System.currentTimeMillis()
-                if (pending != null &&
-                    replyTo != null &&
-                    pending.entryId == entryId &&
-                    pending.expiresAtElapsedMs >= nowElapsed
-                ) {
+                val pending = synchronized(sessionLock) {
+                    if (SecurityEngine.isCriticalLockdownActive()) {
+                        null
+                    } else {
+                        pendingNonces.remove(nonce)?.takeIf {
+                            it.entryId == entryId &&
+                                it.expiresAtElapsedMs >= nowElapsed &&
+                                it.epoch == killEpoch.get()
+                        }
+                    }
+                }
+                if (pending != null && replyTo != null) {
                     val deathRecipient = IBinder.DeathRecipient {
-                        activeSessions.remove(nonce)
+                        synchronized(sessionLock) { activeSessions.remove(nonce) }
                         notifyStateChanged()
                     }
                     val linked = runCatching {
@@ -186,11 +313,30 @@ class CashDriveBrokerService : Service() {
                         clientMessenger = replyTo,
                         deathRecipient = deathRecipient,
                     )
-                    activeSessions[nonce] = active
+                    val registered = synchronized(sessionLock) {
+                        if (pending.epoch == killEpoch.get() && !SecurityEngine.isCriticalLockdownActive()) {
+                            activeSessions[nonce] = active
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!registered) {
+                        unlinkSessionDeath(active)
+                        sendReply(
+                            replyTo,
+                            MSG_HANDSHAKE,
+                            Bundle().apply {
+                                putBoolean(KEY_OK, false)
+                                putString(KEY_ERROR, "SECURITY_LOCKDOWN_RACE")
+                            },
+                        )
+                        return
+                    }
                     try {
                         vaultStore.recordLaunchStart(entryId, nowWall)
                     } catch (_: Exception) {
-                        activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+                        synchronized(sessionLock) { activeSessions.remove(nonce) }?.let(::unlinkSessionDeath)
                         sendReply(
                             replyTo,
                             MSG_HANDSHAKE,
@@ -224,65 +370,59 @@ class CashDriveBrokerService : Service() {
             }
 
             MSG_KV_GET, MSG_KV_PUT, MSG_KV_DELETE -> {
-                val session = activeSessions[nonce]
+                val reqId = data.getLong(KEY_REQ_ID, -1L)
+                fun replyBundle(ok: Boolean, error: String? = null) = Bundle().apply {
+                    putLong(KEY_REQ_ID, reqId)
+                    putBoolean(KEY_OK, ok)
+                    if (error != null) putString(KEY_ERROR, error)
+                }
+                val session = synchronized(sessionLock) { activeSessions[nonce] }
                 if (session == null) {
-                    sendReply(replyTo, msg.what, Bundle().apply {
-                        putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, "SESSION_NOT_AUTHENTICATED")
-                    })
+                    sendReply(replyTo, msg.what, replyBundle(false, "SESSION_NOT_AUTHENTICATED"))
                     return
                 }
                 val key = data.getString(KEY_KV_KEY, "").orEmpty()
                 if (key.isEmpty() || key.length > 64 || !KV_KEY_REGEX.matches(key)) {
-                    sendReply(replyTo, msg.what, Bundle().apply {
-                        putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, "INVALID_KEY")
-                    })
+                    sendReply(replyTo, msg.what, replyBundle(false, "INVALID_KEY"))
                     return
                 }
                 try {
-                    val map = vaultStore.readEntryKv(session.entryId)
                     when (msg.what) {
-                        MSG_KV_GET -> sendReply(replyTo, msg.what, Bundle().apply {
-                            putBoolean(KEY_OK, true)
-                            putString(KEY_KV_VALUE, map[key])
-                        })
+                        MSG_KV_GET -> {
+                            val map = vaultStore.readEntryKv(session.entryId)
+                            val out = replyBundle(true)
+                            val readEnd = attachKvValueToBundle(out, map[key])
+                            try {
+                                sendReply(replyTo, msg.what, out)
+                            } finally {
+                                runCatching { readEnd?.close() }
+                            }
+                        }
                         MSG_KV_PUT -> {
-                            val value = data.getString(KEY_KV_VALUE, "").orEmpty()
-                            if (value.length > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES ||
-                                value.toByteArray(Charsets.UTF_8).size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES
-                            ) {
-                                sendReply(replyTo, msg.what, Bundle().apply {
-                                    putBoolean(KEY_OK, false)
-                                    putString(KEY_ERROR, "VALUE_TOO_LARGE")
-                                })
+                            val value = readKvValueFromBundle(data)
+                            if (value == null) {
+                                sendReply(replyTo, msg.what, replyBundle(false, "VALUE_TOO_LARGE"))
                                 return
                             }
-                            map[key] = value
-                            vaultStore.writeEntryKv(session.entryId, map)
-                            sendReply(replyTo, msg.what, Bundle().apply { putBoolean(KEY_OK, true) })
+                            vaultStore.mutateEntryKv(session.entryId) { map ->
+                                map[key] = value
+                                true
+                            }
+                            sendReply(replyTo, msg.what, replyBundle(true))
                         }
                         MSG_KV_DELETE -> {
-                            map.remove(key)
-                            vaultStore.writeEntryKv(session.entryId, map)
-                            sendReply(replyTo, msg.what, Bundle().apply { putBoolean(KEY_OK, true) })
+                            vaultStore.mutateEntryKv(session.entryId) { map ->
+                                map.remove(key) != null
+                            }
+                            sendReply(replyTo, msg.what, replyBundle(true))
                         }
                     }
                 } catch (_: SecurityException) {
-                    sendReply(replyTo, msg.what, Bundle().apply {
-                        putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, "KV_QUOTA_OR_SECURITY_ERROR")
-                    })
+                    sendReply(replyTo, msg.what, replyBundle(false, "KV_QUOTA_OR_SECURITY_ERROR"))
                 } catch (_: IllegalArgumentException) {
-                    sendReply(replyTo, msg.what, Bundle().apply {
-                        putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, "KV_LIMIT_EXCEEDED")
-                    })
+                    sendReply(replyTo, msg.what, replyBundle(false, "KV_LIMIT_EXCEEDED"))
                 } catch (_: Exception) {
-                    sendReply(replyTo, msg.what, Bundle().apply {
-                        putBoolean(KEY_OK, false)
-                        putString(KEY_ERROR, "KV_ERROR")
-                    })
+                    sendReply(replyTo, msg.what, replyBundle(false, "KV_ERROR"))
                 }
             }
 

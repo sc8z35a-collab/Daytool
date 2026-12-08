@@ -121,11 +121,11 @@ class SimQuarantineService : Service() {
                                         packed?.fill(0)
                                     }
                                 } else {
-                                    out.putBoolean(RESULT_VALID, true)
+                                    out.putBoolean(RESULT_VALID, false)
                                     out.putBoolean(RESULT_SIGNED_VERIFIED, false)
                                     out.putString(RESULT_SHA256, pre.sha256Hex)
                                     out.putInt(RESULT_SIZE_BYTES, pre.sizeBytes)
-                                    out.putString(RESULT_ERROR, "")
+                                    out.putString(RESULT_ERROR, "RUST_CODEC_UNAVAILABLE")
                                 }
                             } finally {
                                 raw.fill(0)
@@ -297,7 +297,11 @@ object SimQuarantineCoordinator {
             if (!valid) {
                 return Verdict(false, sha256 = remoteSha, sizeBytes = sizeBytes, error = err.ifEmpty { "QUARANTINE_REJECTED" })
             }
+            if (sbirBytes == null || sbirBytes.isEmpty()) {
+                return Verdict(false, sha256 = remoteSha, sizeBytes = sizeBytes, error = "MISSING_COMPILED_SBIR")
+            }
             if (sizeBytes != rawBytes.size || !SimBenchGatePolicy.constantTimeSha256Equals(localSha, remoteSha)) {
+                sbirBytes.fill(0)
                 return Verdict(false, sha256 = remoteSha, sizeBytes = sizeBytes, error = "SHA256_TOCTOU_MISMATCH")
             }
             Verdict(

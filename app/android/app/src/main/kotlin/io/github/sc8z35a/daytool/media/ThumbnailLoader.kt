@@ -144,6 +144,9 @@ class ThumbnailLoader(private val context: Context) {
     private fun decodeThumbnailBitmap(uriString: String, isVideo: Boolean, sizePx: Int): Bitmap? {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
+        if (isContentUri) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
+        }
 
         if (isContentUri && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
@@ -274,6 +277,7 @@ class ThumbnailLoader(private val context: Context) {
     }
 
     private fun openStream(uriString: String, uri: Uri, isContentUri: Boolean) = if (isContentUri) {
+        MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
         context.contentResolver.openInputStream(uri)
     } else {
         resolveSafeLocalFile(uriString, uri).takeIf { it.exists() }?.inputStream()

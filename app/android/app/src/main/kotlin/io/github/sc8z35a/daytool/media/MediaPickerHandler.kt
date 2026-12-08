@@ -469,6 +469,9 @@ class MediaPickerHandler(private val context: Context) {
     fun probeClipMetadata(uriString: String, mediaTypeHint: String?): Map<String, Any?> {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
+        if (isContentUri) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
+        }
 
         var displayName = uri.lastPathSegment ?: "media"
         var sizeBytes = 0L
@@ -571,6 +574,9 @@ class MediaPickerHandler(private val context: Context) {
     ): Map<String, Any> {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
+        if (isContentUri) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
+        }
 
         // 1. Direct local file path (`file://` or plain path)
         if (!isContentUri) {
@@ -802,6 +808,9 @@ class MediaPickerHandler(private val context: Context) {
     fun predecodeImageToFile(uriString: String, targetPath: String, maxDimension: Int?): Map<String, Any> {
         val uri = Uri.parse(uriString)
         val isContentUri = uri.scheme.equals("content", ignoreCase = true)
+        if (isContentUri) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
+        }
         val outFile = requireSafeStagingTarget(targetPath)
         outFile.parentFile?.mkdirs()
         val effectiveCap = (maxDimension?.takeIf { it > 0 } ?: MAX_PREDECODE_DIMENSION)
@@ -809,8 +818,8 @@ class MediaPickerHandler(private val context: Context) {
 
         // Secua Z2 L13 (Tier-1): attempt zero-privilege isolatedProcess pre-decode over read-only/write-only FDs first.
         val isoTmp = File(outFile.parentFile, "${outFile.name}.${System.nanoTime()}.iso.tmp")
+        var isolatedOutcome: MediaIsolationCoordinator.IsolatedJobOutcome? = null
         try {
-            var isolatedResult: android.os.Bundle? = null
             openReadOnlyPfd(uriString, uri, isContentUri)?.use { inPfd ->
                 ParcelFileDescriptor.open(
                     isoTmp,
@@ -818,7 +827,7 @@ class MediaPickerHandler(private val context: Context) {
                         ParcelFileDescriptor.MODE_TRUNCATE or
                         ParcelFileDescriptor.MODE_WRITE_ONLY,
                 ).use { outPfd ->
-                    isolatedResult = MediaIsolationCoordinator.runIsolatedJob(
+                    isolatedOutcome = MediaIsolationCoordinator.runIsolatedJobDetailed(
                         context = context,
                         what = MediaIsolatedWorkerService.MSG_PREDECODE_IMAGE,
                         inputFd = inPfd,
@@ -828,21 +837,35 @@ class MediaPickerHandler(private val context: Context) {
                 }
             }
             // Check size and rename only AFTER outPfd is closed so FUSE/sdcardfs metadata is flushed.
-            val isolated = isolatedResult
-            if (isolated != null && isoTmp.exists() && isoTmp.length() > 0L) {
+            val outcome = isolatedOutcome
+            if (outcome is MediaIsolationCoordinator.IsolatedJobOutcome.Success &&
+                isoTmp.exists() &&
+                isoTmp.length() > 0L
+            ) {
                 if (isoTmp.renameTo(outFile) || (outFile.delete() && isoTmp.renameTo(outFile))) {
                     return mapOf(
                         "path" to outFile.absolutePath,
-                        "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
-                        "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
+                        "width" to outcome.bundle.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
+                        "height" to outcome.bundle.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
                     )
                 }
             }
+            // Fail closed whenever the isolated worker crashed, timed out, or explicitly rejected the file.
+            if (outcome != null && !MediaIsolationCoordinator.shouldAllowInProcessFallback(outcome) &&
+                outcome !is MediaIsolationCoordinator.IsolatedJobOutcome.Success
+            ) {
+                throw SecurityException("隔離メディアワーカーが入力画像を拒否または異常終了しました ($outcome)")
+            }
+        } catch (se: SecurityException) {
+            throw se
         } catch (_: Throwable) {
-            // Fall back to in-process software ImageDecoder/BitmapFactory if OS blocks isolated bind.
+            // Fall back to in-process software ImageDecoder/BitmapFactory ONLY if isolated bind was unavailable.
         } finally {
             if (isoTmp.exists()) runCatching { isoTmp.delete() }
         }
+
+        // Enforce the same 128 MiB image ceiling on the BindUnavailable fallback path.
+        assertImageSizeWithinFallbackCap(uriString, uri, isContentUri)
 
         val bitmap: Bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = if (isContentUri) {
@@ -948,8 +971,22 @@ class MediaPickerHandler(private val context: Context) {
         }
     }
 
+    private fun assertImageSizeWithinFallbackCap(uriString: String, uri: Uri, isContentUri: Boolean) {
+        val capBytes = MediaIsolatedWorkerService.MAX_ISOLATED_IMAGE_BYTES.toLong()
+        val statSize = if (isContentUri) {
+            openReadOnlyPfd(uriString, uri, true)?.use { it.statSize } ?: -1L
+        } else {
+            val f = requireSafeLocalInputUri(uriString, uri)
+            if (f.exists()) f.length() else -1L
+        }
+        if (statSize > capBytes) {
+            throw SecurityException("画像サイズが上限 ($capBytes bytes) を超えているため処理を拒否しました")
+        }
+    }
+
     private fun openReadOnlyPfd(uriString: String, uri: Uri, isContentUri: Boolean): ParcelFileDescriptor? = try {
         if (isContentUri) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
             context.contentResolver.openFileDescriptor(uri, "r")
         } else {
             val safeFile = requireSafeLocalInputUri(uriString, uri)
@@ -959,11 +996,16 @@ class MediaPickerHandler(private val context: Context) {
                 null
             }
         }
+    } catch (se: SecurityException) {
+        throw se
     } catch (_: Throwable) {
         null
     }
 
     private fun probeUriLightweight(uri: Uri): Map<String, Any?>? {
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
+        }
         val mime = try {
             context.contentResolver.getType(uri) ?: ""
         } catch (_: Throwable) {
@@ -1017,35 +1059,95 @@ class MediaPickerHandler(private val context: Context) {
         sizeBytes: Long,
     ): Map<String, Any?> {
         // Secua Z2 L13 (Tier-1): probe untrusted container metadata in zero-privilege isolatedProcess first.
+        var allowFallback = false
         try {
-            openReadOnlyPfd(uriString, uri, isContentUri)?.use { inPfd ->
-                val isolated = MediaIsolationCoordinator.runIsolatedJob(
-                    context = context,
-                    what = MediaIsolatedWorkerService.MSG_PROBE_VIDEO,
-                    inputFd = inPfd,
-                )
-                if (isolated != null) {
-                    return mapOf(
-                        "uri" to uri.toString(),
-                        "displayName" to displayName,
-                        "mimeType" to mimeType,
-                        "mediaType" to "video",
-                        "sizeBytes" to sizeBytes,
-                        "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
-                        "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
-                        "durationMs" to isolated.getLong(MediaIsolatedWorkerService.RESULT_DURATION_MS, 0L),
-                        "hasAudio" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_HAS_AUDIO, false),
-                        "rotationDegrees" to isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0),
-                        "exifOrientation" to 1,
-                        "isHdr" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_IS_HDR, false),
-                        "colorTransfer" to 0,
-                        "colorStandard" to 0,
-                        "requiresImagePredecode" to false,
-                        "metadataProbed" to true,
-                    )
+            val pfd = openReadOnlyPfd(uriString, uri, isContentUri)
+            if (pfd != null) {
+                pfd.use { inPfd ->
+                    when (
+                        val outcome = MediaIsolationCoordinator.runIsolatedJobDetailed(
+                            context = context,
+                            what = MediaIsolatedWorkerService.MSG_PROBE_VIDEO,
+                            inputFd = inPfd,
+                        )
+                    ) {
+                        is MediaIsolationCoordinator.IsolatedJobOutcome.Success -> {
+                            val isolated = outcome.bundle
+                            return mapOf(
+                                "uri" to uri.toString(),
+                                "displayName" to displayName,
+                                "mimeType" to mimeType,
+                                "mediaType" to "video",
+                                "sizeBytes" to sizeBytes,
+                                "width" to isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0),
+                                "height" to isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0),
+                                "durationMs" to isolated.getLong(MediaIsolatedWorkerService.RESULT_DURATION_MS, 0L),
+                                "hasAudio" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_HAS_AUDIO, false),
+                                "rotationDegrees" to isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0),
+                                "exifOrientation" to 1,
+                                "isHdr" to isolated.getBoolean(MediaIsolatedWorkerService.RESULT_IS_HDR, false),
+                                "colorTransfer" to 0,
+                                "colorStandard" to 0,
+                                "requiresImagePredecode" to false,
+                                "metadataProbed" to true,
+                            )
+                        }
+                        is MediaIsolationCoordinator.IsolatedJobOutcome.BindUnavailable -> {
+                            allowFallback = true
+                        }
+                        else -> {
+                            // Fail closed: worker crashed, timed out, or rejected container — NEVER invoke
+                            // native MediaMetadataRetriever inside the privileged main process.
+                            return mapOf(
+                                "uri" to uri.toString(),
+                                "displayName" to displayName,
+                                "mimeType" to mimeType,
+                                "mediaType" to "video",
+                                "sizeBytes" to sizeBytes,
+                                "width" to 0,
+                                "height" to 0,
+                                "durationMs" to 0L,
+                                "hasAudio" to false,
+                                "rotationDegrees" to 0,
+                                "exifOrientation" to 1,
+                                "isHdr" to false,
+                                "colorTransfer" to 0,
+                                "colorStandard" to 0,
+                                "requiresImagePredecode" to false,
+                                "metadataProbed" to false,
+                            )
+                        }
+                    }
                 }
+            } else {
+                allowFallback = true
             }
-        } catch (_: Throwable) {}
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Throwable) {
+            allowFallback = false
+        }
+
+        if (!allowFallback) {
+            return mapOf(
+                "uri" to uri.toString(),
+                "displayName" to displayName,
+                "mimeType" to mimeType,
+                "mediaType" to "video",
+                "sizeBytes" to sizeBytes,
+                "width" to 0,
+                "height" to 0,
+                "durationMs" to 0L,
+                "hasAudio" to false,
+                "rotationDegrees" to 0,
+                "exifOrientation" to 1,
+                "isHdr" to false,
+                "colorTransfer" to 0,
+                "colorStandard" to 0,
+                "requiresImagePredecode" to false,
+                "metadataProbed" to false,
+            )
+        }
 
         var width = 0
         var height = 0
@@ -1059,6 +1161,7 @@ class MediaPickerHandler(private val context: Context) {
         val retriever = MediaMetadataRetriever()
         try {
             if (isContentUri) {
+                MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
                 retriever.setDataSource(context, uri)
             } else {
                 retriever.setDataSource(requireSafeLocalInputUri(uriString, uri).absolutePath)
@@ -1124,42 +1227,117 @@ class MediaPickerHandler(private val context: Context) {
         sizeBytes: Long,
     ): Map<String, Any?> {
         // Secua Z2 L13 (Tier-1): probe untrusted image EXIF/bounds in isolatedProcess first.
+        var allowFallback = false
         try {
-            openReadOnlyPfd(uriString, uri, isContentUri)?.use { inPfd ->
-                val isolated = MediaIsolationCoordinator.runIsolatedJob(
-                    context = context,
-                    what = MediaIsolatedWorkerService.MSG_PROBE_IMAGE,
-                    inputFd = inPfd,
-                )
-                if (isolated != null) {
-                    val w = isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0)
-                    val h = isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0)
-                    if (w > 0 && h > 0) {
-                        val orient = isolated.getInt(
-                            MediaIsolatedWorkerService.RESULT_EXIF_ORIENTATION,
-                            ExifInterface.ORIENTATION_NORMAL,
+            val pfd = openReadOnlyPfd(uriString, uri, isContentUri)
+            if (pfd != null) {
+                pfd.use { inPfd ->
+                    when (
+                        val outcome = MediaIsolationCoordinator.runIsolatedJobDetailed(
+                            context = context,
+                            what = MediaIsolatedWorkerService.MSG_PROBE_IMAGE,
+                            inputFd = inPfd,
                         )
-                        val rot = isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0)
-                        return mapOf(
-                            "uri" to uri.toString(),
-                            "displayName" to displayName,
-                            "mimeType" to mimeType,
-                            "mediaType" to "image",
-                            "sizeBytes" to sizeBytes,
-                            "width" to w,
-                            "height" to h,
-                            "durationMs" to 0,
-                            "hasAudio" to false,
-                            "rotationDegrees" to rot,
-                            "exifOrientation" to orient,
-                            "isHdr" to false,
-                            "requiresImagePredecode" to shouldPredecodeImage(displayName, mimeType, orient),
-                            "metadataProbed" to true,
-                        )
+                    ) {
+                        is MediaIsolationCoordinator.IsolatedJobOutcome.Success -> {
+                            val isolated = outcome.bundle
+                            val w = isolated.getInt(MediaIsolatedWorkerService.RESULT_WIDTH, 0)
+                            val h = isolated.getInt(MediaIsolatedWorkerService.RESULT_HEIGHT, 0)
+                            if (w > 0 && h > 0) {
+                                val orient = isolated.getInt(
+                                    MediaIsolatedWorkerService.RESULT_EXIF_ORIENTATION,
+                                    ExifInterface.ORIENTATION_NORMAL,
+                                )
+                                val rot = isolated.getInt(MediaIsolatedWorkerService.RESULT_ROTATION, 0)
+                                return mapOf(
+                                    "uri" to uri.toString(),
+                                    "displayName" to displayName,
+                                    "mimeType" to mimeType,
+                                    "mediaType" to "image",
+                                    "sizeBytes" to sizeBytes,
+                                    "width" to w,
+                                    "height" to h,
+                                    "durationMs" to 0,
+                                    "hasAudio" to false,
+                                    "rotationDegrees" to rot,
+                                    "exifOrientation" to orient,
+                                    "isHdr" to false,
+                                    "requiresImagePredecode" to shouldPredecodeImage(displayName, mimeType, orient),
+                                    "metadataProbed" to true,
+                                )
+                            }
+                        }
+                        is MediaIsolationCoordinator.IsolatedJobOutcome.BindUnavailable -> {
+                            allowFallback = true
+                        }
+                        else -> {
+                            // Fail closed: worker crashed, timed out, or rejected image — do not run
+                            // native BitmapFactory/ExifInterface/ImageDecoder in the privileged main process.
+                            return mapOf(
+                                "uri" to uri.toString(),
+                                "displayName" to displayName,
+                                "mimeType" to mimeType,
+                                "mediaType" to "image",
+                                "sizeBytes" to sizeBytes,
+                                "width" to 0,
+                                "height" to 0,
+                                "durationMs" to 0,
+                                "hasAudio" to false,
+                                "rotationDegrees" to 0,
+                                "exifOrientation" to ExifInterface.ORIENTATION_NORMAL,
+                                "isHdr" to false,
+                                "requiresImagePredecode" to false,
+                                "metadataProbed" to false,
+                            )
+                        }
                     }
                 }
+            } else {
+                allowFallback = true
             }
-        } catch (_: Throwable) {}
+        } catch (se: SecurityException) {
+            throw se
+        } catch (_: Throwable) {
+            allowFallback = false
+        }
+
+        if (!allowFallback) {
+            return mapOf(
+                "uri" to uri.toString(),
+                "displayName" to displayName,
+                "mimeType" to mimeType,
+                "mediaType" to "image",
+                "sizeBytes" to sizeBytes,
+                "width" to 0,
+                "height" to 0,
+                "durationMs" to 0,
+                "hasAudio" to false,
+                "rotationDegrees" to 0,
+                "exifOrientation" to ExifInterface.ORIENTATION_NORMAL,
+                "isHdr" to false,
+                "requiresImagePredecode" to false,
+                "metadataProbed" to false,
+            )
+        }
+
+        if (sizeBytes > MediaIsolatedWorkerService.MAX_ISOLATED_IMAGE_BYTES.toLong()) {
+            return mapOf(
+                "uri" to uri.toString(),
+                "displayName" to displayName,
+                "mimeType" to mimeType,
+                "mediaType" to "image",
+                "sizeBytes" to sizeBytes,
+                "width" to 0,
+                "height" to 0,
+                "durationMs" to 0,
+                "hasAudio" to false,
+                "rotationDegrees" to 0,
+                "exifOrientation" to ExifInterface.ORIENTATION_NORMAL,
+                "isHdr" to false,
+                "requiresImagePredecode" to false,
+                "metadataProbed" to false,
+            )
+        }
 
         var width = 0
         var height = 0
@@ -1187,6 +1365,7 @@ class MediaPickerHandler(private val context: Context) {
             decodeFallbackNeeded = true
             try {
                 val src = if (isContentUri) {
+                    MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
                     ImageDecoder.createSource(context.contentResolver, uri)
                 } else {
                     ImageDecoder.createSource(requireSafeLocalInputUri(uriString, uri))
@@ -1283,6 +1462,7 @@ class MediaPickerHandler(private val context: Context) {
     }
 
     private fun openInputStream(uriString: String, uri: Uri, isContentUri: Boolean) = if (isContentUri) {
+        MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
         context.contentResolver.openInputStream(uri)
     } else {
         requireSafeLocalInputUri(uriString, uri).takeIf { it.exists() }?.inputStream()

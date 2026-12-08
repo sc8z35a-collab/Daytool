@@ -50,6 +50,29 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal object ChannelNumberSanitizer {
+    fun safeIntFromNumber(raw: Number?, default: Int): Int {
+        if (raw == null) return default
+        if (raw is Double && !raw.isFinite()) return default
+        if (raw is Float && !raw.isFinite()) return default
+        return raw.toLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun safeNullableIntFromNumber(raw: Number?): Int? {
+        if (raw == null) return null
+        if (raw is Double && !raw.isFinite()) return null
+        if (raw is Float && !raw.isFinite()) return null
+        return raw.toLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    fun sanitizeVolume(raw: Number?, default: Float = 1f): Float {
+        if (raw == null) return default
+        val f = raw.toFloat()
+        if (!f.isFinite()) return default
+        return f.coerceIn(0f, 1f)
+    }
+}
+
 class MainActivity : FlutterActivity() {
 
     companion object {
@@ -68,15 +91,20 @@ class MainActivity : FlutterActivity() {
         private const val REQ_LEGACY_WRITE_PERMISSION = 43003
         private const val CLIPBOARD_AUTO_CLEAR_MS = 30_000L
 
-        internal fun safeIntArg(call: MethodCall, key: String, default: Int): Int {
-            val raw = call.argument<Any?>(key) as? Number ?: return default
-            return raw.toLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
-        }
+        internal fun safeIntFromNumber(raw: Number?, default: Int): Int =
+            ChannelNumberSanitizer.safeIntFromNumber(raw, default)
 
-        internal fun safeNullableIntArg(call: MethodCall, key: String): Int? {
-            val raw = call.argument<Any?>(key) as? Number ?: return null
-            return raw.toLong().coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong()).toInt()
-        }
+        internal fun safeNullableIntFromNumber(raw: Number?): Int? =
+            ChannelNumberSanitizer.safeNullableIntFromNumber(raw)
+
+        internal fun sanitizeVolume(raw: Number?, default: Float = 1f): Float =
+            ChannelNumberSanitizer.sanitizeVolume(raw, default)
+
+        internal fun safeIntArg(call: MethodCall, key: String, default: Int): Int =
+            ChannelNumberSanitizer.safeIntFromNumber(call.argument<Any?>(key) as? Number, default)
+
+        internal fun safeNullableIntArg(call: MethodCall, key: String): Int? =
+            ChannelNumberSanitizer.safeNullableIntFromNumber(call.argument<Any?>(key) as? Number)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -87,6 +115,21 @@ class MainActivity : FlutterActivity() {
     private val criticalLockdownActive = AtomicBoolean(false)
     private val registeredMethodChannels = mutableListOf<MethodChannel>()
     private val registeredEventChannels = mutableListOf<EventChannel>()
+
+    /** Dispatches blocking diagnostic file I/O (FileLock + fsync) off the Android main thread. */
+    private fun recordNonFatalAsync(tag: String, throwable: Throwable) {
+        val appCtx = applicationContext
+        if (scope.isActive) {
+            scope.launch(Dispatchers.IO) {
+                CrashRecorder.recordNonFatal(appCtx, tag, throwable)
+            }
+        } else {
+            Thread { CrashRecorder.recordNonFatal(appCtx, tag, throwable) }.apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
 
     /** Guarantees a MethodChannel.Result is replied to at most once on the main thread. */
     private fun MethodChannel.Result.singleShot(): MethodChannel.Result {
@@ -133,6 +176,44 @@ class MainActivity : FlutterActivity() {
             } catch (_: Throwable) {}
         }
         registeredEventChannels.clear()
+    }
+
+    private fun cleanupEngineCallbacksAndPending() {
+        if (::securityEngine.isInitialized) {
+            securityEngine.onCriticalDetected = null
+            securityEngine.onNonCriticalResolved = null
+        }
+        exportEventSink = null
+        val ownedExportCb = exportEventCallback
+        if (ownedExportCb != null && ExportForegroundService.onEventCallback === ownedExportCb) {
+            ExportForegroundService.onEventCallback = null
+        }
+        exportEventCallback = null
+        securityEventSink = null
+        pendingPickerResult?.let {
+            try {
+                it.error("ENGINE_DETACHED", "画面接続が再初期化されました", null)
+            } catch (_: Throwable) {}
+        }
+        pendingPickerResult = null
+        pendingPermissionResult?.let {
+            try {
+                it.success(false)
+            } catch (_: Throwable) {}
+        }
+        pendingPermissionResult = null
+        pendingNotifPermissionResult?.let {
+            try {
+                it.success(false)
+            } catch (_: Throwable) {}
+        }
+        pendingNotifPermissionResult = null
+        pendingLegacyPermission?.let {
+            try {
+                it.onDenied()
+            } catch (_: Throwable) {}
+        }
+        pendingLegacyPermission = null
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -195,7 +276,7 @@ class MainActivity : FlutterActivity() {
             )
         } catch (t: Throwable) {
             pendingLegacyPermission = null
-            CrashRecorder.recordNonFatal(applicationContext, "legacy_write_permission_request_error", t)
+            recordNonFatalAsync("legacy_write_permission_request_error", t)
             onDenied()
         }
         return true
@@ -214,15 +295,20 @@ class MainActivity : FlutterActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         detachRegisteredChannels()
+        cleanupEngineCallbacksAndPending()
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         detachRegisteredChannels()
+        cleanupEngineCallbacksAndPending()
         CrashRecorder.installUncaughtExceptionHandler(applicationContext)
         SecurityEngine.applyTapjackingDefense(this)
         SecurityEngine.applyOverlayHiding(this)
+        if (criticalLockdownActive.get() || SecurityEngine.isCriticalLockdownActive()) {
+            SecurityEngine.setScreenProtection(this, true, owner = "lockdown")
+        }
         SecurityEngine.refreshActivityWindowState(this)
 
         deviceSpecProber = DeviceSpecProber(applicationContext)
@@ -242,18 +328,38 @@ class MainActivity : FlutterActivity() {
         passHandler = PassVaultChannelHandler(this, messenger, flutterEngine.renderer, securityEngine)
         securityEngine.onCriticalDetected = { reason ->
             criticalLockdownActive.set(true)
-            runOnUiThread {
-                if (isDestroyed || isFinishing) return@runOnUiThread
-                SecurityEngine.setScreenProtection(this, true)
+            SecurityEngine.latchCriticalLockdown()
+            // Lock PASS synchronously on the detecting thread before hopping to the UI looper
+            // so native vault keys are zeroized immediately regardless of main-thread contention.
+            try {
                 passHandler?.forceLockNow("security_lockdown:$reason")
-                itizuHandler?.onCriticalSecurityDetected(reason)
-                cashDriveHandler?.forceTerminateForSecurityLockdown(reason)
-                ssManganHandler?.forceTerminateForSecurityLockdown(reason)
-                simBenchHandler?.forceTerminateForSecurityLockdown(reason)
+            } catch (_: Throwable) {}
+            runOnUiThread {
+                if (!isDestroyed) {
+                    SecurityEngine.setScreenProtection(this, true, owner = "lockdown")
+                }
+                // Always complete native lockdown for every isolated subsystem even while finishing.
+                try {
+                    passHandler?.forceLockNow("security_lockdown:$reason")
+                } catch (_: Throwable) {}
+                try {
+                    itizuHandler?.onCriticalSecurityDetected(reason)
+                } catch (_: Throwable) {}
+                try {
+                    cashDriveHandler?.forceTerminateForSecurityLockdown(reason)
+                } catch (_: Throwable) {}
+                try {
+                    ssManganHandler?.forceTerminateForSecurityLockdown(reason)
+                } catch (_: Throwable) {}
+                try {
+                    simBenchHandler?.forceTerminateForSecurityLockdown(reason)
+                } catch (_: Throwable) {}
             }
         }
         securityEngine.onNonCriticalResolved = {
-            criticalLockdownActive.set(false)
+            if (!SecurityEngine.isCriticalLockdownActive()) {
+                criticalLockdownActive.set(false)
+            }
         }
 
         // 0b. Rocin'Time v1.0 (10-year fixed digital time capsule)
@@ -305,6 +411,7 @@ class MainActivity : FlutterActivity() {
                             val data = withContext(Dispatchers.IO) { deviceSpecProber.probe() }
                             result.success(data)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("PROBE_FAILED", t.message, null)
@@ -336,7 +443,7 @@ class MainActivity : FlutterActivity() {
                         result.error("PICKER_UNAVAILABLE", "ファイル選択アプリが見つかりません", null)
                     } catch (e: Throwable) {
                         pendingPickerResult = null
-                        CrashRecorder.recordNonFatal(applicationContext, "media_picker_launch_failed", e)
+                        recordNonFatalAsync("media_picker_launch_failed", e)
                         result.error("PICKER_LAUNCH_FAILED", e.message, null)
                     }
                 }
@@ -357,7 +464,7 @@ class MainActivity : FlutterActivity() {
                         result.error("PICKER_UNAVAILABLE", "フォルダ選択アプリが見つかりません", null)
                     } catch (e: Throwable) {
                         pendingPickerResult = null
-                        CrashRecorder.recordNonFatal(applicationContext, "media_picker_launch_failed", e)
+                        recordNonFatalAsync("media_picker_launch_failed", e)
                         result.error("PICKER_LAUNCH_FAILED", e.message, null)
                     }
                 }
@@ -372,6 +479,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(page)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("IMPORT_SESSION_ERROR", t.message, null)
@@ -380,8 +488,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "closeImportSession" -> {
                     val sessionId = call.argument<String>("sessionId") ?: ""
-                    mediaPickerHandler.closeImportSession(sessionId)
-                    result.success(null)
+                    try {
+                        mediaPickerHandler.closeImportSession(sessionId)
+                        result.success(null)
+                    } catch (t: Throwable) {
+                        result.error("IMPORT_SESSION_ERROR", t.message, null)
+                    }
                 }
                 "requestMediaPermissions" -> {
                     handleMediaPermissionRequest(result)
@@ -394,6 +506,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(buckets)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("MEDIASTORE_ERROR", t.message, null)
@@ -412,6 +525,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(page)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("MEDIASTORE_ERROR", t.message, null)
@@ -428,6 +542,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(meta)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("PROBE_CLIP_FAILED", t.message, null)
@@ -445,6 +560,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(info)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("PREDECODE_FAILED", t.message, null)
@@ -472,6 +588,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(info)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("PREPARE_INPUT_FAILED", t.message, null)
@@ -489,6 +606,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(bytes)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("THUMBNAIL_FAILED", t.message, null)
@@ -501,6 +619,7 @@ class MainActivity : FlutterActivity() {
                             withContext(Dispatchers.IO) { thumbnailLoader.clearCache() }
                             result.success(null)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("THUMBNAIL_CACHE_FAILED", t.message, null)
@@ -524,71 +643,98 @@ class MainActivity : FlutterActivity() {
                     val progress = safeIntArg(call, "progress", 0)
                     val elapsedSec = safeIntArg(call, "elapsedSec", 0)
                     scope.launch {
-                        if (!isActivityResumed) {
-                            val waiter = CompletableDeferred<Unit>()
-                            synchronized(resumeWaitersLock) {
-                                if (!isActivityResumed) {
-                                    resumeWaiters.add(waiter)
-                                } else {
-                                    waiter.complete(Unit)
-                                }
-                            }
-                            try {
-                                withTimeoutOrNull(800L) { waiter.await() }
-                            } finally {
+                        try {
+                            if (!isActivityResumed) {
+                                val waiter = CompletableDeferred<Unit>()
                                 synchronized(resumeWaitersLock) {
-                                    resumeWaiters.remove(waiter)
+                                    if (!isActivityResumed) {
+                                        resumeWaiters.add(waiter)
+                                    } else {
+                                        waiter.complete(Unit)
+                                    }
+                                }
+                                try {
+                                    withTimeoutOrNull(800L) { waiter.await() }
+                                } finally {
+                                    synchronized(resumeWaitersLock) {
+                                        resumeWaiters.remove(waiter)
+                                    }
                                 }
                             }
-                        }
-                        if (!isActivityResumed) {
-                            withContext(Dispatchers.IO) {
-                                CrashRecorder.recordExportStage(
-                                    applicationContext,
-                                    "fgs_fallback",
-                                    "activity_not_resumed",
-                                )
+                            if (!isActivityResumed) {
+                                withContext(Dispatchers.IO) {
+                                    CrashRecorder.recordExportStage(
+                                        applicationContext,
+                                        "fgs_fallback",
+                                        "activity_not_resumed",
+                                    )
+                                }
+                                result.success(false)
+                                return@launch
                             }
-                            result.success(false)
-                            return@launch
+                            val started = ExportForegroundService.startSafely(
+                                context = applicationContext,
+                                title = title,
+                                subtitle = subtitle,
+                                progress = progress,
+                                elapsedSec = elapsedSec,
+                            )
+                            result.success(started)
+                        } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
+                            throw e
+                        } catch (t: Throwable) {
+                            result.error("EXPORT_SERVICE_FAILED", t.message, null)
                         }
-                        val started = ExportForegroundService.startSafely(
-                            context = applicationContext,
-                            title = title,
-                            subtitle = subtitle,
-                            progress = progress,
-                            elapsedSec = elapsedSec,
-                        )
-                        result.success(started)
                     }
                 }
                 "updateForegroundExport" -> {
-                    ExportForegroundService.updateNotificationSafely(
-                        context = applicationContext,
-                        title = call.argument<String>("title") ?: "DAYTOOL 書き出し中",
-                        subtitle = call.argument<String>("subtitle") ?: "",
-                        progress = safeIntArg(call, "progress", 0),
-                        elapsedSec = safeIntArg(call, "elapsedSec", 0),
-                    )
-                    result.success(true)
+                    try {
+                        ExportForegroundService.updateNotificationSafely(
+                            context = applicationContext,
+                            title = call.argument<String>("title") ?: "DAYTOOL 書き出し中",
+                            subtitle = call.argument<String>("subtitle") ?: "",
+                            progress = safeIntArg(call, "progress", 0),
+                            elapsedSec = safeIntArg(call, "elapsedSec", 0),
+                        )
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("EXPORT_SERVICE_FAILED", t.message, null)
+                    }
                 }
                 "stopForegroundExport" -> {
-                    ExportForegroundService.stopSafely(applicationContext)
-                    result.success(true)
+                    try {
+                        ExportForegroundService.stopSafely(applicationContext)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("EXPORT_SERVICE_FAILED", t.message, null)
+                    }
                 }
                 "notifyExportFinished" -> {
-                    val title = call.argument<String>("title") ?: "DAYTOOL 書き出し完了"
-                    val body = call.argument<String>("body") ?: ""
-                    ExportForegroundService.notifyExportFinishedSafely(applicationContext, title, body)
-                    result.success(true)
+                    try {
+                        val title = call.argument<String>("title") ?: "DAYTOOL 書き出し完了"
+                        val body = call.argument<String>("body") ?: ""
+                        ExportForegroundService.notifyExportFinishedSafely(applicationContext, title, body)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("EXPORT_SERVICE_FAILED", t.message, null)
+                    }
                 }
                 "moveTaskToBack" -> {
-                    moveTaskToBack(true)
-                    result.success(true)
+                    try {
+                        moveTaskToBack(true)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("ACTIVITY_ERROR", t.message, null)
+                    }
                 }
                 "finishActivity" -> {
-                    finish()
-                    result.success(true)
+                    try {
+                        finish()
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("ACTIVITY_ERROR", t.message, null)
+                    }
                 }
                 "ensureLegacyWritePermission" -> {
                     // Asked before an export starts so a denial never wastes the encode.
@@ -610,6 +756,7 @@ class MainActivity : FlutterActivity() {
                                 }
                                 result.success(saved)
                             } catch (e: CancellationException) {
+                                result.error("CANCELLED", "操作がキャンセルされました", null)
                                 throw e
                             } catch (t: Throwable) {
                                 result.error("MEDIASTORE_SAVE_FAILED", t.message, null)
@@ -693,6 +840,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(data)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -707,6 +855,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -721,6 +870,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -736,6 +886,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -752,6 +903,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -769,6 +921,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DIAGNOSTICS_FAILED", t.message, null)
@@ -799,6 +952,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(report)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("SECURITY_AUDIT_FAILED", t.message, null)
@@ -814,6 +968,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(report)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("SECURITY_AUDIT_FAILED", t.message, null)
@@ -828,6 +983,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(posture)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("SECURITY_POSTURE_FAILED", t.message, null)
@@ -836,8 +992,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "setScreenProtection" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false
-                    val effectiveEnabled = enabled || criticalLockdownActive.get()
-                    SecurityEngine.setScreenProtection(this, effectiveEnabled)
+                    val effectiveEnabled = enabled ||
+                        criticalLockdownActive.get() ||
+                        SecurityEngine.isCriticalLockdownActive()
+                    SecurityEngine.setScreenProtection(this, effectiveEnabled, owner = "main")
                     result.success(true)
                 }
                 "getDeviceBindingPublicKey" -> {
@@ -848,6 +1006,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(key)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DEVICE_KEY_FAILED", t.message, null)
@@ -863,6 +1022,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(signature)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("SIGN_PROOF_FAILED", t.message, null)
@@ -891,6 +1051,14 @@ class MainActivity : FlutterActivity() {
                 }
                 "computeIntegrityHmac" -> {
                     val payload = call.argument<String>("payload") ?: ""
+                    if (payload.length > SecurityEngine.MAX_CHANNEL_HMAC_PAYLOAD_CHARS) {
+                        result.error("HMAC_PAYLOAD_TOO_LARGE", "Payload exceeds maximum allowed size", null)
+                        return@setMethodCallHandler
+                    }
+                    if (SecurityEngine.isReservedInternalHmacPayload(payload, packageName)) {
+                        result.error("HMAC_DOMAIN_FORBIDDEN", "Reserved internal HMAC domain is forbidden", null)
+                        return@setMethodCallHandler
+                    }
                     scope.launch {
                         try {
                             val mac = withContext(Dispatchers.IO) {
@@ -898,6 +1066,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(mac)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("HMAC_SIGN_FAILED", t.message, null)
@@ -907,6 +1076,14 @@ class MainActivity : FlutterActivity() {
                 "verifyIntegrityHmac" -> {
                     val payload = call.argument<String>("payload") ?: ""
                     val expectedHex = call.argument<String>("expectedHex") ?: ""
+                    if (payload.length > SecurityEngine.MAX_CHANNEL_HMAC_PAYLOAD_CHARS || expectedHex.length > 256) {
+                        result.error("HMAC_PAYLOAD_TOO_LARGE", "Payload exceeds maximum allowed size", null)
+                        return@setMethodCallHandler
+                    }
+                    if (SecurityEngine.isReservedInternalHmacPayload(payload, packageName)) {
+                        result.error("HMAC_DOMAIN_FORBIDDEN", "Reserved internal HMAC domain is forbidden", null)
+                        return@setMethodCallHandler
+                    }
                     scope.launch {
                         try {
                             val ok = withContext(Dispatchers.IO) {
@@ -914,6 +1091,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(ok)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("HMAC_VERIFY_FAILED", t.message, null)
@@ -936,6 +1114,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(proof)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DPOP_SIGN_FAILED", t.message, null)
@@ -956,6 +1135,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(chain)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("ATTESTATION_EXPORT_FAILED", t.message, null)
@@ -971,6 +1151,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(token)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("PLAY_INTEGRITY_FAILED", t.message, null)
@@ -987,6 +1168,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(derived)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("DERIVE_SUBKEY_FAILED", t.message, null)
@@ -1010,6 +1192,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(entry)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("AUDIT_APPEND_FAILED", t.message, null)
@@ -1024,6 +1207,7 @@ class MainActivity : FlutterActivity() {
                             }
                             result.success(report)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("AUDIT_VERIFY_FAILED", t.message, null)
@@ -1070,9 +1254,10 @@ class MainActivity : FlutterActivity() {
                                 }
                                 result.success(saved)
                             } catch (e: CancellationException) {
+                                result.error("CANCELLED", "操作がキャンセルされました", null)
                                 throw e
                             } catch (t: Throwable) {
-                                CrashRecorder.recordNonFatal(applicationContext, "plugin_zip_save_failed", t)
+                                recordNonFatalAsync("plugin_zip_save_failed", t)
                                 result.error("PLUGIN_SAVE_FAILED", t.message, null)
                             }
                         }
@@ -1113,11 +1298,12 @@ class MainActivity : FlutterActivity() {
                             startActivity(chooser)
                             result.success(true)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (e: ActivityNotFoundException) {
                             result.error("NO_SHARE_TARGET", "共有できるアプリが見つかりません", null)
                         } catch (t: Throwable) {
-                            CrashRecorder.recordNonFatal(applicationContext, "plugin_zip_share_failed", t)
+                            recordNonFatalAsync("plugin_zip_share_failed", t)
                             result.error("PLUGIN_SHARE_FAILED", t.message, null)
                         }
                     }
@@ -1142,6 +1328,7 @@ class MainActivity : FlutterActivity() {
                             val info = manager.open(uri)
                             result.success(info)
                         } catch (e: CancellationException) {
+                            result.error("CANCELLED", "操作がキャンセルされました", null)
                             throw e
                         } catch (t: Throwable) {
                             result.error("VIDEO_OPEN_FAILED", t.message, null)
@@ -1149,41 +1336,69 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "play" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    manager.play(id)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        manager.play(id)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "pause" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    manager.pause(id)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        manager.pause(id)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "seekTo" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    val positionMs = safeIntArg(call, "positionMs", 0)
-                    manager.seekTo(id, positionMs)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        val positionMs = safeIntArg(call, "positionMs", 0)
+                        manager.seekTo(id, positionMs)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "setVolume" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1f
-                    manager.setVolume(id, volume)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        val volume = sanitizeVolume(call.argument<Number>("volume"), 1f)
+                        manager.setVolume(id, volume)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "setLooping" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    val looping = call.argument<Boolean>("looping") ?: false
-                    manager.setLooping(id, looping)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        val looping = call.argument<Boolean>("looping") ?: false
+                        manager.setLooping(id, looping)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "getStatus" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    result.success(manager.getStatus(id))
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        result.success(manager.getStatus(id))
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 "dispose" -> {
-                    val id = call.argument<Number>("textureId")?.toLong() ?: -1L
-                    manager.dispose(id)
-                    result.success(true)
+                    try {
+                        val id = call.argument<Number>("textureId")?.toLong() ?: -1L
+                        manager.dispose(id)
+                        result.success(true)
+                    } catch (t: Throwable) {
+                        result.error("VIDEO_CONTROL_FAILED", t.message, null)
+                    }
                 }
                 else -> result.notImplemented()
             }
@@ -1228,7 +1443,7 @@ class MainActivity : FlutterActivity() {
             ActivityCompat.requestPermissions(this, requestPerms, REQ_MEDIA_PERMISSIONS)
         } catch (t: Throwable) {
             pendingPermissionResult = null
-            CrashRecorder.recordNonFatal(applicationContext, "media_permission_request_error", t)
+            recordNonFatalAsync("media_permission_request_error", t)
             result.success(false)
         }
     }
@@ -1259,7 +1474,7 @@ class MainActivity : FlutterActivity() {
             )
         } catch (t: Throwable) {
             pendingNotifPermissionResult = null
-            CrashRecorder.recordNonFatal(applicationContext, "notif_permission_request_error", t)
+            recordNonFatalAsync("notif_permission_request_error", t)
             result.success(false)
         }
     }
@@ -1296,6 +1511,7 @@ class MainActivity : FlutterActivity() {
                     }
                     callback.success(res)
                 } catch (e: CancellationException) {
+                    callback.error("CANCELLED", "操作がキャンセルされました", null)
                     throw e
                 } catch (t: Throwable) {
                     callback.error("PICKER_PARSE_FAILED", t.message, null)
@@ -1333,7 +1549,11 @@ class MainActivity : FlutterActivity() {
             pendingLegacyPermission = null
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             if (pending != null) {
-                if (granted) pending.onGranted() else pending.onDenied()
+                if (granted && !isDestroyed && !isFinishing && scope.isActive) {
+                    pending.onGranted()
+                } else {
+                    pending.onDenied()
+                }
             }
         }
     }
@@ -1348,6 +1568,9 @@ class MainActivity : FlutterActivity() {
         isActivityResumed = true
         SecurityEngine.applyTapjackingDefense(this)
         SecurityEngine.applyOverlayHiding(this)
+        if (criticalLockdownActive.get() || SecurityEngine.isCriticalLockdownActive()) {
+            SecurityEngine.setScreenProtection(this, true, owner = "lockdown")
+        }
         SecurityEngine.refreshActivityWindowState(this)
         val toComplete = synchronized(resumeWaitersLock) {
             val copy = resumeWaiters.toList()
@@ -1413,37 +1636,7 @@ class MainActivity : FlutterActivity() {
             copy
         }
         toCancel.forEach { it.cancel() }
-        pendingPickerResult?.let {
-            try {
-                it.error("ACTIVITY_DESTROYED", "画面が終了しました", null)
-            } catch (_: Throwable) {}
-        }
-        pendingPickerResult = null
-        pendingPermissionResult?.let {
-            try {
-                it.success(false)
-            } catch (_: Throwable) {}
-        }
-        pendingPermissionResult = null
-        pendingNotifPermissionResult?.let {
-            try {
-                it.success(false)
-            } catch (_: Throwable) {}
-        }
-        pendingNotifPermissionResult = null
-        pendingLegacyPermission?.let {
-            try {
-                it.onDenied()
-            } catch (_: Throwable) {}
-        }
-        pendingLegacyPermission = null
-        exportEventSink = null
-        val ownedExportCb = exportEventCallback
-        if (ownedExportCb != null && ExportForegroundService.onEventCallback === ownedExportCb) {
-            ExportForegroundService.onEventCallback = null
-        }
-        exportEventCallback = null
-        securityEventSink = null
+        cleanupEngineCallbacksAndPending()
         videoPlayerManager?.disposeAll()
         videoPlayerManager = null
         scope.cancel()

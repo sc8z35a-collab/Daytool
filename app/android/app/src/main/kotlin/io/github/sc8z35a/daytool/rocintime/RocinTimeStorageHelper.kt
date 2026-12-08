@@ -30,7 +30,9 @@ class RocinTimeStorageHelper(private val context: Context) {
     companion object {
         const val WORK_DIR_NAME = "rocintime_work"
         const val SAFETY_FREE_MARGIN_BYTES: Long = 1024L * 1024L * 1024L // 1 GiB
+        const val MAX_LEAF_UTF8_BYTES = 180
         private const val IO_BUF_SIZE = 256 * 1024
+        private const val SPACE_RECHECK_INTERVAL_BYTES = 16L * 1024L * 1024L
         private val SAFE_SUBFOLDER_SEG = Regex("^[A-Za-z0-9._\\-]{1,64}$")
 
         internal fun computeRequiredFreeBytes(estimatedCapsuleBytes: Long): Long {
@@ -53,12 +55,24 @@ class RocinTimeStorageHelper(private val context: Context) {
             }
         }
 
-        private fun safeTruncateChars(s: String, maxChars: Int): String {
-            if (maxChars <= 0 || s.isEmpty()) return ""
-            if (s.length <= maxChars) return s
-            var cut = maxChars
-            if (cut > 0 && Character.isHighSurrogate(s[cut - 1])) cut--
-            return s.substring(0, cut)
+        /** Surrogate-pair and UTF-8 multi-byte safe truncation so filenames never exceed filesystem NAME_MAX (255 bytes). */
+        internal fun truncateUtf8Bytes(s: String, maxBytes: Int): String {
+            if (maxBytes <= 0 || s.isEmpty()) return ""
+            var byteCount = 0
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                val cpBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (byteCount + cpBytes > maxBytes) break
+                byteCount += cpBytes
+                i += Character.charCount(cp)
+            }
+            return s.substring(0, i)
         }
 
         internal fun sanitizeLeafName(raw: String): String {
@@ -70,11 +84,22 @@ class RocinTimeStorageHelper(private val context: Context) {
                 .trimStart('.')
                 .trimEnd('.')
             if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "capsule_item"
-            if (cleaned.length <= 120) return cleaned
+            if (cleaned.length <= 120 && cleaned.toByteArray(Charsets.UTF_8).size <= MAX_LEAF_UTF8_BYTES) return cleaned
             val dot = cleaned.lastIndexOf('.')
-            val ext = if (dot > 0 && cleaned.length - dot in 2..12) cleaned.substring(dot) else ""
-            val stemMax = (120 - ext.length).coerceAtLeast(1)
-            val stem = safeTruncateChars(if (ext.isNotEmpty()) cleaned.substring(0, dot) else cleaned, stemMax).trimEnd('.')
+            val rawExt = if (dot > 0 && cleaned.length - dot in 2..12) cleaned.substring(dot) else ""
+            val ext = if (rawExt.toByteArray(Charsets.UTF_8).size <= 32) rawExt else ""
+            val extBytes = ext.toByteArray(Charsets.UTF_8).size
+            val stemSource = if (ext.isNotEmpty()) cleaned.substring(0, dot) else cleaned
+            val stemMaxChars = (120 - ext.length).coerceAtLeast(1)
+            val stemMaxBytes = (MAX_LEAF_UTF8_BYTES - extBytes).coerceAtLeast(1)
+            val charTrimmed = if (stemSource.length > stemMaxChars) {
+                var cut = stemMaxChars
+                if (cut > 0 && Character.isHighSurrogate(stemSource[cut - 1])) cut--
+                stemSource.substring(0, cut)
+            } else {
+                stemSource
+            }
+            val stem = truncateUtf8Bytes(charTrimmed, stemMaxBytes).trimEnd('.')
             val combined = (stem.ifEmpty { "capsule_item" } + ext).trimEnd('.')
             return combined.ifEmpty { "capsule_item" }
         }
@@ -89,15 +114,33 @@ class RocinTimeStorageHelper(private val context: Context) {
 
         internal fun isForbiddenInternalAuthority(authority: String?, ownPackage: String): Boolean {
             if (authority.isNullOrBlank()) return true
-            val authLower = authority.trim().lowercase(Locale.ROOT)
             val pkgLower = ownPackage.trim().lowercase(Locale.ROOT)
-            if (pkgLower.isEmpty()) return false
+            if (pkgLower.isEmpty()) return true
+            val authLower = authority.trim().lowercase(Locale.ROOT)
+            if (authLower.contains('@') || authLower.contains(':') || authLower.any { it.code < 0x20 || it.isWhitespace() }) {
+                return true
+            }
             return authLower == pkgLower || authLower.startsWith("$pkgLower.")
+        }
+
+        internal fun isSymbolicLinkSafe(file: File): Boolean = try {
+            Files.isSymbolicLink(file.toPath())
+        } catch (_: LinkageError) {
+            try {
+                val st = android.system.Os.lstat(file.path)
+                android.system.OsConstants.S_ISLNK(st.st_mode)
+            } catch (e: android.system.ErrnoException) {
+                e.errno != android.system.OsConstants.ENOENT
+            } catch (_: Throwable) {
+                true
+            }
+        } catch (_: Throwable) {
+            true
         }
 
         internal fun deleteRecursivelyNoSymlink(target: File) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(target.toPath())) {
+                if (isSymbolicLinkSafe(target)) {
                     target.delete()
                     return
                 }
@@ -196,14 +239,19 @@ class RocinTimeStorageHelper(private val context: Context) {
         uri: Uri,
         dest: File,
         maxBytes: Long = Long.MAX_VALUE,
+        failOnLimitExceeded: Boolean = false,
         isCancelled: () -> Boolean = { false },
     ): Long {
         requireContentUri(uri)
         require(maxBytes >= 0L) { "maxBytes must be non-negative" }
+        if (isSymbolicLinkSafe(dest)) {
+            throw SecurityException("出力先にシンボリックリンクは指定できません")
+        }
         val cr = context.contentResolver
         val input = cr.openInputStream(uri)
             ?: throw IllegalStateException("選択したファイルを開けませんでした: $uri")
         var total = 0L
+        var nextSpaceCheckAt = SPACE_RECHECK_INTERVAL_BYTES
         val buf = ByteArray(IO_BUF_SIZE)
         try {
             input.use { src ->
@@ -218,13 +266,27 @@ class RocinTimeStorageHelper(private val context: Context) {
                         if (n == 0) continue
                         dst.write(buf, 0, n)
                         total += n
+                        if (total >= nextSpaceCheckAt) {
+                            nextSpaceCheckAt = if (total > Long.MAX_VALUE - SPACE_RECHECK_INTERVAL_BYTES) {
+                                Long.MAX_VALUE
+                            } else {
+                                total + SPACE_RECHECK_INTERVAL_BYTES
+                            }
+                            if (availableSpaceBytes() < SAFETY_FREE_MARGIN_BYTES) {
+                                throw IllegalStateException("コピー中に空きストレージ安全マージン（1 GiB）を下回ったため中断しました")
+                            }
+                        }
+                    }
+                    if (failOnLimitExceeded && total == maxBytes && src.read() >= 0) {
+                        throw IllegalStateException("入力ファイルが上限サイズ（$maxBytes bytes）を超えています")
                     }
                     dst.flush()
+                    runCatching { dst.fd.sync() }
                 }
             }
             return total
         } catch (t: Throwable) {
-            runCatching { dest.delete() }
+            runCatching { if (!isSymbolicLinkSafe(dest)) dest.delete() }
             throw t
         } finally {
             buf.fill(0)
@@ -238,6 +300,9 @@ class RocinTimeStorageHelper(private val context: Context) {
         subFolder: String = "DAYTOOL/RocinTime",
         isCancelled: () -> Boolean = { false },
     ): Map<String, Any> {
+        if (!sourceFile.isFile || isSymbolicLinkSafe(sourceFile)) {
+            throw SecurityException("書き出し元ファイルが不正またはシンボリックリンクです")
+        }
         val safeName = sanitizeLeafName(displayName)
         val safeSubFolder = sanitizeSubFolder(subFolder)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

@@ -67,6 +67,7 @@ class RadioMediaService : MediaSessionService() {
         const val EXTRA_START_FOREGROUND = "io.github.sc8z35a.daytool.radio.START_FOREGROUND"
         private const val BOOTSTRAP_CHANNEL_ID = "daytool_radio_playback_bootstrap"
         private const val BOOTSTRAP_NOTIF_ID = 46091
+        private const val BOOTSTRAP_WATCHDOG_MS = 8_000L
         private const val TRANSIENT_HOLD_MAX_MS = 9L * 60L * 1000L + 30L * 1000L // < 10 min Android 17 limit
         private const val THERMAL_HEADROOM_POLL_INTERVAL_MS = 15_000L
         private val TRUSTED_MEDIA_PACKAGES = setOf(
@@ -84,9 +85,19 @@ class RadioMediaService : MediaSessionService() {
             "Acoustic World & Winds",
             "Cinematic Horizon",
         )
+
+        internal fun isNativeRecordingStillActive(telemetryJson: String): Boolean = runCatching {
+            val obj = JSONObject(telemetryJson)
+            when {
+                obj.has("recordingActive") -> obj.optBoolean("recordingActive", true)
+                obj.has("recording") -> obj.optBoolean("recording", true)
+                else -> true
+            }
+        }.getOrDefault(true)
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bootstrapWatchdog = Runnable { releaseBootstrapForegroundAndStopIfIdle() }
     private val controlExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "radio-control-io").apply { isDaemon = true }
     }
@@ -266,18 +277,45 @@ class RadioMediaService : MediaSessionService() {
         }
     }
 
+    private fun isTrustedSystemMediaPackage(pkg: String): Boolean {
+        if (pkg !in TRUSTED_MEDIA_PACKAGES) return false
+        return runCatching {
+            val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getApplicationInfo(pkg, android.content.pm.PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getApplicationInfo(pkg, 0)
+            }
+            (ai.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        }.getOrDefault(false)
+    }
+
     private val sessionCallback = object : MediaSession.Callback {
         override fun onConnect(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
+            val osTrusted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val msm = getSystemService(Context.MEDIA_SESSION_SERVICE) as? android.media.session.MediaSessionManager
+                    val remote = android.media.session.MediaSessionManager.RemoteUserInfo(
+                        controller.packageName,
+                        -1,
+                        controller.uid,
+                    )
+                    msm != null && msm.isTrustedForMediaControl(remote)
+                }.getOrDefault(false)
+            } else {
+                false
+            }
             val trusted = session.isMediaNotificationController(controller) ||
                 session.isAutoCompanionController(controller) ||
                 session.isAutomotiveController(controller) ||
                 controller.uid == Process.myUid() ||
                 controller.uid == Process.SYSTEM_UID ||
                 controller.packageName == applicationContext.packageName ||
-                controller.packageName in TRUSTED_MEDIA_PACKAGES
+                osTrusted ||
+                isTrustedSystemMediaPackage(controller.packageName)
             return if (trusted) {
                 super.onConnect(session, controller)
             } else {
@@ -324,18 +362,31 @@ class RadioMediaService : MediaSessionService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true && !playing.get()) {
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        } else {
+            0
+        }
+        val wantsBootstrap = intent?.getBooleanExtra(EXTRA_START_FOREGROUND, false) == true
+        if (wantsBootstrap && !playing.get()) {
             // Immediately satisfy startForegroundService() 5-second FGS contract before AIDL startPlayback arrives.
             runCatching {
                 ensureBootstrapChannel()
                 val notif = buildBootstrapNotification()
-                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                } else {
-                    0
-                }
                 ServiceCompat.startForeground(this, BOOTSTRAP_NOTIF_ID, notif, fgsType)
             }
+            mainHandler.removeCallbacks(bootstrapWatchdog)
+            mainHandler.postDelayed(bootstrapWatchdog, BOOTSTRAP_WATCHDOG_MS)
+        } else if (!playing.get() && !recording.get() && intent?.action != Intent.ACTION_MEDIA_BUTTON) {
+            // Unexpected external startForegroundService() while idle: satisfy FGS briefly if needed
+            // and stop immediately so an external caller cannot trigger ForegroundServiceDidNotStartInTimeException.
+            runCatching {
+                ensureBootstrapChannel()
+                ServiceCompat.startForeground(this, BOOTSTRAP_NOTIF_ID, buildBootstrapNotification(), fgsType)
+            }
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            runCatching { stopSelf(startId) }
+            return START_NOT_STICKY
         }
         return super.onStartCommand(intent, flags, startId)
     }
@@ -519,12 +570,14 @@ class RadioMediaService : MediaSessionService() {
         }
 
         playing.set(true)
+        mainHandler.removeCallbacks(bootstrapWatchdog)
         mainHandler.post { radioPlayer?.refreshLiveState() }
         broadcastState("ライブ再生中（巻き戻し不可）")
         return 0
     }
 
     private fun releaseBootstrapForegroundAndStopIfIdle() {
+        mainHandler.removeCallbacks(bootstrapWatchdog)
         if (!playing.get() && !recording.get()) {
             runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
             runCatching { stopSelf() }
@@ -772,14 +825,8 @@ class RadioMediaService : MediaSessionService() {
                         runCatching { RadioNativeBridge.nativePollTelemetryJson(h) }.getOrNull()
                     }
                     if (!json.isNullOrEmpty()) {
-                        if (recording.get()) {
-                            val stillRec = runCatching {
-                                val obj = JSONObject(json)
-                                if (obj.has("recording")) obj.optBoolean("recording", true) else true
-                            }.getOrDefault(true)
-                            if (!stillRec) {
-                                runCatching { controlExecutor.execute { handleNativeRecordingAborted() } }
-                            }
+                        if (recording.get() && !isNativeRecordingStillActive(json)) {
+                            runCatching { controlExecutor.execute { handleNativeRecordingAborted() } }
                         }
                         broadcastTelemetry(json)
                     }

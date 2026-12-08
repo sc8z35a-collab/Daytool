@@ -46,14 +46,20 @@ val hasReleaseSigning =
 
 val isReleaseBuildRequested = gradle.startParameter.taskNames.any { task ->
     val lower = task.lowercase()
-    lower.contains("release") && !lower.contains("debug")
+    val leaf = lower.substringAfterLast(':')
+    (lower.contains("release") && !lower.contains("debug")) ||
+        leaf == "assemble" ||
+        leaf == "bundle" ||
+        leaf == "build" ||
+        leaf == "publish"
 }
 
 val isCiEnvironment =
     System.getenv("CI").equals("true", ignoreCase = true) ||
         System.getenv("GITHUB_ACTIONS").equals("true", ignoreCase = true)
 
-if (isReleaseBuildRequested && !hasReleaseSigning) {
+fun requireReleaseSigningOrThrow() {
+    if (hasReleaseSigning) return
     val missingItems = buildList {
         if (releaseKeystorePath.isEmpty()) {
             add("ANDROID_KEYSTORE_PATH (または key.properties の storeFile)")
@@ -71,6 +77,34 @@ if (isReleaseBuildRequested && !hasReleaseSigning) {
             "（デバッグ署名へのフォールバックは安全のため禁止されています）。不足項目: $missingItems",
     )
 }
+
+if (isReleaseBuildRequested) {
+    requireReleaseSigningOrThrow()
+}
+
+gradle.taskGraph.whenReady {
+    val schedulesReleaseArtifact = allTasks.any { task ->
+        val name = task.name.lowercase()
+        task.project.path == ":app" &&
+            !name.contains("debug") &&
+            !name.contains("test") &&
+            (name.contains("assemblerelease") ||
+                name.contains("bundlerelease") ||
+                name.contains("packagerelease") ||
+                name.contains("validatesigningrelease"))
+    }
+    if (schedulesReleaseArtifact) {
+        requireReleaseSigningOrThrow()
+    }
+}
+
+fun sanitizeBuildConfigEnv(raw: String?): String =
+    (raw ?: "")
+        .replace("\r", "")
+        .replace("\n", "")
+        .replace("\\", "")
+        .replace("\"", "")
+        .trim()
 
 android {
     namespace = "io.github.sc8z35a.daytool"
@@ -96,12 +130,8 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
 
-        val expectedSigningPins = (System.getenv("DAYTOOL_EXPECTED_SIGNING_SHA256") ?: "")
-            .trim()
-            .replace("\"", "")
-        val playIntegrityProject = (System.getenv("PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER") ?: "")
-            .trim()
-            .replace("\"", "")
+        val expectedSigningPins = sanitizeBuildConfigEnv(System.getenv("DAYTOOL_EXPECTED_SIGNING_SHA256"))
+        val playIntegrityProject = sanitizeBuildConfigEnv(System.getenv("PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER"))
 
         buildConfigField(
             "String",

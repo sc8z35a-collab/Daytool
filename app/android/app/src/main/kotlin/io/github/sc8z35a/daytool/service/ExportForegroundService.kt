@@ -217,9 +217,7 @@ class ExportForegroundService : Service() {
         fun dispatchCancelRequested(context: Context) {
             val callback = onEventCallback
             if (callback == null) {
-                if (isForegroundActive) {
-                    stopSafely(context)
-                }
+                stopSafely(context)
                 return
             }
             try {
@@ -382,11 +380,7 @@ class ExportForegroundService : Service() {
                 if (!promoteToForegroundSafely(title, subtitle, progress, elapsed, intentGen)) {
                     // Fallback gracefully to foreground-only execution without crashing the app.
                     // Safe because the service was launched with standard `startService()`.
-                    synchronized(notificationLock) {
-                        isForegroundActive = false
-                    }
-                    releaseWakeLock()
-                    stopSelf(startId)
+                    stopForegroundAndCleanup(startId)
                     return START_NOT_STICKY
                 }
                 if (intentGen >= 0L && intentGen != sessionGeneration.get()) {
@@ -421,6 +415,7 @@ class ExportForegroundService : Service() {
     }
 
     private fun handleTimeout(startId: Int, fgsType: Int) {
+        sessionGeneration.incrementAndGet()
         try {
             onEventCallback?.invoke(
                 mapOf(
@@ -431,7 +426,7 @@ class ExportForegroundService : Service() {
         } catch (t: Throwable) {
             CrashRecorder.recordNonFatal(this, "fgs_timeout_callback_error", t)
         } finally {
-            stopForegroundAndCleanup(startId)
+            stopForegroundAndCleanup(startId = null)
         }
     }
 

@@ -41,6 +41,8 @@ class PassMediaService(
     private val runningFlag = AtomicBoolean(false)
     @Volatile
     private var currentJob: String? = null
+    @Volatile
+    private var currentItemId: String? = null
     val running: Boolean
         get() = runningFlag.get()
 
@@ -102,6 +104,7 @@ class PassMediaService(
                 } finally {
                     runningFlag.set(false)
                     currentJob = null
+                    currentItemId = null
                     emit(mapOf("type" to "batchFinished"))
                     onDone()
                 }
@@ -109,6 +112,7 @@ class PassMediaService(
         } catch (_: Throwable) {
             runningFlag.set(false)
             currentJob = null
+            currentItemId = null
             onDone()
         }
     }
@@ -178,6 +182,7 @@ class PassMediaService(
             return
         }
         currentJob = jobId
+        currentItemId = itemId
         if (batchCancelled.get() || !vault.unlocked) {
             try {
                 PassNative.call("jobCancel", JSONObject().put("jobId", jobId)).fill(0)
@@ -188,6 +193,7 @@ class PassMediaService(
                 }
             } catch (_: Throwable) {}
             currentJob = null
+            currentItemId = null
             emit(mapOf("type" to "jobInterrupted", "itemId" to itemId, "name" to name))
             return
         }
@@ -206,8 +212,8 @@ class PassMediaService(
                         try {
                             synchronized(ckpLock) {
                                 if (!jobFinalized) {
-                                    knownSeq = prog.optLong("checkpointSeq", knownSeq)
                                     PassSealedFile.write(ckpFile, ckpBytes, vault.keys)
+                                    knownSeq = prog.optLong("checkpointSeq", knownSeq)
                                 }
                             }
                         } finally {
@@ -277,12 +283,19 @@ class PassMediaService(
             }
         } catch (e: PassNativeException) {
             poll?.cancel(false)
+            val interruptedByLockOrCancel = e.code == "cancelled" || e.code == "locked" || batchCancelled.get() || !vault.unlocked
             synchronized(ckpLock) {
                 jobFinalized = true
-                discardPartialBlobSafely(itemId)
-                ckpFile.delete()
+                if (!interruptedByLockOrCancel) {
+                    discardPartialBlobSafely(itemId)
+                    ckpFile.delete()
+                }
             }
-            emit(mapOf("type" to "jobFailed", "itemId" to itemId, "name" to name, "code" to e.code, "message" to e.message))
+            if (interruptedByLockOrCancel) {
+                emit(mapOf("type" to "jobInterrupted", "itemId" to itemId, "name" to name))
+            } else {
+                emit(mapOf("type" to "jobFailed", "itemId" to itemId, "name" to name, "code" to e.code, "message" to e.message))
+            }
         } catch (t: Throwable) {
             poll?.cancel(false)
             synchronized(ckpLock) {
@@ -295,6 +308,7 @@ class PassMediaService(
             synchronized(ckpLock) { jobFinalized = true }
             poll?.cancel(false)
             currentJob = null
+            currentItemId = null
         }
     }
 
@@ -394,6 +408,10 @@ class PassMediaService(
         if (!runningFlag.compareAndSet(false, true)) {
             throw PassNativeException("busy", "別の取り込み処理が進行中です")
         }
+        // Reset batchCancelled BEFORE probing/preparing so any cancelBatch()/onLocked() fired
+        // during resume preparation is observed rather than silently cleared.
+        batchCancelled.set(false)
+        currentItemId = itemId
         var submittedToWorker = false
         var body: ByteArray? = null
         var bodyCopy: ByteArray? = null
@@ -414,6 +432,9 @@ class PassMediaService(
             val src = browser.resolve(info.optString("sourcePath"))
             val probe = PassThumbnailer.probe(src, info.optString("kind"))
             thumbBytes = probe.thumbnail
+            if (batchCancelled.get() || !vault.unlocked) {
+                throw PassNativeException("cancelled", "取り込み再開がキャンセルされました")
+            }
             val prepBytes = try {
                 PassNative.unwrap(PassNativeBridge.nativeResumeEncryptMediaStream(body, thumbBytes))
             } catch (e: PassNativeException) {
@@ -428,7 +449,13 @@ class PassMediaService(
             val jobId = prep.getString("jobId")
             val totalBytes = prep.getLong("totalBytes")
             val displayName = info.optString("displayName")
-            batchCancelled.set(false)
+            if (batchCancelled.get() || !vault.unlocked) {
+                try {
+                    PassNative.call("jobCancel", JSONObject().put("jobId", jobId)).fill(0)
+                    PassNativeBridge.nativeEncryptMediaStream(jobId)?.fill(0)
+                } catch (_: Throwable) {}
+                throw PassNativeException("cancelled", "取り込み再開がキャンセルされました")
+            }
             try {
                 worker.execute {
                     try {
@@ -436,6 +463,7 @@ class PassMediaService(
                     } finally {
                         runningFlag.set(false)
                         currentJob = null
+                        currentItemId = null
                         emit(mapOf("type" to "batchFinished"))
                         onDone()
                     }
@@ -451,6 +479,7 @@ class PassMediaService(
         } finally {
             if (!submittedToWorker) {
                 runningFlag.set(false)
+                currentItemId = null
             }
             body?.fill(0)
             bodyCopy?.fill(0)
@@ -460,6 +489,9 @@ class PassMediaService(
 
     fun discard(itemId: String): Long {
         requireNativeAvailable()
+        if (runningFlag.get() && currentItemId == itemId) {
+            throw PassNativeException("busy", "進行中の取り込みジョブは破棄できません")
+        }
         val ckp = checkpointFile(itemId)
         val outBytes = PassNative.unwrap(PassNativeBridge.nativeDiscardResumeCheckpoint(itemId))
         val out = try {

@@ -71,6 +71,20 @@ class PluginPackageExporter(private val context: Context) {
             val cleaned = TEXT_CONTROL_CHARS.replace(raw, "").trim().take(MAX_TEXT_CHARS)
             return cleaned.ifEmpty { null }
         }
+        internal fun buildPreviousCopySelection(
+            name: String,
+            excludeRowId: Long?,
+        ): Pair<String, Array<String>> {
+            val relNoSlash = "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL"
+            val relWithSlash = "$relNoSlash/"
+            return if (excludeRowId != null && excludeRowId >= 0L) {
+                "${MediaStore.Downloads.DISPLAY_NAME}=? AND (${MediaStore.Downloads.RELATIVE_PATH}=? OR ${MediaStore.Downloads.RELATIVE_PATH}=?) AND ${MediaStore.Downloads._ID}!=?" to
+                    arrayOf(name, relWithSlash, relNoSlash, excludeRowId.toString())
+            } else {
+                "${MediaStore.Downloads.DISPLAY_NAME}=? AND (${MediaStore.Downloads.RELATIVE_PATH}=? OR ${MediaStore.Downloads.RELATIVE_PATH}=?)" to
+                    arrayOf(name, relWithSlash, relNoSlash)
+            }
+        }
     }
 
     /** API 24-28 write to the public Download folder, which needs WRITE_EXTERNAL_STORAGE. */
@@ -82,53 +96,63 @@ class PluginPackageExporter(private val context: Context) {
         require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ファイルサイズが不正です (${bytes.size} bytes)" }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            deleteOwnPreviousCopy(name)
+            return synchronized(exportLock) {
+                val resolver = context.contentResolver
+                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, mime)
-                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL")
-                put(MediaStore.Downloads.IS_PENDING, 1)
-            }
-            val itemUri = resolver.insert(collection, values)
-                ?: throw IllegalStateException("Download フォルダへの登録に失敗しました。")
-            try {
-                resolver.openOutputStream(itemUri)?.use { out ->
-                    out.write(bytes)
-                    out.flush()
-                } ?: throw IllegalStateException("Download フォルダへの書き込みを開始できませんでした。")
-                val updated = resolver.update(
-                    itemUri,
-                    ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
-                    null,
-                    null,
-                )
-                if (updated <= 0) {
-                    throw IllegalStateException("Download フォルダの公開状態の更新に失敗しました。")
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL")
+                    put(MediaStore.Downloads.IS_PENDING, 1)
                 }
-            } catch (t: Throwable) {
-                runCatching { resolver.delete(itemUri, null, null) }
-                throw t
+                val itemUri = resolver.insert(collection, values)
+                    ?: throw IllegalStateException("Download フォルダへの登録に失敗しました。")
+                try {
+                    resolver.openOutputStream(itemUri)?.use { out ->
+                        out.write(bytes)
+                        out.flush()
+                        if (out is FileOutputStream) {
+                            try {
+                                out.fd.sync()
+                            } catch (_: Throwable) {}
+                        }
+                    } ?: throw IllegalStateException("Download フォルダへの書き込みを開始できませんでした。")
+                    val updated = resolver.update(
+                        itemUri,
+                        ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) },
+                        null,
+                        null,
+                    )
+                    if (updated <= 0) {
+                        throw IllegalStateException("Download フォルダの公開状態の更新に失敗しました。")
+                    }
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(itemUri, null, null) }
+                    throw t
+                }
+                val newId = runCatching { android.content.ContentUris.parseId(itemUri) }.getOrNull()
+                if (newId != null && newId >= 0L) {
+                    deleteOwnPreviousCopy(name, excludeRowId = newId)
+                }
+                val finalName = try {
+                    resolver.query(
+                        itemUri,
+                        arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                        null,
+                        null,
+                        null,
+                    )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                } catch (_: Exception) {
+                    null
+                } ?: name
+                mapOf(
+                    "uri" to itemUri.toString(),
+                    "displayName" to finalName,
+                    "relativePath" to "Download/DAYTOOL/$finalName",
+                    "sizeBytes" to bytes.size.toLong(),
+                )
             }
-            val finalName = try {
-                resolver.query(
-                    itemUri,
-                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
-                    null,
-                    null,
-                    null,
-                )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-            } catch (_: Exception) {
-                null
-            } ?: name
-            return mapOf(
-                "uri" to itemUri.toString(),
-                "displayName" to finalName,
-                "relativePath" to "Download/DAYTOOL/$finalName",
-                "sizeBytes" to bytes.size.toLong(),
-            )
         }
 
         if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
@@ -143,12 +167,14 @@ class PluginPackageExporter(private val context: Context) {
         if (!dir.isDirectory) {
             throw IllegalStateException("Download/DAYTOOL が有効なフォルダではありません。")
         }
-        val dest = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
-        val partial = MediaPathPolicy.requireContainedWithin(
-            File(dir, "$name.${System.nanoTime()}.part"),
-            listOf(dir),
-        )
+        val dest: File
+        val writtenSize: Long
         synchronized(exportLock) {
+            dest = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
+            val partial = MediaPathPolicy.requireContainedWithin(
+                File(dir, "$name.${System.nanoTime()}.part"),
+                listOf(dir),
+            )
             try {
                 FileOutputStream(partial, false).use { fos ->
                     fos.write(bytes)
@@ -163,6 +189,7 @@ class PluginPackageExporter(private val context: Context) {
                         throw IllegalStateException("Download/DAYTOOL への保存に失敗しました。")
                     }
                 }
+                writtenSize = dest.length()
             } catch (t: Throwable) {
                 runCatching { partial.delete() }
                 throw t
@@ -173,7 +200,7 @@ class PluginPackageExporter(private val context: Context) {
             "uri" to dest.toURI().toString(),
             "displayName" to name,
             "relativePath" to "Download/DAYTOOL/$name",
-            "sizeBytes" to dest.length(),
+            "sizeBytes" to writtenSize,
         )
     }
 
@@ -190,10 +217,17 @@ class PluginPackageExporter(private val context: Context) {
         val safeText = sanitizeShareText(text)
         require(bytes.isNotEmpty() && bytes.size <= MAX_BYTES) { "ファイルサイズが不正です (${bytes.size} bytes)" }
 
-        val dir = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
-        val file = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
+        val dir = File(context.cacheDir, EXPORT_DIR)
+        if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+            throw IllegalStateException("共有用一時フォルダを作成できませんでした。")
+        }
+        if (!dir.isDirectory) {
+            throw IllegalStateException("共有用一時フォルダが有効ではありません。")
+        }
+        val file: File
         synchronized(exportLock) {
             sweepStaleExports(dir)
+            file = MediaPathPolicy.requireContainedWithin(File(dir, name), listOf(dir))
             val tmp = MediaPathPolicy.requireContainedWithin(
                 File(dir, "$name.${System.nanoTime()}.tmp"),
                 listOf(dir),
@@ -235,15 +269,14 @@ class PluginPackageExporter(private val context: Context) {
     private fun sanitize(fileName: String): String = sanitizeFileName(fileName)
 
     /** Re-saving replaces DAYTOOL's own previous copy instead of piling up "name (1).zip" files. */
-    private fun deleteOwnPreviousCopy(name: String) {
+    private fun deleteOwnPreviousCopy(name: String, excludeRowId: Long?) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
         runCatching {
-            val relNoSlash = "${Environment.DIRECTORY_DOWNLOADS}/DAYTOOL"
-            val relWithSlash = "$relNoSlash/"
+            val (selection, args) = buildPreviousCopySelection(name, excludeRowId)
             context.contentResolver.delete(
                 MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                "${MediaStore.Downloads.DISPLAY_NAME}=? AND (${MediaStore.Downloads.RELATIVE_PATH}=? OR ${MediaStore.Downloads.RELATIVE_PATH}=?)",
-                arrayOf(name, relWithSlash, relNoSlash),
+                selection,
+                args,
             )
         }
     }

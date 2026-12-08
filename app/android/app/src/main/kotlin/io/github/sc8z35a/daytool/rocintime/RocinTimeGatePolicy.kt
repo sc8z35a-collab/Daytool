@@ -84,9 +84,36 @@ object RocinTimeGatePolicy {
         if (addr is Inet6Address && b.size == 16) {
             val b0 = b[0].toInt() and 0xFF
             val b1 = b[1].toInt() and 0xFF
+            val b2 = b[2].toInt() and 0xFF
+            val b3 = b[3].toInt() and 0xFF
+            val b4 = b[4].toInt() and 0xFF
+            val b5 = b[5].toInt() and 0xFF
             if ((b0 and 0xFE) == 0xFC) return false // ULA fc00::/7
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return false // Link-local fe80::/10
+            if (b0 == 0xFE && (b1 and 0xC0) == 0xC0) return false // Deprecated site-local fec0::/10
             if (b0 == 0xFF) return false // Multicast ff00::/8
+            // Discard-Only 100::/64 (RFC 6666)
+            if (b0 == 0x01 && b1 == 0x00 && (2 until 8).all { b[it] == 0.toByte() }) return false
+            // NAT64 well-known 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+            if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) {
+                if ((4 until 12).all { b[it] == 0.toByte() }) return false
+                if (b4 == 0x00 && b5 == 0x01) return false
+            }
+            // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+            if ((0 until 8).all { b[it] == 0.toByte() } &&
+                b[8] == 0xFF.toByte() && b[9] == 0xFF.toByte() &&
+                b[10] == 0.toByte() && b[11] == 0.toByte()
+            ) {
+                return false
+            }
+            // 6to4 2002::/16 (RFC 3056)
+            if (b0 == 0x20 && b1 == 0x02) return false
+            // Teredo 2001:0000::/32 (RFC 4380), Benchmarking 2001:0002::/48 (RFC 5180), Documentation 2001:0db8::/32 (RFC 3849)
+            if (b0 == 0x20 && b1 == 0x01) {
+                if (b2 == 0x00 && b3 == 0x00) return false
+                if (b2 == 0x00 && b3 == 0x02 && b4 == 0x00 && b5 == 0x00) return false
+                if (b2 == 0x0D && b3 == 0xB8) return false
+            }
             // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
             val first10Zero = (0 until 10).all { b[it] == 0.toByte() }
             if (first10Zero && ((b[10] == 0xFF.toByte() && b[11] == 0xFF.toByte()) || (b[10] == 0.toByte() && b[11] == 0.toByte()))) {
@@ -106,7 +133,7 @@ object RocinTimeGatePolicy {
         if (raw.any { it.code < 0x20 || it.code == 0x7F || it.code > 0x7E }) return false
         val trimmed = raw.trim()
         if (trimmed.length <= 10 || trimmed.length > 1024) return false
-        if (trimmed.any { it.isWhitespace() || it == '\\' }) {
+        if (trimmed.any { it.isWhitespace() || it == '\\' || it == '?' || it == '#' }) {
             return false
         }
         val uri = try {
@@ -117,8 +144,8 @@ object RocinTimeGatePolicy {
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
         val rawAuthority = uri.rawAuthority ?: return false
         if (rawAuthority.isEmpty() || rawAuthority.contains('@') || rawAuthority.endsWith(':')) return false
-        if (!uri.rawUserInfo.isNullOrEmpty()) return false
-        if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return false
+        if (uri.rawUserInfo != null) return false
+        if (uri.rawQuery != null || uri.rawFragment != null) return false
         val rawPath = uri.rawPath.orEmpty()
         if (rawPath.isNotEmpty()) {
             if (ENCODED_TRAVERSAL.containsMatchIn(rawPath)) return false

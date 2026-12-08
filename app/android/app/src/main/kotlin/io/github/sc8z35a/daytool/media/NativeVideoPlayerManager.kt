@@ -89,15 +89,22 @@ class NativeVideoPlayerManager(
         require(uriString.isNotBlank()) { "video uri is blank" }
         check(players.size < MAX_CONCURRENT_PLAYERS) { "too many active video players" }
         val preparedRef = java.util.concurrent.atomic.AtomicReference<Prepared?>(null)
+        val attachedIdRef = java.util.concurrent.atomic.AtomicLong(-1L)
         try {
             val prepared = withContext(Dispatchers.IO) {
                 prepare(uriString).also { preparedRef.set(it) }
             }
-            return withContext(Dispatchers.Main) { attach(prepared) }
+            return withContext(Dispatchers.Main) { attach(prepared, attachedIdRef) }
         } catch (t: Throwable) {
-            // Not handed to an entry (failure, cancellation, or activity gone): release it here.
-            val p = preparedRef.getAndSet(null)
-            if (p != null && !p.owned) releaseQuietly(p.player)
+            // If attach() already registered an entry right as the coroutine cancelled, dispose it cleanly.
+            val attachedId = attachedIdRef.getAndSet(-1L)
+            if (attachedId >= 0L) {
+                dispose(attachedId)
+            } else {
+                // Not handed to an entry (failure, cancellation, or activity gone): release it here.
+                val p = preparedRef.getAndSet(null)
+                if (p != null && !p.owned) releaseQuietly(p.player)
+            }
             throw t
         }
     }
@@ -110,6 +117,7 @@ class NativeVideoPlayerManager(
             player.setOnErrorListener { _, _, _ -> true }
             val uri = Uri.parse(uriString)
             if (uri.scheme.equals("content", ignoreCase = true)) {
+                MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
                 player.setDataSource(context, uri)
             } else {
                 player.setDataSource(resolveSafeLocalPath(uriString, uri))
@@ -137,7 +145,10 @@ class NativeVideoPlayerManager(
     }
 
     /** Main thread: Flutter texture + Surface, attached to the prepared decoder. */
-    private fun attach(prepared: Prepared): Map<String, Any> {
+    private fun attach(
+        prepared: Prepared,
+        attachedIdRef: java.util.concurrent.atomic.AtomicLong,
+    ): Map<String, Any> {
         synchronized(lifecycleLock) {
             check(!closed) { "video player closed" }
             check(players.size < MAX_CONCURRENT_PLAYERS) { "too many active video players" }
@@ -161,6 +172,7 @@ class NativeVideoPlayerManager(
                     durationMs = prepared.durationMs,
                 )
                 prepared.owned = true
+                attachedIdRef.set(id)
 
                 return mapOf(
                     "textureId" to id,
@@ -339,6 +351,7 @@ class NativeVideoPlayerManager(
         return try {
             val uri = Uri.parse(uriString)
             if (uri.scheme.equals("content", ignoreCase = true)) {
+                MediaPathPolicy.requireSafeContentUri(uri, context.packageName)
                 retriever.setDataSource(context, uri)
             } else {
                 retriever.setDataSource(resolveSafeLocalPath(uriString, uri))

@@ -111,21 +111,43 @@ class RadioChannelHandler(
         }
     }
 
+    @Volatile
+    private var callbackRegisteredFor: IRadioEngineService? = null
+    @Volatile
+    private var bindFailed: Boolean = false
+    private val callbackRegLock = Any()
+
+    private fun ensureCallbackRegistered(proxy: IRadioEngineService) {
+        synchronized(callbackRegLock) {
+            if (disposed.get() || callbackRegisteredFor === proxy) return
+            val ok = runCatching {
+                proxy.registerCallback(engineCallback)
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                callbackRegisteredFor = proxy
+            }
+        }
+    }
+
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val proxy = IRadioEngineService.Stub.asInterface(service)
             if (proxy == null || disposed.get()) {
                 engineService = null
+                callbackRegisteredFor = null
+                bindFailed = true
                 unbindSafely()
                 synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
                 return
             }
+            bindFailed = false
             engineService = proxy
             synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
             runCatching {
                 ioExecutor.execute {
                     if (disposed.get()) return@execute
-                    runCatching { proxy.registerCallback(engineCallback) }
+                    ensureCallbackRegistered(proxy)
                     val nativeAvail = runCatching { proxy.isNativeAvailable() }.getOrDefault(false)
                     val isPlaying = runCatching { proxy.isPlaying() }.getOrDefault(false)
                     val isRecording = runCatching { proxy.isRecording() }.getOrDefault(false)
@@ -143,18 +165,26 @@ class RadioChannelHandler(
 
         override fun onServiceDisconnected(name: ComponentName?) {
             engineService = null
+            callbackRegisteredFor = null
+            synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
             emitEvent(mapOf("type" to "engine_disconnected"))
         }
 
         override fun onBindingDied(name: ComponentName?) {
             engineService = null
+            callbackRegisteredFor = null
+            bindFailed = true
             unbindSafely()
+            synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
             emitEvent(mapOf("type" to "engine_disconnected"))
         }
 
         override fun onNullBinding(name: ComponentName?) {
             engineService = null
+            callbackRegisteredFor = null
+            bindFailed = true
             unbindSafely()
+            synchronized(serviceWaitLock) { serviceWaitLock.notifyAll() }
             emitEvent(mapOf("type" to "engine_disconnected"))
         }
     }
@@ -314,6 +344,7 @@ class RadioChannelHandler(
                     result.success(-1)
                     return
                 }
+                bindFailed = false
                 bindEngineIfNeeded()
                 runIo(result) {
                     // Promote service with explicit startForegroundService from WIU UI action
@@ -332,6 +363,7 @@ class RadioChannelHandler(
                     }
                     val svc = waitForService()
                     if (svc != null) {
+                        ensureCallbackRegistered(svc)
                         runCatching { svc.startPlayback(stationId, qualityTier) }.getOrDefault(-99)
                     } else {
                         -98
@@ -436,7 +468,7 @@ class RadioChannelHandler(
     private fun waitForService(): IRadioEngineService? {
         val deadlineMs = System.currentTimeMillis() + 2_500L
         synchronized(serviceWaitLock) {
-            while (engineService == null && !disposed.get()) {
+            while (engineService == null && !disposed.get() && !bindFailed) {
                 val remaining = deadlineMs - System.currentTimeMillis()
                 if (remaining <= 0L) break
                 try {
@@ -447,7 +479,9 @@ class RadioChannelHandler(
                 }
             }
         }
-        return if (disposed.get()) null else engineService
+        val svc = if (disposed.get()) null else engineService
+        if (svc != null) ensureCallbackRegistered(svc)
+        return svc
     }
 
     private fun buildEnvironmentReport(): Map<String, Any> {

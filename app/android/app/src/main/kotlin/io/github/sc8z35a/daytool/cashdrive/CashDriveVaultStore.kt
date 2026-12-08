@@ -560,7 +560,7 @@ class CashDriveVaultStore(
         return deriveScopedAesKey("cash_drive:v1:entry:$entryId:$salt")
     }
 
-    fun readEntryKv(entryId: String): MutableMap<String, String> = synchronized(storeLock) {
+    private fun readEntryKvLocked(entryId: String): MutableMap<String, String> {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         val dir = entryDir(entryId)
         val file = MediaPathPolicy.requireContainedWithin(File(dir, "kv_store.enc.bin"), listOf(dir))
@@ -573,7 +573,7 @@ class CashDriveVaultStore(
         } finally {
             raw.fill(0)
         }
-        try {
+        return try {
             val obj = JSONObject(String(plain, Charsets.UTF_8))
             val out = linkedMapOf<String, String>()
             val keys = obj.keys()
@@ -587,7 +587,7 @@ class CashDriveVaultStore(
         }
     }
 
-    fun writeEntryKv(entryId: String, kv: Map<String, String>) = synchronized(storeLock) {
+    private fun writeEntryKvLocked(entryId: String, kv: Map<String, String>) {
         require(CashDriveGatePolicy.isValidEntryId(entryId))
         require(kv.size <= CashDriveSnapshotCodec.MAX_SNAPSHOT_KEYS) { "KV key limit exceeded" }
         val obj = JSONObject()
@@ -612,6 +612,25 @@ class CashDriveVaultStore(
             enc?.fill(0)
         }
     }
+
+    fun readEntryKv(entryId: String): MutableMap<String, String> = synchronized(storeLock) {
+        readEntryKvLocked(entryId)
+    }
+
+    fun writeEntryKv(entryId: String, kv: Map<String, String>) = synchronized(storeLock) {
+        writeEntryKvLocked(entryId, kv)
+    }
+
+    /** Atomically reads, mutates, and persists an entry's KV map under a single [storeLock] acquisition. */
+    fun mutateEntryKv(entryId: String, mutator: (MutableMap<String, String>) -> Boolean): Boolean =
+        synchronized(storeLock) {
+            val map = readEntryKvLocked(entryId)
+            val changed = mutator(map)
+            if (changed) {
+                writeEntryKvLocked(entryId, map)
+            }
+            changed
+        }
 
     /** Crypto-shreds an entry's save data + capsules by rotating its HKDF salt AND deleting files. */
     fun wipeEntryData(entryId: String) = synchronized(storeLock) {

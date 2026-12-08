@@ -42,22 +42,101 @@ class RocinTimeBeaconClient {
 
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 8_000
+        private const val DNS_TIMEOUT_MS = 4_000L
         private const val TOTAL_FETCH_DEADLINE_MS = 10_000L
         private const val MAX_RELAY_ROUND_SKEW = 20L
         private const val MAX_RESPONSE_BYTES = 16 * 1024
         private val HEX_96 = Regex("^[0-9a-fA-F]{96}$")
 
+        /**
+         * Selects the largest agreeing cluster whose TOTAL pairwise spread (`max.round - min.round`)
+         * is at most [MAX_RELAY_ROUND_SKEW] using overflow-safe comparison, breaking size ties in
+         * favor of the freshest (highest maximum round) cluster.
+         */
         internal fun selectAgreeingCluster(obs: List<BeaconObservation>): List<BeaconObservation> {
             if (obs.size < 2) return emptyList()
-            var best: List<BeaconObservation> = emptyList()
-            for (anchor in obs) {
-                val cluster = obs.filter { kotlin.math.abs(it.round - anchor.round) <= MAX_RELAY_ROUND_SKEW }
-                if (cluster.size > best.size) {
-                    best = cluster
+            val sorted = obs.sortedBy { it.round }
+            var bestStart = 0
+            var bestEnd = -1 // inclusive
+            var bestSize = 0
+            var bestMaxRound = Long.MIN_VALUE
+            var hi = 0
+            for (lo in sorted.indices) {
+                val loRound = sorted[lo].round
+                if (hi < lo) hi = lo
+                while (hi + 1 < sorted.size) {
+                    val nextRound = sorted[hi + 1].round
+                    val withinSkew = if (loRound > Long.MAX_VALUE - MAX_RELAY_ROUND_SKEW) {
+                        nextRound >= loRound
+                    } else {
+                        nextRound <= loRound + MAX_RELAY_ROUND_SKEW
+                    }
+                    if (!withinSkew) break
+                    hi++
+                }
+                val size = hi - lo + 1
+                val maxRound = sorted[hi].round
+                if (size >= 2 && (size > bestSize || (size == bestSize && maxRound > bestMaxRound))) {
+                    bestStart = lo
+                    bestEnd = hi
+                    bestSize = size
+                    bestMaxRound = maxRound
                 }
             }
-            return if (best.size >= 2) best else emptyList()
+            return if (bestSize >= 2) sorted.subList(bestStart, bestEnd + 1) else emptyList()
         }
+
+        private fun formatIpForUrl(addr: InetAddress): String {
+            val hostAddr = addr.hostAddress ?: throw IllegalArgumentException("Missing IP hostAddress")
+            val stripped = hostAddr.substringBefore('%')
+            return if (addr is java.net.Inet6Address) "[$stripped]" else stripped
+        }
+
+        private fun isIpLiteral(host: String): Boolean {
+            if (host.contains(':')) return true
+            val parts = host.split('.')
+            return parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() ?: -1) in 0..255 }
+        }
+    }
+
+    /**
+     * SSLSocketFactory that sets explicit TLS SNI (`sniHost`) when connecting directly to a
+     * pre-validated pinned IP address, eliminating DNS-rebinding TOCTOU while keeping full
+     * server certificate chain & hostname verification intact.
+     */
+    private class SniPinningSSLSocketFactory(
+        private val delegate: javax.net.ssl.SSLSocketFactory,
+        private val sniHost: String,
+    ) : javax.net.ssl.SSLSocketFactory() {
+
+        private fun applySni(socket: java.net.Socket): java.net.Socket {
+            if (socket is javax.net.ssl.SSLSocket && !isIpLiteral(sniHost)) {
+                runCatching {
+                    val params = socket.sslParameters
+                    params.serverNames = listOf(javax.net.ssl.SNIHostName(sniHost))
+                    socket.sslParameters = params
+                }
+            }
+            return socket
+        }
+
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(s: java.net.Socket, host: String, port: Int, autoClose: Boolean): java.net.Socket =
+            applySni(delegate.createSocket(s, sniHost, port, autoClose))
+
+        override fun createSocket(host: String, port: Int): java.net.Socket =
+            applySni(delegate.createSocket(host, port))
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): java.net.Socket =
+            applySni(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress, port: Int): java.net.Socket =
+            applySni(delegate.createSocket(host, port))
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): java.net.Socket =
+            applySni(delegate.createSocket(address, port, localAddress, localPort))
     }
 
     data class BeaconObservation(
@@ -179,8 +258,8 @@ class RocinTimeBeaconClient {
 
     /**
      * Fetches the 48-byte (96 hex char) signature for a specific `unlock_round`.
-     * Cryptographic authenticity is enforced against `DRAND_PUBLIC_KEY_G2` before returning
-     * so a poisoned relay never short-circuits failover to healthy relays.
+     * Cryptographic authenticity is enforced unconditionally against `DRAND_PUBLIC_KEY_G2`
+     * before returning so a poisoned relay or missing native verifier can never fail open.
      */
     fun fetchRoundSignature(round: Long, customRelay: String? = null): BeaconObservation {
         require(round >= 1L) { "round must be >= 1" }
@@ -193,11 +272,9 @@ class RocinTimeBeaconClient {
             try {
                 val obs = fetchSingle(relay, round.toString(), null)
                 if (obs.round == round) {
-                    if (RocinTimeNativeBridge.isAvailable) {
-                        RocinTimeNative.verifyQuorumRound(
-                            listOf(obs.round to obs.signatureHex, obs.round to obs.signatureHex),
-                        )
-                    }
+                    RocinTimeNative.verifyQuorumRound(
+                        listOf(obs.round to obs.signatureHex, obs.round to obs.signatureHex),
+                    )
                     return obs
                 }
             } catch (ie: InterruptedException) {
@@ -212,69 +289,105 @@ class RocinTimeBeaconClient {
         )
     }
 
+    private fun resolvePublicAddressesBounded(host: String, timeoutMs: Long): List<InetAddress> {
+        val dnsPool = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "rocintime-dns").apply { isDaemon = true }
+        }
+        return try {
+            val future = dnsPool.submit(Callable { InetAddress.getAllByName(host) })
+            val resolved = future.get(timeoutMs.coerceAtLeast(500L), TimeUnit.MILLISECONDS)
+            if (resolved.isEmpty() || resolved.any { !RocinTimeGatePolicy.isPublicIpAddress(it) }) {
+                throw SecurityException("Relay resolved to non-public IP address")
+            }
+            resolved.toList()
+        } finally {
+            dnsPool.shutdownNow()
+        }
+    }
+
     private fun fetchSingle(
         relayBase: String,
         pathSuffix: String,
         batchTracker: MutableSet<HttpsURLConnection>?,
     ): BeaconObservation {
         require(RocinTimeGatePolicy.isAllowedRelayUrl(relayBase)) { "Disallowed relay URL" }
-        val endpoint = "$relayBase/$CHAIN_HASH/public/$pathSuffix"
-        val url = URL(endpoint)
-        require(url.protocol.equals("https", ignoreCase = true)) { "HTTPS required" }
-        val host = url.host?.trimEnd('.') ?: throw IllegalArgumentException("Missing host")
-        // Post-DNS SSRF check: reject if any resolved address is private/loopback/link-local/reserved.
-        val resolved = InetAddress.getAllByName(host)
-        if (resolved.isEmpty() || resolved.any { !RocinTimeGatePolicy.isPublicIpAddress(it) }) {
-            throw SecurityException("Relay resolved to non-public IP address")
-        }
-        val conn = (url.openConnection() as? HttpsURLConnection)
-            ?: throw IllegalStateException("Expected HttpsURLConnection")
-        activeConnections.add(conn)
-        batchTracker?.add(conn)
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TOTAL_FETCH_DEADLINE_MS)
-        conn.apply {
-            requestMethod = "GET"
-            connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
-            instanceFollowRedirects = false
-            useCaches = false
-            setRequestProperty("Accept", "application/json")
-            setRequestProperty("User-Agent", "DAYTOOL-RocinTime/1.0")
-        }
-        try {
-            val code = conn.responseCode
-            if (code != 200) {
-                throw IllegalStateException("HTTP $code from $relayBase")
+        val endpoint = "$relayBase/$CHAIN_HASH/public/$pathSuffix"
+        val origUrl = URL(endpoint)
+        require(origUrl.protocol.equals("https", ignoreCase = true)) { "HTTPS required" }
+        val host = origUrl.host?.trimEnd('.') ?: throw IllegalArgumentException("Missing host")
+        val port = if (origUrl.port > 0) origUrl.port else 443
+        val hostHeader = if (port == 443) host else "$host:$port"
+        // Bounded post-DNS SSRF check: reject if ANY resolved address is private/loopback/reserved,
+        // then connect directly to the validated IP (no second DNS lookup, Proxy.NO_PROXY) with
+        // explicit TLS SNI + Host header + HostnameVerifier bound to `host`.
+        val remainingDnsMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime()).coerceIn(500L, DNS_TIMEOUT_MS)
+        val pinnedAddresses = resolvePublicAddressesBounded(host, remainingDnsMs)
+        var lastError: Throwable? = null
+        for (pinnedIp in pinnedAddresses.take(3)) {
+            val remBeforeConnect = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+            if (remBeforeConnect <= 0L) {
+                throw IllegalStateException("beacon request exceeded total deadline")
             }
-            val bytes = BufferedInputStream(conn.inputStream).use { input ->
-                val buf = ByteArray(MAX_RESPONSE_BYTES + 1)
-                var total = 0
-                while (total < buf.size) {
-                    val remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
-                    if (remMs <= 0L) {
-                        throw IllegalStateException("beacon response exceeded total deadline")
+            val pinnedUrl = URL("https://${formatIpForUrl(pinnedIp)}:$port${origUrl.file}")
+            val conn = (pinnedUrl.openConnection(java.net.Proxy.NO_PROXY) as? HttpsURLConnection)
+                ?: throw IllegalStateException("Expected HttpsURLConnection")
+            activeConnections.add(conn)
+            batchTracker?.add(conn)
+            conn.apply {
+                requestMethod = "GET"
+                connectTimeout = remBeforeConnect.coerceIn(1L, CONNECT_TIMEOUT_MS.toLong()).toInt()
+                readTimeout = remBeforeConnect.coerceIn(1L, READ_TIMEOUT_MS.toLong()).toInt()
+                instanceFollowRedirects = false
+                useCaches = false
+                sslSocketFactory = SniPinningSSLSocketFactory(HttpsURLConnection.getDefaultSSLSocketFactory(), host)
+                hostnameVerifier = javax.net.ssl.HostnameVerifier { _, session ->
+                    HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session)
+                }
+                setRequestProperty("Host", hostHeader)
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("User-Agent", "DAYTOOL-RocinTime/1.0")
+            }
+            try {
+                val code = conn.responseCode
+                if (code != 200) {
+                    throw IllegalStateException("HTTP $code from $relayBase")
+                }
+                val bytes = BufferedInputStream(conn.inputStream).use { input ->
+                    val buf = ByteArray(MAX_RESPONSE_BYTES + 1)
+                    var total = 0
+                    while (total < buf.size) {
+                        val remMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                        if (remMs <= 0L) {
+                            throw IllegalStateException("beacon response exceeded total deadline")
+                        }
+                        runCatching { conn.readTimeout = remMs.coerceIn(1L, READ_TIMEOUT_MS.toLong()).toInt() }
+                        val toRead = buf.size - total
+                        val n = input.read(buf, total, toRead)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        total += n
                     }
-                    val toRead = buf.size - total
-                    val n = input.read(buf, total, toRead)
-                    if (n < 0) break
-                    if (n == 0) continue
-                    total += n
+                    if (total > MAX_RESPONSE_BYTES) {
+                        throw IllegalStateException("beacon response exceeded size cap")
+                    }
+                    buf.copyOf(total)
                 }
-                if (total > MAX_RESPONSE_BYTES) {
-                    throw IllegalStateException("beacon response exceeded size cap")
-                }
-                buf.copyOf(total)
+                val json = JSONObject(String(bytes, Charsets.UTF_8))
+                val round = json.getLong("round")
+                require(round >= 1L) { "invalid beacon round: $round" }
+                val sig = json.getString("signature").trim().lowercase(Locale.ROOT)
+                require(HEX_96.matches(sig)) { "invalid 48-byte quicknet signature hex" }
+                return BeaconObservation(relay = relayBase, round = round, signatureHex = sig)
+            } catch (t: Throwable) {
+                lastError = t
+                if (t is SecurityException) throw t
+            } finally {
+                activeConnections.remove(conn)
+                batchTracker?.remove(conn)
+                conn.disconnect()
             }
-            val json = JSONObject(String(bytes, Charsets.UTF_8))
-            val round = json.getLong("round")
-            require(round >= 1L) { "invalid beacon round: $round" }
-            val sig = json.getString("signature").trim().lowercase(Locale.ROOT)
-            require(HEX_96.matches(sig)) { "invalid 48-byte quicknet signature hex" }
-            return BeaconObservation(relay = relayBase, round = round, signatureHex = sig)
-        } finally {
-            activeConnections.remove(conn)
-            batchTracker?.remove(conn)
-            conn.disconnect()
         }
+        throw lastError ?: IllegalStateException("Unable to reach relay $relayBase")
     }
 }
