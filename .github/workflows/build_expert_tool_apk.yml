@@ -70,13 +70,26 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          B64="${EXPERT_TOOL_KEYSTORE_BASE64:-${ANDROID_KEYSTORE_BASE64:-}}"
-          PW="${EXPERT_TOOL_KEYSTORE_PASSWORD:-${ANDROID_KEYSTORE_PASSWORD:-}}"
-          ALIAS="${EXPERT_TOOL_KEY_ALIAS:-${ANDROID_KEY_ALIAS:-experttool}}"
+          if [[ -n "${EXPERT_TOOL_KEYSTORE_BASE64:-}" ]]; then
+            B64="${EXPERT_TOOL_KEYSTORE_BASE64}"
+            PW="${EXPERT_TOOL_KEYSTORE_PASSWORD:-}"
+            ALIAS="${EXPERT_TOOL_KEY_ALIAS:-experttool}"
+          else
+            B64="${ANDROID_KEYSTORE_BASE64:-}"
+            PW="${ANDROID_KEYSTORE_PASSWORD:-}"
+            ALIAS="${ANDROID_KEY_ALIAS:-daytool}"
+          fi
           if [[ -n "${B64}" && -n "${PW}" ]]; then
             KS_PATH="${RUNNER_TEMP}/expert-tool.keystore"
             printf '%s' "${B64}" | tr -d '[:space:]' | base64 --decode > "${KS_PATH}"
             chmod 600 "${KS_PATH}"
+            export KS_PW="${PW}"
+            if ! keytool -list -keystore "${KS_PATH}" -storepass:env KS_PW -alias "${ALIAS}" >/dev/null 2>&1; then
+              DETECTED_ALIAS="$(keytool -list -keystore "${KS_PATH}" -storepass:env KS_PW 2>/dev/null | awk -F',' '/PrivateKeyEntry/{gsub(/^[ \t]+|[ \t]+$/, "", $1); print $1; exit}')"
+              if [[ -n "${DETECTED_ALIAS}" ]]; then
+                ALIAS="${DETECTED_ALIAS}"
+              fi
+            fi
             echo "keystore_path=${KS_PATH}" >> "${GITHUB_OUTPUT}"
             echo "key_alias=${ALIAS}" >> "${GITHUB_OUTPUT}"
             echo "signed_release=true" >> "${GITHUB_OUTPUT}"
