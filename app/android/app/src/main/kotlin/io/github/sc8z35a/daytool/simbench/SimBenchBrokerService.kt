@@ -34,13 +34,19 @@ class SimBenchBrokerService : Service() {
 
         private const val MAX_PENDING_NONCES = 64
 
-        private data class IssuedNonce(val nonce: String, val expiresAtElapsedMs: Long)
+        private data class IssuedNonce(
+            val nonce: String,
+            val expiresAtElapsedMs: Long,
+            val epoch: Long,
+        )
 
         private data class ActiveWorker(
             val messenger: Messenger,
             val deathRecipient: IBinder.DeathRecipient?,
         )
 
+        private val sessionLock = Any()
+        private val killEpoch = java.util.concurrent.atomic.AtomicLong(0L)
         private val pendingNonces = ConcurrentHashMap<String, IssuedNonce>()
         private val activeWorkers = ConcurrentHashMap<IBinder, ActiveWorker>()
         private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
@@ -49,29 +55,45 @@ class SimBenchBrokerService : Service() {
         val diagBuffer = SimBenchGatePolicy.ZeroPiiDiagBuffer(256)
 
         fun issueSessionNonce(): String {
-            val nowElapsed = android.os.SystemClock.elapsedRealtime()
-            pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
-            while (pendingNonces.size >= MAX_PENDING_NONCES) {
-                val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
-                    ?: break
-                pendingNonces.remove(oldestKey)
+            if (io.github.sc8z35a.daytool.security.SecurityEngine.isCriticalLockdownActive()) {
+                throw SecurityException("CRITICAL_LOCKDOWN_ACTIVE")
             }
+            val nowElapsed = android.os.SystemClock.elapsedRealtime()
             val raw = ByteArray(16).also { rng.nextBytes(it) }
             val hex = raw.joinToString("") { "%02x".format(java.util.Locale.ROOT, it.toInt() and 0xFF) }
             raw.fill(0)
-            pendingNonces[hex] = IssuedNonce(hex, nowElapsed + SimBenchGatePolicy.SESSION_NONCE_TTL_MS)
+            synchronized(sessionLock) {
+                if (io.github.sc8z35a.daytool.security.SecurityEngine.isCriticalLockdownActive()) {
+                    throw SecurityException("CRITICAL_LOCKDOWN_ACTIVE")
+                }
+                pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
+                while (pendingNonces.size >= MAX_PENDING_NONCES) {
+                    val oldestKey = pendingNonces.entries.minByOrNull { it.value.expiresAtElapsedMs }?.key
+                        ?: break
+                    pendingNonces.remove(oldestKey)
+                }
+                pendingNonces[hex] = IssuedNonce(hex, nowElapsed + SimBenchGatePolicy.SESSION_NONCE_TTL_MS, killEpoch.get())
+            }
             diagBuffer.record("NONCE_ISSUED", "ttl_15s")
             return hex
         }
 
-        fun consumeSessionNonce(nonce: String?): Boolean {
+        private fun consumeSessionNonceLocked(nonce: String?): IssuedNonce? {
             if (nonce.isNullOrBlank() || nonce.length != 32 || !nonce.all { it in '0'..'9' || it in 'a'..'f' }) {
-                return false
+                return null
             }
-            val entry = pendingNonces.remove(nonce) ?: return false
-            val ok = android.os.SystemClock.elapsedRealtime() <= entry.expiresAtElapsedMs
+            if (io.github.sc8z35a.daytool.security.SecurityEngine.isCriticalLockdownActive()) {
+                return null
+            }
+            val entry = pendingNonces.remove(nonce) ?: return null
+            val ok = android.os.SystemClock.elapsedRealtime() <= entry.expiresAtElapsedMs &&
+                entry.epoch == killEpoch.get()
             diagBuffer.record(if (ok) "NONCE_ACCEPTED" else "NONCE_EXPIRED")
-            return ok
+            return if (ok) entry else null
+        }
+
+        fun consumeSessionNonce(nonce: String?): Boolean = synchronized(sessionLock) {
+            consumeSessionNonceLocked(nonce) != null
         }
 
         fun registerStateChangeListener(listener: () -> Unit) {
@@ -87,15 +109,20 @@ class SimBenchBrokerService : Service() {
         }
 
         fun terminateAllActiveSessions(reason: String) {
-            pendingNonces.clear()
+            val snapshot: List<Pair<IBinder, ActiveWorker>>
+            synchronized(sessionLock) {
+                killEpoch.incrementAndGet()
+                pendingNonces.clear()
+                snapshot = activeWorkers.entries.map { it.key to it.value }
+                activeWorkers.clear()
+            }
             diagBuffer.record("KILL_SWITCH", reason.take(64))
-            for ((binder, worker) in activeWorkers.entries.toList()) {
+            for ((binder, worker) in snapshot) {
                 runCatching {
                     val payload = Bundle().apply { putString(RESULT_REASON, reason) }
                     worker.messenger.send(Message.obtain(null, MSG_TERMINATE_SESSION).apply { data = payload })
                 }
                 worker.deathRecipient?.let { dr -> runCatching { binder.unlinkToDeath(dr, 0) } }
-                activeWorkers.remove(binder)
             }
             notifyStateChanged()
         }
@@ -121,10 +148,15 @@ class SimBenchBrokerService : Service() {
                         val reply = msg.replyTo
                         var accepted = false
                         var reason = "INVALID_OR_EXPIRED_NONCE"
-                        if (reply != null && consumeSessionNonce(nonce)) {
+                        val entry = if (reply != null) {
+                            synchronized(sessionLock) { consumeSessionNonceLocked(nonce) }
+                        } else {
+                            null
+                        }
+                        if (reply != null && entry != null) {
                             val binder = reply.binder
                             val dr = IBinder.DeathRecipient {
-                                activeWorkers.remove(binder)
+                                synchronized(sessionLock) { activeWorkers.remove(binder) }
                                 notifyStateChanged()
                             }
                             val linked = runCatching {
@@ -132,9 +164,23 @@ class SimBenchBrokerService : Service() {
                                 true
                             }.getOrDefault(false)
                             if (linked) {
-                                activeWorkers[binder] = ActiveWorker(reply, dr)
-                                accepted = true
-                                reason = "OK"
+                                val registered = synchronized(sessionLock) {
+                                    if (entry.epoch == killEpoch.get() &&
+                                        !io.github.sc8z35a.daytool.security.SecurityEngine.isCriticalLockdownActive()
+                                    ) {
+                                        activeWorkers[binder] = ActiveWorker(reply, dr)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                if (registered) {
+                                    accepted = true
+                                    reason = "OK"
+                                } else {
+                                    runCatching { binder.unlinkToDeath(dr, 0) }
+                                    reason = "SECURITY_LOCKDOWN_RACE"
+                                }
                             } else {
                                 reason = "DEATH_LINK_FAILED"
                             }

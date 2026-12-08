@@ -98,6 +98,60 @@ class CashDriveRunnerActivity : Activity() {
         CashDriveFailureCapsulePolicy.MAX_RING_EVENTS,
     )
 
+    private data class PendingKvRpc(
+        val method: String,
+        val reply: (String) -> Unit,
+        val timeoutRunnable: Runnable,
+        val replied: AtomicBoolean = AtomicBoolean(false),
+    )
+
+    private val assetLoaderExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cashdrive-cdpak-loader").apply { isDaemon = true }
+    }
+    private val kvReqSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val inFlightKvRpcs = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingKvRpcs = java.util.concurrent.ConcurrentHashMap<Long, PendingKvRpc>()
+    private val maxConcurrentKvRpcs = 4
+    private val inlineKvBytesLimit = 128 * 1024
+
+    private fun readKvReplyValue(payload: Bundle): String? {
+        payload.classLoader = android.os.ParcelFileDescriptor::class.java.classLoader
+        val pfd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            payload.getParcelable(CashDriveBrokerService.KEY_KV_VALUE_FD, android.os.ParcelFileDescriptor::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            payload.getParcelable(CashDriveBrokerService.KEY_KV_VALUE_FD)
+        }
+        if (pfd != null) {
+            pfd.use { fd ->
+                val bos = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0
+                val max = CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES
+                try {
+                    java.io.FileInputStream(fd.fileDescriptor).use { fis ->
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n < 0) break
+                            if (n == 0) continue
+                            total += n
+                            if (total > max) return null
+                            bos.write(buf, 0, n)
+                        }
+                    }
+                } finally {
+                    buf.fill(0)
+                }
+                return String(bos.toByteArray(), Charsets.UTF_8)
+            }
+        }
+        val rawBytes = payload.getByteArray(CashDriveBrokerService.KEY_KV_VALUE_BYTES)
+        if (rawBytes != null) {
+            return String(rawBytes, Charsets.UTF_8)
+        }
+        return payload.getString(CashDriveBrokerService.KEY_KV_VALUE)
+    }
+
     private val clientMessenger = Messenger(
         object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
@@ -116,6 +170,25 @@ class CashDriveRunnerActivity : Activity() {
                     CashDriveBrokerService.MSG_FORCE_TERMINATE -> {
                         val reason = payload.getString(CashDriveBrokerService.KEY_REASON, "security_lockdown")
                         finishWithExit(abnormal = true, reason = "L21_KILL:$reason", killProcessAfter = true)
+                    }
+                    CashDriveBrokerService.MSG_KV_GET,
+                    CashDriveBrokerService.MSG_KV_PUT,
+                    CashDriveBrokerService.MSG_KV_DELETE,
+                    -> {
+                        val reqId = payload.getLong(CashDriveBrokerService.KEY_REQ_ID, -1L)
+                        val pending = pendingKvRpcs.remove(reqId) ?: return
+                        mainHandler.removeCallbacks(pending.timeoutRunnable)
+                        if (!pending.replied.compareAndSet(false, true)) return
+                        inFlightKvRpcs.decrementAndGet()
+                        if (isFinishing || isDestroyed) return
+                        val ok = payload.getBoolean(CashDriveBrokerService.KEY_OK, false)
+                        val obj = JSONObject().put("ok", ok)
+                        if (ok && pending.method == "kv.get") {
+                            obj.put("value", readKvReplyValue(payload))
+                        } else if (!ok) {
+                            obj.put("error", payload.getString(CashDriveBrokerService.KEY_ERROR, "ERR"))
+                        }
+                        pending.reply(obj.toString())
                     }
                 }
             }
@@ -305,36 +378,59 @@ class CashDriveRunnerActivity : Activity() {
             val cdpakAsset = intent.getStringExtra(EXTRA_CDPAK_ASSET).orEmpty()
             val cdpakSha = intent.getStringExtra(EXTRA_CDPAK_SHA256).orEmpty()
             val needsWasm = intent.getBooleanExtra(EXTRA_NEEDS_WASM, false)
+            val runner = SandboxedWebRunner(
+                context = this,
+                entryId = entryId,
+                entrypoint = entrypoint,
+                cdpakAssetPath = cdpakAsset,
+                expectedCdpakSha256 = cdpakSha,
+                needsWasm = needsWasm,
+                effectiveFps = effectiveFps,
+                onRpcRequest = { method, key, value, reply ->
+                    handleWebRpc(method, key, value, reply)
+                },
+                onRendererTerminated = { didCrash ->
+                    finishWithExit(
+                        abnormal = true,
+                        reason = if (didCrash) "RENDERER_CRASH" else "RENDERER_OOM_KILLED",
+                    )
+                },
+            )
+            webRunner = runner
+            // Perform heavy .cdpak SHA-256 verification and ZIP inflation off the main UI thread
+            // so large packages never trigger OS ANR or false auto-quarantine.
             try {
-                val runner = SandboxedWebRunner(
-                    context = this,
-                    entryId = entryId,
-                    entrypoint = entrypoint,
-                    cdpakAssetPath = cdpakAsset,
-                    expectedCdpakSha256 = cdpakSha,
-                    needsWasm = needsWasm,
-                    effectiveFps = effectiveFps,
-                    onRpcRequest = { method, key, value, reply ->
-                        handleWebRpc(method, key, value, reply)
-                    },
-                    onRendererTerminated = { didCrash ->
-                        finishWithExit(
-                            abnormal = true,
-                            reason = if (didCrash) "RENDERER_CRASH" else "RENDERER_OOM_KILLED",
-                        )
-                    },
-                )
-                webRunner = runner
-                val wv = runner.createView()
-                container.addView(
-                    wv,
-                    FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    ),
-                )
-            } catch (t: Exception) {
-                finishWithExit(abnormal = true, reason = "WEB_SANDBOX_INIT_ERROR:${t.javaClass.simpleName}")
+                assetLoaderExecutor.execute {
+                    try {
+                        runner.prepareAssets()
+                        mainHandler.post {
+                            if (isFinishing || isDestroyed) {
+                                runner.destroy()
+                                return@post
+                            }
+                            try {
+                                val wv = runner.createView()
+                                container.addView(
+                                    wv,
+                                    FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ),
+                                )
+                            } catch (t: Exception) {
+                                finishWithExit(abnormal = true, reason = "WEB_SANDBOX_INIT_ERROR:${t.javaClass.simpleName}")
+                            }
+                        }
+                    } catch (t: Exception) {
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                finishWithExit(abnormal = true, reason = "WEB_SANDBOX_INIT_ERROR:${t.javaClass.simpleName}")
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                finishWithExit(abnormal = true, reason = "WEB_SANDBOX_LOADER_REJECTED")
             }
         } else {
             // Flutter native module runner slot (0 entries initially; future Flutter modules mount here)
@@ -374,46 +470,83 @@ class CashDriveRunnerActivity : Activity() {
                     reply(JSONObject().put("ok", false).put("error", "BROKER_DISCONNECTED").toString())
                     return
                 }
+                if (inFlightKvRpcs.incrementAndGet() > maxConcurrentKvRpcs) {
+                    inFlightKvRpcs.decrementAndGet()
+                    reply(JSONObject().put("ok", false).put("error", "RPC_BUSY").toString())
+                    return
+                }
                 val what = when (method) {
                     "kv.get" -> CashDriveBrokerService.MSG_KV_GET
                     "kv.put" -> CashDriveBrokerService.MSG_KV_PUT
                     else -> CashDriveBrokerService.MSG_KV_DELETE
                 }
-                val replied = AtomicBoolean(false)
-                val replyTimeout = Runnable {
-                    if (replied.compareAndSet(false, true) && !isFinishing && !isDestroyed) {
-                        reply(JSONObject().put("ok", false).put("error", "IPC_TIMEOUT").toString())
-                    }
-                }
-                val oneShotReply = Messenger(
-                    object : Handler(Looper.getMainLooper()) {
-                        override fun handleMessage(resp: Message) {
-                            mainHandler.removeCallbacks(replyTimeout)
-                            if (!replied.compareAndSet(false, true) || isFinishing || isDestroyed) return
-                            val payload = resp.peekData() ?: Bundle()
-                            val ok = payload.getBoolean(CashDriveBrokerService.KEY_OK, false)
-                            val obj = JSONObject().put("ok", ok)
-                            if (ok && method == "kv.get") {
-                                obj.put("value", payload.getString(CashDriveBrokerService.KEY_KV_VALUE))
-                            } else if (!ok) {
-                                obj.put("error", payload.getString(CashDriveBrokerService.KEY_ERROR, "ERR"))
-                            }
-                            reply(obj.toString())
+                val reqId = kvReqSeq.incrementAndGet()
+                val timeoutRef = java.util.concurrent.atomic.AtomicReference<Runnable?>(null)
+                val timeoutRunnable = Runnable {
+                    val p = pendingKvRpcs.remove(reqId) ?: return@Runnable
+                    if (p.replied.compareAndSet(false, true)) {
+                        inFlightKvRpcs.decrementAndGet()
+                        if (!isFinishing && !isDestroyed) {
+                            p.reply(JSONObject().put("ok", false).put("error", "IPC_TIMEOUT").toString())
                         }
-                    },
-                )
-                val msg = Message.obtain(null, what).apply {
-                    data = Bundle().apply {
-                        putString(CashDriveBrokerService.KEY_NONCE, sessionNonce)
-                        putString(CashDriveBrokerService.KEY_KV_KEY, key)
-                        if (method == "kv.put") putString(CashDriveBrokerService.KEY_KV_VALUE, value)
                     }
-                    replyTo = oneShotReply
                 }
-                mainHandler.postDelayed(replyTimeout, 10_000L)
-                runCatching { broker.send(msg) }.onFailure {
-                    mainHandler.removeCallbacks(replyTimeout)
-                    if (replied.compareAndSet(false, true)) {
+                timeoutRef.set(timeoutRunnable)
+                val pending = PendingKvRpc(method = method, reply = reply, timeoutRunnable = timeoutRunnable)
+                pendingKvRpcs[reqId] = pending
+
+                var pipeReadEnd: android.os.ParcelFileDescriptor? = null
+                val bundle = Bundle().apply {
+                    putLong(CashDriveBrokerService.KEY_REQ_ID, reqId)
+                    putString(CashDriveBrokerService.KEY_NONCE, sessionNonce)
+                    putString(CashDriveBrokerService.KEY_KV_KEY, key)
+                    if (method == "kv.put") {
+                        val bytes = value.toByteArray(Charsets.UTF_8)
+                        if (bytes.size > CashDriveGatePolicy.MAX_RPC_PAYLOAD_BYTES) {
+                            bytes.fill(0)
+                            pendingKvRpcs.remove(reqId)
+                            if (pending.replied.compareAndSet(false, true)) {
+                                inFlightKvRpcs.decrementAndGet()
+                                reply(JSONObject().put("ok", false).put("error", "VALUE_TOO_LARGE").toString())
+                            }
+                            return
+                        }
+                        if (bytes.size <= inlineKvBytesLimit) {
+                            putByteArray(CashDriveBrokerService.KEY_KV_VALUE_BYTES, bytes)
+                        } else {
+                            val pipe = android.os.ParcelFileDescriptor.createPipe()
+                            pipeReadEnd = pipe[0]
+                            val writeEnd = pipe[1]
+                            putParcelable(CashDriveBrokerService.KEY_KV_VALUE_FD, pipe[0])
+                            Thread({
+                                try {
+                                    android.os.ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { os ->
+                                        os.write(bytes)
+                                        os.flush()
+                                    }
+                                } catch (_: Throwable) {
+                                } finally {
+                                    bytes.fill(0)
+                                }
+                            }, "cashdrive-kv-put-pipe").apply {
+                                isDaemon = true
+                                start()
+                            }
+                        }
+                    }
+                }
+                val msg = Message.obtain(null, what).apply {
+                    data = bundle
+                    replyTo = clientMessenger
+                }
+                mainHandler.postDelayed(timeoutRunnable, 10_000L)
+                val sendResult = runCatching { broker.send(msg) }
+                runCatching { pipeReadEnd?.close() }
+                sendResult.onFailure {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    val removed = pendingKvRpcs.remove(reqId)
+                    if (removed != null && removed.replied.compareAndSet(false, true)) {
+                        inFlightKvRpcs.decrementAndGet()
                         reply(JSONObject().put("ok", false).put("error", "IPC_SEND_FAILED").toString())
                     }
                 }
@@ -601,6 +734,12 @@ class CashDriveRunnerActivity : Activity() {
             brokerBindAttempted = false
         }
         brokerMessenger = null
+        pendingKvRpcs.values.forEach { p ->
+            mainHandler.removeCallbacks(p.timeoutRunnable)
+            p.replied.set(true)
+        }
+        pendingKvRpcs.clear()
+        runCatching { assetLoaderExecutor.shutdownNow() }
         mainHandler.removeCallbacksAndMessages(null)
         if (pendingKillProcess) {
             mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)

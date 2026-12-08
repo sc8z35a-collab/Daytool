@@ -104,20 +104,33 @@ object MediaIsolationCoordinator {
         false
     }
 
+    sealed class IsolatedJobOutcome {
+        data class Success(val bundle: Bundle) : IsolatedJobOutcome()
+        object BindUnavailable : IsolatedJobOutcome()
+        object MainThreadBlocked : IsolatedJobOutcome()
+        data class WorkerRejected(val error: String) : IsolatedJobOutcome()
+        object WorkerCrashed : IsolatedJobOutcome()
+        object TimedOut : IsolatedJobOutcome()
+    }
+
+    internal fun shouldAllowInProcessFallback(outcome: IsolatedJobOutcome): Boolean =
+        outcome is IsolatedJobOutcome.BindUnavailable
+
     /**
      * Executes a single disposable isolated-process IPC request with read-only [inputFd]
-     * (and optional write-only [outputFd]), closing and unbinding immediately on completion.
-     * Returns null if called on the main thread or if binding/IPC times out so the caller can decide fallback policy.
+     * (and optional write-only [outputFd]), returning a typed [IsolatedJobOutcome] so callers
+     * fail closed on worker crash, timeout, or explicit rejection instead of falling back into
+     * the privileged main process.
      */
-    fun runIsolatedJob(
+    fun runIsolatedJobDetailed(
         context: Context,
         what: Int,
         inputFd: ParcelFileDescriptor,
         outputFd: ParcelFileDescriptor? = null,
         maxDimension: Int? = null,
         timeoutMs: Long = 8_000L,
-    ): Bundle? {
-        if (isMainThread()) return null
+    ): IsolatedJobOutcome {
+        if (isMainThread()) return IsolatedJobOutcome.MainThreadBlocked
         val boundedTimeoutMs = timeoutMs.coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
         val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(boundedTimeoutMs)
         val appContext = context.applicationContext ?: context
@@ -126,6 +139,8 @@ object MediaIsolationCoordinator {
         val replyLatch = CountDownLatch(1)
         val serviceRef = AtomicReference<Messenger?>(null)
         val resultRef = AtomicReference<Bundle?>(null)
+        val workerDied = java.util.concurrent.atomic.AtomicBoolean(false)
+        val nullBinding = java.util.concurrent.atomic.AtomicBoolean(false)
 
         val replyMessenger = Messenger(
             object : Handler(replyThread.looper) {
@@ -146,18 +161,21 @@ object MediaIsolationCoordinator {
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
+                workerDied.set(true)
                 serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
             }
 
             override fun onBindingDied(name: ComponentName?) {
+                workerDied.set(true)
                 serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
             }
 
             override fun onNullBinding(name: ComponentName?) {
+                nullBinding.set(true)
                 serviceRef.set(null)
                 connectedLatch.countDown()
                 replyLatch.countDown()
@@ -169,11 +187,14 @@ object MediaIsolationCoordinator {
         return try {
             bindCalled = true
             val bound = appContext.bindService(intent, conn, Context.BIND_AUTO_CREATE)
+            if (!bound) return IsolatedJobOutcome.BindUnavailable
             val connectBudgetMs = (boundedTimeoutMs / 2).coerceAtLeast(100L)
-            if (!bound || !connectedLatch.await(connectBudgetMs, TimeUnit.MILLISECONDS)) {
-                return null
+            if (!connectedLatch.await(connectBudgetMs, TimeUnit.MILLISECONDS)) {
+                return if (workerDied.get()) IsolatedJobOutcome.WorkerCrashed else IsolatedJobOutcome.BindUnavailable
             }
-            val remote = serviceRef.get() ?: return null
+            if (nullBinding.get()) return IsolatedJobOutcome.BindUnavailable
+            val remote = serviceRef.get()
+                ?: return if (workerDied.get()) IsolatedJobOutcome.WorkerCrashed else IsolatedJobOutcome.BindUnavailable
             val requestBundle = Bundle().apply {
                 putParcelable(MediaIsolatedWorkerService.EXTRA_INPUT_FD, inputFd)
                 if (outputFd != null) {
@@ -190,20 +211,27 @@ object MediaIsolationCoordinator {
             remote.send(msg)
             val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
             if (remainingMs <= 0L || !replyLatch.await(remainingMs, TimeUnit.MILLISECONDS)) {
-                return null
+                return if (workerDied.get()) IsolatedJobOutcome.WorkerCrashed else IsolatedJobOutcome.TimedOut
             }
             val res = resultRef.get()
-            if (res?.getBoolean(MediaIsolatedWorkerService.RESULT_OK, false) == true) {
+                ?: return if (workerDied.get()) IsolatedJobOutcome.WorkerCrashed else IsolatedJobOutcome.TimedOut
+            if (res.getBoolean(MediaIsolatedWorkerService.RESULT_OK, false)) {
                 isolatedDispatchCount.incrementAndGet()
-                res
+                IsolatedJobOutcome.Success(res)
             } else {
-                null
+                IsolatedJobOutcome.WorkerRejected(
+                    res.getString(MediaIsolatedWorkerService.RESULT_ERROR) ?: "rejected",
+                )
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            null
+            IsolatedJobOutcome.TimedOut
+        } catch (_: android.os.DeadObjectException) {
+            IsolatedJobOutcome.WorkerCrashed
+        } catch (_: SecurityException) {
+            IsolatedJobOutcome.BindUnavailable
         } catch (_: Throwable) {
-            null
+            if (workerDied.get()) IsolatedJobOutcome.WorkerCrashed else IsolatedJobOutcome.BindUnavailable
         } finally {
             if (bindCalled) {
                 try {
@@ -213,4 +241,17 @@ object MediaIsolationCoordinator {
             replyThread.quitSafely()
         }
     }
+
+    /**
+     * Backward-compatible wrapper returning the result [Bundle] on success or null otherwise.
+     */
+    fun runIsolatedJob(
+        context: Context,
+        what: Int,
+        inputFd: ParcelFileDescriptor,
+        outputFd: ParcelFileDescriptor? = null,
+        maxDimension: Int? = null,
+        timeoutMs: Long = 8_000L,
+    ): Bundle? = (runIsolatedJobDetailed(context, what, inputFd, outputFd, maxDimension, timeoutMs)
+        as? IsolatedJobOutcome.Success)?.bundle
 }

@@ -3,14 +3,24 @@ package io.github.sc8z35a.daytool.mangan
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
+import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 
 /**
  * Strict HTTPS transport client for `:ss_mangan` (Q3:A, Q10:A, Q12:A, Q20:A, Q21:A).
@@ -73,6 +83,134 @@ class SsManganTransportClient(
         }
 
         internal fun hasControlChars(s: String): Boolean = s.any { it.code < 0x20 || it.code == 0x7F }
+
+        internal fun isIpLiteralHost(rawHost: String): Boolean {
+            val h = rawHost.trim().trimStart('[').trimEnd(']').substringBefore('%')
+            if (h.isEmpty()) return false
+            if (h.contains(':')) return SsManganGatePolicy.parseIpv6ToBytes(h) != null
+            val parts = h.split('.')
+            if (parts.size != 4) return false
+            return parts.all { p -> p.isNotEmpty() && p.all { it.isDigit() } && (p.toIntOrNull() in 0..255) }
+        }
+
+        /**
+         * Validates ALL resolved addresses for a target host (Fail-Closed on mixed public+private
+         * DNS answers or empty resolution to block DNS-rebinding SSRF).
+         */
+        internal fun validateResolvedPublicAddresses(addresses: List<InetAddress>): List<InetAddress> {
+            if (addresses.isEmpty()) {
+                throw SecurityException("DNS_RESOLUTION_EMPTY")
+            }
+            for (addr in addresses) {
+                val ip = addr.hostAddress?.substringBefore('%').orEmpty()
+                if (ip.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(ip)) {
+                    throw SecurityException("DNS_RESOLVED_PRIVATE_OR_LOOPBACK_IP")
+                }
+            }
+            // Prefer IPv4 first for compatibility with IPv4-only VPN tunnels, then IPv6.
+            return addresses.sortedBy { if (it is Inet4Address) 0 else 1 }.distinctBy { it.hostAddress }
+        }
+
+        internal fun buildPinnedIpUrl(original: URL, pinnedAddr: InetAddress): URL {
+            val rawIp = pinnedAddr.hostAddress?.substringBefore('%')
+                ?: throw SecurityException("INVALID_PINNED_IP")
+            val hostLiteral = if (pinnedAddr is Inet6Address) "[$rawIp]" else rawIp
+            return URL(original.protocol, hostLiteral, original.port, original.file)
+        }
+
+        private fun formatHostHeader(host: String, port: Int): String {
+            val clean = host.trim().trimStart('[').trimEnd(']')
+            val formattedHost = if (clean.contains(':')) "[$clean]" else clean
+            return if (port == -1 || port == 443) formattedHost else "$formattedHost:$port"
+        }
+
+        /**
+         * SSLSocketFactory pinning TLS SNI & platform trust checks to [expectedHost] while
+         * guaranteeing the underlying TCP peer is strictly [pinnedAddr] (and public).
+         */
+        private class PinnedHostSslSocketFactory(
+            private val delegate: SSLSocketFactory,
+            private val expectedHost: String,
+            private val pinnedAddr: InetAddress,
+            private val connectTimeoutMs: Int,
+        ) : SSLSocketFactory() {
+
+            private val useSni: Boolean = !isIpLiteralHost(expectedHost)
+
+            private fun configureSni(socket: Socket): Socket {
+                if (useSni && socket is SSLSocket && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching {
+                        val params = socket.sslParameters
+                        params.serverNames = listOf(SNIHostName(expectedHost))
+                        socket.sslParameters = params
+                    }
+                }
+                return socket
+            }
+
+            private fun verifyPublicPeer(addr: InetAddress?) {
+                val ip = addr?.hostAddress?.substringBefore('%').orEmpty()
+                if (ip.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(ip)) {
+                    throw SecurityException("DNS_REBINDING_PRIVATE_PEER_BLOCKED")
+                }
+            }
+
+            override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+
+            override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+            override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket {
+                verifyPublicPeer(s.inetAddress)
+                if (s.inetAddress != pinnedAddr) {
+                    runCatching { s.close() }
+                    throw SecurityException("DNS_REBINDING_PEER_MISMATCH")
+                }
+                return configureSni(delegate.createSocket(s, expectedHost, port, autoClose))
+            }
+
+            override fun createSocket(host: String, port: Int): Socket {
+                verifyPublicPeer(pinnedAddr)
+                val tcp = Socket()
+                try {
+                    tcp.connect(InetSocketAddress(pinnedAddr, port), connectTimeoutMs)
+                    return configureSni(delegate.createSocket(tcp, expectedHost, port, true))
+                } catch (e: Exception) {
+                    runCatching { tcp.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: String, port: Int, localHost: InetAddress?, localPort: Int): Socket {
+                verifyPublicPeer(pinnedAddr)
+                val tcp = Socket()
+                try {
+                    if (localHost != null) {
+                        tcp.bind(InetSocketAddress(localHost, localPort))
+                    }
+                    tcp.connect(InetSocketAddress(pinnedAddr, port), connectTimeoutMs)
+                    return configureSni(delegate.createSocket(tcp, expectedHost, port, true))
+                } catch (e: Exception) {
+                    runCatching { tcp.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: InetAddress, port: Int): Socket {
+                verifyPublicPeer(host)
+                if (host != pinnedAddr) {
+                    throw SecurityException("DNS_REBINDING_PEER_MISMATCH")
+                }
+                return createSocket(expectedHost, port)
+            }
+
+            override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
+                verifyPublicPeer(address)
+                if (address != pinnedAddr) {
+                    throw SecurityException("DNS_REBINDING_PEER_MISMATCH")
+                }
+                return createSocket(expectedHost, port, localAddress, localPort)
+            }
+        }
     }
 
     private data class FetchedResponse(
@@ -114,6 +252,68 @@ class SsManganTransportClient(
         }
     }
 
+    private fun resolvePinnedAddressesForDirectVpn(host: String, useDoh: Boolean): List<InetAddress> {
+        val cleanHost = host.trim().lowercase(java.util.Locale.ROOT)
+        if (cleanHost.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(cleanHost)) {
+            throw SecurityException("DISALLOWED_HOST_FOR_DIRECT_CONNECT")
+        }
+        if (isIpLiteralHost(cleanHost)) {
+            val bare = cleanHost.trimStart('[').trimEnd(']')
+            val addr = InetAddress.getByName(bare)
+            return validateResolvedPublicAddresses(listOf(addr))
+        }
+        if (useDoh && SsManganNativeBridge.isAvailable) {
+            val dohIps = runCatching { resolveHostViaDoh(cleanHost) }.getOrDefault(emptyList())
+            if (dohIps.isNotEmpty()) {
+                val parsed = dohIps.mapNotNull { ip ->
+                    val trimmed = ip.trim()
+                    if (!isIpLiteralHost(trimmed)) null
+                    else runCatching { InetAddress.getByName(trimmed.trimStart('[').trimEnd(']')) }.getOrNull()
+                }
+                if (parsed.isNotEmpty()) {
+                    return validateResolvedPublicAddresses(parsed)
+                }
+            }
+        }
+        val resolved = try {
+            InetAddress.getAllByName(cleanHost).toList()
+        } catch (e: Exception) {
+            throw SecurityException("DNS_RESOLUTION_FAILED", e)
+        }
+        return validateResolvedPublicAddresses(resolved)
+    }
+
+    private fun openHardenedHttpsConnection(
+        logicalUrl: URL,
+        proxy: Proxy,
+        pinnedAddr: InetAddress?,
+        connectTimeoutMs: Int,
+    ): HttpsURLConnection {
+        if (proxy != Proxy.NO_PROXY) {
+            return (logicalUrl.openConnection(proxy) as? HttpsURLConnection)
+                ?: throw SecurityException("NON_HTTPS_CONNECTION_REJECTED")
+        }
+        val targetAddr = pinnedAddr ?: throw SecurityException("MISSING_PINNED_PUBLIC_IP")
+        val originalHost = logicalUrl.host?.lowercase(java.util.Locale.ROOT).orEmpty()
+        if (originalHost.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(originalHost)) {
+            throw SecurityException("DISALLOWED_HOST_FOR_DIRECT_CONNECT")
+        }
+        val pinnedUrl = buildPinnedIpUrl(logicalUrl, targetAddr)
+        val conn = (pinnedUrl.openConnection(Proxy.NO_PROXY) as? HttpsURLConnection)
+            ?: throw SecurityException("NON_HTTPS_CONNECTION_REJECTED")
+        conn.sslSocketFactory = PinnedHostSslSocketFactory(
+            delegate = HttpsURLConnection.getDefaultSSLSocketFactory(),
+            expectedHost = originalHost,
+            pinnedAddr = targetAddr,
+            connectTimeoutMs = connectTimeoutMs,
+        )
+        conn.hostnameVerifier = HostnameVerifier { _, session ->
+            HttpsURLConnection.getDefaultHostnameVerifier().verify(originalHost, session)
+        }
+        conn.setRequestProperty("Host", formatHostHeader(originalHost, logicalUrl.port))
+        return conn
+    }
+
     /**
      * Resolves a hostname via RFC 8484 DoH (never OS UDP:53) and feeds validated public IPs
      * into the Rust loopback proxy cache.
@@ -129,41 +329,59 @@ class SsManganTransportClient(
         val proxy = requireEgressOrThrow()
         val queryWire = SsManganNativeBridge.buildDnsQuery(cleanHost, aaaa = false) ?: return emptyList()
         val preset = SsManganGatePolicy.DohResolverPreset.fromId(config.dohResolverId)
-        val conn = (URL(preset.dohEndpoint).openConnection(proxy) as? HttpsURLConnection)
-            ?: return emptyList()
-        conn.apply {
-            requestMethod = "POST"
-            doOutput = true
-            connectTimeout = 3_000
-            readTimeout = 3_000
-            instanceFollowRedirects = false
-            useCaches = false
-            setRequestProperty("Content-Type", "application/dns-message")
-            setRequestProperty("Accept", "application/dns-message")
-            setRequestProperty("User-Agent", GENERIC_UA)
-        }
-        return try {
-            conn.outputStream.use { it.write(queryWire) }
-            if (conn.responseCode !in 200..299) {
-                runCatching { conn.errorStream?.close() }
+        val dohUrl = URL(preset.dohEndpoint)
+        val pinnedCandidates = if (proxy == Proxy.NO_PROXY) {
+            try {
+                resolvePinnedAddressesForDirectVpn(dohUrl.host, useDoh = false).take(2)
+            } catch (_: Exception) {
                 return emptyList()
             }
-            val respBytes = readBounded(conn.inputStream, 4096)
-            val ips = try {
-                SsManganNativeBridge.parseDnsResponse(respBytes)
-                    .filter { !SsManganGatePolicy.isPrivateOrLoopbackHost(it) }
-            } finally {
-                respBytes.fill(0)
-            }
-            if (ips.isNotEmpty()) {
-                SsManganNativeBridge.putDohIps(cleanHost, ips)
-            }
-            ips
-        } catch (_: Exception) {
-            emptyList()
-        } finally {
-            conn.disconnect()
+        } else {
+            listOf<InetAddress?>(null)
         }
+        for (pinned in pinnedCandidates) {
+            val conn = try {
+                openHardenedHttpsConnection(dohUrl, proxy, pinned, connectTimeoutMs = 3_000)
+            } catch (_: Exception) {
+                continue
+            }
+            conn.apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 3_000
+                readTimeout = 3_000
+                instanceFollowRedirects = false
+                useCaches = false
+                setRequestProperty("Content-Type", "application/dns-message")
+                setRequestProperty("Accept", "application/dns-message")
+                setRequestProperty("User-Agent", GENERIC_UA)
+            }
+            try {
+                conn.outputStream.use { it.write(queryWire) }
+                if (conn.responseCode !in 200..299) {
+                    runCatching { conn.errorStream?.close() }
+                    return emptyList()
+                }
+                val respBytes = readBounded(conn.inputStream, 4096)
+                val ips = try {
+                    SsManganNativeBridge.parseDnsResponse(respBytes)
+                        .filter { !SsManganGatePolicy.isPrivateOrLoopbackHost(it) }
+                } finally {
+                    respBytes.fill(0)
+                }
+                if (ips.isNotEmpty()) {
+                    SsManganNativeBridge.putDohIps(cleanHost, ips)
+                }
+                return ips
+            } catch (_: IOException) {
+                // Try next validated public IP candidate if available
+            } catch (_: Exception) {
+                return emptyList()
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return emptyList()
     }
 
     data class MetaSearchOutput(
@@ -343,11 +561,12 @@ class SsManganTransportClient(
             throw SecurityException("AIRLOCK_DISALLOWED_URL")
         }
         val proxy = requireEgressOrThrow()
-        val check = SsManganNativeBridge.checkRequest(targetUrl, targetUrl, "document")
-        if (SsManganNativeBridge.isAvailable && check == null) {
+        if (!SsManganNativeBridge.isAvailable) {
             throw SecurityException("AIRLOCK_FILTER_UNAVAILABLE")
         }
-        if (check != null && !check.optBoolean("allowed", false)) {
+        val check = SsManganNativeBridge.checkRequest(targetUrl, targetUrl, "document")
+            ?: throw SecurityException("AIRLOCK_FILTER_UNAVAILABLE")
+        if (!check.optBoolean("allowed", false)) {
             val reason = check.optString("reason", "blocked")
             if (reason.startsWith("threat:")) {
                 onDiag(SsManganGatePolicy.DiagEventCode.THREAT_BLOCKED, 0, 1)
@@ -356,7 +575,7 @@ class SsManganTransportClient(
             }
             throw SecurityException("AIRLOCK_URL_BLOCKED:$reason")
         }
-        val normalizedUrl = check?.optString("normalized_url", targetUrl)?.ifEmpty { targetUrl } ?: targetUrl
+        val normalizedUrl = check.optString("normalized_url", targetUrl).ifEmpty { targetUrl }
         if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(normalizedUrl)) {
             throw SecurityException("AIRLOCK_DISALLOWED_URL")
         }
@@ -405,62 +624,88 @@ class SsManganTransportClient(
                 throw SecurityException("DISALLOWED_URL_OR_REDIRECT_TARGET")
             }
             val headersForHop = filterHeadersForRedirect(initialUrl, current, extraHeaders)
-            val conn = (URL(current).openConnection(proxy) as? HttpsURLConnection)
-                ?: throw SecurityException("NON_HTTPS_CONNECTION_REJECTED")
-            conn.apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = false
-                useCaches = false
-                setRequestProperty("User-Agent", GENERIC_UA)
-                setRequestProperty("Accept-Language", ACCEPT_LANG_JP)
-                setRequestProperty("DNT", "1")
-                setRequestProperty("Sec-GPC", "1")
-                for ((k, v) in headersForHop) {
-                    if (hasControlChars(k) || hasControlChars(v)) {
-                        throw SecurityException("INVALID_HEADER_CHARACTER")
+            val logicalUrl = URL(current)
+            val pinnedCandidates: List<InetAddress?> = if (proxy == Proxy.NO_PROXY) {
+                resolvePinnedAddressesForDirectVpn(logicalUrl.host, useDoh = true).take(3)
+            } else {
+                listOf(null)
+            }
+
+            var lastIoError: IOException? = null
+            var redirectTarget: String? = null
+            for (candidateIdx in pinnedCandidates.indices) {
+                val pinned = pinnedCandidates[candidateIdx]
+                val conn = openHardenedHttpsConnection(
+                    logicalUrl = logicalUrl,
+                    proxy = proxy,
+                    pinnedAddr = pinned,
+                    connectTimeoutMs = CONNECT_TIMEOUT_MS,
+                )
+                conn.apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = READ_TIMEOUT_MS
+                    instanceFollowRedirects = false
+                    useCaches = false
+                    setRequestProperty("User-Agent", GENERIC_UA)
+                    setRequestProperty("Accept-Language", ACCEPT_LANG_JP)
+                    setRequestProperty("DNT", "1")
+                    setRequestProperty("Sec-GPC", "1")
+                    for ((k, v) in headersForHop) {
+                        if (hasControlChars(k) || hasControlChars(v)) {
+                            throw SecurityException("INVALID_HEADER_CHARACTER")
+                        }
+                        setRequestProperty(k, v)
                     }
-                    setRequestProperty(k, v)
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code in 301..308) {
+                        val loc = conn.getHeaderField("Location").orEmpty()
+                        if (loc.isEmpty() || hasControlChars(loc) || hop == MAX_REDIRECTS) {
+                            throw SecurityException("REDIRECT_BLOCKED_OR_LIMIT_EXCEEDED")
+                        }
+                        val nextUrl = try {
+                            URL(logicalUrl, loc).toString()
+                        } catch (_: Exception) {
+                            throw SecurityException("MALFORMED_REDIRECT_LOCATION")
+                        }
+                        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(nextUrl)) {
+                            throw SecurityException("DISALLOWED_URL_OR_REDIRECT_TARGET")
+                        }
+                        val recheck = SsManganNativeBridge.checkRequest(nextUrl, current, "document")
+                        if (SsManganNativeBridge.isAvailable && recheck == null) {
+                            throw SecurityException("REDIRECT_FILTER_UNAVAILABLE")
+                        }
+                        if (recheck != null && !recheck.optBoolean("allowed", false)) {
+                            throw SecurityException("REDIRECT_TARGET_BLOCKED")
+                        }
+                        redirectTarget = recheck?.optString("normalized_url", nextUrl)?.ifEmpty { nextUrl } ?: nextUrl
+                        break
+                    }
+                    if (code !in 200..299) {
+                        runCatching { conn.errorStream?.close() }
+                        throw IllegalStateException("HTTP_STATUS_$code")
+                    }
+                    val contentLength = conn.contentLengthLong
+                    if (contentLength > maxBytes.toLong()) {
+                        throw SecurityException("RESPONSE_EXCEEDS_MAX_BYTES")
+                    }
+                    return FetchedResponse(readBounded(conn.inputStream, maxBytes), current)
+                } catch (ioe: IOException) {
+                    lastIoError = ioe
+                    if (candidateIdx == pinnedCandidates.lastIndex) {
+                        throw ioe
+                    }
+                } finally {
+                    conn.disconnect()
                 }
             }
-            try {
-                val code = conn.responseCode
-                if (code in 301..308) {
-                    val loc = conn.getHeaderField("Location").orEmpty()
-                    if (loc.isEmpty() || hasControlChars(loc) || hop == MAX_REDIRECTS) {
-                        throw SecurityException("REDIRECT_BLOCKED_OR_LIMIT_EXCEEDED")
-                    }
-                    val nextUrl = try {
-                        URL(URL(current), loc).toString()
-                    } catch (_: Exception) {
-                        throw SecurityException("MALFORMED_REDIRECT_LOCATION")
-                    }
-                    if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(nextUrl)) {
-                        throw SecurityException("DISALLOWED_URL_OR_REDIRECT_TARGET")
-                    }
-                    val recheck = SsManganNativeBridge.checkRequest(nextUrl, current, "document")
-                    if (SsManganNativeBridge.isAvailable && recheck == null) {
-                        throw SecurityException("REDIRECT_FILTER_UNAVAILABLE")
-                    }
-                    if (recheck != null && !recheck.optBoolean("allowed", false)) {
-                        throw SecurityException("REDIRECT_TARGET_BLOCKED")
-                    }
-                    current = recheck?.optString("normalized_url", nextUrl)?.ifEmpty { nextUrl } ?: nextUrl
-                    continue
-                }
-                if (code !in 200..299) {
-                    runCatching { conn.errorStream?.close() }
-                    throw IllegalStateException("HTTP_STATUS_$code")
-                }
-                val contentLength = conn.contentLengthLong
-                if (contentLength > maxBytes.toLong()) {
-                    throw SecurityException("RESPONSE_EXCEEDS_MAX_BYTES")
-                }
-                return FetchedResponse(readBounded(conn.inputStream, maxBytes), current)
-            } finally {
-                conn.disconnect()
+            if (redirectTarget != null) {
+                current = redirectTarget
+                continue
             }
+            throw lastIoError ?: SecurityException("HTTPS_FETCH_FAILED")
         }
         throw SecurityException("TOO_MANY_REDIRECTS")
     }

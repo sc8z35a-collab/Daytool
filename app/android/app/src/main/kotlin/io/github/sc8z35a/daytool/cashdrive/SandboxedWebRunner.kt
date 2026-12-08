@@ -96,6 +96,19 @@ class SandboxedWebRunner(
         return true
     }
 
+    @Volatile
+    private var assetsPrepared = false
+
+    /**
+     * Loads and SHA-256 verifies the single `.cdpak` archive into the read-only memory map.
+     * Safe to invoke on a background worker thread prior to [createView] on the main thread.
+     */
+    fun prepareAssets() {
+        if (assetsPrepared) return
+        loadAndVerifyCdpak()
+        assetsPrepared = true
+    }
+
     /** Loads and SHA-256 verifies the single `.cdpak` archive into read-only memory map. */
     private fun loadAndVerifyCdpak() {
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) {
@@ -211,20 +224,67 @@ class SandboxedWebRunner(
         verifiedFiles = verified
     }
 
+    private fun hardenServiceWorkersForProfile(profile: androidx.webkit.Profile?) {
+        // Harden the ephemeral profile's own ServiceWorkerController (when MULTI_PROFILE is active)
+        if (profile != null) {
+            runCatching {
+                val swc = profile.serviceWorkerController
+                swc.serviceWorkerWebSettings.apply {
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    blockNetworkLoads = true
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                }
+                swc.setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse =
+                        forbiddenResponse()
+                })
+            }
+        }
+        // Also harden default ServiceWorkerControllerCompat for single-profile fallback
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) {
+            runCatching {
+                val swc = androidx.webkit.ServiceWorkerControllerCompat.getInstance()
+                swc.serviceWorkerWebSettings.apply {
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_FILE_ACCESS)) {
+                        allowFileAccess = false
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_CONTENT_ACCESS)) {
+                        allowContentAccess = false
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BLOCK_NETWORK_LOADS)) {
+                        blockNetworkLoads = true
+                    }
+                    if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_CACHE_MODE)) {
+                        cacheMode = WebSettings.LOAD_NO_CACHE
+                    }
+                }
+                swc.setServiceWorkerClient(object : androidx.webkit.ServiceWorkerClientCompat() {
+                    override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse =
+                        forbiddenResponse()
+                })
+            }
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     fun createView(): WebView {
-        loadAndVerifyCdpak()
+        if (!assetsPrepared) {
+            prepareAssets()
+        }
 
         val wv = WebView(context)
         webView = wv
 
         try {
             // Novel Idea #2 (Q26:A): Ephemeral ProfileStore profile when supported; fallback wipe otherwise.
+            var activeProfile: androidx.webkit.Profile? = null
             if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
                 runCatching {
                     val profName = "cd_ephemeral_${entryId}_${System.nanoTime()}"
                     WebViewCompat.setProfile(wv, profName)
                     ephemeralProfileName = profName
+                    activeProfile = ProfileStore.getInstance().getProfile(profName)
                 }
             }
             if (ephemeralProfileName == null) {
@@ -257,6 +317,13 @@ class SandboxedWebRunner(
             }
             CookieManager.getInstance().setAcceptCookie(false)
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, false)
+            activeProfile?.let { prof ->
+                runCatching {
+                    prof.cookieManager.setAcceptCookie(false)
+                    prof.cookieManager.setAcceptThirdPartyCookies(wv, false)
+                }
+            }
+            hardenServiceWorkersForProfile(activeProfile)
 
             val origin = CashDriveGatePolicy.virtualOriginFor(entryId)
             val host = CashDriveGatePolicy.virtualHostFor(entryId)
@@ -494,6 +561,11 @@ class SandboxedWebRunner(
         val prof = ephemeralProfileName
         ephemeralProfileName = null
         if (prof != null && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+            runCatching {
+                val p = ProfileStore.getInstance().getProfile(prof)
+                p?.webStorage?.deleteAllData()
+                p?.cookieManager?.removeAllCookies(null)
+            }
             runCatching { ProfileStore.getInstance().deleteProfile(prof) }
         } else {
             runCatching {

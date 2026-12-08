@@ -58,6 +58,7 @@ class SsManganBrokerService : Service() {
         private data class PendingLaunch(
             val expiresAtElapsedMs: Long,
             val config: SsManganConfigStore.Config,
+            val issuedKillEpoch: Long,
         )
 
         private data class ActiveSession(
@@ -65,6 +66,9 @@ class SsManganBrokerService : Service() {
             val deathRecipient: IBinder.DeathRecipient?,
         )
 
+        private val sessionLock = Any()
+        @Volatile
+        private var killEpoch: Long = 0L
         private val rng = SecureRandom()
         private val pendingNonces = ConcurrentHashMap<String, PendingLaunch>()
         private val activeSessions = ConcurrentHashMap<String, ActiveSession>()
@@ -74,7 +78,10 @@ class SsManganBrokerService : Service() {
         val diagBuffer = SsManganGatePolicy.ZeroPiiDiagRingBuffer()
 
         /** Issues a single-use 128-bit launch nonce valid for 15 seconds. */
-        fun issueLaunchNonce(config: SsManganConfigStore.Config): String {
+        fun issueLaunchNonce(config: SsManganConfigStore.Config): String = synchronized(sessionLock) {
+            if (SecurityEngine.isCriticalLockdownActive()) {
+                throw SecurityException("SECURITY_LOCKDOWN_ACTIVE")
+            }
             val nowElapsed = android.os.SystemClock.elapsedRealtime()
             pendingNonces.entries.removeIf { it.value.expiresAtElapsedMs < nowElapsed }
             while (pendingNonces.size >= MAX_PENDING_NONCES) {
@@ -88,8 +95,9 @@ class SsManganBrokerService : Service() {
             pendingNonces[nonce] = PendingLaunch(
                 expiresAtElapsedMs = nowElapsed + SsManganGatePolicy.SESSION_NONCE_TTL_MS,
                 config = config,
+                issuedKillEpoch = killEpoch,
             )
-            return nonce
+            nonce
         }
 
         private fun unlinkSessionDeath(session: ActiveSession) {
@@ -120,15 +128,15 @@ class SsManganBrokerService : Service() {
         }
 
         /**
-         * Fail-safe disk sweep of `:ss_mangan` WebView data directories before initializing
-         * a new session (guards against leftover Chromium files after abrupt OS process kills).
+         * Fail-safe disk sweep of `:ss_mangan` WebView data & cache directories before initializing
+         * and after tearing down a session (guards against leftover Chromium files after abrupt OS process kills).
          */
         fun sweepResidualWebViewDataDir(context: Context): Int {
             val dataRoot = context.applicationContext.dataDir ?: return 0
             var deletedDirs = 0
             val candidates = listOf(
                 File(dataRoot, "app_webview_ss_mangan"),
-                File(context.applicationContext.cacheDir, "WebView"),
+                File(context.applicationContext.cacheDir, "WebView_ss_mangan"),
             )
             for (dir in candidates) {
                 if (dir.exists() || isSymlink(dir)) {
@@ -142,16 +150,22 @@ class SsManganBrokerService : Service() {
 
         /** Secua Z2 L21 active kill-switch: instructs all connected `:ss_mangan` Activities to wipe & exit. */
         fun terminateAllActiveSessions(reason: String) {
-            pendingNonces.clear()
+            val sessionsToKill: List<ActiveSession> = synchronized(sessionLock) {
+                killEpoch++
+                pendingNonces.clear()
+                val snapshot = activeSessions.values.toList()
+                activeSessions.clear()
+                snapshot
+            }
             diagBuffer.record(SsManganGatePolicy.DiagEventCode.SECURITY_L21_KILLED)
-            for ((nonce, session) in activeSessions.entries.toList()) {
+            for (session in sessionsToKill) {
+                // Keep DeathRecipient linked until `:ss_mangan` exits so post-death disk sweep runs after Chromium halts.
                 runCatching {
                     val killMsg = Message.obtain(null, MSG_FORCE_TERMINATE).apply {
                         data = Bundle().apply { putString(KEY_REASON, reason) }
                     }
                     session.clientMessenger.send(killMsg)
                 }
-                activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
             }
             notifyStateChanged()
         }
@@ -197,12 +211,31 @@ class SsManganBrokerService : Service() {
 
         when (msg.what) {
             MSG_HANDSHAKE -> {
-                val pending = pendingNonces.remove(nonce)
                 val nowElapsed = android.os.SystemClock.elapsedRealtime()
-                if (pending != null && replyTo != null && pending.expiresAtElapsedMs >= nowElapsed) {
+                val pending: PendingLaunch? = synchronized(sessionLock) {
+                    if (SecurityEngine.isCriticalLockdownActive()) {
+                        pendingNonces.remove(nonce)
+                        null
+                    } else {
+                        val candidate = pendingNonces.remove(nonce)
+                        if (candidate != null &&
+                            candidate.expiresAtElapsedMs >= nowElapsed &&
+                            candidate.issuedKillEpoch == killEpoch
+                        ) {
+                            candidate
+                        } else {
+                            null
+                        }
+                    }
+                }
+                if (pending != null && replyTo != null) {
                     val appCtx = applicationContext
                     val deathRecipient = IBinder.DeathRecipient {
-                        if (activeSessions.remove(nonce) != null && activeSessions.isEmpty()) {
+                        val shouldSweep = synchronized(sessionLock) {
+                            activeSessions.remove(nonce)
+                            activeSessions.isEmpty()
+                        }
+                        if (shouldSweep) {
                             runCatching { sweepResidualWebViewDataDir(appCtx) }
                         }
                         notifyStateChanged()
@@ -222,7 +255,26 @@ class SsManganBrokerService : Service() {
                         )
                         return
                     }
-                    activeSessions[nonce] = ActiveSession(replyTo, deathRecipient)
+                    val registered = synchronized(sessionLock) {
+                        if (SecurityEngine.isCriticalLockdownActive() || pending.issuedKillEpoch != killEpoch) {
+                            false
+                        } else {
+                            activeSessions[nonce] = ActiveSession(replyTo, deathRecipient)
+                            true
+                        }
+                    }
+                    if (!registered) {
+                        runCatching { replyTo.binder.unlinkToDeath(deathRecipient, 0) }
+                        sendReply(
+                            replyTo,
+                            MSG_HANDSHAKE,
+                            Bundle().apply {
+                                putBoolean(KEY_OK, false)
+                                putString(KEY_ERROR, "SECURITY_LOCKDOWN_ACTIVE")
+                            },
+                        )
+                        return
+                    }
                     diagBuffer.record(SsManganGatePolicy.DiagEventCode.SESSION_STARTED)
                     runCatching {
                         securityEngine.appendSecuaAuditEvent(
@@ -257,7 +309,14 @@ class SsManganBrokerService : Service() {
                         MSG_HANDSHAKE,
                         Bundle().apply {
                             putBoolean(KEY_OK, false)
-                            putString(KEY_ERROR, "INVALID_OR_EXPIRED_NONCE")
+                            putString(
+                                KEY_ERROR,
+                                if (SecurityEngine.isCriticalLockdownActive()) {
+                                    "SECURITY_LOCKDOWN_ACTIVE"
+                                } else {
+                                    "INVALID_OR_EXPIRED_NONCE"
+                                },
+                            )
                         },
                     )
                 }
@@ -275,10 +334,28 @@ class SsManganBrokerService : Service() {
             }
 
             MSG_SESSION_CLOSED -> {
-                val removed = activeSessions.remove(nonce) ?: return
-                unlinkSessionDeath(removed)
-                if (activeSessions.isEmpty()) {
-                    sweepResidualWebViewDataDir(applicationContext)
+                val (removed, emptyNow) = synchronized(sessionLock) {
+                    val r = activeSessions.remove(nonce)
+                    r to activeSessions.isEmpty()
+                }
+                if (removed == null) return
+                // Keep DeathRecipient linked briefly so post-exit sweep runs AFTER `:ss_mangan` terminates;
+                // schedule bounded fallback sweep + unlink in case binder survives.
+                val appCtx = applicationContext
+                if (emptyNow) {
+                    runCatching { sweepResidualWebViewDataDir(appCtx) }
+                    workerHandler.postDelayed(
+                        {
+                            val stillEmpty = synchronized(sessionLock) { activeSessions.isEmpty() }
+                            if (stillEmpty) {
+                                runCatching { sweepResidualWebViewDataDir(appCtx) }
+                            }
+                            unlinkSessionDeath(removed)
+                        },
+                        500L,
+                    )
+                } else {
+                    unlinkSessionDeath(removed)
                 }
                 notifyStateChanged()
             }
@@ -295,10 +372,13 @@ class SsManganBrokerService : Service() {
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
     override fun onDestroy() {
-        for ((nonce, _) in activeSessions.entries.toList()) {
-            activeSessions.remove(nonce)?.let(::unlinkSessionDeath)
+        val leftover = synchronized(sessionLock) {
+            val s = activeSessions.values.toList()
+            activeSessions.clear()
+            pendingNonces.clear()
+            s
         }
-        pendingNonces.clear()
+        leftover.forEach(::unlinkSessionDeath)
         if (::workerHandler.isInitialized) {
             workerHandler.removeCallbacksAndMessages(null)
         }

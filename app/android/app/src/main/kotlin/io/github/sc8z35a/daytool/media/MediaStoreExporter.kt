@@ -22,6 +22,27 @@ class MediaStoreExporter(private val context: Context) {
         private val CONTROL_AND_BIDI = Regex("[\\u0000-\\u001F\\u007F\\p{Cf}]")
         private val ILLEGAL_FS_CHARS = Regex("[<>:\"|?*]")
 
+        internal const val MAX_DISPLAY_NAME_UTF8_BYTES = 180
+
+        private fun truncateUtf8Bytes(s: String, maxBytes: Int): String {
+            if (maxBytes <= 0 || s.isEmpty()) return ""
+            var byteCount = 0
+            var i = 0
+            while (i < s.length) {
+                val cp = s.codePointAt(i)
+                val cpBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                if (byteCount + cpBytes > maxBytes) break
+                byteCount += cpBytes
+                i += Character.charCount(cp)
+            }
+            return s.substring(0, i)
+        }
+
         internal fun sanitizeDisplayName(rawName: String): String {
             val leaf = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
             if (leaf.isEmpty() || leaf == "." || leaf == "..") {
@@ -34,13 +55,26 @@ class MediaStoreExporter(private val context: Context) {
                 .trimStart('.')
                 .trimEnd('.')
                 .trim()
-                .take(180)
-                .trimEnd('.')
-                .trim()
-            return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+                return "DAYTOOL_export.mp4"
+            }
+            if (cleaned.length <= MAX_DISPLAY_NAME_UTF8_BYTES &&
+                cleaned.toByteArray(Charsets.UTF_8).size <= MAX_DISPLAY_NAME_UTF8_BYTES
+            ) {
+                return cleaned
+            }
+            val dot = cleaned.lastIndexOf('.')
+            val rawExt = if (dot > 0 && cleaned.length - dot in 2..12) cleaned.substring(dot) else ""
+            val ext = if (rawExt.toByteArray(Charsets.UTF_8).size <= 24) rawExt else ""
+            val extBytes = ext.toByteArray(Charsets.UTF_8).size
+            val stemSource = if (ext.isNotEmpty()) cleaned.substring(0, dot) else cleaned
+            val stemMaxBytes = (MAX_DISPLAY_NAME_UTF8_BYTES - extBytes).coerceAtLeast(1)
+            val stem = truncateUtf8Bytes(stemSource, stemMaxBytes).trimEnd('.').trim()
+            val combined = (stem.ifEmpty { "DAYTOOL_export" } + ext).trimEnd('.').trim()
+            return if (combined.isEmpty() || combined == "." || combined == "..") {
                 "DAYTOOL_export.mp4"
             } else {
-                cleaned
+                combined
             }
         }
 

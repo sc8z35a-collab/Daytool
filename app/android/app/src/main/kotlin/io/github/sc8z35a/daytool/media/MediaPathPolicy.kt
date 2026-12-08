@@ -17,6 +17,37 @@ object MediaPathPolicy {
 
     private val BLOCKED_VIRTUAL_FS_PREFIXES = listOf("/proc", "/sys", "/dev")
 
+    /**
+     * Rejects empty/malformed/own-package `content://` authorities (including `userId@<ownPkg>`
+     * and port/control-character spoofing) so callers cannot read or overwrite DAYTOOL's internal
+     * non-exported `FileProvider` or `PassEncryptedCapsuleProvider` via `content://`.
+     */
+    fun isForbiddenContentAuthority(authority: String?, ownPackageName: String): Boolean {
+        if (authority.isNullOrBlank()) return true
+        val pkgLower = ownPackageName.trim().lowercase(java.util.Locale.ROOT)
+        if (pkgLower.isEmpty()) return true
+        val raw = authority.trim()
+        if (raw.contains('@') || raw.contains(':') || raw.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() }) {
+            return true
+        }
+        val authLower = raw.lowercase(java.util.Locale.ROOT)
+        return authLower == pkgLower || authLower.startsWith("$pkgLower.")
+    }
+
+    @Throws(SecurityException::class)
+    fun requireSafeContentUri(uri: android.net.Uri, ownPackageName: String) {
+        if (!uri.scheme.equals("content", ignoreCase = true)) {
+            throw SecurityException("許可されていない content URI スキームです")
+        }
+        if (isForbiddenContentAuthority(uri.authority, ownPackageName)) {
+            throw SecurityException("アプリ内部プロバイダ URI へのアクセスを遮断しました")
+        }
+        val segments = uri.pathSegments.orEmpty()
+        if (segments.any { it == ".." || it.indexOf('\u0000') >= 0 }) {
+            throw SecurityException("不正な content URI パスを遮断しました")
+        }
+    }
+
     private fun isSameOrChild(path: String, rootPath: String): Boolean {
         if (path == rootPath) return true
         val prefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator

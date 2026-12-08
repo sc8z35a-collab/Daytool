@@ -55,7 +55,7 @@ class MediaIsolatedWorkerService : Service() {
         const val RESULT_EXIF_ORIENTATION = "exif_orientation"
         const val RESULT_IS_HDR = "is_hdr"
         private const val MAX_PREDECODE_DIMENSION = 8192
-        private const val MAX_ISOLATED_IMAGE_BYTES = 128 * 1024 * 1024
+        internal const val MAX_ISOLATED_IMAGE_BYTES = 128 * 1024 * 1024
 
         internal fun normalizeRotationDegrees(raw: Int): Int = ((raw % 360) + 360) % 360
     }
