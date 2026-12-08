@@ -41,7 +41,7 @@ void main() {
   float u = texture(uPrevThermal, vUv + vec2(0.0, uTexelSize.y)).r * 2.0 - 1.0;
   float lap = (l + r + d + u - 4.0 * c);
   float nextT = (c + 0.18 * lap) * uDecay;
-  if (abs(uInject.w) > 0.001) {
+  if (abs(uInject.w) > 0.001 && uInject.z > 1e-4) {
     float dist = length(vUv - uInject.xy);
     if (dist < uInject.z) {
       float w = 1.0 - dist / uInject.z;
@@ -334,7 +334,7 @@ vec3 evalPbrLight(vec3 N, vec3 V, vec3 L, vec3 radiance, vec3 albedo, float meta
   float denom = (ndh * ndh * (a2 - 1.0) + 1.0);
   float D = a2 / (3.14159265 * denom * denom + 1e-4);
   vec3 F0 = mix(vec3(0.04), albedo, metallic);
-  vec3 F = F0 + (1.0 - F0) * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+  vec3 F = F0 + (1.0 - F0) * pow(clamp(1.0 - max(dot(H, V), 0.0), 0.0, 1.0), 5.0);
   vec3 kD = (1.0 - F) * (1.0 - metallic);
   vec3 spec = (D * F) / (4.0 * ndv * max(ndl, 0.05) + 0.12);
   return (kD * albedo / 3.14159265 * diffTerm + spec * ndl) * radiance;
@@ -364,11 +364,14 @@ void main() {
 
   vec4 ndc = vec4(vUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
   vec4 wp = uInvVP * ndc;
-  vec3 worldPos = wp.xyz / wp.w;
-  vec3 V = normalize(-uCamDir);
+  vec3 worldPos = abs(wp.w) > 1e-5 ? (wp.xyz / wp.w) : wp.xyz;
+  float camLen = length(uCamDir);
+  vec3 V = camLen > 1e-5 ? (-uCamDir / camLen) : vec3(0.0, 0.0, 1.0);
+  float sunLen = length(uSunDir);
+  vec3 sunL = sunLen > 1e-5 ? (uSunDir / sunLen) : vec3(0.0, 1.0, 0.0);
 
   float shadow = calcShadow(worldPos, N);
-  vec3 col = evalPbrLight(N, V, normalize(uSunDir), uSunColor * shadow, albedo, metallic, rough, trans);
+  vec3 col = evalPbrLight(N, V, sunL, uSunColor * shadow, albedo, metallic, rough, trans);
 
   // Dynamic point lights (palace lanterns, golden summons, cryo flashes)
   for (int i = 0; i < 10; i++) {
@@ -377,7 +380,7 @@ void main() {
     float d = length(toL);
     float rad = max(1.0, uLightPosRad[i].w);
     if (d < rad) {
-      float att = pow(1.0 - d / rad, 2.0) * uLightColInt[i].w;
+      float att = pow(clamp(1.0 - d / rad, 0.0, 1.0), 2.0) * uLightColInt[i].w;
       col += evalPbrLight(N, V, toL / max(d, 0.001), uLightColInt[i].rgb * att, albedo, metallic, rough, trans);
     }
   }
@@ -385,7 +388,7 @@ void main() {
   // Hemisphere ambient + Voxel AO + subtle rim highlight for crisp voxel edges
   float hemi = N.y * 0.5 + 0.5;
   vec3 amb = mix(vec3(0.025, 0.022, 0.045), uSkyTint * 0.24, hemi) * albedo * ao;
-  float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0) * (0.14 + trans * 0.35);
+  float rim = pow(clamp(1.0 - max(dot(N, V), 0.0), 0.0, 1.0), 3.0) * (0.14 + trans * 0.35);
   col += amb + emissive + uSkyTint * rim * ao;
 
   fragColor = vec4(col, 1.0);
@@ -491,12 +494,13 @@ in vec2 vUv;
 out vec4 fragColor;
 
 vec3 acesFilmic(vec3 x) {
+  vec3 v = max(x, vec3(0.0));
   const float a = 2.51;
   const float b = 0.03;
   const float c = 2.43;
   const float d = 0.59;
   const float e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+  return clamp((v * (a * v + b)) / (v * (c * v + d) + e), 0.0, 1.0);
 }
 
 void main() {
@@ -540,7 +544,7 @@ out vec4 vColor;
 out float vMode;
 
 void main() {
-  vec2 ndc = (aPosPx / uViewport) * 2.0 - 1.0;
+  vec2 ndc = (aPosPx / max(uViewport, vec2(1.0))) * 2.0 - 1.0;
   ndc.y = -ndc.y;
   vUv = aUv;
   vColor = aColor;

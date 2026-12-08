@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -33,7 +34,15 @@ def compute_manifest_text(payload_dir: Path) -> str:
             full = root_path / fname
             if full.is_symlink():
                 raise ValueError(f"Refusing symlinked file in payload: {full}")
+            if not stat.S_ISREG(full.lstat().st_mode):
+                raise ValueError(f"Refusing non-regular file in payload: {full}")
             rel = full.relative_to(payload_dir).as_posix()
+            if (
+                rel.startswith("*")
+                or "\\" in rel
+                or any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel)
+            ):
+                raise ValueError(f"Unsafe filename for MANIFEST.sha256: {rel!r}")
             digest = hashlib.sha256(full.read_bytes()).hexdigest()
             entries.append(f"{digest}  {rel}")
     if not entries:
@@ -59,6 +68,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] MUSE Browser plugin MANIFEST.sha256 verified ({len(expected.splitlines())} files)")
         return 0
 
+    if MANIFEST_PATH.is_symlink():
+        print(f"[ERROR] Refusing symlinked manifest path: {MANIFEST_PATH}", file=sys.stderr)
+        return 1
     fd, tmp_name = tempfile.mkstemp(prefix=f".{MANIFEST_PATH.name}.", suffix=".tmp", dir=str(MANIFEST_PATH.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

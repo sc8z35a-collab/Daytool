@@ -59,29 +59,37 @@ class SimExportForegroundService : Service() {
     }
     private val activeJobs = java.util.concurrent.ConcurrentHashMap<Int, AtomicBoolean>()
     private val activeCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val fgsLifecycleLock = Any()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         val notif = buildNotification("24 Hz Cinema Ultra オフスクリーン書き出し準備中...")
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIF_ID, notif)
+        val jobCancelled = AtomicBoolean(false)
+        synchronized(fgsLifecycleLock) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+            } catch (e: Exception) {
+                SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_START_ERR", e.javaClass.simpleName)
+                runCatching {
+                    onExportEvent?.invoke(
+                        mapOf("type" to "export_failed", "error" to "FOREGROUND_START_NOT_ALLOWED"),
+                    )
+                }
+                if (activeCount.get() <= 0) {
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
             }
-        } catch (e: Exception) {
-            SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_START_ERR", e.javaClass.simpleName)
-            runCatching {
-                onExportEvent?.invoke(
-                    mapOf("type" to "export_failed", "error" to "FOREGROUND_START_NOT_ALLOWED"),
-                )
-            }
-            stopSelf(startId)
-            return START_NOT_STICKY
+            activeJobs[startId] = jobCancelled
+            activeCount.incrementAndGet()
         }
 
         val presetId = intent?.getStringExtra(EXTRA_PRESET_ID).orEmpty()
@@ -91,24 +99,37 @@ class SimExportForegroundService : Service() {
         val fps = intent?.getIntExtra(EXTRA_FPS, 24)?.coerceIn(24, 120) ?: 24
         val lockPhysics = intent?.getBooleanExtra(EXTRA_LOCK_PHYSICS, false) ?: false
 
-        val jobCancelled = AtomicBoolean(false)
-        activeJobs[startId] = jobCancelled
-        activeCount.incrementAndGet()
         try {
             executor.execute {
                 runDualGearExport(presetId, format, fps, lockPhysics, startId, jobCancelled)
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            activeJobs.remove(startId)
-            if (activeCount.decrementAndGet() <= 0) {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            }
-            stopSelf(startId)
+            finishExportJob(startId)
         }
         return START_NOT_STICKY
     }
 
+    private fun finishExportJob(startId: Int) {
+        synchronized(fgsLifecycleLock) {
+            activeJobs.remove(startId)
+            val remaining = activeCount.decrementAndGet().coerceAtLeast(0)
+            if (remaining <= 0) {
+                activeCount.set(0)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf(startId)
+            }
+        }
+    }
+
+    override fun onTimeout(startId: Int) {
+        handleTimeout()
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
+        handleTimeout()
+    }
+
+    private fun handleTimeout() {
         activeJobs.values.forEach { it.set(true) }
         try {
             SimBenchBrokerService.diagBuffer.record("EXPORT_FGS_TIMEOUT", "checkpoint_stop")
@@ -121,8 +142,12 @@ class SimExportForegroundService : Service() {
                 )
             }
         } finally {
-            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            stopSelf()
+            synchronized(fgsLifecycleLock) {
+                activeJobs.clear()
+                activeCount.set(0)
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                stopSelf()
+            }
         }
     }
 
@@ -222,11 +247,7 @@ class SimExportForegroundService : Service() {
         } finally {
             rgba?.fill(0)
             exportedBytes?.fill(0)
-            activeJobs.remove(startId)
-            if (activeCount.decrementAndGet() <= 0) {
-                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
-            }
-            stopSelf(startId)
+            finishExportJob(startId)
         }
     }
 

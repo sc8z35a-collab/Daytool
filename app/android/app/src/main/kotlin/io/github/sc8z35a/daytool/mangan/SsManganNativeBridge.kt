@@ -161,6 +161,8 @@ object SsManganNativeBridge {
         if (cleanHost.isEmpty() || SsManganGatePolicy.isPrivateOrLoopbackHost(cleanHost)) return
         val safeIps = ips.map { it.trim() }
             .filter { it.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(it) }
+            .distinct()
+            .take(16)
         if (safeIps.isEmpty()) return
         val arr = JSONArray()
         safeIps.forEach(arr::put)

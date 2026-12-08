@@ -5,6 +5,9 @@ import 'pass_models.dart';
 /// Max characters of a protected value (Unicode scalar values, like the Rust check).
 const int kPassMaxSecretChars = 100;
 
+/// Maximum rows accepted in a single TXT / JSON import (guards against OOM/ANR on 8 MiB inputs).
+const int kPassMaxImportRows = 10000;
+
 enum PassImportRowStatus { ok, tooLong, invalid }
 
 class PassImportRow {
@@ -35,20 +38,37 @@ class PassImportRow {
 
 /// Result of the dry run shown before anything is imported (idea C).
 class PassImportPreview {
-  const PassImportPreview({required this.rows, required this.format});
+  PassImportPreview({required List<PassImportRow> rows, required this.format})
+      : rows = List<PassImportRow>.unmodifiable(rows),
+        accepted = List<PassImportRow>.unmodifiable(rows.where((r) => r.status == PassImportRowStatus.ok)),
+        tooLong = List<PassImportRow>.unmodifiable(rows.where((r) => r.status == PassImportRowStatus.tooLong)),
+        invalid = List<PassImportRow>.unmodifiable(rows.where((r) => r.status == PassImportRowStatus.invalid));
 
   final List<PassImportRow> rows;
   final String format; // 'txt' | 'json'
 
-  List<PassImportRow> get accepted => rows.where((r) => r.status == PassImportRowStatus.ok).toList();
-  List<PassImportRow> get tooLong => rows.where((r) => r.status == PassImportRowStatus.tooLong).toList();
-  List<PassImportRow> get invalid => rows.where((r) => r.status == PassImportRowStatus.invalid).toList();
+  final List<PassImportRow> accepted;
+  final List<PassImportRow> tooLong;
+  final List<PassImportRow> invalid;
+
+  static String _cleanField(String s) => s.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
 
   /// Over-long rows as one text file for the media vault (encrypted `.txt`), one-tap.
   String tooLongAsText() => [
         for (final r in tooLong) () {
-          final safeTitle = r.title.replaceAll(RegExp(r'[\r\n\t]+'), ' ').trim();
-          return safeTitle.isEmpty ? r.value : '$safeTitle\t${r.value}';
+          final safeTitle = _cleanField(r.title);
+          final safeUser = _cleanField(r.username);
+          final safeUrl = _cleanField(r.url);
+          final safeNotes = _cleanField(r.notes);
+          final hasMeta = safeUser.isNotEmpty || safeUrl.isNotEmpty || safeNotes.isNotEmpty;
+          if (!hasMeta) {
+            return safeTitle.isEmpty ? r.value : '$safeTitle\t${r.value}';
+          }
+          final cols = <String>[safeTitle, r.value, safeUser, safeUrl, safeNotes];
+          while (cols.length > 2 && cols.last.isEmpty) {
+            cols.removeLast();
+          }
+          return cols.join('\t');
         }(),
       ].join('\n');
 }
@@ -78,6 +98,9 @@ PassImportPreview parsePassTxt(String text) {
     final line = lines[i];
     if (line.trim().isEmpty || line.trimLeft().startsWith('#')) continue;
     n++;
+    if (n > kPassMaxImportRows) {
+      throw const FormatException('取り込み行数が上限（$kPassMaxImportRows件）を超えています');
+    }
     final parts = line.split('\t');
     final title = parts.length >= 2 ? parts[0].trim() : '取り込み $n';
     final value = parts.length >= 2 ? parts[1] : line;
@@ -118,6 +141,9 @@ PassImportPreview parsePassJson(String text) {
     final Map<String, Object?> m when m['items'] is List => m['items']! as List<Object?>,
     _ => throw const FormatException('JSON の配列（または items 配列）が必要です'),
   };
+  if (items.length > kPassMaxImportRows) {
+    throw const FormatException('取り込み行数が上限（$kPassMaxImportRows件）を超えています');
+  }
   final rows = <PassImportRow>[];
   for (var i = 0; i < items.length; i++) {
     final item = items[i];

@@ -378,7 +378,7 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
                     SimNativeBridge.nativeLoadPreset(h, currentPresetId)
                 }
                 SimNativeBridge.nativeSetIdeasConfig(h, optoThermalEnabled, modalAudioEnabled, lockAuthoredPhysics)
-                SimNativeBridge.nativeSetThermalStatus(h, currentThermalStatus)
+                SimNativeBridge.safeSetThermalStatus(h, currentThermalStatus)
             }
         } finally {
             nativeLock.unlock()
@@ -431,7 +431,7 @@ class SimBenchActivity : Activity(), SurfaceHolder.Callback {
             val listener = PowerManager.OnThermalStatusChangedListener { status ->
                 currentThermalStatus = status
                 withNativeEngine(Unit) { h ->
-                    SimNativeBridge.nativeSetThermalStatus(h, status)
+                    SimNativeBridge.safeSetThermalStatus(h, status)
                 }
                 mainHandler.post {
                     if (isFinishing || isDestroyed || !::surfaceView.isInitialized) return@post

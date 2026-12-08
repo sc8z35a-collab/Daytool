@@ -172,43 +172,111 @@ object SsManganGatePolicy {
         )
     }
 
+    internal fun parseIpv6ToBytes(raw: String): ByteArray? {
+        if (raw.isEmpty() || raw.length > 45) return null
+        val lower = raw.lowercase(java.util.Locale.ROOT)
+        val doubleColonIdx = lower.indexOf("::")
+        if (doubleColonIdx != -1 && lower.indexOf("::", doubleColonIdx + 2) != -1) {
+            return null // More than one '::' compression
+        }
+
+        fun parseEmbeddedIpv4(part: String): IntArray? {
+            val octets = part.split('.')
+            if (octets.size != 4) return null
+            val vals = IntArray(4)
+            for (i in 0..3) {
+                val o = octets[i]
+                if (o.isEmpty() || o.length > 3 || !o.all { it.isDigit() }) return null
+                if (o.length > 1 && o.startsWith('0')) return null
+                val v = o.toIntOrNull() ?: return null
+                if (v !in 0..255) return null
+                vals[i] = v
+            }
+            return intArrayOf((vals[0] shl 8) or vals[1], (vals[2] shl 8) or vals[3])
+        }
+
+        fun parseHalf(part: String, allowEmbeddedIpv4: Boolean): List<Int>? {
+            if (part.isEmpty()) return emptyList()
+            val groups = part.split(':')
+            val out = ArrayList<Int>(8)
+            for (i in groups.indices) {
+                val g = groups[i]
+                if (g.isEmpty()) return null // Stray leading/trailing single ':'
+                if (g.contains('.')) {
+                    if (!allowEmbeddedIpv4 || i != groups.lastIndex) return null
+                    val v4 = parseEmbeddedIpv4(g) ?: return null
+                    out.add(v4[0])
+                    out.add(v4[1])
+                } else {
+                    if (g.length > 4 || !g.all { it in '0'..'9' || it in 'a'..'f' }) return null
+                    val v = g.toIntOrNull(16) ?: return null
+                    out.add(v)
+                }
+            }
+            return out
+        }
+
+        val hextets = IntArray(8)
+        if (doubleColonIdx == -1) {
+            val all = parseHalf(lower, allowEmbeddedIpv4 = true) ?: return null
+            if (all.size != 8) return null
+            for (i in 0..7) hextets[i] = all[i]
+        } else {
+            val leftPart = lower.substring(0, doubleColonIdx)
+            val rightPart = lower.substring(doubleColonIdx + 2)
+            val left = parseHalf(leftPart, allowEmbeddedIpv4 = false) ?: return null
+            val right = parseHalf(rightPart, allowEmbeddedIpv4 = true) ?: return null
+            if (left.size + right.size >= 8) return null
+            for (i in left.indices) hextets[i] = left[i]
+            val rightStart = 8 - right.size
+            for (i in right.indices) hextets[rightStart + i] = right[i]
+        }
+
+        val bytes = ByteArray(16)
+        for (i in 0..7) {
+            bytes[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
+            bytes[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
+        }
+        return bytes
+    }
+
     internal fun isPrivateOrLoopbackHost(rawHost: String): Boolean {
         val strippedZone = rawHost.trim().trimStart('[').trimEnd(']').substringBefore('%')
         val h = strippedZone.lowercase(java.util.Locale.ROOT).trimEnd('.')
         if (h.isEmpty()) return true
         if (h == "localhost" ||
+            h == "ip6-localhost" ||
+            h == "ip6-loopback" ||
             h.endsWith(".localhost") ||
             h.endsWith(".local") ||
+            h.endsWith(".localdomain") ||
             h.endsWith(".internal") ||
+            h.endsWith(".intranet") ||
+            h.endsWith(".corp") ||
+            h.endsWith(".home") ||
+            h.endsWith(".lan") ||
             h.endsWith(".home.arpa")
         ) {
             return true
         }
         if (h.contains(':')) {
-            // IPv6 literal checks: loopback, unspecified, link-local (fe80::/10), site-local, ULA, multicast,
-            // IPv4-mapped/compatible, NAT64 well-known prefix (64:ff9b::/96), discard, documentation.
-            if (h == "::1" || h == "::" || h.startsWith("::ffff:") || h.startsWith("0:0:0:0:")) {
-                return true
-            }
-            val firstGroup = h.substringBefore(':')
-            val firstVal = firstGroup.toIntOrNull(16)
-            if (firstVal != null) {
-                if ((firstVal and 0xFFC0) == 0xFE80) return true // fe80::/10 link-local
-                if ((firstVal and 0xFFC0) == 0xFEC0) return true // fec0::/10 site-local
-                if ((firstVal and 0xFE00) == 0xFC00) return true // fc00::/7 ULA
-                if ((firstVal and 0xFF00) == 0xFF00) return true // ff00::/8 multicast
-                if (firstVal == 0x0064 && h.startsWith("64:ff9b:")) return true // NAT64
-                if (firstVal == 0x0100 && h.startsWith("100::")) return true // discard-only
-                if (firstVal == 0x2001 && h.startsWith("2001:db8:")) return true // documentation
-            }
-            if (h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("ff")) {
-                return true
-            }
-            // Reject expanded all-zero / loopback forms like 0000:0000:...0001
-            val groups = h.split(':')
-            if (groups.all { it.isEmpty() || it.all { c -> c == '0' } || (it.trimStart('0') == "1" && it === groups.last()) }) {
-                return true
-            }
+            // Strict RFC 4291 128-bit IPv6 validation (Fail-Closed on malformed literals).
+            // Allow ONLY public IANA Global Unicast 2000::/3 excluding special-purpose allocations.
+            val bytes = parseIpv6ToBytes(h) ?: return true
+            val g0 = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+            val g1 = ((bytes[2].toInt() and 0xFF) shl 8) or (bytes[3].toInt() and 0xFF)
+            // Anything outside Global Unicast 2000::/3 is non-public (covers ::, ::1, ::ffff:0:0/96,
+            // ::0:0/96, 64:ff9b::/96, 100::/64, fc00::/7, fe80::/10, fec0::/10, ff00::/8, etc.).
+            if ((g0 and 0xE000) != 0x2000) return true
+            // 2001::/23 — IETF Protocol Assignments (Teredo 2001::/32, Benchmarking 2001:2::/48,
+            // AMT 2001:3::/32, ORCHID 2001:10::/28, ORCHIDv2 2001:20::/28, etc.)
+            if (g0 == 0x2001 && (g1 and 0xFE00) == 0x0000) return true
+            // 2001:db8::/32 — Documentation (RFC 3849)
+            if (g0 == 0x2001 && g1 == 0x0DB8) return true
+            // 2002::/16 — 6to4 (can embed private/loopback IPv4)
+            if (g0 == 0x2002) return true
+            // 3fff::/20 — Documentation (RFC 9637)
+            if (g0 == 0x3FFF && (g1 and 0xF000) == 0x0000) return true
             return false
         }
         // Reject integer-only or hex/octal shorthand IPv4 encodings (e.g. 2130706433, 0x7f000001, 127.1, 0177.0.0.1)
@@ -228,12 +296,17 @@ object SsManganGatePolicy {
             if (octets.any { it !in 0..255 }) return true
             val a = octets[0]
             val b = octets[1]
+            val c = octets[2]
             if (a == 0 || a == 10 || a == 127 || a >= 224) return true
             if (a == 169 && b == 254) return true
             if (a == 172 && b in 16..31) return true
             if (a == 192 && b == 168) return true
+            if (a == 192 && b == 0 && (c == 0 || c == 2)) return true // IETF Protocol / TEST-NET-1
+            if (a == 192 && b == 88 && c == 99) return true // 6to4 Relay Anycast
             if (a == 100 && b in 64..127) return true
             if (a == 198 && (b == 18 || b == 19)) return true // RFC 2544 benchmark
+            if (a == 198 && b == 51 && c == 100) return true // TEST-NET-2
+            if (a == 203 && b == 0 && c == 113) return true // TEST-NET-3
         }
         return false
     }

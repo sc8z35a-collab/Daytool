@@ -46,26 +46,27 @@ object CashDriveSnapshotCodec {
     )
 
     /**
-     * Pure JVM-testable header pre-quarantine validator (also executed inside
-     * `CashDriveQuarantineService` with zero storage/network privileges).
+     * Pure JVM-testable header pre-quarantine validator operating on just the leading
+     * header prefix (<= 116 bytes) and total container byte size, enabling O(1)-RAM streaming
+     * inspection inside `CashDriveQuarantineService` (`isolatedProcess="true"`).
      */
-    fun inspectContainerHeader(container: ByteArray): HeaderInspection {
-        if (container.size < HEADER_FIXED_LEN + DUAL_TAG_OVERHEAD) {
+    fun inspectContainerHeaderPrefix(headerPrefix: ByteArray, totalSize: Int): HeaderInspection {
+        if (totalSize < HEADER_FIXED_LEN + DUAL_TAG_OVERHEAD || headerPrefix.size < HEADER_FIXED_LEN) {
             return HeaderInspection(false, error = "CONTAINER_TOO_SHORT")
         }
-        if (container.size > MAX_CONTAINER_BYTES) {
+        if (totalSize > MAX_CONTAINER_BYTES) {
             return HeaderInspection(false, error = "CONTAINER_EXCEEDS_64MIB")
         }
         for (i in MAGIC.indices) {
-            if (container[i] != MAGIC[i]) {
+            if (headerPrefix[i] != MAGIC[i]) {
                 return HeaderInspection(false, error = "MAGIC_MISMATCH")
             }
         }
-        val version = container[5].toInt() and 0xFF
+        val version = headerPrefix[5].toInt() and 0xFF
         if (version != FORMAT_VERSION) {
             return HeaderInspection(false, error = "UNSUPPORTED_VERSION")
         }
-        val bb = ByteBuffer.wrap(container).order(ByteOrder.BIG_ENDIAN)
+        val bb = ByteBuffer.wrap(headerPrefix).order(ByteOrder.BIG_ENDIAN)
         val mKib = bb.getInt(6)
         val tCost = bb.getInt(10)
         val pLanes = bb.getInt(14)
@@ -77,10 +78,10 @@ object CashDriveSnapshotCodec {
             return HeaderInspection(false, error = "INVALID_ENTRY_ID_LEN")
         }
         val headerLen = HEADER_FIXED_LEN + entryIdLen
-        if (container.size < headerLen + DUAL_TAG_OVERHEAD) {
+        if (headerPrefix.size < headerLen || totalSize < headerLen + DUAL_TAG_OVERHEAD) {
             return HeaderInspection(false, error = "TRUNCATED_BODY")
         }
-        val entryId = String(container, HEADER_FIXED_LEN, entryIdLen, Charsets.UTF_8)
+        val entryId = String(headerPrefix, HEADER_FIXED_LEN, entryIdLen, Charsets.UTF_8)
         if (!CashDriveGatePolicy.isValidEntryId(entryId)) {
             return HeaderInspection(false, error = "INVALID_ENTRY_ID")
         }
@@ -91,9 +92,16 @@ object CashDriveSnapshotCodec {
             tCost = tCost,
             pLanes = pLanes,
             entryId = entryId,
-            ciphertextBytes = container.size - headerLen,
+            ciphertextBytes = totalSize - headerLen,
         )
     }
+
+    /**
+     * Pure JVM-testable header pre-quarantine validator (also executed inside
+     * `CashDriveQuarantineService` with zero storage/network privileges).
+     */
+    fun inspectContainerHeader(container: ByteArray): HeaderInspection =
+        inspectContainerHeaderPrefix(container, container.size)
 
     private val KV_KEY_REGEX = Regex("^[A-Za-z0-9_.:-]{1,64}$")
 

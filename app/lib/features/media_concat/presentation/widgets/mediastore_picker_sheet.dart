@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -47,6 +48,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   double _lastGridHeight = 0;
 
   bool _loading = true;
+  bool _initInFlight = false;
   bool _loadingMore = false;
   bool _hasMore = false;
   bool _permissionDenied = false;
@@ -72,43 +74,50 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
   }
 
   Future<void> _initLoad() async {
+    if (_initInFlight) return;
+    _initInFlight = true;
     setState(() {
       _loading = true;
       _permissionDenied = false;
     });
-    final channel = ref.read(mediaPickerChannelProvider);
-    bool granted;
     try {
-      granted = await channel.requestMediaPermissions();
-    } catch (_) {
-      granted = false;
-    }
-    if (!granted) {
-      if (mounted) {
-        setState(() {
-          _loading = false;
-          _permissionDenied = true;
-        });
+      final channel = ref.read(mediaPickerChannelProvider);
+      bool granted;
+      try {
+        granted = await channel.requestMediaPermissions();
+      } catch (_) {
+        granted = false;
       }
-      return;
-    }
+      if (!granted) {
+        if (mounted) {
+          setState(() {
+            _loading = false;
+            _permissionDenied = true;
+          });
+        }
+        return;
+      }
 
-    List<MediaBucket> buckets;
-    try {
-      buckets = await channel.listMediaBuckets();
-    } catch (_) {
-      buckets = const []; // album filter unavailable; "all media" still works
-    }
-    if (!mounted) return;
-    final nextBuckets = _withAllBucket(buckets);
-    setState(() {
-      _buckets = nextBuckets;
-      if (nextBuckets.isNotEmpty &&
-          !nextBuckets.any((b) => b.bucketId == _selectedBucketId)) {
-        _selectedBucketId = '__ALL__';
+      List<MediaBucket> buckets;
+      try {
+        buckets = await channel.listMediaBuckets();
+      } catch (_) {
+        buckets = const []; // album filter unavailable; "all media" still works
       }
-    });
-    await _reloadItems();
+      if (!mounted) return;
+      final nextBuckets = _withAllBucket(buckets);
+      setState(() {
+        _buckets = nextBuckets;
+        if (nextBuckets.isNotEmpty &&
+            !nextBuckets.any((b) => b.bucketId == _selectedBucketId)) {
+          _selectedBucketId = '__ALL__';
+        }
+      });
+      await _reloadItems();
+    } finally {
+      _initInFlight = false;
+      if (mounted) setState(() {});
+    }
   }
 
   /// The album dropdown needs exactly one item per value, including the selected
@@ -176,7 +185,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
       setState(() {
         _items.addAll(page.items);
         _totalCount = page.totalCount;
-        _hasMore = page.hasMore;
+        _hasMore = page.hasMore && page.items.isNotEmpty;
         _loadingMore = false;
       });
     } catch (_) {
@@ -223,7 +232,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
         (usableWidth - _gridSpacing * (crossAxisCount - 1)) / crossAxisCount;
     if (tileExtent <= 0) return null;
 
-    final dx = (localPosition.dx - _gridPadding).clamp(0.0, usableWidth - 1);
+    final dx = (localPosition.dx - _gridPadding).clamp(0.0, math.max(0.0, usableWidth - 1));
     final scrollOffset = _scrollController.hasClients ? _scrollController.offset : 0.0;
     final dy = (localPosition.dy + scrollOffset - _gridPadding).clamp(0.0, double.infinity);
 
@@ -450,7 +459,7 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                           ),
                         )
                         .toList(),
-                    onChanged: _buckets.isEmpty
+                    onChanged: _buckets.isEmpty || _initInFlight || _permissionDenied
                         ? null
                         : (v) {
                             if (v == null) return;
@@ -472,11 +481,13 @@ class _MediaStorePickerSheetState extends ConsumerState<MediaStorePickerSheet> {
                     ButtonSegment(value: 'video', label: Text('動画')),
                   ],
                   selected: {_mediaFilter},
-                  onSelectionChanged: (sel) {
-                    if (sel.isEmpty) return;
-                    setState(() => _mediaFilter = sel.first);
-                    _reloadItems();
-                  },
+                  onSelectionChanged: _initInFlight || _permissionDenied
+                      ? null
+                      : (sel) {
+                          if (sel.isEmpty) return;
+                          setState(() => _mediaFilter = sel.first);
+                          _reloadItems();
+                        },
                 ),
               ],
             ),

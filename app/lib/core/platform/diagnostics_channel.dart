@@ -132,10 +132,28 @@ class DiagnosticsChannel {
     } catch (_) {}
   }
 
+  static const int _maxSourceChars = 128;
+  static const int _maxStageChars = 128;
+  static const int _maxStageDetailChars = 2048;
+  static const int _maxDartErrorChars = 32 * 1024;
+  static const int _maxStackTraceChars = 64 * 1024;
+
+  static String _safeTruncate(String text, int maxChars) {
+    if (maxChars <= 0 || text.isEmpty) return '';
+    if (text.length <= maxChars) return text;
+    var cut = maxChars;
+    final lastUnit = text.codeUnitAt(cut - 1);
+    // Avoid splitting a UTF-16 surrogate pair across the truncation boundary.
+    if (lastUnit >= 0xD800 && lastUnit <= 0xDBFF) {
+      cut--;
+    }
+    return text.substring(0, cut);
+  }
+
   Future<void> resetExportStageLog(String header) async {
     try {
       await _channel.invokeMethod<void>('resetExportStageLog', {
-        'header': header,
+        'header': _safeTruncate(header, _maxStageDetailChars),
       });
     } catch (_) {}
   }
@@ -143,8 +161,8 @@ class DiagnosticsChannel {
   Future<void> recordExportStage(String stage, [String detail = '']) async {
     try {
       await _channel.invokeMethod<void>('recordExportStage', {
-        'stage': stage,
-        'detail': detail,
+        'stage': _safeTruncate(stage, _maxStageChars),
+        'detail': _safeTruncate(detail, _maxStageDetailChars),
       });
     } catch (_) {}
   }
@@ -156,9 +174,9 @@ class DiagnosticsChannel {
   }) async {
     try {
       await _channel.invokeMethod<void>('recordDartFatal', {
-        'source': source,
-        'error': error,
-        'stack': stack,
+        'source': _safeTruncate(source, _maxSourceChars),
+        'error': _safeTruncate(error, _maxDartErrorChars),
+        'stack': _safeTruncate(stack, _maxStackTraceChars),
       });
     } catch (_) {}
   }

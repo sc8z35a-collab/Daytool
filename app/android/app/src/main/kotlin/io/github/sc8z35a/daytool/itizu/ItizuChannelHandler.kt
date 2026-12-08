@@ -85,6 +85,8 @@ class ItizuChannelHandler(
                     incoming.season != existing.season ||
                     incoming.seasonCommitRoot != existing.seasonCommitRoot ||
                     incoming.spotIndex != existing.spotIndex ||
+                    incoming.targetLat.toBits() != existing.targetLat.toBits() ||
+                    incoming.targetLon.toBits() != existing.targetLon.toBits() ||
                     incoming.chainHeadSeq != existing.chainHeadSeq ||
                     incoming.chainHeadSha512 != existing.chainHeadSha512
                 if (diverged) {
@@ -326,6 +328,12 @@ class ItizuChannelHandler(
                         keys.ensureKeys()
                         val (existingStatus, existingSnap) = anchorStore.read()
                         val nowClock = clock.now()
+                        if (existingStatus == ItizuAnchorReadStatus.OK &&
+                            existingSnap != null &&
+                            ItizuDualAnchorPolicy.clockRolledBack(existingSnap, nowClock)
+                        ) {
+                            throw SecurityException("Monotonic clock rollback detected on hardware anchor; reconcile required")
+                        }
                         val incoming = snapshotFromMap(snapMap)
                         validateAnchorCommitTransition(existingStatus, existingSnap, incoming)
                         val preservedBoot = nowClock.bootCount
@@ -835,8 +843,10 @@ class ItizuChannelHandler(
         spotName = m["spotName"] as? String ?: "",
         municipality = m["municipality"] as? String ?: "",
         areaGroup = m["areaGroup"] as? String ?: "",
-        targetLat = (m["targetLat"] as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: 0.0,
-        targetLon = (m["targetLon"] as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: 0.0,
+        targetLat = ((m["targetLat"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it in -90.0..90.0 }
+            ?: if (m["targetLat"] != null) throw IllegalArgumentException("Invalid targetLat") else 0.0),
+        targetLon = ((m["targetLon"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it in -180.0..180.0 }
+            ?: if (m["targetLon"] != null) throw IllegalArgumentException("Invalid targetLon") else 0.0),
         drawnAtUtcMs = (m["drawnAtUtcMs"] as? Number)?.toLong() ?: 0L,
         drawnElapsedMs = (m["drawnElapsedMs"] as? Number)?.toLong() ?: 0L,
         drawnBootCount = safeInt(m["drawnBootCount"], -1),

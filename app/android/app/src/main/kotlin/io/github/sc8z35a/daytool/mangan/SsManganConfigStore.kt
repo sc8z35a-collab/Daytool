@@ -279,13 +279,18 @@ class SsManganConfigStore(
 
     fun readConfig(): Config = synchronized(storeLock) {
         val f = MediaPathPolicy.requireContainedWithin(File(rootDir, CONFIG_FILE), listOf(rootDir))
-        if (!f.exists() || isSymlink(f) || !f.isFile || f.length() < GCM_MIN_LEN) return Config()
+        if (!f.exists() && !isSymlink(f)) return Config()
+        if (isSymlink(f) || !f.isFile || f.length() < GCM_MIN_LEN) {
+            throw SecurityException("SS Mangan config integrity check failed (Fail-Close)")
+        }
         var raw: ByteArray? = null
         var iv: ByteArray? = null
         var ct: ByteArray? = null
         return try {
             raw = readBoundedFile(f, MAX_CONFIG_FILE_BYTES)
-            if (raw.size < GCM_MIN_LEN) return Config()
+            if (raw.size < GCM_MIN_LEN) {
+                throw SecurityException("SS Mangan config integrity check failed (Fail-Close)")
+            }
             iv = raw.copyOfRange(0, GCM_IV_LEN)
             ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -309,8 +314,10 @@ class SsManganConfigStore(
                 fingerprintObserverEnabled = json.optBoolean("fingerprintObserverEnabled", true),
                 uBlacklistRules = json.optString("uBlacklistRules", DEFAULT_UBLACKLIST_RULES),
             )
-        } catch (_: Exception) {
-            Config()
+        } catch (se: SecurityException) {
+            throw se
+        } catch (e: Exception) {
+            throw SecurityException("SS Mangan config integrity check failed (Fail-Close)", e)
         } finally {
             raw?.fill(0)
             iv?.fill(0)

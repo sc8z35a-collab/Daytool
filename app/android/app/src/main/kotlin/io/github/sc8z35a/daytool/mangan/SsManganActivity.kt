@@ -9,6 +9,10 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -77,7 +81,11 @@ class SsManganActivity : Activity() {
     @Volatile
     private var brokerMessenger: Messenger? = null
     private var brokerBindAttempted = false
+    @Volatile
     private var localProxyPort: Int = 0
+    @Volatile
+    private var proxyOverrideApplied: Boolean = false
+    private var vpnNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private var activeDialog: AlertDialog? = null
 
     private var transport: SsManganTransportClient? = null
@@ -470,6 +478,58 @@ class SsManganActivity : Activity() {
         }
     }
 
+    private fun registerVpnDropMonitor() {
+        if (config.hasExternalProxy || vpnNetworkCallback != null) return
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) {
+                if (terminated.get()) return
+                val allowed = transport?.probeEgress()?.allowed == true
+                if (!allowed) {
+                    onVpnEgressLost()
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (terminated.get()) return
+                if (!networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    val allowed = transport?.probeEgress()?.allowed == true
+                    if (!allowed) {
+                        onVpnEgressLost()
+                    }
+                }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(req, cb)
+            vpnNetworkCallback = cb
+        }
+    }
+
+    private fun unregisterVpnDropMonitor() {
+        val cb = vpnNetworkCallback ?: return
+        vpnNetworkCallback = null
+        val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        runCatching { cm.unregisterNetworkCallback(cb) }
+    }
+
+    private fun onVpnEgressLost() {
+        reportDiag(SsManganGatePolicy.DiagEventCode.EGRESS_BLOCKED_FAIL_CLOSED, 0, 1)
+        localProxyPort = 0
+        proxyOverrideApplied = false
+        runCatching { SsManganNativeBridge.stopProxyAndWipe() }
+        postUi {
+            statusStrip.text = "純フェイルクローズ：VPN 切断を検知したためプロキシと WebView を即時遮断しました"
+            statusStrip.setTextColor(Color.parseColor("#B91C1C"))
+            webViewHost?.destroyAll()
+            webViewHost = null
+            showFailClosedPlaceholder()
+        }
+    }
+
     private fun bootstrapSecureRuntime() {
         runWorker {
             val client = SsManganTransportClient(applicationContext, config, ::reportDiag)
@@ -499,6 +559,10 @@ class SsManganActivity : Activity() {
             val imeStatus = imeGuard?.current()
             postUi {
                 localProxyPort = startedPort
+                proxyOverrideApplied = false
+                if (!config.hasExternalProxy) {
+                    registerVpnDropMonitor()
+                }
                 val egressLabel = if (config.hasExternalProxy) {
                     "外部プロキシ(${config.externalProxyType})"
                 } else {
@@ -522,9 +586,13 @@ class SsManganActivity : Activity() {
                                     budgetBadge.setBackgroundColor(Color.parseColor("#EDF7F1"))
                                 }
                                 if (reason.endsWith("_auto_burn")) {
-                                    statusStrip.text = "匿名性自動焼却を実行しました（ローテーション ${state.rotationsPerformed}回）"
                                     if (!nextUrl.isNullOrBlank() && SsManganGatePolicy.isAllowedWebViewNavigationUrl(nextUrl)) {
+                                        statusStrip.text = "匿名性自動焼却を実行しました（ローテーション ${state.rotationsPerformed}回）"
                                         elevateUrlToWebView(nextUrl)
+                                    } else {
+                                        webViewHost?.destroyViewOnly()
+                                        contentHost.removeAllViews()
+                                        statusStrip.text = "匿名性自動焼却により WebView を安全破棄しました（ローテーション ${state.rotationsPerformed}回）"
                                     }
                                 }
                             }
@@ -545,6 +613,9 @@ class SsManganActivity : Activity() {
                                 contentHost.removeAllViews()
                             }
                         },
+                        isEgressAllowed = {
+                            !terminated.get() && (transport?.probeEgress()?.allowed == true)
+                        },
                     )
                     webViewHost = host
                     host.installServiceWorkerFilter()
@@ -552,10 +623,12 @@ class SsManganActivity : Activity() {
                         mainExecutor = mainExecutor,
                         onApplied = {
                             if (terminated.get() || isFinishing || isDestroyed) return@applyStrictProxyOverride
+                            proxyOverrideApplied = true
                             statusStrip.text = "$egressLabel · ループバック保護稼働 · Airlock優先$imeWarn"
                         },
                         onUnsupported = {
                             if (terminated.get() || isFinishing || isDestroyed) return@applyStrictProxyOverride
+                            proxyOverrideApplied = false
                             statusStrip.text = "ProxyOverride 非対応 WebView のため Airlock のみ稼働（フェイルクローズ）"
                             webViewHost?.destroyAll()
                             webViewHost = null
@@ -702,8 +775,8 @@ class SsManganActivity : Activity() {
             return
         }
         val host = webViewHost
-        if (host == null || localProxyPort <= 0) {
-            statusStrip.text = "隔離プロキシ未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
+        if (host == null || localProxyPort <= 0 || !proxyOverrideApplied) {
+            statusStrip.text = "隔離プロキシ（ProxyOverride）未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
             return
         }
         val client = transport
@@ -711,28 +784,46 @@ class SsManganActivity : Activity() {
             statusStrip.text = "匿名出口未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
             return
         }
-        navGeneration.incrementAndGet()
+        val gen = navGeneration.incrementAndGet()
         reportDiag(SsManganGatePolicy.DiagEventCode.WEBVIEW_ELEVATED, 0, 1)
-        // Resolve host via DoH in background to populate Rust loopback proxy cache
         val hostName = runCatching { java.net.URI(url).host.orEmpty() }.getOrDefault("")
-        if (hostName.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(hostName)) {
-            runWorker { runCatching { client.resolveHostViaDoh(hostName) } }
-        }
-        try {
-            val wv = host.createOrRotateView(url)
-            contentHost.removeAllViews()
-            contentHost.addView(
-                wv,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                ),
-            )
-            updateActiveTab(hostName.ifBlank { url }, url, elevated = true)
-            statusStrip.text = "隔離 WebView 表示中（プロファイル自動焼却監視）"
-        } catch (t: Exception) {
-            statusStrip.text = "隔離 WebView 初期化失敗（遮断）：${t.javaClass.simpleName}"
-            showFailClosedPlaceholder()
+        statusStrip.text = "DoH 名前解決・隔離 WebView を起動中..."
+        // Resolve host via DoH synchronously on worker (bounded timeout) BEFORE attaching WebView
+        // so Rust loopback proxy's DoH cache is populated prior to the initial CONNECT.
+        runWorker {
+            if (hostName.isNotEmpty() && !SsManganGatePolicy.isPrivateOrLoopbackHost(hostName)) {
+                runCatching { client.resolveHostViaDoh(hostName) }
+            }
+            postUi {
+                if (navGeneration.get() != gen || terminated.get() || isFinishing || isDestroyed) return@postUi
+                val activeHost = webViewHost
+                if (activeHost == null || localProxyPort <= 0 || !proxyOverrideApplied) {
+                    statusStrip.text = "隔離プロキシ（ProxyOverride）未確立のため WebView 昇格を拒否しました（フェイルクローズ）"
+                    showFailClosedPlaceholder()
+                    return@postUi
+                }
+                if (!client.probeEgress().allowed) {
+                    statusStrip.text = "匿名出口が切断されたため WebView 昇格を中止しました（フェイルクローズ）"
+                    showFailClosedPlaceholder()
+                    return@postUi
+                }
+                try {
+                    val wv = activeHost.createOrRotateView(url)
+                    contentHost.removeAllViews()
+                    contentHost.addView(
+                        wv,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        ),
+                    )
+                    updateActiveTab(hostName.ifBlank { url }, url, elevated = true)
+                    statusStrip.text = "隔離 WebView 表示中（プロファイル自動焼却監視）"
+                } catch (t: Exception) {
+                    statusStrip.text = "隔離 WebView 初期化失敗（遮断）：${t.javaClass.simpleName}"
+                    showFailClosedPlaceholder()
+                }
+            }
         }
     }
 
@@ -951,7 +1042,10 @@ class SsManganActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun releaseResourcesOnly() {
+    private fun releaseResourcesOnly(beforeBrokerUnbind: (() -> Unit)? = null) {
+        unregisterVpnDropMonitor()
+        proxyOverrideApplied = false
+        localProxyPort = 0
         handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         handshakeTimeoutRunnable = null
         runCatching { activeDialog?.dismiss() }
@@ -962,6 +1056,7 @@ class SsManganActivity : Activity() {
         secureClipboard = null
         runCatching { webViewHost?.destroyAll() }
         webViewHost = null
+        beforeBrokerUnbind?.invoke()
         if (brokerBindAttempted) {
             runCatching { unbindService(brokerConn) }
             brokerBindAttempted = false
@@ -981,17 +1076,25 @@ class SsManganActivity : Activity() {
         sessionNonce = ""
         config = SsManganConfigStore.Config()
         tabs.clear()
+        val broker = brokerMessenger
         runCatching { SsManganNativeBridge.stopProxyAndWipe() }
-        runCatching {
-            val closeMsg = Message.obtain(null, SsManganBrokerService.MSG_SESSION_CLOSED).apply {
-                data = Bundle().apply {
-                    putString(SsManganBrokerService.KEY_NONCE, nonceToClose)
-                    putString(SsManganBrokerService.KEY_REASON, reason)
+        // Destroy WebView & wipe profile BEFORE signaling MSG_SESSION_CLOSED so Chromium halts
+        // writing to `app_webview_ss_mangan` prior to the broker's residual directory sweep.
+        releaseResourcesOnly(
+            beforeBrokerUnbind = {
+                if (nonceToClose.isNotEmpty()) {
+                    runCatching {
+                        val closeMsg = Message.obtain(null, SsManganBrokerService.MSG_SESSION_CLOSED).apply {
+                            data = Bundle().apply {
+                                putString(SsManganBrokerService.KEY_NONCE, nonceToClose)
+                                putString(SsManganBrokerService.KEY_REASON, reason)
+                            }
+                        }
+                        broker?.send(closeMsg)
+                    }
                 }
-            }
-            brokerMessenger?.send(closeMsg)
-        }
-        releaseResourcesOnly()
+            },
+        )
         finishAndRemoveTask()
         // Kill isolated `:ss_mangan` process immediately so all RAM / Chromium pages vanish.
         mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, 120L)

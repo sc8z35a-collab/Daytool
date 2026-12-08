@@ -37,12 +37,91 @@ class CashDriveChannelHandler(
     private val lockPassVaultNow: (String) -> Unit,
 ) : MethodChannel.MethodCallHandler {
 
+    internal data class VerifiedManifestEntry(
+        val id: String,
+        val title: String,
+        val runtime: String,
+        val entrypoint: String,
+        val cdpakAssetPath: String,
+        val cdpakSha256: String,
+        val needsWasm: Boolean,
+        val failureCapsule: Boolean,
+        val targetFps: Int,
+    )
+
     companion object {
         const val CH_METHODS = "io.github.sc8z35a.daytool/cash_drive"
         const val CH_EVENTS = "io.github.sc8z35a.daytool/cash_drive_events"
 
         const val REQ_EXPORT_CDSAVE = 45201
         const val REQ_IMPORT_CDSAVE = 45202
+
+        internal fun isSafeSafAuthority(rawAuthority: String?, ownPackageName: String): Boolean {
+            if (rawAuthority.isNullOrBlank()) return false
+            val ownPkg = ownPackageName.trim().lowercase(java.util.Locale.ROOT)
+            if (ownPkg.isEmpty()) return false
+            val trimmed = rawAuthority.trim()
+            if (trimmed.contains('@') ||
+                trimmed.contains(':') ||
+                trimmed.any { it.code < 0x20 || it.code == 0x7F || it.isWhitespace() }
+            ) {
+                return false
+            }
+            val lower = trimmed.lowercase(java.util.Locale.ROOT)
+            if (lower == ownPkg || lower.startsWith("$ownPkg.")) return false
+            return true
+        }
+
+        internal fun resolveVerifiedManifestEntry(
+            manifestJson: String,
+            entryId: String,
+            requestedRuntime: String,
+            requestedEntrypoint: String,
+            requestedCdpakAsset: String,
+            requestedCdpakSha256: String,
+            requestedNeedsWasm: Boolean,
+            requestedFailureCapsule: Boolean,
+        ): VerifiedManifestEntry? = try {
+            val root = CashDriveJson.parseObject(manifestJson)
+            val entries = root["entries"] as? List<*> ?: return null
+            for (rawEntry in entries) {
+                val obj = rawEntry as? Map<*, *> ?: continue
+                val id = obj["id"] as? String ?: continue
+                if (id != entryId) continue
+                val title = (obj["title"] as? String).orEmpty()
+                val runtime = (obj["runtime"] as? String).orEmpty()
+                val entrypoint = (obj["entrypoint"] as? String).orEmpty()
+                val caps = obj["capabilities"] as? Map<*, *> ?: return null
+                val pkg = obj["package"] as? Map<*, *> ?: return null
+                val assetPath = (pkg["assetPath"] as? String).orEmpty()
+                val sha256 = (pkg["sha256"] as? String).orEmpty().trim().lowercase(java.util.Locale.ROOT)
+                val wasm = caps["wasm"] as? Boolean ?: false
+                val failureCapsule = caps["failureCapsule"] as? Boolean ?: false
+                val targetFps = ((caps["targetFps"] as? Number)?.toInt() ?: 60).coerceIn(24, 120)
+
+                if (runtime != requestedRuntime) return null
+                if (entrypoint != requestedEntrypoint) return null
+                if (assetPath != requestedCdpakAsset) return null
+                if (!sha256.equals(requestedCdpakSha256.trim(), ignoreCase = true)) return null
+                if (wasm != requestedNeedsWasm) return null
+                if (failureCapsule != requestedFailureCapsule) return null
+
+                return VerifiedManifestEntry(
+                    id = id,
+                    title = title,
+                    runtime = runtime,
+                    entrypoint = entrypoint,
+                    cdpakAssetPath = assetPath,
+                    cdpakSha256 = sha256,
+                    needsWasm = wasm,
+                    failureCapsule = failureCapsule,
+                    targetFps = targetFps,
+                )
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private val context: Context = activity.applicationContext
@@ -93,22 +172,48 @@ class CashDriveChannelHandler(
         }
     }
 
+    private class CancelableTask(
+        private val runBody: () -> Unit,
+        private val onCancel: () -> Unit,
+    ) : Runnable {
+        private val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        override fun run() {
+            if (done.compareAndSet(false, true)) runBody()
+        }
+
+        fun cancel() {
+            if (done.compareAndSet(false, true)) onCancel()
+        }
+    }
+
+    private val pendingMainResults = java.util.concurrent.CopyOnWriteArraySet<MethodChannel.Result>()
+
     private fun singleShot(delegate: MethodChannel.Result): MethodChannel.Result {
         val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun dispatch(block: () -> Unit) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                runCatching(block)
+            } else {
+                main.post { runCatching(block) }
+            }
+        }
         return object : MethodChannel.Result {
             override fun success(res: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.success(res) } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.success(res) }
             }
 
             override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.error(errorCode, errorMessage, errorDetails) } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.error(errorCode, errorMessage, errorDetails) }
             }
 
             override fun notImplemented() {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.notImplemented() } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.notImplemented() }
             }
         }
     }
@@ -133,22 +238,28 @@ class CashDriveChannelHandler(
             result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null)
             return
         }
-        try {
-            worker.execute {
+        val task = CancelableTask(
+            runBody = {
                 if (disposed.get()) {
                     onReject?.invoke()
                     result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null)
-                    return@execute
+                    return@CancelableTask
                 }
                 try {
                     block()
                 } catch (t: Exception) {
                     result.error(errorCode, t.message, null)
                 }
-            }
+            },
+            onCancel = {
+                runCatching { onReject?.invoke() }
+                result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null)
+            },
+        )
+        try {
+            worker.execute(task)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            onReject?.invoke()
-            result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null)
+            task.cancel()
         }
     }
 
@@ -163,7 +274,7 @@ class CashDriveChannelHandler(
         eventChannel.setStreamHandler(null)
         eventSink = null
         if (securedByHandler.compareAndSet(true, false)) {
-            runCatching { SecurityEngine.setScreenProtection(activity, false) }
+            runCatching { SecurityEngine.setScreenProtection(activity, false, owner = "cash_drive") }
         }
         val (exp, imp) = synchronized(opLock) {
             val e = pendingExport
@@ -172,6 +283,8 @@ class CashDriveChannelHandler(
             pendingImport = null
             e to i
         }
+        // Clear pending main-thread callbacks BEFORE replying synchronously so replies are never dropped.
+        main.removeCallbacksAndMessages(null)
         if (exp != null) {
             exp.passphraseBytes.fill(0)
             exp.result.error("CANCELLED", "Activity disposed", null)
@@ -180,8 +293,13 @@ class CashDriveChannelHandler(
             imp.passphraseBytes.fill(0)
             imp.result.error("CANCELLED", "Activity disposed", null)
         }
-        worker.shutdownNow()
-        main.removeCallbacksAndMessages(null)
+        val handoffs = pendingMainResults.toList()
+        pendingMainResults.clear()
+        handoffs.forEach { it.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null) }
+        val drained = worker.shutdownNow()
+        for (r in drained) {
+            if (r is CancelableTask) runCatching { r.cancel() }
+        }
     }
 
     private fun resolveEffectiveTrustTier(requestedTier: String): String {
@@ -200,10 +318,23 @@ class CashDriveChannelHandler(
 
     private fun isSafeSafUri(uri: Uri): Boolean {
         if (!uri.scheme.equals("content", ignoreCase = true)) return false
-        val authority = uri.authority?.lowercase(java.util.Locale.ROOT).orEmpty()
-        if (authority.isEmpty()) return false
-        val ownPkg = context.packageName.lowercase(java.util.Locale.ROOT)
-        if (authority == ownPkg || authority.startsWith("$ownPkg.")) return false
+        val rawAuthority = uri.authority.orEmpty()
+        if (!isSafeSafAuthority(rawAuthority, context.packageName)) return false
+        val hostAuth = rawAuthority.trim().substringAfterLast('@')
+        val resolvedPkg = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.resolveContentProvider(
+                    hostAuth,
+                    android.content.pm.PackageManager.ComponentInfoFlags.of(0L),
+                )?.packageName
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.resolveContentProvider(hostAuth, 0)?.packageName
+            }
+        }.getOrNull()
+        if (resolvedPkg != null && resolvedPkg.equals(context.packageName, ignoreCase = true)) {
+            return false
+        }
         return true
     }
 
@@ -218,13 +349,13 @@ class CashDriveChannelHandler(
                 // Q4:A: Force-lock Bucket PASS immediately before entering Cash Drive
                 lockPassVaultNow("enter_cash_drive")
                 if (securedByHandler.compareAndSet(false, true)) {
-                    SecurityEngine.setScreenProtection(activity, true)
+                    SecurityEngine.setScreenProtection(activity, true, owner = "cash_drive")
                 }
                 result.success(true)
             }
             "leaveCashDrive" -> {
                 if (securedByHandler.compareAndSet(true, false)) {
-                    SecurityEngine.setScreenProtection(activity, false)
+                    SecurityEngine.setScreenProtection(activity, false, owner = "cash_drive")
                 }
                 result.success(true)
             }
@@ -268,6 +399,7 @@ class CashDriveChannelHandler(
             "wipeEntryData" -> {
                 val entryId = call.argument<String>("entryId").orEmpty()
                 runWorker(result, "WIPE_FAILED") {
+                    CashDriveBrokerService.terminateSessionsForEntry(entryId, "user_wipe_entry")
                     vaultStore.wipeEntryData(entryId)
                     securityEngine.appendSecuaAuditEvent(
                         eventCode = "CASH_DRIVE_ENTRY_WIPED",
@@ -355,7 +487,6 @@ class CashDriveChannelHandler(
         val cdpakSha = call.argument<String>("cdpakSha256").orEmpty()
         val needsWasm = call.argument<Boolean>("needsWasm") ?: false
         val failureCapsule = call.argument<Boolean>("failureCapsule") ?: false
-        val targetFps = (call.argument<Any?>("targetFps") as? Number)?.toInt() ?: 60
         val expectedPin = call.argument<String>("expectedManifestSha256").orEmpty()
         val trustTier = call.argument<String>("trustTier") ?: "tier_c"
 
@@ -367,7 +498,12 @@ class CashDriveChannelHandler(
                 return@runWorker
             }
             val posture = CashDriveIsolationVerifier.verify(context)
-            val actualSha = computeBundledManifestSha256()
+            val manifestBytes = readBundledManifestBytes()
+            val actualSha = manifestBytes?.let { bytes ->
+                MessageDigest.getInstance("SHA-256")
+                    .digest(bytes)
+                    .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+            }
             val pinOk = isManifestPinMatch(expectedPin, actualSha)
             val quarantined = vaultStore.isEntryQuarantined(entryId)
             val effectiveTier = resolveEffectiveTrustTier(trustTier)
@@ -385,29 +521,45 @@ class CashDriveChannelHandler(
                     brokerServiceVerified = posture.brokerServiceVerified,
                 ),
             )
-            if (!gate.executionAllowed) {
-                result.error("GATE_BLOCKED", gate.reasons.joinToString("\n"), null)
+            if (!gate.executionAllowed || manifestBytes == null) {
+                result.error("GATE_BLOCKED", gate.reasons.joinToString("\n").ifEmpty { "MANIFEST_UNAVAILABLE" }, null)
+                return@runWorker
+            }
+            val verifiedEntry = resolveVerifiedManifestEntry(
+                manifestJson = String(manifestBytes, Charsets.UTF_8),
+                entryId = entryId,
+                requestedRuntime = runtime,
+                requestedEntrypoint = entrypoint,
+                requestedCdpakAsset = cdpakAsset,
+                requestedCdpakSha256 = cdpakSha,
+                requestedNeedsWasm = needsWasm,
+                requestedFailureCapsule = failureCapsule,
+            )
+            if (verifiedEntry == null) {
+                result.error("GATE_BLOCKED", "MANIFEST_ENTRY_MISMATCH", null)
                 return@runWorker
             }
 
             val pacingMode = vaultStore.getPacingMode(entryId)
-            main.post {
+            pendingMainResults.add(result)
+            val posted = main.post {
+                pendingMainResults.remove(result)
                 if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
                     result.error("LAUNCH_FAILED", "Activity is no longer active", null)
                     return@post
                 }
                 try {
-                    val nonce = CashDriveBrokerService.issueLaunchNonce(entryId, failureCapsule)
+                    val nonce = CashDriveBrokerService.issueLaunchNonce(verifiedEntry.id, verifiedEntry.failureCapsule)
                     val launchIntent = Intent(activity, CashDriveRunnerActivity::class.java).apply {
-                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRY_ID, entryId)
-                        putExtra(CashDriveRunnerActivity.EXTRA_TITLE, title)
-                        putExtra(CashDriveRunnerActivity.EXTRA_RUNTIME, runtime)
-                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRYPOINT, entrypoint)
-                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_ASSET, cdpakAsset)
-                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_SHA256, cdpakSha)
-                        putExtra(CashDriveRunnerActivity.EXTRA_NEEDS_WASM, needsWasm)
-                        putExtra(CashDriveRunnerActivity.EXTRA_FAILURE_CAPSULE, failureCapsule)
-                        putExtra(CashDriveRunnerActivity.EXTRA_TARGET_FPS, targetFps)
+                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRY_ID, verifiedEntry.id)
+                        putExtra(CashDriveRunnerActivity.EXTRA_TITLE, title.ifBlank { verifiedEntry.title })
+                        putExtra(CashDriveRunnerActivity.EXTRA_RUNTIME, verifiedEntry.runtime)
+                        putExtra(CashDriveRunnerActivity.EXTRA_ENTRYPOINT, verifiedEntry.entrypoint)
+                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_ASSET, verifiedEntry.cdpakAssetPath)
+                        putExtra(CashDriveRunnerActivity.EXTRA_CDPAK_SHA256, verifiedEntry.cdpakSha256)
+                        putExtra(CashDriveRunnerActivity.EXTRA_NEEDS_WASM, verifiedEntry.needsWasm)
+                        putExtra(CashDriveRunnerActivity.EXTRA_FAILURE_CAPSULE, verifiedEntry.failureCapsule)
+                        putExtra(CashDriveRunnerActivity.EXTRA_TARGET_FPS, verifiedEntry.targetFps)
                         putExtra(CashDriveRunnerActivity.EXTRA_PACING_MODE, pacingMode.id)
                         putExtra(CashDriveRunnerActivity.EXTRA_SESSION_NONCE, nonce)
                     }
@@ -416,6 +568,10 @@ class CashDriveChannelHandler(
                 } catch (t: Exception) {
                     result.error("LAUNCH_FAILED", t.message, null)
                 }
+            }
+            if (!posted) {
+                pendingMainResults.remove(result)
+                result.error("HANDLER_DISPOSED", "Cash Drive ハンドラは終了しました", null)
             }
         }
     }
@@ -622,6 +778,7 @@ class CashDriveChannelHandler(
                     passphrase = op.passphraseBytes,
                     container = bytes,
                 )
+                CashDriveBrokerService.terminateSessionsForEntry(verdict.entryId, "snapshot_import")
                 vaultStore.writeEntryKv(verdict.entryId, kv)
                 securityEngine.appendSecuaAuditEvent(
                     eventCode = "CASH_DRIVE_SNAPSHOT_IMPORTED",
@@ -677,10 +834,10 @@ class CashDriveChannelHandler(
         }
     }
 
-    private fun computeBundledManifestSha256(): String? = try {
+    private fun readBundledManifestBytes(): ByteArray? = try {
         context.assets.open("flutter_assets/assets/cash_drive/manifest.json").use { stream ->
             val maxManifestBytes = 4 * 1024 * 1024
-            val md = MessageDigest.getInstance("SHA-256")
+            val bos = ByteArrayOutputStream()
             val buf = ByteArray(8192)
             var total = 0L
             try {
@@ -690,15 +847,22 @@ class CashDriveChannelHandler(
                     if (n == 0) continue
                     total += n
                     if (total > maxManifestBytes) return null
-                    md.update(buf, 0, n)
+                    bos.write(buf, 0, n)
                 }
             } finally {
                 buf.fill(0)
             }
-            md.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+            bos.toByteArray()
         }
     } catch (_: Exception) {
         null
+    }
+
+    private fun computeBundledManifestSha256(): String? {
+        val bytes = readBundledManifestBytes() ?: return null
+        return MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
     }
 
     private fun readUriBounded(uri: Uri, maxBytes: Int): ByteArray {

@@ -376,6 +376,8 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
     if (!mounted) return;
     switch (e['type']) {
       case 'videoSize':
+        final eventTid = _safeIntOrNull(e['textureId']);
+        if (eventTid != null && eventTid != _textureId) return;
         final rawW = e['width'];
         final rawH = e['height'];
         final w = rawW is num && rawW.isFinite ? rawW.toDouble() : 0.0;
@@ -388,8 +390,21 @@ class _PassVideoViewState extends ConsumerState<PassVideoView> {
           }
         }
       case 'videoError':
+        final eventTid = _safeIntOrNull(e['textureId']);
+        if (eventTid != null && eventTid != _textureId) return;
+        final failedId = _textureId;
+        _ticker?.cancel();
+        _ticker = null;
+        if (failedId != null) {
+          unawaited(_channel.videoDispose(failedId).catchError((_) {}));
+        }
         final msg = '${e['message'] ?? ''}'.trim();
-        setState(() => _error = msg.isEmpty ? '再生できません' : '再生できません（$msg）');
+        setState(() {
+          _textureId = null;
+          _playing = false;
+          _scrubValue = null;
+          _error = msg.isEmpty ? '再生できません' : '再生できません（$msg）';
+        });
       case 'audioOutputs':
         setState(() => _privateOutput = e['privateConnected'] == true);
       case 'audioLeakRisk':

@@ -43,6 +43,7 @@ class SsManganChannelHandler(
     companion object {
         const val CH_METHODS = "io.github.sc8z35a.daytool/ss_mangan"
         const val CH_EVENTS = "io.github.sc8z35a.daytool/ss_mangan_events"
+        private const val SCREEN_PROTECTION_OWNER = "ss_mangan"
     }
 
     private val context: Context = activity.applicationContext
@@ -55,12 +56,29 @@ class SsManganChannelHandler(
     private val eventChannel = EventChannel(messenger, CH_EVENTS)
     private val disposed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val securedByHandler = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val configGen = java.util.concurrent.atomic.AtomicLong(0L)
+    private val pendingMainResults = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<MethodChannel.Result, Boolean>(),
+    )
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
     @Volatile
     private var activeAuthCancel: CancellationSignal? = null
     @Volatile
     private var pendingAuthResult: MethodChannel.Result? = null
+
+    private class CancelableTask(
+        private val result: MethodChannel.Result,
+        private val body: () -> Unit,
+    ) : Runnable {
+        override fun run() {
+            body()
+        }
+
+        fun cancel(code: String, message: String) {
+            result.error(code, message, null)
+        }
+    }
 
     private val stateListener: () -> Unit = {
         emit(mapOf("type" to "mangan_state_changed"))
@@ -88,22 +106,49 @@ class SsManganChannelHandler(
 
     private fun singleShot(delegate: MethodChannel.Result): MethodChannel.Result {
         val replied = java.util.concurrent.atomic.AtomicBoolean(false)
-        return object : MethodChannel.Result {
+        lateinit var wrapper: MethodChannel.Result
+        wrapper = object : MethodChannel.Result {
             override fun success(res: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.success(res) } }
+                pendingMainResults.remove(wrapper)
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    runCatching { delegate.success(res) }
+                } else {
+                    main.post { runCatching { delegate.success(res) } }
+                }
             }
 
             override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.error(errorCode, errorMessage, errorDetails) } }
+                pendingMainResults.remove(wrapper)
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    runCatching { delegate.error(errorCode, errorMessage, errorDetails) }
+                } else {
+                    main.post { runCatching { delegate.error(errorCode, errorMessage, errorDetails) } }
+                }
             }
 
             override fun notImplemented() {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.notImplemented() } }
+                pendingMainResults.remove(wrapper)
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    runCatching { delegate.notImplemented() }
+                } else {
+                    main.post { runCatching { delegate.notImplemented() } }
+                }
             }
         }
+        pendingMainResults.add(wrapper)
+        return wrapper
+    }
+
+    private fun cancelPendingAuth(code: String, message: String) {
+        val cancel = activeAuthCancel
+        activeAuthCancel = null
+        val pending = pendingAuthResult
+        pendingAuthResult = null
+        cancel?.let { runCatching { it.cancel() } }
+        pending?.error(code, message, null)
     }
 
     private fun resolveEffectiveTrustTier(requestedTier: String): String {
@@ -134,24 +179,27 @@ class SsManganChannelHandler(
             result.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null)
             return
         }
-        try {
-            worker.execute {
-                if (disposed.get()) {
-                    result.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null)
-                    return@execute
-                }
-                try {
-                    block()
-                } catch (t: Exception) {
-                    result.error(errorCode, t.message, null)
-                }
+        val task = CancelableTask(result) {
+            if (disposed.get()) {
+                result.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null)
+                return@CancelableTask
             }
+            try {
+                block()
+            } catch (t: Exception) {
+                result.error(errorCode, t.message, null)
+            }
+        }
+        try {
+            worker.execute(task)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             result.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null)
         }
     }
 
     fun forceTerminateForSecurityLockdown(reason: String) {
+        configGen.incrementAndGet()
+        cancelPendingAuth("SECURITY_LOCKDOWN", "セキュリティロックダウンにより起動認証を中断しました")
         SsManganBrokerService.terminateAllActiveSessions(reason)
     }
 
@@ -162,15 +210,20 @@ class SsManganChannelHandler(
         eventChannel.setStreamHandler(null)
         eventSink = null
         if (securedByHandler.compareAndSet(true, false)) {
-            runCatching { SecurityEngine.setScreenProtection(activity, false) }
+            runCatching { SecurityEngine.setScreenProtection(activity, false, owner = SCREEN_PROTECTION_OWNER) }
         }
-        activeAuthCancel?.let { runCatching { it.cancel() } }
-        activeAuthCancel = null
-        val pending = pendingAuthResult
-        pendingAuthResult = null
-        pending?.error("AUTH_CANCELLED", "Activity disposed", null)
-        worker.shutdownNow()
+        val queued = worker.shutdownNow()
         main.removeCallbacksAndMessages(null)
+        cancelPendingAuth("AUTH_CANCELLED", "Activity disposed")
+        for (runnable in queued) {
+            if (runnable is CancelableTask) {
+                runnable.cancel("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました")
+            }
+        }
+        for (pending in pendingMainResults.toList()) {
+            pending.error("HANDLER_DISPOSED", "SS Mangan ハンドラは終了しました", null)
+        }
+        pendingMainResults.clear()
     }
 
     override fun onMethodCall(call: MethodCall, rawResult: MethodChannel.Result) {
@@ -183,13 +236,13 @@ class SsManganChannelHandler(
             "enterShell" -> {
                 lockPassVaultNow("enter_ss_mangan")
                 if (securedByHandler.compareAndSet(false, true)) {
-                    SecurityEngine.setScreenProtection(activity, true)
+                    SecurityEngine.setScreenProtection(activity, true, owner = SCREEN_PROTECTION_OWNER)
                 }
                 result.success(true)
             }
             "leaveShell" -> {
                 if (securedByHandler.compareAndSet(true, false)) {
-                    SecurityEngine.setScreenProtection(activity, false)
+                    SecurityEngine.setScreenProtection(activity, false, owner = SCREEN_PROTECTION_OWNER)
                 }
                 result.success(true)
             }
@@ -233,6 +286,8 @@ class SsManganChannelHandler(
                 }
             }
             "wipeAllData" -> {
+                configGen.incrementAndGet()
+                cancelPendingAuth("WIPE_IN_PROGRESS", "全データ消去により起動認証を中断しました")
                 runWorker(result, "WIPE_FAILED") {
                     SsManganBrokerService.terminateAllActiveSessions("user_wipe_all")
                     configStore.wipeAllStoredConfig()
@@ -261,7 +316,13 @@ class SsManganChannelHandler(
 
     private fun buildEnvironmentMap(trustTier: String): Map<String, Any> {
         val posture = SsManganIsolationVerifier.verify(context)
-        val cfg = configStore.readConfig()
+        var configIntegrityError: String? = null
+        val cfg = try {
+            configStore.readConfig()
+        } catch (se: SecurityException) {
+            configIntegrityError = se.message ?: "CONFIG_INTEGRITY_FAILED"
+            SsManganConfigStore.Config()
+        }
         val is64Bit = android.os.Process.is64Bit()
         val effectiveTier = resolveEffectiveTrustTier(trustTier)
         val vpnActive = SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
@@ -283,6 +344,11 @@ class SsManganChannelHandler(
                 isDebugBuild = BuildConfig.DEBUG,
             ),
         )
+        val reasons = gate.reasons.toMutableList()
+        if (configIntegrityError != null) {
+            reasons.add(0, "暗号化設定ファイルの改ざん・破損を検出しました（全データ消去で再初期化してください）: CONFIG_INTEGRITY_FAILED")
+        }
+        val launchAllowed = gate.launchAllowed && configIntegrityError == null
         return mapOf(
             "apiLevel" to Build.VERSION.SDK_INT,
             "minRequiredApi" to SsManganGatePolicy.MIN_REQUIRED_API,
@@ -293,8 +359,8 @@ class SsManganChannelHandler(
             "egressVerified" to gate.egressVerified,
             "vpnActive" to vpnActive,
             "deviceLockSecure" to deviceSecure,
-            "launchAllowed" to gate.launchAllowed,
-            "reasons" to gate.reasons,
+            "launchAllowed" to launchAllowed,
+            "reasons" to reasons,
             "isolationDetailJa" to posture.detailJa,
             "config" to cfg.toPublicMap(),
         )
@@ -303,6 +369,11 @@ class SsManganChannelHandler(
     private fun handleLaunchSession(trustTier: String, result: MethodChannel.Result) {
         lockPassVaultNow("launch_ss_mangan")
         runWorker(result, "LAUNCH_FAILED") {
+            if (SecurityEngine.isCriticalLockdownActive()) {
+                result.error("SECURITY_LOCKDOWN", "Secua Z2 ロックダウン中のため SS Mangan を起動できません", null)
+                return@runWorker
+            }
+            val capturedGen = configGen.get()
             val posture = SsManganIsolationVerifier.verify(context)
             val cfg = configStore.readConfig()
             val vpnActive = SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
@@ -338,7 +409,7 @@ class SsManganChannelHandler(
             SsManganBrokerService.sweepResidualWebViewDataDir(context)
 
             main.post {
-                authenticateAndStartActivity(cfg, result)
+                authenticateAndStartActivity(cfg, capturedGen, result)
             }
         }
     }
@@ -346,6 +417,7 @@ class SsManganChannelHandler(
     /** Q6:A — Authenticates via Android platform BiometricPrompt (BIOMETRIC_STRONG | DEVICE_CREDENTIAL). */
     private fun authenticateAndStartActivity(
         cfg: SsManganConfigStore.Config,
+        capturedGen: Long,
         result: MethodChannel.Result,
     ) {
         if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
@@ -387,7 +459,7 @@ class SsManganChannelHandler(
                     object : BiometricPrompt.AuthenticationCallback() {
                         override fun onAuthenticationSucceeded(authResult: BiometricPrompt.AuthenticationResult?) {
                             if (activeAuthCancel === cancelSignal) activeAuthCancel = null
-                            startIsolatedActivity(cfg, ::replySuccess, ::replyError)
+                            startIsolatedActivity(cfg, capturedGen, ::replySuccess, ::replyError)
                         }
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
@@ -408,16 +480,30 @@ class SsManganChannelHandler(
             replyError("BIOMETRIC_UNAVAILABLE", "Android 11+ の生体認証/端末ロック認証が必要です")
             return
         }
-        startIsolatedActivity(cfg, ::replySuccess, ::replyError)
+        startIsolatedActivity(cfg, capturedGen, ::replySuccess, ::replyError)
     }
 
     private fun startIsolatedActivity(
         cfg: SsManganConfigStore.Config,
+        capturedGen: Long,
         onSuccess: () -> Unit,
         onError: (String, String?) -> Unit,
     ) {
         if (disposed.get() || activity.isFinishing || activity.isDestroyed) {
             onError("LAUNCH_FAILED", "Activity is no longer active")
+            return
+        }
+        if (SecurityEngine.isCriticalLockdownActive()) {
+            onError("SECURITY_LOCKDOWN", "Secua Z2 ロックダウン中のため SS Mangan を起動できません")
+            return
+        }
+        if (configGen.get() != capturedGen) {
+            onError("CONFIG_WIPED", "認証中に全データ消去またはロックダウンが実行されました")
+            return
+        }
+        val liveEgressOk = cfg.hasExternalProxy || SsManganTransportClient.NetworkProbe.isSystemVpnActive(context)
+        if (!liveEgressOk) {
+            onError("GATE_BLOCKED", "匿名出口（VPN / 外部プロキシ）が切断されたため起動を中止しました")
             return
         }
         try {

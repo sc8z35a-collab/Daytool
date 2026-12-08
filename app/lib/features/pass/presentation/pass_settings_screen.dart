@@ -148,9 +148,16 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
     Uint8List? current;
     Uint8List? next;
     Uint8List? again;
+    var wiped = false;
+    void onWipe() {
+      wiped = true;
+      _wipe([current, next, again]);
+    }
+
+    _ctrl.registerWiper(onWipe);
     try {
       current = await _askCurrent();
-      if (current == null || !mounted) return;
+      if (current == null || !mounted || wiped) return;
       next = await showPassKeypadPrompt(
         context,
         title: '新しいマスターパスワード',
@@ -159,14 +166,14 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
         minChars: 12,
         maxChars: passMasterMaxChars,
       );
-      if (next == null || !mounted) return;
+      if (next == null || !mounted || wiped) return;
       again = await showPassKeypadPrompt(
         context,
         title: '確認: 新しいマスターパスワードをもう一度',
         minChars: 12,
         maxChars: passMasterMaxChars,
       );
-      if (again == null || !mounted) return;
+      if (again == null || !mounted || wiped) return;
       final same = passBytesEqual(next, again);
       _wipe([again]);
       again = null;
@@ -181,10 +188,11 @@ class _PassSettingsScreenState extends ConsumerState<PassSettingsScreen> {
         'マスターパスワードを変更中…',
         () => _ctrl.changePassword(nextBytes, current: currentBytes.isEmpty ? null : currentBytes),
       );
-      if (mounted) showPassSnack(context, '変更しました。次回から新しいマスターパスワードで解除します');
+      if (mounted && !wiped) showPassSnack(context, '変更しました。次回から新しいマスターパスワードで解除します');
     } catch (e) {
-      if (mounted) showPassSnack(context, passErrorMessage(e));
+      if (mounted && !wiped) showPassSnack(context, passErrorMessage(e));
     } finally {
+      _ctrl.unregisterWiper(onWipe);
       _wipe([current, next, again]);
       if (mounted) setState(() => _authActionBusy = false);
     }

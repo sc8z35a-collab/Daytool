@@ -123,10 +123,15 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
     }
   }
 
-  // 2. LWW upsert for user settings (only overwrites when incoming updated_at >= stored updated_at)
+  // 2. LWW upsert for user settings: store effectiveUpdatedAt (>= serverTimeMs) for delta
+  //    visibility, but evaluate LWW conflict resolution against the client's upper-clamped
+  //    timestamp so stale offline edits cannot overwrite newer values or resurrect tombstones.
   for (const s of body.settings) {
+    const clientUpdatedAt = clampClientTimestampUpper(s.updatedAt, serverTimeMs);
     const effectiveUpdatedAt = clampSyncTimestamp(s.updatedAt, serverTimeMs);
-    const effectiveDeletedAt = clampDeletedAt(s.deletedAt, serverTimeMs);
+    const rawDeletedAt = clampDeletedAt(s.deletedAt, serverTimeMs);
+    const effectiveDeletedAt =
+      rawDeletedAt === null ? null : Math.min(rawDeletedAt, effectiveUpdatedAt);
     statements.push(
       env.DB.prepare(
         `INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at, deleted_at)
@@ -135,8 +140,15 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            setting_value = excluded.setting_value,
            updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at
-         WHERE excluded.updated_at >= user_settings.updated_at`,
-      ).bind(auth.userId, s.settingKey, s.settingValue, effectiveUpdatedAt, effectiveDeletedAt),
+         WHERE ?6 >= user_settings.updated_at`,
+      ).bind(
+        auth.userId,
+        s.settingKey,
+        s.settingValue,
+        effectiveUpdatedAt,
+        effectiveDeletedAt,
+        clientUpdatedAt,
+      ),
     );
   }
 
@@ -148,8 +160,11 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
       clampClientTimestampUpper(log.finishedAt, serverTimeMs),
     );
     const effectiveCreatedAt = clampClientTimestampUpper(log.createdAt, serverTimeMs);
+    const clientUpdatedAt = clampClientTimestampUpper(log.updatedAt, serverTimeMs);
     const effectiveUpdatedAt = clampSyncTimestamp(log.updatedAt, serverTimeMs);
-    const effectiveDeletedAt = clampDeletedAt(log.deletedAt, serverTimeMs);
+    const rawDeletedAt = clampDeletedAt(log.deletedAt, serverTimeMs);
+    const effectiveDeletedAt =
+      rawDeletedAt === null ? null : Math.min(rawDeletedAt, effectiveUpdatedAt);
     statements.push(
       env.DB.prepare(
         `INSERT INTO export_logs (
@@ -176,7 +191,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
            updated_at = excluded.updated_at,
            deleted_at = excluded.deleted_at
          WHERE export_logs.user_id = excluded.user_id
-           AND excluded.updated_at >= export_logs.updated_at`,
+           AND ?29 >= export_logs.updated_at`,
       ).bind(
         log.id,
         auth.userId,
@@ -206,6 +221,7 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
         effectiveCreatedAt,
         effectiveUpdatedAt,
         effectiveDeletedAt,
+        clientUpdatedAt,
       ),
     );
   }
@@ -279,7 +295,10 @@ export async function handleSync(request: Request, env: Env): Promise<Response> 
     deletedAt: r.deleted_at,
   }));
 
-  let nextSyncedAt = serverTimeMs;
+  let nextSyncedAt = Math.max(
+    serverTimeMs,
+    Math.min(body.lastSyncedAt, serverTimeMs + MAX_CLIENT_FUTURE_SKEW_MS),
+  );
   for (const s of remoteSettings) {
     if (s.updatedAt > nextSyncedAt) nextSyncedAt = s.updatedAt;
   }

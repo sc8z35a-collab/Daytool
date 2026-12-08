@@ -97,8 +97,9 @@ class TimelineController extends Notifier<TimelineState> {
   bool _defaultImageTicksTouched = false;
   bool _restoringDraft = false;
   final Map<String, Future<MediaClip?>> _probingFutures = <String, Future<MediaClip?>>{};
-  final List<List<MediaClip>> _undoStack = [];
-  final List<List<MediaClip>> _redoStack = [];
+  final List<({List<MediaClip> clips, String draftId})> _undoStack = [];
+  final List<({List<MediaClip> clips, String draftId})> _redoStack = [];
+  int _editEpoch = 0;
 
   // A continuous edit (slider drag) is recorded as ONE undo step instead of one
   // step per change event, which used to flush the 80-step history in one drag.
@@ -111,6 +112,7 @@ class TimelineController extends Notifier<TimelineState> {
     _disposed = false;
     _defaultImageTicksTouched = false;
     _restoringDraft = false;
+    _editEpoch = 0;
     _undoStack.clear();
     _redoStack.clear();
     _probingFutures.clear();
@@ -225,11 +227,14 @@ class TimelineController extends Notifier<TimelineState> {
   Future<bool> restoreAutoSave(String draftId) async {
     if (_disposed || _restoringDraft) return false;
     _restoringDraft = true;
+    final startEpoch = _editEpoch;
     try {
       final db = ref.read(appDatabaseProvider);
       final settingsNotifier = ref.read(exportSettingsControllerProvider.notifier);
       final loaded = await db.loadTimelineDraft(draftId);
-      if (_disposed || loaded.draft == null || loaded.items.isEmpty) return false;
+      if (_disposed || _editEpoch != startEpoch || loaded.draft == null || loaded.items.isEmpty) {
+        return false;
+      }
 
       final restoredClips = <MediaClip>[];
       for (final row in loaded.items) {
@@ -241,6 +246,10 @@ class TimelineController extends Notifier<TimelineState> {
         } catch (_) {}
       }
       if (restoredClips.isEmpty) return false;
+
+      // Cancel any pending auto-save from the previous timeline before switching draftId.
+      _draftSaveTimer?.cancel();
+      _draftSaveTimer = null;
 
       // Restore associated ExportSettings when present in settingsJson
       try {
@@ -255,6 +264,7 @@ class TimelineController extends Notifier<TimelineState> {
 
       endEditGesture();
       _pushUndoSnapshot();
+      _editEpoch++;
       _activeSessionDraftId = draftId;
       state = state.copyWith(
         clips: List<MediaClip>.unmodifiable(restoredClips),
@@ -307,7 +317,10 @@ class TimelineController extends Notifier<TimelineState> {
   }
 
   void _pushUndoSnapshot() {
-    _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    _undoStack.add((
+      clips: List<MediaClip>.unmodifiable(state.clips),
+      draftId: _activeSessionDraftId,
+    ));
     if (_undoStack.length > _maxHistorySteps) {
       _undoStack.removeAt(0);
     }
@@ -317,15 +330,20 @@ class TimelineController extends Notifier<TimelineState> {
   bool undo() {
     endEditGesture();
     if (_undoStack.isEmpty) return false;
-    _redoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    _redoStack.add((
+      clips: List<MediaClip>.unmodifiable(state.clips),
+      draftId: _activeSessionDraftId,
+    ));
     if (_redoStack.length > _maxHistorySteps) {
       _redoStack.removeAt(0);
     }
     final previous = _undoStack.removeLast();
-    final validIds = previous.map((c) => c.id).toSet();
+    _editEpoch++;
+    _activeSessionDraftId = previous.draftId;
+    final validIds = previous.clips.map((c) => c.id).toSet();
     final nextSel = state.selectedIds.where(validIds.contains).toSet();
     state = state.copyWith(
-      clips: previous,
+      clips: previous.clips,
       selectedIds: nextSel,
       canUndo: _undoStack.isNotEmpty,
       canRedo: _redoStack.isNotEmpty,
@@ -337,15 +355,20 @@ class TimelineController extends Notifier<TimelineState> {
   bool redo() {
     endEditGesture();
     if (_redoStack.isEmpty) return false;
-    _undoStack.add(List<MediaClip>.unmodifiable(state.clips));
+    _undoStack.add((
+      clips: List<MediaClip>.unmodifiable(state.clips),
+      draftId: _activeSessionDraftId,
+    ));
     if (_undoStack.length > _maxHistorySteps) {
       _undoStack.removeAt(0);
     }
     final next = _redoStack.removeLast();
-    final validIds = next.map((c) => c.id).toSet();
+    _editEpoch++;
+    _activeSessionDraftId = next.draftId;
+    final validIds = next.clips.map((c) => c.id).toSet();
     final nextSel = state.selectedIds.where(validIds.contains).toSet();
     state = state.copyWith(
-      clips: next,
+      clips: next.clips,
       selectedIds: nextSel,
       canUndo: _undoStack.isNotEmpty,
       canRedo: _redoStack.isNotEmpty,
@@ -361,6 +384,7 @@ class TimelineController extends Notifier<TimelineState> {
     int? nextDefaultImageTicks,
   }) {
     if (_disposed) return;
+    _editEpoch++;
     if (recordHistory) {
       _pushUndoSnapshot();
     }
@@ -531,14 +555,17 @@ class TimelineController extends Notifier<TimelineState> {
 
     if (!_disposed && probedMetaById.isNotEmpty) {
       // Merge freshly probed metadata onto LIVE state clips so concurrent trims are preserved.
+      // Leave failed probes (meta == null) unprobed so future retries/trims can re-probe them.
+      var anyUpdated = false;
       final mergedAll = state.clips.map((c) {
-        if (!probedMetaById.containsKey(c.id)) return c;
         final meta = probedMetaById[c.id];
-        return meta != null
-            ? c.applyProbedMetadata(meta)
-            : c.copyWith(metadataProbed: true);
+        if (meta == null) return c;
+        anyUpdated = true;
+        return c.applyProbedMetadata(meta);
       }).toList();
-      _commitClips(mergedAll, recordHistory: false);
+      if (anyUpdated) {
+        _commitClips(mergedAll, recordHistory: false);
+      }
     }
 
     final liveById = _disposed
@@ -547,11 +574,8 @@ class TimelineController extends Notifier<TimelineState> {
     return source.map((c) {
       final live = liveById[c.id];
       if (live != null) return live;
-      if (!probedMetaById.containsKey(c.id)) return c;
       final meta = probedMetaById[c.id];
-      return meta != null
-          ? c.applyProbedMetadata(meta)
-          : c.copyWith(metadataProbed: true);
+      return meta != null ? c.applyProbedMetadata(meta) : c;
     }).toList();
   }
 

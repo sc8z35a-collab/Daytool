@@ -130,6 +130,17 @@ object SimNativeBridge {
         }
     }
 
+    internal fun clampThermalStatusForNative(status: Int): Int = status.coerceIn(0, 4)
+
+    fun safeSetThermalStatus(handlePtr: Long, status: Int): Boolean {
+        if (!isCoreAvailable || handlePtr == 0L) return false
+        return try {
+            nativeSetThermalStatus(handlePtr, clampThermalStatusForNative(status))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // --- libsim_core.so (C++20) ---
     @JvmStatic external fun nativeEnforceNonDumpable(): Boolean
     @JvmStatic external fun nativeCreateEngine(initialTier: Int, sampleRateHz: Int): Long

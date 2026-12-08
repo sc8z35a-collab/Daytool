@@ -9,10 +9,13 @@ Defaults are calibrated to the 2026-12-01 Meta Muse Secure VM baseline:
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+_MAX_CONFIG_BYTES = 262_144
 
 BUDGET_PRESETS: dict[str, int] = {
     "compact": 4_000,
@@ -104,11 +107,16 @@ class PluginConfig:
     def load(cls, path: Path | None = None) -> "PluginConfig":
         cfg_path = path or (default_plugin_home() / "config.json")
         raw: dict[str, Any] = {}
-        if cfg_path.is_file():
+        if cfg_path.is_file() and not cfg_path.is_symlink():
             try:
-                loaded = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    raw = loaded
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(cfg_path), open_flags)
+                with os.fdopen(fd, "rb") as fh:
+                    raw_bytes = fh.read(_MAX_CONFIG_BYTES + 1)
+                if len(raw_bytes) <= _MAX_CONFIG_BYTES:
+                    loaded = json.loads(raw_bytes.decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        raw = loaded
             except (OSError, ValueError):
                 raw = {}
 
@@ -167,9 +175,11 @@ class PluginConfig:
 def _clamp_int(value: Any, default: int, lo: int, hi: int) -> int:
     if value is None or isinstance(value, bool):
         return max(lo, min(hi, default))
+    if isinstance(value, float) and not math.isfinite(value):
+        return max(lo, min(hi, default))
     try:
         n = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return max(lo, min(hi, default))
     return max(lo, min(hi, n))
 

@@ -610,7 +610,8 @@ class ExportSettings {
 
   /// Resolves exact dimensions for a single clip preserving its submitted aspect ratio.
   OutputDimensions resolveClipDimensions(MediaClip clip, {int alignment = 2}) {
-    final safeAlign = math.max(2, alignment);
+    final baseAlign = math.max(2, alignment);
+    final safeAlign = baseAlign.isOdd ? baseAlign * 2 : baseAlign;
     final hasValidDims = clip.width > 0 && clip.height > 0;
     final arW = (hasValidDims ? clip.width : 16).toDouble();
     final arH = (hasValidDims ? clip.height : 9).toDouble();
@@ -626,7 +627,7 @@ class ExportSettings {
       w = _align(shortSide.round(), safeAlign);
       h = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     }
-    return OutputDimensions(math.max(16, w), math.max(16, h));
+    return OutputDimensions(math.max(16, w & ~1), math.max(16, h & ~1));
   }
 
   /// Resolves concrete even-aligned W×H from aspect ratio preset, optional first clip dims, and resolution.
@@ -635,7 +636,8 @@ class ExportSettings {
     int? firstClipHeight,
     int alignment = 2,
   }) {
-    final safeAlign = math.max(2, alignment);
+    final baseAlign = math.max(2, alignment);
+    final safeAlign = baseAlign.isOdd ? baseAlign * 2 : baseAlign;
     double arW;
     double arH;
 
@@ -670,7 +672,7 @@ class ExportSettings {
       w = _align(shortSide.round(), safeAlign);
       h = _align((shortSide * ratio).round().clamp(16, _maxOutputDimension), safeAlign);
     }
-    return OutputDimensions(math.max(16, w), math.max(16, h));
+    return OutputDimensions(math.max(16, w & ~1), math.max(16, h & ~1));
   }
 
   /// Resolves optimal canvas dimensions for a full clip list:
@@ -703,7 +705,8 @@ class ExportSettings {
 
     // Mixed aspect ratios under Auto: build an encompassing envelope canvas anchored
     // at the target resolution's shortSide, keeping total dimensions bounded and even-aligned.
-    final safeAlign = math.max(2, alignment);
+    final baseAlign = math.max(2, alignment);
+    final safeAlign = baseAlign.isOdd ? baseAlign * 2 : baseAlign;
     var maxW = 0;
     var maxH = 0;
     for (final clip in clips) {
@@ -721,8 +724,8 @@ class ExportSettings {
       safeAlign,
     );
     return OutputDimensions(
-      _align(maxW.clamp(16, maxAllowed), safeAlign),
-      _align(maxH.clamp(16, maxAllowed), safeAlign),
+      _align(maxW.clamp(16, maxAllowed), safeAlign) & ~1,
+      _align(maxH.clamp(16, maxAllowed), safeAlign) & ~1,
     );
   }
 

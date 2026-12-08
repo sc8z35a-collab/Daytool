@@ -77,7 +77,7 @@ function base64UrlToUint8Array(input: string): Uint8Array {
   return bytes;
 }
 
-function constantTimeStringEqual(a: string, b: string): boolean {
+export function constantTimeStringEqual(a: string, b: string): boolean {
   const aBytes = new TextEncoder().encode(a);
   const bBytes = new TextEncoder().encode(b);
   const maxLen = Math.max(aBytes.length, bBytes.length);
@@ -100,16 +100,44 @@ export interface EcP256PublicJwk {
   y: string;
 }
 
+const PRIVATE_JWK_PARAMS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'oth', 'k', 'priv'] as const;
+const FORBIDDEN_PUBLIC_KEY_OPS = new Set([
+  'sign',
+  'decrypt',
+  'deriveKey',
+  'deriveBits',
+  'unwrapKey',
+  'encrypt',
+  'wrapKey',
+]);
+
 function validateEcP256PublicJwk(raw: unknown): EcP256PublicJwk {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP header must contain a public JWK.');
   }
   const jwk = raw as Record<string, unknown>;
-  // RFC 9449 §4.2: private key parameter `d` MUST NOT be present in the DPoP header.
+  // RFC 9449 §4.2: private key parameters MUST NOT be present in the DPoP header.
   // Use `!== undefined` rather than `'d' in jwk` because workerd WebCrypto's exported
   // JWK dictionary exposes own property `d: undefined` on public keys.
-  if (jwk.d !== undefined || jwk.priv !== undefined) {
-    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK must not contain private key material.');
+  for (const param of PRIVATE_JWK_PARAMS) {
+    if (jwk[param] !== undefined) {
+      throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK must not contain private key material.');
+    }
+  }
+  if (jwk.use !== undefined && jwk.use !== 'sig') {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK use must be sig.');
+  }
+  if (jwk.alg !== undefined && jwk.alg !== 'ES256') {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK alg must be ES256.');
+  }
+  if (jwk.key_ops !== undefined) {
+    if (
+      !Array.isArray(jwk.key_ops) ||
+      !jwk.key_ops.every((op) => typeof op === 'string' && !FORBIDDEN_PUBLIC_KEY_OPS.has(op)) ||
+      !jwk.key_ops.includes('verify')
+    ) {
+      throw new HttpError(401, 'DPOP_INVALID', 'DPoP JWK key_ops must allow verify only.');
+    }
   }
   if (
     jwk.kty !== 'EC' ||
@@ -146,24 +174,34 @@ export async function computeEcJwkThumbprint(jwk: EcP256PublicJwk): Promise<stri
   return sha256Base64Url(canonical);
 }
 
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
 /** Computes the RFC 7638 `jkt` directly from a base64-encoded X.509 SPKI EC P-256 key. */
 export async function spkiBase64ToJkt(spkiBase64: string): Promise<string | null> {
   try {
-    const trimmed = spkiBase64.trim();
     if (
-      trimmed.length === 0 ||
-      trimmed.length > 512 ||
-      trimmed.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(trimmed)
+      spkiBase64.length === 0 ||
+      spkiBase64.length > 512 ||
+      spkiBase64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(spkiBase64)
     ) {
       return null;
     }
-    const binary = atob(trimmed);
+    const binary = atob(spkiBase64);
     if (binary.length < 59 || binary.length > 128) {
       return null;
     }
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (uint8ArrayToBase64(bytes) !== spkiBase64) {
+      return null;
+    }
     const key = await crypto.subtle.importKey(
       'spki',
       bytes,
@@ -189,6 +227,9 @@ export function normalizeHtu(requestUrl: string): string {
   const u = new URL(requestUrl);
   if (u.protocol !== 'https:' && u.protocol !== 'http:') {
     throw new Error('DPoP htu must use http or https scheme');
+  }
+  if (u.username !== '' || u.password !== '') {
+    throw new Error('DPoP htu must not contain userinfo');
   }
   return `${u.protocol}//${u.host}${u.pathname}`;
 }
@@ -293,8 +334,8 @@ export async function verifyDpopProof(
     throw new HttpError(401, 'DPOP_INVALID', 'Unable to decode DPoP proof.');
   }
 
-  if (header.typ !== 'dpop+jwt' || header.alg !== 'ES256') {
-    throw new HttpError(401, 'DPOP_INVALID', 'DPoP proof must use typ=dpop+jwt and alg=ES256.');
+  if (header.typ !== 'dpop+jwt' || header.alg !== 'ES256' || header.crit !== undefined) {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP proof must use typ=dpop+jwt, alg=ES256, and no critical headers.');
   }
 
   const jwk = validateEcP256PublicJwk(header.jwk);
@@ -331,13 +372,16 @@ export async function verifyDpopProof(
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP proof signature verification failed.');
   }
 
-  const htm = typeof payload.htm === 'string' ? payload.htm.toUpperCase() : '';
+  const htm = typeof payload.htm === 'string' ? payload.htm : '';
   const htu = typeof payload.htu === 'string' ? payload.htu : '';
   const jti = typeof payload.jti === 'string' ? payload.jti : '';
   const iat = typeof payload.iat === 'number' ? payload.iat : Number.NaN;
+  if (payload.ath !== undefined && (typeof payload.ath !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(payload.ath))) {
+    throw new HttpError(401, 'DPOP_INVALID', 'DPoP ath claim is malformed.');
+  }
   const ath = typeof payload.ath === 'string' ? payload.ath : undefined;
 
-  if (htm !== options.method.toUpperCase()) {
+  if (htm !== options.method) {
     throw new HttpError(401, 'DPOP_INVALID', 'DPoP htm does not match HTTP method.');
   }
   let expectedHtu: string;
@@ -417,6 +461,22 @@ export async function getDeviceSession(
   };
 }
 
+export function buildBumpSessionEpochStatement(
+  env: Env,
+  userId: string,
+  deviceId: string,
+  nowMs: number = Date.now(),
+): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
+     VALUES (?1, ?2, 2, NULL, 'tier_b', NULL, ?3)
+     ON CONFLICT(user_id, device_id) DO UPDATE SET
+       session_epoch = device_sessions.session_epoch + 1,
+       updated_at = excluded.updated_at
+     RETURNING session_epoch`,
+  ).bind(userId, deviceId, nowMs);
+}
+
 /**
  * Increments the device's `session_epoch` so any previously issued Access Tokens for this
  * (user, device) are immediately rejected by `authenticateRequest` (instant revocation).
@@ -428,16 +488,9 @@ export async function bumpSessionEpoch(
   nowMs: number = Date.now(),
 ): Promise<number> {
   await ensureSecuaZ2Tables(env);
-  const row = await env.DB.prepare(
-    `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
-     VALUES (?1, ?2, 2, NULL, 'tier_b', NULL, ?3)
-     ON CONFLICT(user_id, device_id) DO UPDATE SET
-       session_epoch = device_sessions.session_epoch + 1,
-       updated_at = excluded.updated_at
-     RETURNING session_epoch`,
-  )
-    .bind(userId, deviceId, nowMs)
-    .first<{ session_epoch: number }>();
+  const row = await buildBumpSessionEpochStatement(env, userId, deviceId, nowMs).first<{
+    session_epoch: number;
+  }>();
   return row?.session_epoch ?? 2;
 }
 
@@ -479,6 +532,47 @@ export function buildUpsertDeviceSessionStatement(
     params.trustTier,
     params.attestationVerifiedAt ?? null,
     params.nowMs,
+  );
+}
+
+/**
+ * Atomically upserts device_sessions inside a refresh CAS batch ONLY when the newly
+ * rotated refresh token exists and is unrevoked, preventing losing concurrent refreshes
+ * or concurrent logouts from minting post-revocation epochs.
+ */
+export function buildConditionalUpsertDeviceSessionStatement(
+  env: Env,
+  params: {
+    userId: string;
+    deviceId: string;
+    jkt: string | null;
+    trustTier: string;
+    attestationVerifiedAt?: number | null;
+    nowMs: number;
+    requiredActiveRefreshHash: string;
+  },
+): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO device_sessions (user_id, device_id, session_epoch, jkt, trust_tier, attestation_verified_at, updated_at)
+     SELECT ?1, ?2, 1, ?3, ?4, ?5, ?6
+     WHERE EXISTS (
+       SELECT 1 FROM refresh_tokens
+       WHERE token_hash = ?7 AND user_id = ?1 AND device_id = ?2 AND revoked_at IS NULL
+     )
+     ON CONFLICT(user_id, device_id) DO UPDATE SET
+       jkt = COALESCE(excluded.jkt, device_sessions.jkt),
+       trust_tier = excluded.trust_tier,
+       attestation_verified_at = COALESCE(excluded.attestation_verified_at, device_sessions.attestation_verified_at),
+       updated_at = excluded.updated_at
+     RETURNING session_epoch`,
+  ).bind(
+    params.userId,
+    params.deviceId,
+    params.jkt,
+    params.trustTier,
+    params.attestationVerifiedAt ?? null,
+    params.nowMs,
+    params.requiredActiveRefreshHash,
   );
 }
 

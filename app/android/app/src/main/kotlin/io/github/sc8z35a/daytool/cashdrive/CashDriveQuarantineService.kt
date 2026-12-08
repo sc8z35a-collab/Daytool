@@ -72,29 +72,34 @@ class CashDriveQuarantineService : Service() {
                 } else {
                     try {
                         pfd.use { fd ->
-                            val headerAndCheck = readBounded(fd, CashDriveSnapshotCodec.MAX_CONTAINER_BYTES + 1)
+                            val streamed = streamInspectBounded(fd, CashDriveSnapshotCodec.MAX_CONTAINER_BYTES + 1)
                             try {
-                                if (headerAndCheck.size > CashDriveSnapshotCodec.MAX_CONTAINER_BYTES) {
+                                if (streamed.totalBytes > CashDriveSnapshotCodec.MAX_CONTAINER_BYTES) {
                                     out.putBoolean(RESULT_VALID, false)
                                     out.putString(RESULT_ERROR, "CONTAINER_EXCEEDS_64MIB")
                                 } else {
-                                    val verdict = CashDriveSnapshotCodec.inspectContainerHeader(headerAndCheck)
-                                    out.putBoolean(RESULT_VALID, verdict.valid)
-                                    out.putString(RESULT_ENTRY_ID, verdict.entryId)
-                                    out.putString(RESULT_ERROR, verdict.error)
-                                    out.putInt(RESULT_SIZE_BYTES, headerAndCheck.size)
-                                    if (verdict.valid) {
-                                        val sha = java.security.MessageDigest.getInstance("SHA-256")
-                                            .digest(headerAndCheck)
-                                            .joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
-                                        out.putString(RESULT_SHA256, sha)
+                                    val prefix = streamed.headerPrefix.copyOf(streamed.prefixLen)
+                                    try {
+                                        val verdict = CashDriveSnapshotCodec.inspectContainerHeaderPrefix(
+                                            headerPrefix = prefix,
+                                            totalSize = streamed.totalBytes,
+                                        )
+                                        out.putBoolean(RESULT_VALID, verdict.valid)
+                                        out.putString(RESULT_ENTRY_ID, verdict.entryId)
+                                        out.putString(RESULT_ERROR, verdict.error)
+                                        out.putInt(RESULT_SIZE_BYTES, streamed.totalBytes)
+                                        if (verdict.valid) {
+                                            out.putString(RESULT_SHA256, streamed.sha256Hex)
+                                        }
+                                    } finally {
+                                        prefix.fill(0)
                                     }
                                 }
                             } finally {
-                                headerAndCheck.fill(0)
+                                streamed.headerPrefix.fill(0)
                             }
                         }
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         out.putBoolean(RESULT_VALID, false)
                         out.putString(RESULT_ERROR, "QUARANTINE_READ_FAILED")
                     }
@@ -108,9 +113,19 @@ class CashDriveQuarantineService : Service() {
         messenger = Messenger(workerHandler)
     }
 
-    private fun readBounded(pfd: ParcelFileDescriptor, maxBytes: Int): ByteArray {
-        val bos = ByteArrayOutputStream()
+    private class StreamedContainerStats(
+        val headerPrefix: ByteArray,
+        val prefixLen: Int,
+        val totalBytes: Int,
+        val sha256Hex: String,
+    )
+
+    private fun streamInspectBounded(pfd: ParcelFileDescriptor, maxBytes: Int): StreamedContainerStats {
+        val maxPrefix = CashDriveSnapshotCodec.HEADER_FIXED_LEN + 64
+        val headerPrefix = ByteArray(maxPrefix)
+        var prefixLen = 0
         val buf = ByteArray(8192)
+        val md = java.security.MessageDigest.getInstance("SHA-256")
         var total = 0
         val deadline = android.os.SystemClock.elapsedRealtime() + READ_DEADLINE_MS
         try {
@@ -122,14 +137,23 @@ class CashDriveQuarantineService : Service() {
                     val n = fis.read(buf, 0, minOf(buf.size, maxBytes - total))
                     if (n < 0) break
                     if (n == 0) continue
-                    bos.write(buf, 0, n)
+                    if (prefixLen < maxPrefix) {
+                        val copyLen = minOf(n, maxPrefix - prefixLen)
+                        System.arraycopy(buf, 0, headerPrefix, prefixLen, copyLen)
+                        prefixLen += copyLen
+                    }
+                    md.update(buf, 0, n)
                     total += n
                 }
             }
+        } catch (t: Throwable) {
+            headerPrefix.fill(0)
+            throw t
         } finally {
             buf.fill(0)
         }
-        return bos.toByteArray()
+        val shaHex = md.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+        return StreamedContainerStats(headerPrefix, prefixLen, total, shaHex)
     }
 
     override fun onBind(intent: Intent?): IBinder = messenger.binder

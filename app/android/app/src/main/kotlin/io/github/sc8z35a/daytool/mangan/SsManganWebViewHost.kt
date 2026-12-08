@@ -49,11 +49,20 @@ class SsManganWebViewHost(
     private val onDiag: (SsManganGatePolicy.DiagEventCode, Int, Int) -> Unit,
     private val onNavigationChanged: (url: String, title: String) -> Unit,
     private val onRendererGone: (didCrash: Boolean) -> Unit,
+    private val isEgressAllowed: () -> Boolean = { true },
 ) {
+    companion object {
+        private const val MAX_CONSECUTIVE_SAME_URL_BUDGET_BURNS = 1
+    }
+
     private val leakageLock = Any()
     private var webView: WebView? = null
     private var activeProfileName: String? = null
     private var leakageState = SsManganGatePolicy.LeakageBudgetState()
+    private var lastBudgetBurnUrl: String = ""
+    private var consecutiveBudgetBurnsOnSameUrl: Int = 0
+    @Volatile
+    private var pendingAutoBurn: Boolean = false
     @Volatile
     private var destroyed: Boolean = false
     @Volatile
@@ -61,7 +70,7 @@ class SsManganWebViewHost(
     @Volatile
     private var lastKnownMainUrl: String = ""
 
-    /** Configures process-wide WebView proxy strictly to Rust `127.0.0.1:<port>` (NO direct fallback). */
+    /** Configures process-wide WebView proxy strictly to Rust `127.0.0.1:<port>` (NO direct or implicit bypass). */
     fun applyStrictProxyOverride(mainExecutor: Executor, onApplied: () -> Unit, onUnsupported: () -> Unit) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE) || localProxyPort !in 1..65535) {
             onUnsupported()
@@ -70,6 +79,7 @@ class SsManganWebViewHost(
         try {
             val proxyConfig = ProxyConfig.Builder()
                 .addProxyRule("http://127.0.0.1:$localProxyPort")
+                .removeImplicitRules()
                 .build()
             ProxyController.getInstance().setProxyOverride(proxyConfig, mainExecutor, onApplied)
         } catch (_: Exception) {
@@ -77,24 +87,35 @@ class SsManganWebViewHost(
         }
     }
 
+    private fun interceptServiceWorkerRequest(request: WebResourceRequest): WebResourceResponse? {
+        if (destroyed || !isEgressAllowed()) return blockedEmptyResponse()
+        val url = request.url?.toString().orEmpty()
+        if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) return blockedEmptyResponse()
+        val verdict = SsManganNativeBridge.checkRequest(url, lastKnownMainUrl.ifEmpty { url }, "other")
+        if (SsManganNativeBridge.isAvailable && verdict == null) {
+            return blockedEmptyResponse()
+        }
+        if (verdict != null && !verdict.optBoolean("allowed", false)) {
+            onDiag(SsManganGatePolicy.DiagEventCode.TRACKER_BLOCKED, 0, 1)
+            return blockedEmptyResponse()
+        }
+        return null
+    }
+
     fun installServiceWorkerFilter() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE)) return
         runCatching {
             val swCtrl = ServiceWorkerControllerCompat.getInstance()
+            runCatching {
+                swCtrl.serviceWorkerWebSettings.apply {
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    cacheMode = WebSettings.LOAD_NO_CACHE
+                }
+            }
             swCtrl.setServiceWorkerClient(object : ServiceWorkerClientCompat() {
                 override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
-                    if (destroyed) return blockedEmptyResponse()
-                    val url = request.url?.toString().orEmpty()
-                    if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(url)) return blockedEmptyResponse()
-                    val verdict = SsManganNativeBridge.checkRequest(url, lastKnownMainUrl.ifEmpty { url }, "other")
-                    if (SsManganNativeBridge.isAvailable && verdict == null) {
-                        return blockedEmptyResponse()
-                    }
-                    if (verdict != null && !verdict.optBoolean("allowed", false)) {
-                        onDiag(SsManganGatePolicy.DiagEventCode.TRACKER_BLOCKED, 0, 1)
-                        return blockedEmptyResponse()
-                    }
-                    return null
+                    return interceptServiceWorkerRequest(request)
                 }
             })
         }
@@ -103,6 +124,7 @@ class SsManganWebViewHost(
     @SuppressLint("SetJavaScriptEnabled")
     fun createOrRotateView(urlToLoad: String): WebView {
         destroyed = false
+        pendingAutoBurn = false
         destroyViewOnly()
         val wv = WebView(context)
         webView = wv
@@ -113,6 +135,23 @@ class SsManganWebViewHost(
                     val prof = "mangan_ep_${System.nanoTime()}"
                     WebViewCompat.setProfile(wv, prof)
                     activeProfileName = prof
+                    ProfileStore.getInstance().getProfile(prof)?.let { profile ->
+                        runCatching { profile.cookieManager.setAcceptCookie(false) }
+                        runCatching { profile.cookieManager.setAcceptThirdPartyCookies(wv, false) }
+                        runCatching {
+                            val profileSw = profile.serviceWorkerController
+                            profileSw.serviceWorkerWebSettings.apply {
+                                allowFileAccess = false
+                                allowContentAccess = false
+                                cacheMode = WebSettings.LOAD_NO_CACHE
+                            }
+                            profileSw.setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {
+                                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+                                    return interceptServiceWorkerRequest(request)
+                                }
+                            })
+                        }
+                    }
                 }
             }
             if (activeProfileName == null) {
@@ -155,7 +194,7 @@ class SsManganWebViewHost(
                     "ssManganTelemetry",
                     setOf("*"),
                 ) { _, message, _, isMainFrame, _ ->
-                    if (destroyed || !isMainFrame) return@addWebMessageListener
+                    if (destroyed || !isMainFrame || pendingAutoBurn) return@addWebMessageListener
                     // Accept ONLY single-digit numeric category codes ("1".."4"); discard everything else.
                     val code = message.data?.trim()?.toIntOrNull()
                     if (code != null && code in 1..4) {
@@ -252,7 +291,7 @@ class SsManganWebViewHost(
                 }
 
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    if (destroyed) return true
+                    if (destroyed || !isEgressAllowed()) return true
                     val target = request.url?.toString().orEmpty()
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(target)) {
                         // Block http://, intent://, tel:, file://, javascript:, local IPs
@@ -271,30 +310,38 @@ class SsManganWebViewHost(
                         }
                         return true
                     }
-                    val newRoot = verdict?.optString("registrable_domain", "").orEmpty()
-                    if (newRoot.isNotEmpty()) {
-                        val transition = synchronized(leakageLock) {
-                            val tr = SsManganGatePolicy.onNavigateDomain(leakageState, newRoot)
-                            leakageState = tr.nextState
-                            tr
+                    if (request.isForMainFrame) {
+                        val newRoot = verdict?.optString("registrable_domain", "").orEmpty()
+                            .ifBlank { runCatching { java.net.URI(target).host?.lowercase(java.util.Locale.ROOT).orEmpty() }.getOrDefault("") }
+                        if (newRoot.isNotEmpty()) {
+                            val transition = synchronized(leakageLock) {
+                                val tr = SsManganGatePolicy.onNavigateDomain(leakageState, newRoot)
+                                leakageState = tr.nextState
+                                if (tr.rotateAndBurnOldProfile) {
+                                    lastBudgetBurnUrl = ""
+                                    consecutiveBudgetBurnsOnSameUrl = 0
+                                }
+                                tr
+                            }
+                            if (transition.rotateAndBurnOldProfile) {
+                                pendingAutoBurn = true
+                                onDiag(
+                                    SsManganGatePolicy.DiagEventCode.PROFILE_AUTO_BURNED,
+                                    0,
+                                    transition.nextState.rotationsPerformed,
+                                )
+                                onLeakageBudgetChanged(transition.nextState, transition.reasonCode, target)
+                                return true // Host Activity rotates to fresh ephemeral profile and loads `target`
+                            }
+                            onLeakageBudgetChanged(transition.nextState, transition.reasonCode, null)
                         }
-                        if (transition.rotateAndBurnOldProfile) {
-                            onDiag(
-                                SsManganGatePolicy.DiagEventCode.PROFILE_AUTO_BURNED,
-                                0,
-                                transition.nextState.rotationsPerformed,
-                            )
-                            onLeakageBudgetChanged(transition.nextState, transition.reasonCode, target)
-                            return true // Host Activity rotates to fresh ephemeral profile and loads `target`
-                        }
-                        onLeakageBudgetChanged(transition.nextState, transition.reasonCode, null)
+                        lastKnownMainUrl = target
                     }
-                    lastKnownMainUrl = target
                     return false
                 }
 
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    if (destroyed) return blockedEmptyResponse()
+                    if (destroyed || !isEgressAllowed()) return blockedEmptyResponse()
                     val reqUrl = request.url?.toString().orEmpty()
                     if (!SsManganGatePolicy.isAllowedWebViewNavigationUrl(reqUrl)) {
                         return blockedEmptyResponse()
@@ -315,7 +362,7 @@ class SsManganWebViewHost(
                             onDiag(SsManganGatePolicy.DiagEventCode.THREAT_BLOCKED, 0, 1)
                         } else {
                             onDiag(SsManganGatePolicy.DiagEventCode.TRACKER_BLOCKED, 0, 1)
-                            applyLeakageSignal(blockedTrackerDelta = 1, reloadUrl = "")
+                            applyLeakageSignal(blockedTrackerDelta = 1, reloadUrl = lastKnownMainUrl)
                         }
                         return blockedEmptyResponse()
                     }
@@ -340,7 +387,20 @@ class SsManganWebViewHost(
                 }
             }
 
-            if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(urlToLoad)) {
+            if (isEgressAllowed() && SsManganGatePolicy.isAllowedWebViewNavigationUrl(urlToLoad)) {
+                val seedRoot = SsManganNativeBridge.checkRequest(urlToLoad, urlToLoad, "document")
+                    ?.optString("registrable_domain", "")
+                    .orEmpty()
+                    .ifBlank { runCatching { java.net.URI(urlToLoad).host?.lowercase(java.util.Locale.ROOT).orEmpty() }.getOrDefault("") }
+                synchronized(leakageLock) {
+                    if (leakageState.currentRootDomain.isEmpty() && seedRoot.isNotEmpty()) {
+                        leakageState = leakageState.copy(currentRootDomain = seedRoot)
+                    }
+                    if (lastBudgetBurnUrl.isNotEmpty() && lastBudgetBurnUrl != urlToLoad) {
+                        lastBudgetBurnUrl = ""
+                        consecutiveBudgetBurnsOnSameUrl = 0
+                    }
+                }
                 lastKnownMainUrl = urlToLoad
                 wv.loadUrl(urlToLoad)
             }
@@ -390,15 +450,36 @@ class SsManganWebViewHost(
         blockedTrackerDelta: Int = 0,
         reloadUrl: String,
     ) {
-        if (destroyed) return
-        val transition = synchronized(leakageLock) {
+        if (destroyed || pendingAutoBurn) return
+        val (transition, nextReloadUrl) = synchronized(leakageLock) {
+            if (pendingAutoBurn) return
             val tr = SsManganGatePolicy.onLeakageSignal(
                 leakageState,
                 fingerprintDelta = fingerprintDelta,
                 blockedTrackerDelta = blockedTrackerDelta,
             )
             leakageState = tr.nextState
-            tr
+            val resolvedReload = if (tr.rotateAndBurnOldProfile) {
+                pendingAutoBurn = true
+                if (SsManganGatePolicy.isAllowedWebViewNavigationUrl(reloadUrl)) {
+                    if (lastBudgetBurnUrl == reloadUrl) {
+                        consecutiveBudgetBurnsOnSameUrl++
+                    } else {
+                        lastBudgetBurnUrl = reloadUrl
+                        consecutiveBudgetBurnsOnSameUrl = 1
+                    }
+                    if (consecutiveBudgetBurnsOnSameUrl <= MAX_CONSECUTIVE_SAME_URL_BUDGET_BURNS) {
+                        reloadUrl
+                    } else {
+                        null // Prevent infinite auto-burn reload loop on hostile fingerprinting pages
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            tr to resolvedReload
         }
         if (transition.rotateAndBurnOldProfile) {
             onDiag(
@@ -410,11 +491,7 @@ class SsManganWebViewHost(
         onLeakageBudgetChanged(
             transition.nextState,
             transition.reasonCode,
-            if (transition.rotateAndBurnOldProfile && SsManganGatePolicy.isAllowedWebViewNavigationUrl(reloadUrl)) {
-                reloadUrl
-            } else {
-                null
-            },
+            nextReloadUrl,
         )
     }
 
@@ -439,7 +516,15 @@ class SsManganWebViewHost(
         val prof = activeProfileName
         activeProfileName = null
         if (prof != null && WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
-            runCatching { ProfileStore.getInstance().deleteProfile(prof) }
+            runCatching {
+                val store = ProfileStore.getInstance()
+                store.getProfile(prof)?.let { profile ->
+                    runCatching { profile.webStorage.deleteAllData() }
+                    runCatching { profile.cookieManager.removeAllCookies(null) }
+                    runCatching { profile.cookieManager.flush() }
+                }
+                store.deleteProfile(prof)
+            }
         } else {
             runCatching { WebStorage.getInstance().deleteAllData() }
             runCatching { CookieManager.getInstance().removeAllCookies(null) }
@@ -448,10 +533,13 @@ class SsManganWebViewHost(
 
     fun destroyAll() {
         destroyed = true
+        pendingAutoBurn = false
         destroyViewOnly()
         lastKnownMainUrl = ""
         synchronized(leakageLock) {
             leakageState = SsManganGatePolicy.LeakageBudgetState()
+            lastBudgetBurnUrl = ""
+            consecutiveBudgetBurnsOnSameUrl = 0
         }
         runCatching { WebStorage.getInstance().deleteAllData() }
         runCatching { CookieManager.getInstance().removeAllCookies(null) }

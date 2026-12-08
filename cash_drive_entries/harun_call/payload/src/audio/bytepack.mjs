@@ -25,6 +25,21 @@ export function decodeBase64ToBytes(b64) {
   return out;
 }
 
+const MAX_PNG_PACK_PIXELS = 16_777_216; // 48 MiB RGB hard ceiling
+
+function validateExpectedCrc32(expectedCrc32) {
+  if (expectedCrc32 === undefined) return null;
+  if (
+    typeof expectedCrc32 !== "number" ||
+    !Number.isInteger(expectedCrc32) ||
+    expectedCrc32 < 0 ||
+    expectedCrc32 > 0xffffffff
+  ) {
+    throw new TypeError(`Invalid expectedCrc32 value: ${String(expectedCrc32)}`);
+  }
+  return expectedCrc32 >>> 0;
+}
+
 /**
  * Loads a lossless Alpha=255 RGB PNG via `<img>` (`img-src 'self'`, zero `fetch()`),
  * extracts exact packed bytes, and validates header magic + CRC32.
@@ -32,11 +47,12 @@ export function decodeBase64ToBytes(b64) {
  * management alters any pixel byte.
  */
 export async function loadVerifiedBinaryPack({ pngUrl, fallbackBase64, expectedCrc32 }) {
+  const expected = validateExpectedCrc32(expectedCrc32);
   if (pngUrl && typeof Image !== "undefined" && typeof document !== "undefined") {
     try {
       const bytes = await decodePngBytePackUrl(pngUrl);
       const actualCrc = crc32Bytes(bytes);
-      if (expectedCrc32 === undefined || actualCrc === (expectedCrc32 >>> 0)) {
+      if (expected === null || actualCrc === expected) {
         return { bytes, transport: "png-rgb-lossless", crcVerified: true };
       }
     } catch {
@@ -45,10 +61,10 @@ export async function loadVerifiedBinaryPack({ pngUrl, fallbackBase64, expectedC
   }
   const bytes = decodeBase64ToBytes(fallbackBase64);
   const actualCrc = crc32Bytes(bytes);
-  if (expectedCrc32 !== undefined && actualCrc !== (expectedCrc32 >>> 0)) {
-    throw new Error(`Binary pack CRC32 mismatch: ${actualCrc} != ${expectedCrc32}`);
+  if (expected !== null && actualCrc !== expected) {
+    throw new Error(`Binary pack CRC32 mismatch: ${actualCrc} != ${expected}`);
   }
-  return { bytes, transport: "esm-base64", crcVerified: true };
+  return { bytes, transport: "esm-base64", crcVerified: expected !== null };
 }
 
 function decodePngBytePackUrl(url) {
@@ -63,6 +79,9 @@ function decodePngBytePackUrl(url) {
         }
         if (!(img.naturalWidth > 0) || !(img.naturalHeight > 0)) {
           throw new Error("Empty PNG pack dimensions");
+        }
+        if (img.naturalWidth * img.naturalHeight > MAX_PNG_PACK_PIXELS) {
+          throw new Error("PNG pack dimensions exceed safe memory cap");
         }
         canvas = document.createElement("canvas");
         canvas.width = img.naturalWidth;
@@ -102,6 +121,7 @@ function decodePngBytePackUrl(url) {
       }
     };
     img.onerror = () => reject(new Error(`Failed to load PNG pack: ${url}`));
+    img.onabort = () => reject(new Error(`Aborted loading PNG pack: ${url}`));
     img.src = url;
   });
 }

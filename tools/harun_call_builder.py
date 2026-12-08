@@ -41,6 +41,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -52,6 +53,8 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+_CLIP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ENTRY_DIR = REPO_ROOT / "cash_drive_entries" / "harun_call"
@@ -98,6 +101,8 @@ def decode_png_rgb_bytepack(png_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(png_bytes)) as src_img:
         with src_img.convert("RGBA") as img:
             rgba = img.tobytes()
+    if any(b != 255 for b in rgba[3::4]):
+        raise ValueError("Non-opaque alpha detected in lossless HBP1 PNG byte-pack")
     rgb = bytearray((len(rgba) // 4) * 3)
     rgb[0::3] = rgba[0::4]
     rgb[1::3] = rgba[1::4]
@@ -299,21 +304,26 @@ def mesh_voxels(
       uint8 r, g, b, matFlags
       uint8 metallic, roughness, emissive, translucency
     """
+    if scale_fixed <= 0:
+        raise ValueError(f"scale_fixed must be positive, got {scale_fixed}")
     voxels = canvas.voxels
     verts = bytearray()
     vert_count = 0
-    bbox = [9999, 9999, 9999, -9999, -9999, -9999]
+    bbox: list[int] | None = None
 
     for (x, y, z), val in sorted(voxels.items()):
         r, g, b, metal, rough, emissive, trans, part = val
         if filter_part is not None and part != filter_part:
             continue
-        bbox[0] = min(bbox[0], x)
-        bbox[1] = min(bbox[1], y)
-        bbox[2] = min(bbox[2], z)
-        bbox[3] = max(bbox[3], x + 1)
-        bbox[4] = max(bbox[4], y + 1)
-        bbox[5] = max(bbox[5], z + 1)
+        if bbox is None:
+            bbox = [x, y, z, x + 1, y + 1, z + 1]
+        else:
+            bbox[0] = min(bbox[0], x)
+            bbox[1] = min(bbox[1], y)
+            bbox[2] = min(bbox[2], z)
+            bbox[3] = max(bbox[3], x + 1)
+            bbox[4] = max(bbox[4], y + 1)
+            bbox[5] = max(bbox[5], z + 1)
 
         mat_flags = 1 if trans > 100 else (2 if emissive > 80 else 0)
 
@@ -361,13 +371,15 @@ def mesh_voxels(
                 )
                 vert_count += 1
 
-    if vert_count == 0:
+    if vert_count == 0 or bbox is None:
         bbox = [0, 0, 0, 0, 0, 0]
     return bytes(verts), vert_count, bbox
 
 
 def extract_debris_cells(canvas: VoxelCanvas, max_cells: int = 220) -> list[list[int]]:
     """Extracts deterministic representative surface voxel cells for physical collapse (Q20:A)."""
+    if max_cells <= 0:
+        return []
     voxels = canvas.voxels
     surface: list[tuple[tuple[int, int, int], tuple[int, int, int, int, int, int, int, int]]] = []
     for pos, val in sorted(voxels.items()):
@@ -1008,7 +1020,7 @@ def _write_pcm_wav(path: Path, samples_l: list[float], samples_r: list[float] | 
 
 
 def _validate_clip_id(clip_id: str) -> str:
-    if not clip_id or "/" in clip_id or "\\" in clip_id or ".." in clip_id or clip_id.startswith("."):
+    if not isinstance(clip_id, str) or not _CLIP_ID_RE.fullmatch(clip_id):
         raise ValueError(f"Invalid clip_id: {clip_id!r}")
     return clip_id
 
@@ -1016,6 +1028,8 @@ def _validate_clip_id(clip_id: str) -> str:
 def _synth_voice_clip(tmp_dir: Path, clip_id: str, text: str, speed: int, pitch: int, af: str) -> bytes:
     _validate_clip_id(clip_id)
     # Support drop-in replacement from src_assets/voices/<clip_id>.ogg|.wav
+    if VOICES_OVERRIDE_DIR.is_symlink():
+        raise ValueError(f"Refusing symlinked voice override directory: {VOICES_OVERRIDE_DIR}")
     override_root = VOICES_OVERRIDE_DIR.resolve()
     for ext in (".ogg", ".wav"):
         override = VOICES_OVERRIDE_DIR / f"{clip_id}{ext}"
@@ -1046,6 +1060,9 @@ def _midi_hz(midi: float) -> float:
 
 def _synth_hijaz_bgm(tmp_dir: Path, name: str, bpm: int, bars: int, style: str) -> bytes:
     """Deterministic Python synthesis of seamless-loop Baghdad Hijaz Maqam x Chiptune BGM."""
+    _validate_clip_id(name)
+    if bpm <= 0 or bars <= 0:
+        raise ValueError(f"Invalid BGM parameters: bpm={bpm}, bars={bars}")
     sr = 24000
     beats = bars * 4
     dur = beats * (60.0 / bpm)
@@ -1167,6 +1184,7 @@ def _synth_hijaz_bgm(tmp_dir: Path, name: str, bpm: int, bars: int, style: str) 
 
 def _synth_sfx_clip(tmp_dir: Path, sfx_id: str) -> bytes:
     """Deterministic Python synthesis of 24 crisp rhythm & voxel SFX."""
+    _validate_clip_id(sfx_id)
     sr = 24000
     rng = zlib.crc32(sfx_id.encode("ascii")) & 0xFFFFFFFF
 
@@ -1180,8 +1198,11 @@ def _synth_sfx_clip(tmp_dir: Path, sfx_id: str) -> bytes:
         return [math.tanh(fn(i / sr, dur)) * 0.9 for i in range(n)]
 
     if sfx_id.startswith("sfx_pad_"):
-        idx = int(sfx_id[-1])
-        base = [293.66, 369.99, 440.0, 587.33][idx]  # D4, F#4, A4, D5
+        pad_freqs = (293.66, 369.99, 440.0, 587.33)  # D4, F#4, A4, D5
+        suffix = sfx_id[len("sfx_pad_") :]
+        if not suffix.isdigit() or not (0 <= int(suffix) < len(pad_freqs)):
+            raise ValueError(f"Invalid pad sfx_id: {sfx_id!r}")
+        base = pad_freqs[int(suffix)]
         samples = render(0.11, lambda t, d: (math.sin(2 * math.pi * base * t) * 0.7 + math.sin(2 * math.pi * base * 2 * t) * 0.3) * math.exp(-t * 34))
     elif sfx_id == "sfx_perfect":
         samples = render(0.24, lambda t, d: (math.sin(2 * math.pi * 880 * t) + 0.6 * math.sin(2 * math.pi * 1318.5 * t) + 0.4 * math.sin(2 * math.pi * 1760 * t)) * math.exp(-t * 16) * 0.55)
@@ -1353,6 +1374,7 @@ def _write_bytes_atomic(target: Path, data: bytes) -> None:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target)
     except Exception:
         try:
@@ -1390,6 +1412,8 @@ def main(argv: list[str] | None = None) -> int:
                     errors.append(f"Refusing symlink in generated directory: {p}")
                 elif p.is_file():
                     existing.add(p.name)
+                else:
+                    errors.append(f"Unexpected non-file entry in generated directory: {p}")
         else:
             existing = set()
         expected = set(artifacts.keys())

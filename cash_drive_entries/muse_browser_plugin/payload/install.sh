@@ -43,37 +43,87 @@ else
 fi
 
 echo "[1/6] Verifying payload SHA-256 manifest (Fail-Close)..."
-if [[ ! -f "${SCRIPT_DIR}/MANIFEST.sha256" ]]; then
-  echo "[ERROR] MANIFEST.sha256 missing; aborting install." >&2
+if [[ -L "${SCRIPT_DIR}" || -L "${SCRIPT_DIR}/MANIFEST.sha256" || ! -f "${SCRIPT_DIR}/MANIFEST.sha256" ]]; then
+  echo "[ERROR] MANIFEST.sha256 missing or symlinked; aborting install." >&2
   exit 1
 fi
-(cd "${SCRIPT_DIR}" && sha256sum -c MANIFEST.sha256)
+PYTHONDONTWRITEBYTECODE=1 python3 - "${SCRIPT_DIR}" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from muse_browser_plugin.cli import verify_manifest_sha256
+res = verify_manifest_sha256(root)
+if not res.get("verified"):
+    print(f"[ERROR] Manifest verification failed: {res}", file=sys.stderr)
+    raise SystemExit(1)
+print(f"[OK] Verified {res['checked']} payload files against MANIFEST.sha256")
+PY
 
 echo "[2/6] Installing verified core into ${INSTALL_DIR}..."
+for check_path in "${INSTALL_DIR}" "${INSTALL_DIR}/data" "${INSTALL_DIR}/data/browser_profile"; do
+  if [[ -L "${check_path}" ]]; then
+    echo "[ERROR] Refusing symlinked install path: ${check_path}" >&2
+    exit 1
+  fi
+done
 mkdir -p "${INSTALL_DIR}/data/browser_profile"
+if [[ -L "${INSTALL_DIR}/data" || -L "${INSTALL_DIR}/data/browser_profile" ]]; then
+  echo "[ERROR] Symlink detected after directory creation; aborting." >&2
+  exit 1
+fi
 chmod 700 "${INSTALL_DIR}/data" "${INSTALL_DIR}/data/browser_profile"
 
+STAGING_PKG_DIR=""
+TMP_LAUNCHER=""
+cleanup_install_temps() {
+  local rc=$?
+  if [[ -n "${STAGING_PKG_DIR}" && -e "${STAGING_PKG_DIR}" ]]; then
+    rm -rf "${STAGING_PKG_DIR}"
+  fi
+  if [[ -n "${TMP_LAUNCHER}" && -e "${TMP_LAUNCHER}" ]]; then
+    rm -f "${TMP_LAUNCHER}"
+  fi
+  return "${rc}"
+}
+trap cleanup_install_temps EXIT
+
 if [[ "$(cd "${SCRIPT_DIR}" && pwd)" != "$(cd "${INSTALL_DIR}" && pwd)" ]]; then
-  cp -f "${SCRIPT_DIR}/SKILL.md" "${SCRIPT_DIR}/NOTICE" "${SCRIPT_DIR}/requirements-lock.txt" \
-    "${SCRIPT_DIR}/searxng_settings.yml.tmpl" "${SCRIPT_DIR}/MANIFEST.sha256" \
-    "${SCRIPT_DIR}/install.sh" "${INSTALL_DIR}/"
+  for f in SKILL.md NOTICE requirements-lock.txt searxng_settings.yml.tmpl MANIFEST.sha256 install.sh; do
+    if [[ -L "${INSTALL_DIR}/${f}" ]]; then
+      echo "[ERROR] Refusing symlinked target file: ${INSTALL_DIR}/${f}" >&2
+      exit 1
+    fi
+    cp -f "${SCRIPT_DIR}/${f}" "${INSTALL_DIR}/${f}"
+  done
+  if [[ -L "${INSTALL_DIR}/muse_browser_plugin" ]]; then
+    echo "[ERROR] Refusing symlinked package directory: ${INSTALL_DIR}/muse_browser_plugin" >&2
+    exit 1
+  fi
+  STAGING_PKG_DIR="$(mktemp -d "${INSTALL_DIR}/.muse_browser_plugin.staging.XXXXXX")"
+  cp -R "${SCRIPT_DIR}/muse_browser_plugin/." "${STAGING_PKG_DIR}/"
   rm -rf "${INSTALL_DIR}/muse_browser_plugin"
-  cp -R "${SCRIPT_DIR}/muse_browser_plugin" "${INSTALL_DIR}/muse_browser_plugin"
-  if [[ -f "${SCRIPT_DIR}/config.json" && ! -f "${INSTALL_DIR}/config.json" ]]; then
+  mv "${STAGING_PKG_DIR}" "${INSTALL_DIR}/muse_browser_plugin"
+  STAGING_PKG_DIR=""
+  if [[ -f "${SCRIPT_DIR}/config.json" && ! -L "${SCRIPT_DIR}/config.json" && ! -e "${INSTALL_DIR}/config.json" ]]; then
     cp -f "${SCRIPT_DIR}/config.json" "${INSTALL_DIR}/config.json"
   fi
 fi
 
 chmod +x "${INSTALL_DIR}/install.sh"
 
-# Create user-space launcher binary `~/.local/bin/muse-browse`
+# Create user-space launcher binary `~/.local/bin/muse-browse` atomically without following symlinks
 BIN_DIR="${HOME}/.local/bin"
 if [[ -d "/home/hatch" && -w "/home/hatch" && -z "${CUSTOM_INSTALL_DIR}" ]]; then
   BIN_DIR="/home/hatch/.local/bin"
 fi
+if [[ -L "${BIN_DIR}" || -L "${BIN_DIR}/muse-browse" ]]; then
+  echo "[ERROR] Refusing symlinked launcher path: ${BIN_DIR}/muse-browse" >&2
+  exit 1
+fi
 mkdir -p "${BIN_DIR}"
 INSTALL_DIR_Q="$(printf '%q' "${INSTALL_DIR}")"
-cat > "${BIN_DIR}/muse-browse" <<EOF
+TMP_LAUNCHER="$(mktemp "${BIN_DIR}/.muse-browse.tmp.XXXXXX")"
+cat > "${TMP_LAUNCHER}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 export MUSE_BROWSER_PLUGIN_HOME=${INSTALL_DIR_Q}
@@ -82,14 +132,16 @@ export no_proxy="\${NO_PROXY}"
 export PYTHONPATH="\${MUSE_BROWSER_PLUGIN_HOME}\${PYTHONPATH:+:\${PYTHONPATH}}"
 exec python3 -m muse_browser_plugin "\$@"
 EOF
-chmod 755 "${BIN_DIR}/muse-browse"
+chmod 755 "${TMP_LAUNCHER}"
+mv -f "${TMP_LAUNCHER}" "${BIN_DIR}/muse-browse"
+TMP_LAUNCHER=""
 
 echo "[3/6] Generating Muse Secure VM SearXNG settings..."
-SEARXNG_PORT="$(python3 - "${INSTALL_DIR}/config.json" <<'PY'
+SEARXNG_PORT="$(PYTHONDONTWRITEBYTECODE=1 python3 - "${INSTALL_DIR}/config.json" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 port = 18888
-if p.is_file():
+if p.is_file() and not p.is_symlink():
     try:
         raw = json.loads(p.read_text(encoding="utf-8")).get("searxng_port", 18888)
         if not isinstance(raw, bool):
@@ -101,17 +153,21 @@ if p.is_file():
 print(port)
 PY
 )"
-SEARXNG_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-SENTINEL_PROXY="${HTTPS_PROXY:-${HTTP_PROXY:-}}"
+SENTINEL_PROXY="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
 SENTINEL_CA="${SSL_CERT_FILE:-}"
 if [[ -z "${SENTINEL_CA}" && -f "/run/hatch/egress-tls/ca-bundle.pem" ]]; then
   SENTINEL_CA="/run/hatch/egress-tls/ca-bundle.pem"
 fi
 
-python3 - "${INSTALL_DIR}/searxng_settings.yml.tmpl" "${INSTALL_DIR}/data/searxng_settings.yml" \
-  "${SEARXNG_PORT}" "${SEARXNG_SECRET}" "${SENTINEL_PROXY}" "${SENTINEL_CA}" <<'PY'
-import json, os, pathlib, sys, tempfile
-tmpl_p, out_p, port, secret, proxy, ca = sys.argv[1:7]
+_MUSE_SENTINEL_PROXY="${SENTINEL_PROXY}" _MUSE_SENTINEL_CA="${SENTINEL_CA}" \
+  PYTHONDONTWRITEBYTECODE=1 python3 - "${INSTALL_DIR}/searxng_settings.yml.tmpl" "${INSTALL_DIR}/data/searxng_settings.yml" \
+  "${SEARXNG_PORT}" <<'PY'
+import json, os, pathlib, secrets, sys, tempfile
+tmpl_p, out_p, port = sys.argv[1:4]
+# Generate secret inside Python & read proxy/CA from env so credentials never appear in /proc/<pid>/cmdline
+secret = secrets.token_hex(32)
+proxy = os.environ.get("_MUSE_SENTINEL_PROXY", "")
+ca = os.environ.get("_MUSE_SENTINEL_CA", "")
 for val in (port, secret, proxy, ca):
     if "\n" in val or "\r" in val or "\x00" in val:
         raise SystemExit("Invalid control character in SearXNG configuration parameter")
@@ -124,7 +180,7 @@ else:
     proxy_block = "  # proxies: none"
 txt = txt.replace("__OUTGOING_TLS_VERIFY_LINE__", ca_line).replace("__OUTGOING_PROXIES_BLOCK__", proxy_block)
 out_path = pathlib.Path(out_p)
-if out_path.is_symlink():
+if out_path.is_symlink() or out_path.parent.is_symlink():
     raise SystemExit(f"Refusing symlinked output path: {out_path}")
 fd, tmp_name = tempfile.mkstemp(prefix=".searxng_settings.", suffix=".tmp", dir=str(out_path.parent))
 try:
@@ -150,8 +206,8 @@ if [[ "${NO_EXTERNAL}" -eq 0 && "${SKIP_SEARXNG}" -eq 0 ]]; then
       if [[ ! -d "${INSTALL_DIR}/searxng-src/.git" ]]; then
         git clone --filter=blob:none --no-checkout https://github.com/searxng/searxng.git "${INSTALL_DIR}/searxng-src"
       fi
-      git -C "${INSTALL_DIR}/searxng-src" checkout --quiet ac80ddb03 2>/dev/null \
-        || git -C "${INSTALL_DIR}/searxng-src" checkout --quiet HEAD
+      # Strictly fail closed if pinned commit cannot be checked out (never fall back to unpinned HEAD)
+      git -C "${INSTALL_DIR}/searxng-src" checkout --quiet ac80ddb03
       python3 -m venv "${INSTALL_DIR}/.venv-searxng"
       "${INSTALL_DIR}/.venv-searxng/bin/pip" install --quiet --upgrade pip setuptools wheel
       "${INSTALL_DIR}/.venv-searxng/bin/pip" install --quiet pyyaml msgspec typing-extensions pybind11
@@ -188,6 +244,10 @@ if [[ -d "/home/hatch" && -w "/home/hatch" && -z "${CUSTOM_INSTALL_DIR}" ]]; the
   TOOLS_MD="/home/hatch/TOOLS.md"
 fi
 if [[ -n "${TOOLS_MD}" ]]; then
+  if [[ -L "${TOOLS_MD}" ]]; then
+    echo "[ERROR] Refusing symlinked TOOLS.md path: ${TOOLS_MD}" >&2
+    exit 1
+  fi
   MARKER="<!-- MUSE_BROWSER_PLUGIN_V1 -->"
   if [[ ! -f "${TOOLS_MD}" ]] || ! grep -Fq "${MARKER}" "${TOOLS_MD}"; then
     cat >> "${TOOLS_MD}" <<EOF

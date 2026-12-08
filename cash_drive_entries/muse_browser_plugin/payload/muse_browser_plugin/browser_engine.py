@@ -20,6 +20,7 @@ import codecs
 import json
 import os
 import re
+import select
 import shutil
 import ssl
 import subprocess
@@ -43,9 +44,11 @@ from .resilience import (
 )
 from .security import (
     SSRFBlockedError,
-    SafeRedirectHandler,
+    ValidatedUrl,
+    build_safe_opener,
     detect_human_handoff,
     detect_muse_environment,
+    read_response_bounded,
     validate_url_and_resolve,
 )
 from .telemetry import TelemetryLogger
@@ -96,21 +99,28 @@ def _build_ssl_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+_MAX_CONTENT_ENCODINGS = 3
+
+
 def _decompress_bounded(raw: bytes, wbits: int, max_bytes: int) -> bytes:
     decomp = zlib.decompressobj(wbits)
     out = bytearray()
     mv = memoryview(raw)
     step = 65_536
+    hit_cap = False
     for off in range(0, len(mv), step):
         remaining = max_bytes - len(out)
         if remaining <= 0:
+            hit_cap = True
             break
         chunk = decomp.decompress(mv[off : off + step], remaining)
         out.extend(chunk)
         if decomp.unconsumed_tail:
+            hit_cap = True
             break
-    if len(out) < max_bytes:
-        tail = decomp.flush(max_bytes - len(out))
+    # Never invoke decomp.flush() when unconsumed_tail is non-empty: flush() ignores length caps.
+    if not hit_cap and len(out) < max_bytes and not decomp.unconsumed_tail:
+        tail = decomp.flush()
         out.extend(tail[: max_bytes - len(out)])
     return bytes(out)
 
@@ -119,8 +129,10 @@ def _decompress_body(raw: bytes, content_encoding: str, *, max_bytes: int = 10 *
     if not raw or not content_encoding:
         return raw[:max_bytes]
     encodings = [e.strip().lower() for e in content_encoding.split(",") if e.strip()]
-    data = raw
     cap = max(1024, int(max_bytes))
+    if len(encodings) > _MAX_CONTENT_ENCODINGS:
+        raise ValueError(f"EXCESSIVE_CONTENT_ENCODING_DEPTH:{len(encodings)}")
+    data = raw
     for enc in reversed(encodings):
         if enc in ("identity", ""):
             continue
@@ -152,12 +164,104 @@ def _decode_response_text(raw_bytes: bytes, content_type: str) -> str:
 def _validate_output_artifact_path(path_str: str | None) -> str | None:
     if not path_str:
         return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path_str):
+        raise ValueError("CONTROL_CHAR_IN_OUTPUT_PATH")
     p = Path(path_str)
     if p.is_symlink():
         raise ValueError(f"REFUSING_SYMLINK_OUTPUT:{path_str}")
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path_str):
-        raise ValueError("CONTROL_CHAR_IN_OUTPUT_PATH")
+    if p.parent.is_symlink():
+        raise ValueError(f"REFUSING_SYMLINK_OUTPUT_PARENT:{p.parent}")
+    if p.exists() and not p.is_file():
+        raise ValueError(f"REFUSING_NON_REGULAR_OUTPUT:{path_str}")
     return str(p)
+
+
+def _run_subprocess_bounded(
+    cmd: list[str],
+    *,
+    stdin_bytes: bytes | None = None,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int = 16_384,
+    timeout_sec: float = 30.0,
+) -> tuple[int, bytes, bytes]:
+    """Run a child process with strict stdout/stderr memory caps and total wall-clock timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_buf = bytearray()
+    err_buf = bytearray()
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    try:
+        if proc.stdin is not None and stdin_bytes is not None:
+            try:
+                proc.stdin.write(stdin_bytes)
+            except BrokenPipeError:
+                pass
+            finally:
+                proc.stdin.close()
+        fds: dict[int, tuple[Any, bytearray, int]] = {}
+        if proc.stdout is not None:
+            os.set_blocking(proc.stdout.fileno(), False)
+            fds[proc.stdout.fileno()] = (proc.stdout, out_buf, max(1024, int(max_stdout_bytes)))
+        if proc.stderr is not None:
+            os.set_blocking(proc.stderr.fileno(), False)
+            fds[proc.stderr.fileno()] = (proc.stderr, err_buf, max(1024, int(max_stderr_bytes)))
+        truncated_stdout = False
+        while fds:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                raise TimeoutError(f"SUBPROCESS_TIMEOUT:{timeout_sec}s")
+            ready, _, _ = select.select(list(fds.keys()), [], [], min(0.25, remaining))
+            for fd in ready:
+                stream, buf, cap = fds[fd]
+                try:
+                    chunk = os.read(fd, 65_536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    stream.close()
+                    del fds[fd]
+                    continue
+                room = cap - len(buf)
+                if room > 0:
+                    buf.extend(chunk[:room])
+                if len(buf) >= cap and stream is proc.stdout:
+                    truncated_stdout = True
+                    proc.kill()
+                    for s, _, _ in list(fds.values()):
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                    fds.clear()
+                    break
+        if truncated_stdout:
+            proc.wait(timeout=5)
+            return -9, bytes(out_buf), b"STDOUT_CAP_EXCEEDED"
+        remaining = max(0.1, deadline - time.monotonic())
+        rc = proc.wait(timeout=remaining)
+        return rc, bytes(out_buf), bytes(err_buf)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def detect_chromium_binary() -> str | None:
@@ -257,7 +361,7 @@ class HybridBrowserEngine:
 
         # 3. Tier 1: Fast HTTP/TLS retrieval (unless explicit --mode browser)
         if effective_mode in {"auto", "http"}:
-            outcome = self._fetch_tier1_http(validated.url, allow_local_host=allow_local_host)
+            outcome = self._fetch_tier1_http(validated, allow_local_host=allow_local_host)
             if not outcome.ok and outcome.error.startswith("SSRF_REDIRECT_BLOCKED:"):
                 self._telemetry.log("open_blocked_ssrf_redirect", url=validated.url, reason=outcome.error)
                 return {
@@ -269,9 +373,17 @@ class HybridBrowserEngine:
                 }
             if outcome.ok:
                 ctype = outcome.content_type.lower()
-                if "application/pdf" in ctype or outcome.final_url.lower().endswith(".pdf"):
-                    doc = extract_pdf_bytes(outcome.raw_bytes, outcome.final_url)
-                else:
+                url_path_low = urllib.parse.urlsplit(outcome.final_url).path.lower()
+                is_pdf_payload = (
+                    200 <= outcome.status_code < 300
+                    and (
+                        "application/pdf" in ctype
+                        or outcome.raw_bytes.lstrip()[:5] == b"%PDF-"
+                        or (url_path_low.endswith(".pdf") and "text/html" not in ctype)
+                    )
+                )
+                # Always check CAPTCHA / auth walls before PDF routing (prevents .pdf 401/403 bypass)
+                if not is_pdf_payload:
                     raw_text = _decode_response_text(outcome.raw_bytes, outcome.content_type)
                     handoff = detect_human_handoff(
                         status_code=outcome.status_code,
@@ -299,6 +411,8 @@ class HybridBrowserEngine:
                     doc = extract_html(raw_text, outcome.final_url, full_dom=full_dom)
                     if effective_mode == "auto" and doc.needs_js_rendering:
                         escalated_from_http = True
+                else:
+                    doc = extract_pdf_bytes(outcome.raw_bytes, outcome.final_url)
             elif effective_mode == "http" or outcome.status_code in (401, 404):
                 if outcome.status_code not in (401, 404):
                     self._cb.record_failure(validated.hostname)
@@ -329,8 +443,30 @@ class HybridBrowserEngine:
                         "url": validated.url,
                     }
             else:
-                br_outcome = self._fetch_tier2_chromium(validated.url, allow_local_host=allow_local_host)
+                br_outcome = self._fetch_tier2_chromium(validated, allow_local_host=allow_local_host)
+                if not br_outcome.ok and br_outcome.error.startswith("SSRF_BLOCKED:"):
+                    self._telemetry.log("open_blocked_ssrf_browser", url=validated.url, reason=br_outcome.error)
+                    return {
+                        "ok": False,
+                        "status": "SSRF_BLOCKED",
+                        "error": br_outcome.error,
+                        "url": validated.url,
+                    }
                 if br_outcome.ok:
+                    try:
+                        validate_url_and_resolve(
+                            br_outcome.final_url,
+                            allow_local_host=allow_local_host,
+                            resolver=self._resolver,
+                        )
+                    except SSRFBlockedError as exc:
+                        self._telemetry.log("open_blocked_ssrf_browser_final", url=br_outcome.final_url, reason=exc.reason)
+                        return {
+                            "ok": False,
+                            "status": "SSRF_BLOCKED",
+                            "error": f"SSRF_REDIRECT_BLOCKED:{exc.reason}",
+                            "url": validated.url,
+                        }
                     raw_html = _decode_response_text(br_outcome.raw_bytes, br_outcome.content_type)
                     handoff = detect_human_handoff(
                         status_code=br_outcome.status_code,
@@ -410,20 +546,18 @@ class HybridBrowserEngine:
             **sliced,
         }
 
-    def _fetch_tier1_http(self, url: str, *, allow_local_host: bool) -> FetchOutcome:
+    def _fetch_tier1_http(self, validated: ValidatedUrl, *, allow_local_host: bool) -> FetchOutcome:
+        url = validated.url
+
         def _once() -> FetchOutcome:
-            redir = SafeRedirectHandler(
+            opener, _ = build_safe_opener(
+                validated,
+                ssl_context=_build_ssl_context(),
                 max_redirects=self._cfg.max_redirects,
                 allow_local_host=allow_local_host,
                 resolver=self._resolver,
+                bypass_proxy=allow_local_host,
             )
-            handlers: list[Any] = [
-                redir,
-                urllib.request.HTTPSHandler(context=_build_ssl_context()),
-            ]
-            if allow_local_host:
-                handlers.append(urllib.request.ProxyHandler({}))
-            opener = urllib.request.build_opener(*handlers)
             req = urllib.request.Request(
                 url,
                 headers={
@@ -439,9 +573,11 @@ class HybridBrowserEngine:
                     status = int(getattr(resp, "status", 200))
                     final_url = str(resp.geturl() or url)
                     hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                    raw = resp.read(self._cfg.max_response_bytes + 1)
-                    if len(raw) > self._cfg.max_response_bytes:
-                        raw = raw[: self._cfg.max_response_bytes]
+                    raw = read_response_bounded(
+                        resp,
+                        max_bytes=self._cfg.max_response_bytes,
+                        timeout_sec=self._cfg.http_timeout_sec,
+                    )
                     body = _decompress_body(
                         raw,
                         hdrs.get("content-encoding", ""),
@@ -462,7 +598,11 @@ class HybridBrowserEngine:
                 hdrs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
                 body = b""
                 try:
-                    raw_err = exc.read(min(262_144, self._cfg.max_response_bytes))
+                    raw_err = read_response_bounded(
+                        exc,
+                        max_bytes=min(262_144, self._cfg.max_response_bytes),
+                        timeout_sec=min(5.0, float(self._cfg.http_timeout_sec)),
+                    )
                     body = _decompress_body(
                         raw_err,
                         hdrs.get("content-encoding", ""),
@@ -520,13 +660,14 @@ class HybridBrowserEngine:
 
     def _fetch_tier2_chromium(
         self,
-        url: str,
+        validated: ValidatedUrl,
         *,
         allow_local_host: bool = False,
         steps: list[dict[str, Any]] | None = None,
         screenshot_path: str | None = None,
         pdf_path: str | None = None,
     ) -> FetchOutcome:
+        url = validated.url
         self._cfg.ensure_secure_dirs()
         pw_ok, venv_py = is_playwright_available(self._cfg)
         chrome_bin = detect_chromium_binary()
@@ -542,13 +683,13 @@ class HybridBrowserEngine:
                 screenshot_path=screenshot_path,
                 pdf_path=pdf_path,
             )
-            if runner.ok or steps or screenshot_path or pdf_path:
+            if runner.ok or runner.error.startswith("SSRF_BLOCKED:") or steps or screenshot_path or pdf_path:
                 return runner
 
         # Priority 2: Zero-Playwright fallback using Muse VM's bundled `/opt/meta-chromium/chrome --headless=new`
         if chrome_bin:
             return self._run_direct_chromium(
-                url=url,
+                validated=validated,
                 chrome_bin=chrome_bin,
                 allow_local_host=allow_local_host,
                 screenshot_path=screenshot_path,
@@ -581,13 +722,16 @@ class HybridBrowserEngine:
         muse_env = detect_muse_environment()
         worker_payload = {
             "url": url,
+            "plugin_root": str(Path(__file__).resolve().parent.parent),
             "chrome_bin": chrome_bin,
             "profile_dir": str(self._cfg.profile_dir) if self._cfg.persistent_profile else "",
             "timeout_ms": self._cfg.browser_timeout_sec * 1000,
             "proxy_url": None if allow_local_host else muse_env.sentinel_proxy_url,
+            "sentinel_synthetic_dns": bool(muse_env.sentinel_synthetic_dns),
             "allow_local_host": bool(allow_local_host),
             "block_trackers": self._cfg.block_trackers_and_media,
             "blocked_patterns": list(BLOCKED_TRACKER_PATTERNS),
+            "max_response_bytes": self._cfg.max_response_bytes,
             "user_agent": self._cfg.user_agent,
             "steps": steps,
             "screenshot_path": screenshot_path,
@@ -596,17 +740,16 @@ class HybridBrowserEngine:
         helper_code = _PLAYWRIGHT_SUBPROCESS_SCRIPT
         py_exec = venv_py or shutil.which("python3") or "python3"
         try:
-            proc = subprocess.run(
+            rc, stdout, stderr = _run_subprocess_bounded(
                 [py_exec, "-c", helper_code],
-                input=json.dumps(worker_payload).encode("utf-8"),
-                capture_output=True,
-                timeout=self._cfg.browser_timeout_sec + 15,
-                check=False,
+                stdin_bytes=json.dumps(worker_payload).encode("utf-8"),
+                max_stdout_bytes=self._cfg.max_response_bytes + 131_072,
+                timeout_sec=self._cfg.browser_timeout_sec + 15,
             )
-            if proc.returncode != 0:
-                err_txt = proc.stderr.decode("utf-8", errors="replace").strip()[-300:]
-                return FetchOutcome(False, 0, url, "", b"", {}, "playwright", error=f"PW_EXIT_{proc.returncode}:{err_txt}")
-            res = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+            if rc != 0:
+                err_txt = stderr.decode("utf-8", errors="replace").strip()[-300:]
+                return FetchOutcome(False, 0, url, "", b"", {}, "playwright", error=f"PW_EXIT_{rc}:{err_txt}")
+            res = json.loads(stdout.decode("utf-8", errors="replace"))
             if not res.get("ok"):
                 return FetchOutcome(
                     False,
@@ -634,12 +777,13 @@ class HybridBrowserEngine:
     def _run_direct_chromium(
         self,
         *,
-        url: str,
+        validated: ValidatedUrl,
         chrome_bin: str,
         allow_local_host: bool = False,
         screenshot_path: str | None = None,
         pdf_path: str | None = None,
     ) -> FetchOutcome:
+        url = validated.url
         muse_env = detect_muse_environment()
         args = [
             chrome_bin,
@@ -649,30 +793,34 @@ class HybridBrowserEngine:
             "--no-first-run",
             "--disable-background-networking",
             "--disable-extensions",
+            "--disable-file-system",
+            "--block-new-web-contents",
             "--window-size=1280,800",
         ]
         if self._cfg.persistent_profile:
             args.append(f"--user-data-dir={self._cfg.profile_dir}")
         if muse_env.sentinel_proxy_url and not allow_local_host:
             args.append(f"--proxy-server={muse_env.sentinel_proxy_url}")
+        elif not allow_local_host and validated.resolved_ips and ":" not in validated.hostname:
+            # Pin validated hostname -> validated IP to block DNS rebinding when running without proxy
+            args.append(f"--host-resolver-rules=MAP * ~NOTFOUND, MAP {validated.hostname} {validated.resolved_ips[0]}")
         if screenshot_path:
             args.append(f"--screenshot={screenshot_path}")
         elif pdf_path:
             args.append(f"--print-to-pdf={pdf_path}")
         else:
             args.append("--dump-dom")
-        args.append(url)
+        args.extend(["--", url])
         try:
-            proc = subprocess.run(
+            rc, stdout, stderr = _run_subprocess_bounded(
                 args,
-                capture_output=True,
-                timeout=self._cfg.browser_timeout_sec,
-                check=False,
+                max_stdout_bytes=self._cfg.max_response_bytes,
+                timeout_sec=self._cfg.browser_timeout_sec,
             )
-            if proc.returncode != 0 and not proc.stdout:
-                err = proc.stderr.decode("utf-8", errors="replace").strip()[-240:]
-                return FetchOutcome(False, 0, url, "", b"", {}, "chromium_direct", error=f"CHROME_EXIT_{proc.returncode}:{err}")
-            raw = proc.stdout[: self._cfg.max_response_bytes]
+            if rc != 0:
+                err = stderr.decode("utf-8", errors="replace").strip()[-240:]
+                return FetchOutcome(False, 0, url, "", b"", {}, "chromium_direct", error=f"CHROME_EXIT_{rc}:{err}")
+            raw = stdout[: self._cfg.max_response_bytes]
             return FetchOutcome(
                 ok=True,
                 status_code=200,
@@ -735,15 +883,27 @@ class HybridBrowserEngine:
             }
 
         outcome = self._fetch_tier2_chromium(
-            validated.url,
+            validated,
             allow_local_host=allow_local_host,
             steps=steps,
             screenshot_path=safe_screenshot,
             pdf_path=safe_pdf,
         )
         if not outcome.ok:
+            if outcome.error.startswith("SSRF_BLOCKED:"):
+                return {"ok": False, "status": "SSRF_BLOCKED", "error": outcome.error, "url": validated.url}
             self._cb.record_failure(validated.hostname)
             return {"ok": False, "status": "ACT_FAILED", "error": outcome.error, "url": validated.url}
+
+        try:
+            validate_url_and_resolve(outcome.final_url, allow_local_host=allow_local_host, resolver=self._resolver)
+        except SSRFBlockedError as exc:
+            return {
+                "ok": False,
+                "status": "SSRF_BLOCKED",
+                "error": f"SSRF_REDIRECT_BLOCKED:{exc.reason}",
+                "url": validated.url,
+            }
 
         self._cb.record_success(validated.hostname)
         raw_html = _decode_response_text(outcome.raw_bytes, outcome.content_type)
@@ -782,28 +942,26 @@ class HybridBrowserEngine:
 
 
 _PLAYWRIGHT_SUBPROCESS_SCRIPT = r"""
-import ipaddress, json, socket, sys, urllib.parse
+import json, sys
 from playwright.sync_api import sync_playwright
 
 cfg = json.loads(sys.stdin.read())
+plugin_root = cfg.get("plugin_root") or ""
+if plugin_root and plugin_root not in sys.path:
+    sys.path.insert(0, plugin_root)
+
+from muse_browser_plugin.security import SSRFBlockedError, validate_url_and_resolve
+
 url = cfg["url"]
 timeout_ms = int(cfg["timeout_ms"])
 blocked = tuple(cfg.get("blocked_patterns") or [])
 block_trackers = bool(cfg.get("block_trackers", True))
 allow_local_host = bool(cfg.get("allow_local_host", False))
+sentinel_synthetic_dns = bool(cfg.get("sentinel_synthetic_dns", False))
+max_response_bytes = max(65536, int(cfg.get("max_response_bytes") or 10 * 1024 * 1024))
 profile_dir = cfg.get("profile_dir") or ""
 chrome_bin = cfg.get("chrome_bin") or None
 proxy_url = cfg.get("proxy_url") or None
-
-FORBIDDEN_HOSTS = {
-    "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback",
-    "hatch-egress-proxy", "metadata.google.internal", "metadata",
-    "instance-data", "metadata.azure.internal",
-}
-FORBIDDEN_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".cashdrive.invalid", ".invalid")
-SENTINEL_NET = ipaddress.ip_network("198.18.0.0/15")
-CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
-NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 
 launch_args = [
     "--disable-gpu",
@@ -811,6 +969,7 @@ launch_args = [
     "--no-first-run",
     "--disable-background-networking",
     "--disable-extensions",
+    "--disable-file-system",
 ]
 launch_kwargs = {
     "headless": True,
@@ -822,40 +981,20 @@ if proxy_url:
     launch_kwargs["proxy"] = {"server": proxy_url}
 
 def is_ssrf_url(raw_url):
-    try:
-        p = urllib.parse.urlsplit(raw_url)
-    except ValueError:
+    if not isinstance(raw_url, str):
         return True
-    sch = p.scheme.lower()
-    if sch in ("about", "blob"):
+    cleaned = raw_url.strip()
+    if cleaned.lower() == "about:blank":
         return False
-    if sch not in ("http", "https"):
-        return True
-    if "\\" in p.netloc or p.username is not None or p.password is not None:
-        return True
-    host = (p.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return True
-    if host in FORBIDDEN_HOSTS or any(host.endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
-        if allow_local_host and host in ("localhost", "127.0.0.1", "::1"):
-            return False
-        return True
     try:
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
-        if isinstance(ip, ipaddress.IPv6Address):
-            if ip.ipv4_mapped is not None:
-                ip = ip.ipv4_mapped
-            elif ip in NAT64_NET:
-                return True
-        if allow_local_host and ip.is_loopback:
-            return False
-        if isinstance(ip, ipaddress.IPv4Address) and (ip in SENTINEL_NET or ip in CGNAT_NET):
-            return True
-        if (not ip.is_global) or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
-            return True
-    except ValueError:
-        pass
-    return False
+        validate_url_and_resolve(
+            cleaned,
+            allow_local_host=allow_local_host,
+            sentinel_synthetic_dns=sentinel_synthetic_dns,
+        )
+        return False
+    except (SSRFBlockedError, ValueError, OSError):
+        return True
 
 def should_abort(req):
     u = req.url.lower()
@@ -870,63 +1009,87 @@ def should_abort(req):
 
 try:
     with sync_playwright() as p:
-        if profile_dir:
-            ctx = p.chromium.launch_persistent_context(
-                profile_dir,
-                viewport={"width": 1280, "height": 800},
-                user_agent=cfg.get("user_agent"),
-                **launch_kwargs,
-            )
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-            browser = None
-        else:
-            browser = p.chromium.launch(**launch_kwargs)
-            ctx = browser.new_context(
-                viewport={"width": 1280, "height": 800},
-                user_agent=cfg.get("user_agent"),
-            )
-            page = ctx.new_page()
-
-        page.route("**/*", lambda route: route.abort() if should_abort(route.request) else route.continue_())
-        resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        ctx = None
+        browser = None
         try:
-            page.wait_for_load_state("networkidle", timeout=min(5000, timeout_ms))
-        except Exception:
-            pass
+            if profile_dir:
+                ctx = p.chromium.launch_persistent_context(
+                    profile_dir,
+                    viewport={"width": 1280, "height": 800},
+                    user_agent=cfg.get("user_agent"),
+                    **launch_kwargs,
+                )
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            else:
+                browser = p.chromium.launch(**launch_kwargs)
+                ctx = browser.new_context(
+                    viewport={"width": 1280, "height": 800},
+                    user_agent=cfg.get("user_agent"),
+                )
+                page = ctx.new_page()
 
-        for step in (cfg.get("steps") or [])[:25]:
-            if not isinstance(step, dict):
-                continue
-            act = str(step.get("action", "")).lower()
-            if act == "wait":
-                page.wait_for_timeout(min(10000, max(50, int(step.get("ms", 500)))))
-            elif act == "scroll":
-                page.mouse.wheel(0, int(step.get("y", 600)))
-                page.wait_for_timeout(300)
-            elif act == "click" and step.get("selector"):
-                page.locator(str(step["selector"])).first.click(timeout=min(8000, timeout_ms))
-            elif act == "fill" and step.get("selector"):
-                page.locator(str(step["selector"])).first.fill(str(step.get("value", "")), timeout=min(8000, timeout_ms))
+            # Intercept across ALL pages, popups, frames, and workers in the context
+            ctx.route("**/*", lambda route: route.abort() if should_abort(route.request) else route.continue_())
+            resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                page.wait_for_load_state("networkidle", timeout=min(5000, timeout_ms))
+            except Exception:
+                pass
 
-        if cfg.get("screenshot_path"):
-            page.screenshot(path=str(cfg["screenshot_path"]), full_page=False)
-        if cfg.get("pdf_path"):
-            page.pdf(path=str(cfg["pdf_path"]))
+            for step in (cfg.get("steps") or [])[:25]:
+                if not isinstance(step, dict):
+                    continue
+                act = str(step.get("action", "")).lower()
+                if act == "wait":
+                    try:
+                        ms = int(step.get("ms", 500))
+                    except (TypeError, ValueError):
+                        ms = 500
+                    page.wait_for_timeout(min(10000, max(50, ms)))
+                elif act == "scroll":
+                    try:
+                        dy = int(step.get("y", 600))
+                    except (TypeError, ValueError):
+                        dy = 600
+                    page.mouse.wheel(0, max(-10000, min(10000, dy)))
+                    page.wait_for_timeout(300)
+                elif act == "click" and step.get("selector"):
+                    page.locator(str(step["selector"])).first.click(timeout=min(8000, timeout_ms))
+                elif act == "fill" and step.get("selector"):
+                    page.locator(str(step["selector"])).first.fill(str(step.get("value", "")), timeout=min(8000, timeout_ms))
 
-        html_out = page.content()
-        final_url = page.url
-        status_code = resp.status if resp else 200
-        hdrs = dict(resp.headers) if resp else {}
-        ctx.close()
-        if browser is not None:
-            browser.close()
-        print(json.dumps({
-            "ok": True,
-            "status_code": status_code,
-            "final_url": final_url,
-            "headers": hdrs,
-            "html": html_out,
-        }))
+            final_url = page.url
+            if is_ssrf_url(final_url):
+                print(json.dumps({"ok": False, "error": "SSRF_BLOCKED:FINAL_URL", "final_url": final_url}))
+            else:
+                if cfg.get("screenshot_path"):
+                    page.screenshot(path=str(cfg["screenshot_path"]), full_page=False)
+                if cfg.get("pdf_path"):
+                    page.pdf(path=str(cfg["pdf_path"]))
+
+                html_out = page.content()
+                if len(html_out.encode("utf-8", errors="replace")) > max_response_bytes:
+                    html_out = html_out.encode("utf-8", errors="replace")[:max_response_bytes].decode("utf-8", errors="ignore")
+                status_code = resp.status if resp else 200
+                hdrs = dict(resp.headers) if resp else {}
+                print(json.dumps({
+                    "ok": True,
+                    "status_code": status_code,
+                    "final_url": final_url,
+                    "headers": hdrs,
+                    "html": html_out,
+                }))
+        finally:
+            if ctx is not None:
+                try:
+                    ctx.close()
+                except Exception:
+                    pass
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 except Exception as exc:
     print(json.dumps({"ok": False, "error": str(exc)[:300]}))
 """

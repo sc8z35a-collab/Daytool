@@ -108,10 +108,50 @@ class ItizuGnssController(
     @Volatile private var latestStationaryMs: Long = 0L
     @Volatile private var latestImuHeadingRad: Double = 0.0
     @Volatile private var latestRotationMatrix: FloatArray? = null
-    @Volatile private var latestImuSpeedEst: Double = 0.0
+    @Volatile private var latestImuSpeedEst: Double? = null
+    private val pureImuStillness = PureImuStillnessTracker()
     private var watchdogTask: ScheduledFuture<*>? = null
     private var thermalListener: Any? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    internal class PureImuStillnessTracker(
+        private val gravityMps2: Double = 9.80665,
+        private val stillToleranceMps2: Double = 0.35,
+        private val minStillConfirmMs: Long = 2_500L,
+    ) {
+        private var stillStartMs: Long = -1L
+        private var stillDurationMs: Long = 0L
+        private var hasSample: Boolean = false
+
+        @Synchronized
+        fun reset() {
+            stillStartMs = -1L
+            stillDurationMs = 0L
+            hasSample = false
+        }
+
+        @Synchronized
+        fun observeAccelMagnitude(magMps2: Double, nowMs: Long): Long {
+            if (!magMps2.isFinite()) return stillDurationMs
+            hasSample = true
+            if (kotlin.math.abs(magMps2 - gravityMps2) < stillToleranceMps2) {
+                if (stillStartMs < 0L || nowMs < stillStartMs) {
+                    stillStartMs = nowMs
+                    stillDurationMs = 0L
+                } else {
+                    stillDurationMs = (nowMs - stillStartMs).coerceAtLeast(0L)
+                }
+            } else {
+                stillStartMs = -1L
+                stillDurationMs = 0L
+            }
+            return stillDurationMs
+        }
+
+        @Synchronized
+        fun imuSpeedEstimateForAntiSpoof(): Double? =
+            if (hasSample && stillDurationMs >= minStillConfirmMs) 0.0 else null
+    }
 
     val hasBarometer: Boolean
         get() = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) != null
@@ -223,7 +263,8 @@ class ItizuGnssController(
                 this.ekf = ItizuEkf2D()
                 this.elevFilter = ItizuElevationFilter(hasBarometer = hasBarometer)
                 this.latestStationaryMs = 0L
-                this.latestImuSpeedEst = 0.0
+                this.latestImuSpeedEst = null
+                this.pureImuStillness.reset()
             }
             this.maxSpeedKmh = 0.0
             this.latestSatellites = emptyList()
@@ -365,9 +406,6 @@ class ItizuGnssController(
         override fun onGnssMeasurementsReceived(eventArgs: GnssMeasurementsEvent) {
             if (!running.get() || disposed.get()) return
             val measurements = eventArgs.measurements
-            if (measurements.isNotEmpty()) {
-                lastGnssTickElapsedMs = SystemClock.elapsedRealtime()
-            }
             val validSet = HashSet<String>()
             for (m in measurements) {
                 val state = m.accumulatedDeltaRangeState
@@ -750,6 +788,8 @@ class ItizuGnssController(
                 if (!x.isFinite() || !y.isFinite() || !z.isFinite()) return
                 val mag = hypot(hypot(x, y), z)
                 latestStationaryMs = synchronized(ekfLock) { ekf.observeAccelerometerMagnitude(mag, nowMs) }
+                pureImuStillness.observeAccelMagnitude(mag, nowMs)
+                latestImuSpeedEst = pureImuStillness.imuSpeedEstimateForAntiSpoof()
             }
             Sensor.TYPE_ROTATION_VECTOR -> {
                 if (vals.size < 3) return
@@ -785,10 +825,9 @@ class ItizuGnssController(
                     north = ay * cos(heading)
                 }
                 if (!east.isFinite() || !north.isFinite()) return
-                val st = synchronized(ekfLock) { ekf.predictImu(east, north, nowMs) }
-                if (st != null && st.speedMps.isFinite()) {
-                    latestImuSpeedEst = st.speedMps
-                }
+                // Advance display EKF with IMU acceleration, but NEVER feed GNSS-updated EKF
+                // velocity back into Layer 6 anti-spoofing (latestImuSpeedEst stays pure-IMU).
+                synchronized(ekfLock) { ekf.predictImu(east, north, nowMs) }
             }
             Sensor.TYPE_PRESSURE -> {
                 if (vals.isEmpty()) return

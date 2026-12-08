@@ -39,6 +39,8 @@ export class HarunAudioEngine {
     this.coreTransport = "unloaded";
     this._coreLoadPromise = null;
     this._stageLoadToken = 0;
+    this._bgmOpToken = 0;
+    this._activeSources = new Set();
 
     this.bgmSource = null;
     this.bgmStartContextTime = 0;
@@ -52,7 +54,10 @@ export class HarunAudioEngine {
   }
 
   ensureContext() {
-    if (this.ctx) return this.ctx;
+    if (this.ctx && this.ctx.state !== "closed") return this.ctx;
+    if (this.ctx && this.ctx.state === "closed") {
+      this.ctx = null;
+    }
     const scope = typeof globalThis !== "undefined" ? globalThis : null;
     const AudioCtx = scope && (scope.AudioContext || scope.webkitAudioContext);
     if (typeof AudioCtx !== "function") {
@@ -146,7 +151,7 @@ export class HarunAudioEngine {
       voice: clampFiniteAudio(voice ?? this.volumes.voice, this.volumes.voice, 0, 1.5),
       sfx: clampFiniteAudio(sfx ?? this.volumes.sfx, this.volumes.sfx, 0, 1.5),
     };
-    if (!this.ctx) return;
+    if (!this.ctx || this.ctx.state === "closed") return;
     const now = this.ctx.currentTime;
     this.masterGain.gain.setTargetAtTime(this.volumes.master, now, 0.015);
     this.bgmGain.gain.setTargetAtTime(this.volumes.bgm, now, 0.015);
@@ -160,7 +165,7 @@ export class HarunAudioEngine {
 
   /** Modulates DSP timbre live from Novel Idea #1 palace avgTemperature in [-1, 1]. */
   updateTemperatureDsp(avgTemp) {
-    if (!this.ctx) return;
+    if (!this.ctx || this.ctx.state === "closed") return;
     const safeTemp = clampFiniteAudio(avgTemp, 0, -1, 1);
     const now = this.ctx.currentTime;
     const cryo = Math.max(0, -safeTemp);
@@ -207,7 +212,7 @@ export class HarunAudioEngine {
     this.stageBuffers.clear();
     this.loadedStagePack = null;
 
-    const loader = STAGE_PACK_LOADERS[packName];
+    const loader = Object.hasOwn(STAGE_PACK_LOADERS, packName) ? STAGE_PACK_LOADERS[packName] : null;
     if (!loader) return;
     const mod = await loader();
     if (token !== this._stageLoadToken) return;
@@ -239,9 +244,17 @@ export class HarunAudioEngine {
         batch.map(async (id) => {
           const entry = indexObj[id];
           if (Array.isArray(entry) && entry.length >= 2) {
-            const offset = entry[0] | 0;
-            const len = entry[1] | 0;
-            if (offset >= 0 && len > 0 && offset + len <= blobBytes.length) {
+            const offset = entry[0];
+            const len = entry[1];
+            if (
+              Number.isSafeInteger(offset) &&
+              Number.isSafeInteger(len) &&
+              offset >= 0 &&
+              len > 0 &&
+              offset + len <= blobBytes.length &&
+              this.ctx &&
+              this.ctx.state !== "closed"
+            ) {
               const slice = blobBytes.slice(offset, offset + len).buffer;
               try {
                 const audioBuf = await this.ctx.decodeAudioData(slice);
@@ -273,15 +286,72 @@ export class HarunAudioEngine {
     return this.stageBuffers.get(id) || this.coreBuffers.get(id) || null;
   }
 
+  _trackOneShotSource(src, extraNode = null) {
+    const MAX_ACTIVE_ONE_SHOTS = 32;
+    if (this._activeSources.size >= MAX_ACTIVE_ONE_SHOTS) {
+      const oldest = this._activeSources.values().next().value;
+      if (oldest) this._stopOneShotEntry(oldest);
+    }
+    const entry = { src, extraNode };
+    this._activeSources.add(entry);
+    src.onended = () => {
+      this._activeSources.delete(entry);
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore already disconnected
+      }
+      if (extraNode) {
+        try {
+          extraNode.disconnect();
+        } catch {
+          // Ignore already disconnected
+        }
+      }
+    };
+  }
+
+  _stopOneShotEntry(entry) {
+    this._activeSources.delete(entry);
+    try {
+      entry.src.onended = null;
+    } catch {
+      // Ignore
+    }
+    try {
+      entry.src.stop();
+    } catch {
+      // Ignore already stopped
+    }
+    try {
+      entry.src.disconnect();
+    } catch {
+      // Ignore already disconnected
+    }
+    if (entry.extraNode) {
+      try {
+        entry.extraNode.disconnect();
+      } catch {
+        // Ignore already disconnected
+      }
+    }
+  }
+
+  stopAllOneShots() {
+    for (const entry of Array.from(this._activeSources)) {
+      this._stopOneShotEntry(entry);
+    }
+  }
+
   /** Starts looping BGM synced to AudioContext hardware clock. */
   startBgm(bgmId, offsetSec = 0) {
-    if (!this.ctx) return false;
+    if (!this.ctx || this.ctx.state === "closed") return false;
     this.stopBgm();
     const buf = this._getBuffer(bgmId);
-    if (!buf) return false;
+    if (!buf || !Number.isFinite(buf.duration) || buf.duration <= 0) return false;
 
     const safeOffset = Math.max(0, Number.isFinite(offsetSec) ? offsetSec : 0);
-    const dur = Math.max(0.1, Number.isFinite(buf.duration) ? buf.duration : 0.1);
+    const dur = buf.duration;
     const loopedOffset = ((safeOffset % dur) + dur) % dur;
 
     const src = this.ctx.createBufferSource();
@@ -300,35 +370,60 @@ export class HarunAudioEngine {
   }
 
   stopBgm() {
+    this._bgmOpToken++;
     if (this.bgmSource) {
+      const src = this.bgmSource;
+      this.bgmSource = null;
       try {
-        this.bgmSource.stop();
-        this.bgmSource.disconnect();
+        src.stop();
       } catch {
         // Ignore already stopped
       }
-      this.bgmSource = null;
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore already disconnected
+      }
     }
     this.bgmPlaying = false;
   }
 
   pause() {
+    this._bgmOpToken++;
     if (this.bgmPlaying) {
       this.bgmPausedOffset = this.getSyncedSongSec();
       this.stopBgm();
     }
+    this.stopAllOneShots();
     if (this.ctx && this.ctx.state === "running") {
       this.ctx.suspend().catch(() => {});
     }
   }
 
   async resume(bgmId = null) {
+    const token = ++this._bgmOpToken;
     if (this.ctx && this.ctx.state === "suspended") {
       await this.ctx.resume();
     }
+    if (token !== this._bgmOpToken || !this.ctx || this.ctx.state !== "running") return;
     if (bgmId) {
       this.startBgm(bgmId, this.bgmPausedOffset);
     }
+  }
+
+  dispose() {
+    this._stageLoadToken++;
+    this._bgmOpToken++;
+    this.stopBgm();
+    this.stopAllOneShots();
+    this.coreBuffers.clear();
+    this.stageBuffers.clear();
+    this.loadedStagePack = null;
+    this.estimatedDecodedBytes = 0;
+    if (this.ctx && this.ctx.state !== "closed") {
+      this.ctx.close?.().catch(() => {});
+    }
+    this.ctx = null;
   }
 
   /**
@@ -336,12 +431,12 @@ export class HarunAudioEngine {
    * + `outputLatency` + manual ±250ms calibration, strictly monotonic.
    */
   getSyncedSongSec() {
-    if (!this.ctx || !this.bgmPlaying) return this.lastSongSec;
+    if (!this.ctx || this.ctx.state === "closed" || !this.bgmPlaying) return this.lastSongSec;
     let outputContextTime = this.ctx.currentTime;
     const rawOutLat = this.ctx.outputLatency;
     const outLat = typeof rawOutLat === "number" && Number.isFinite(rawOutLat) && rawOutLat >= 0 ? rawOutLat : 0;
 
-    if (typeof this.ctx.getOutputTimestamp === "function") {
+    if (typeof this.ctx.getOutputTimestamp === "function" && typeof performance !== "undefined") {
       const ts = this.ctx.getOutputTimestamp();
       if (ts && Number.isFinite(ts.contextTime) && ts.contextTime > 0 && Number.isFinite(ts.performanceTime) && ts.performanceTime > 0) {
         const deltaPerfSec = Math.max(0, Math.min(0.05, (performance.now() - ts.performanceTime) / 1000));
@@ -362,7 +457,7 @@ export class HarunAudioEngine {
   }
 
   getReportedOutputLatencyMs() {
-    if (!this.ctx) return 0;
+    if (!this.ctx || this.ctx.state === "closed") return 0;
     const out = typeof this.ctx.outputLatency === "number" && Number.isFinite(this.ctx.outputLatency) ? this.ctx.outputLatency : 0;
     const base = typeof this.ctx.baseLatency === "number" && Number.isFinite(this.ctx.baseLatency) ? this.ctx.baseLatency : 0;
     return Math.round((out + base) * 1000);
@@ -379,14 +474,7 @@ export class HarunAudioEngine {
     g.gain.value = clampFiniteAudio(gainScale, 1.0, 0, 2.0);
     src.connect(g);
     g.connect(this.sfxGain);
-    src.onended = () => {
-      try {
-        src.disconnect();
-        g.disconnect();
-      } catch {
-        // Ignore already disconnected
-      }
-    };
+    this._trackOneShotSource(src, g);
     src.start(0);
   }
 
@@ -400,13 +488,7 @@ export class HarunAudioEngine {
       src1.buffer = buf1;
       src1.playbackRate.value = safePitch;
       src1.connect(this.voiceGain);
-      src1.onended = () => {
-        try {
-          src1.disconnect();
-        } catch {
-          // Ignore
-        }
-      };
+      this._trackOneShotSource(src1, null);
       src1.start(0);
     }
     if (secondaryId) {
@@ -419,14 +501,7 @@ export class HarunAudioEngine {
         g2.gain.value = 0.72;
         src2.connect(g2);
         g2.connect(this.voiceGain);
-        src2.onended = () => {
-          try {
-            src2.disconnect();
-            g2.disconnect();
-          } catch {
-            // Ignore
-          }
-        };
+        this._trackOneShotSource(src2, g2);
         src2.start(this.ctx.currentTime + 0.16);
       }
     }

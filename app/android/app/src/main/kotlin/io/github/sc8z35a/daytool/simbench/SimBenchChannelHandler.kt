@@ -91,22 +91,48 @@ class SimBenchChannelHandler(
         }
     }
 
+    private class CancelableTask(
+        private val runBody: () -> Unit,
+        private val onCancel: () -> Unit,
+    ) : Runnable {
+        private val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        override fun run() {
+            if (done.compareAndSet(false, true)) runBody()
+        }
+
+        fun cancel() {
+            if (done.compareAndSet(false, true)) onCancel()
+        }
+    }
+
+    private val pendingMainResults = java.util.concurrent.CopyOnWriteArraySet<MethodChannel.Result>()
+
     private fun singleShot(delegate: MethodChannel.Result): MethodChannel.Result {
         val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun dispatch(block: () -> Unit) {
+            if (Looper.myLooper() === Looper.getMainLooper()) {
+                runCatching(block)
+            } else {
+                main.post { runCatching(block) }
+            }
+        }
         return object : MethodChannel.Result {
             override fun success(res: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.success(res) } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.success(res) }
             }
 
             override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.error(errorCode, errorMessage, errorDetails) } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.error(errorCode, errorMessage, errorDetails) }
             }
 
             override fun notImplemented() {
                 if (!replied.compareAndSet(false, true)) return
-                main.post { runCatching { delegate.notImplemented() } }
+                pendingMainResults.remove(this)
+                dispatch { delegate.notImplemented() }
             }
         }
     }
@@ -139,20 +165,26 @@ class SimBenchChannelHandler(
             result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
             return
         }
-        try {
-            worker.execute {
+        val task = CancelableTask(
+            runBody = {
                 if (disposed.get()) {
                     result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
-                    return@execute
+                    return@CancelableTask
                 }
                 try {
                     block()
                 } catch (t: Exception) {
                     result.error(errorCode, t.message, null)
                 }
-            }
+            },
+            onCancel = {
+                result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+            },
+        )
+        try {
+            worker.execute(task)
         } catch (_: java.util.concurrent.RejectedExecutionException) {
-            result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
+            task.cancel()
         }
     }
 
@@ -168,15 +200,22 @@ class SimBenchChannelHandler(
         eventChannel.setStreamHandler(null)
         eventSink = null
         if (securedByHandler.compareAndSet(true, false)) {
-            runCatching { SecurityEngine.setScreenProtection(activity, false) }
+            runCatching { SecurityEngine.setScreenProtection(activity, false, owner = "simbench") }
         }
         activeAuthCancel?.let { runCatching { it.cancel() } }
         activeAuthCancel = null
+        // Clear pending main callbacks BEFORE replying synchronously so replies are never dropped.
+        main.removeCallbacksAndMessages(null)
         val pending = pendingAuthResult
         pendingAuthResult = null
         pending?.error("AUTH_CANCELLED", "Activity disposed", null)
-        worker.shutdownNow()
-        main.removeCallbacksAndMessages(null)
+        val handoffs = pendingMainResults.toList()
+        pendingMainResults.clear()
+        handoffs.forEach { it.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null) }
+        val drained = worker.shutdownNow()
+        for (r in drained) {
+            if (r is CancelableTask) runCatching { r.cancel() }
+        }
     }
 
     override fun onMethodCall(call: MethodCall, rawResult: MethodChannel.Result) {
@@ -189,13 +228,13 @@ class SimBenchChannelHandler(
             "enterShell" -> {
                 lockPassVaultNow("enter_simbench")
                 if (securedByHandler.compareAndSet(false, true)) {
-                    SecurityEngine.setScreenProtection(activity, true)
+                    SecurityEngine.setScreenProtection(activity, true, owner = "simbench")
                 }
                 result.success(true)
             }
             "leaveShell" -> {
                 if (securedByHandler.compareAndSet(true, false)) {
-                    SecurityEngine.setScreenProtection(activity, false)
+                    SecurityEngine.setScreenProtection(activity, false, owner = "simbench")
                 }
                 result.success(true)
             }
@@ -265,7 +304,7 @@ class SimBenchChannelHandler(
                 }
                 runWorker(result, "QUARANTINE_FAILED") {
                     val rawBytes = rawJson.toByteArray(Charsets.UTF_8)
-                    val sbirToLaunch: ByteArray?
+                    val sbirToLaunch: ByteArray
                     try {
                         if (rawBytes.size > SimBenchGatePolicy.MAX_BLUEPRINT_JSON_BYTES) {
                             result.error("QUARANTINE_REJECTED", "BLUEPRINT_EXCEEDS_2MIB", null)
@@ -275,32 +314,42 @@ class SimBenchChannelHandler(
                             context = context,
                             rawBytes = rawBytes,
                         )
-                        if (!verdict.allowed) {
-                            SimBenchBrokerService.diagBuffer.record("QUARANTINE_DENY", verdict.error)
-                            result.error("QUARANTINE_REJECTED", verdict.error, null)
+                        val compiledSbir = verdict.sbirBytes
+                        if (!verdict.allowed || compiledSbir == null || compiledSbir.isEmpty()) {
+                            compiledSbir?.fill(0)
+                            val errCode = verdict.error.ifEmpty { "MISSING_COMPILED_SBIR" }
+                            SimBenchBrokerService.diagBuffer.record("QUARANTINE_DENY", errCode)
+                            result.error("QUARANTINE_REJECTED", errCode, null)
                             return@runWorker
                         }
-                        vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), verdict.sbirBytes ?: rawBytes)
+                        vaultStore.saveQuarantinedBlueprint(verdict.sha256.take(16), compiledSbir)
                         SimBenchBrokerService.diagBuffer.record(
                             "QUARANTINE_OK",
                             "signed=${verdict.signedVerified},bytes=${verdict.sizeBytes}",
                         )
-                        sbirToLaunch = verdict.sbirBytes
+                        sbirToLaunch = compiledSbir
                     } finally {
                         rawBytes.fill(0)
                     }
                     if (disposed.get()) {
-                        sbirToLaunch?.fill(0)
+                        sbirToLaunch.fill(0)
                         result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
                         return@runWorker
                     }
-                    main.post {
+                    pendingMainResults.add(result)
+                    val posted = main.post {
+                        pendingMainResults.remove(result)
                         if (disposed.get()) {
-                            sbirToLaunch?.fill(0)
+                            sbirToLaunch.fill(0)
                             result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
                         } else {
                             handleLaunchSandbox(trustTier, "cpl_solar_steam_turbine", tierArg, sbirToLaunch, result)
                         }
+                    }
+                    if (!posted) {
+                        pendingMainResults.remove(result)
+                        sbirToLaunch.fill(0)
+                        result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
                     }
                 }
             }
@@ -311,7 +360,9 @@ class SimBenchChannelHandler(
                 val format = if (rawFormat in setOf("mp4", "webm", "apng", "png", "csv")) rawFormat else "png"
                 val fps = ((call.argument<Any?>("fps") as? Number)?.toInt() ?: 24).coerceIn(24, 120)
                 val lockPhysics = call.argument<Boolean>("lockAuthoredPhysics") ?: false
+                lockPassVaultNow("start_simbench_export")
                 runWorker(result, "EXPORT_START_FAILED") {
+                    val posture = SimBenchIsolationVerifier.verify(context)
                     val effectiveTier = resolveEffectiveTrustTier(trustTier)
                     val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
                     val gate = SimBenchGatePolicy.evaluateEnvironmentGate(
@@ -321,8 +372,9 @@ class SimBenchChannelHandler(
                         deviceSecure = km?.isDeviceSecure == true,
                         debugBuild = BuildConfig.DEBUG,
                     )
-                    if (!gate.allowed) {
-                        result.error("SIMBENCH_GATE_BLOCKED", gate.reasons.joinToString(","), null)
+                    if (!gate.allowed || !posture.allGreen) {
+                        val reasons = gate.reasons + if (!posture.allGreen) listOf("ISOLATION_POSTURE_FAIL") else emptyList()
+                        result.error("SIMBENCH_GATE_BLOCKED", reasons.joinToString(","), null)
                         return@runWorker
                     }
                     val presetId = presetArg?.takeIf { SimBenchGatePolicy.isKnownPresetId(it) }
@@ -433,8 +485,15 @@ class SimBenchChannelHandler(
             )
             vaultStore.saveConfig(cfg)
 
-            main.post {
+            pendingMainResults.add(result)
+            val posted = main.post {
+                pendingMainResults.remove(result)
                 authenticateAndStartWorker(cfg, sbirBytes, result)
+            }
+            if (!posted) {
+                pendingMainResults.remove(result)
+                sbirBytes?.fill(0)
+                result.error("HANDLER_DISPOSED", "SimBench ハンドラは終了しました", null)
             }
         }
     }

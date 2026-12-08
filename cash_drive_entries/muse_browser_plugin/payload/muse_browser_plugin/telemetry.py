@@ -5,16 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
 
 MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MiB single-file cap before rotation
+_MAX_SCRUB_DEPTH = 16
 _SECRET_KEYS = frozenset({"api_key", "apikey", "token", "authorization", "cookie", "password", "secret"})
 _URL_SECRET_PARAMS = frozenset(
     {"key", "api_key", "apikey", "token", "access_token", "auth", "secret", "password", "passwd", "sig", "signature"}
 )
+_EMBEDDED_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]{0,15}://[^\s\"'<>)\]]+")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b((?:Bearer|Bot|Token)\s+)[A-Za-z0-9._~+/=-]{6,}")
 
 
 def _redact_token(value: str) -> str:
@@ -22,7 +26,7 @@ def _redact_token(value: str) -> str:
     return f"sha256:{digest}"
 
 
-def _scrub_url_credentials(raw_url: str) -> str:
+def _scrub_single_url(raw_url: str) -> str:
     try:
         parsed = urllib.parse.urlsplit(raw_url)
     except ValueError:
@@ -43,28 +47,41 @@ def _scrub_url_credentials(raw_url: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 
-def _scrub_value(value: Any, *, redact_queries: bool) -> Any:
+def _scrub_url_credentials(raw_text: str) -> str:
+    if not isinstance(raw_text, str):
+        return str(raw_text)
+    scrubbed = _EMBEDDED_URL_RE.sub(lambda m: _scrub_single_url(m.group(0)), raw_text)
+    scrubbed = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_SECRET]", scrubbed)
+    return scrubbed
+
+
+def _scrub_value(value: Any, *, redact_queries: bool, _depth: int = 0) -> Any:
+    if _depth >= _MAX_SCRUB_DEPTH:
+        return "[TRUNCATED_DEPTH]"
     if isinstance(value, dict):
-        return _scrub_fields(value, redact_queries=redact_queries)
+        return _scrub_fields(value, redact_queries=redact_queries, _depth=_depth + 1)
     if isinstance(value, (list, tuple)):
-        return [_scrub_value(item, redact_queries=redact_queries) for item in value]
-    if isinstance(value, str) and "://" in value:
+        return [_scrub_value(item, redact_queries=redact_queries, _depth=_depth + 1) for item in value[:256]]
+    if isinstance(value, str):
         return _scrub_url_credentials(value)
     return value
 
 
-def _scrub_fields(payload: dict[str, Any], *, redact_queries: bool) -> dict[str, Any]:
+def _scrub_fields(payload: dict[str, Any], *, redact_queries: bool, _depth: int = 0) -> dict[str, Any]:
+    if _depth >= _MAX_SCRUB_DEPTH:
+        return {"_truncated": True}
     out: dict[str, Any] = {}
     for k, v in payload.items():
-        kl = k.lower()
+        ks = str(k)
+        kl = ks.lower()
         if any(sk in kl for sk in _SECRET_KEYS):
-            out[k] = "[REDACTED_SECRET]"
+            out[ks] = "[REDACTED_SECRET]"
         elif redact_queries and kl in {"query", "url", "final_url", "pattern"} and isinstance(v, str) and v:
-            out[k] = _redact_token(v)
+            out[ks] = _redact_token(v)
         elif kl in {"url", "final_url"} and isinstance(v, str) and v:
-            out[k] = _scrub_url_credentials(v)
+            out[ks] = _scrub_url_credentials(v)
         else:
-            out[k] = _scrub_value(v, redact_queries=redact_queries)
+            out[ks] = _scrub_value(v, redact_queries=redact_queries, _depth=_depth + 1)
     return out
 
 
@@ -77,6 +94,8 @@ class TelemetryLogger:
 
     def log(self, event: str, **fields: Any) -> None:
         try:
+            if self._path.parent.is_symlink():
+                return
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.is_symlink():
                 return
@@ -97,6 +116,10 @@ class TelemetryLogger:
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(self._path), flags, 0o600)
             try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
                 view = memoryview(raw_bytes)
                 written = 0
                 while written < len(raw_bytes):
@@ -106,14 +129,24 @@ class TelemetryLogger:
                     written += n
             finally:
                 os.close(fd)
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError, RecursionError):
             pass
 
     def recent(self, limit: int = 20) -> list[dict[str, Any]]:
         if not self._path.is_file() or self._path.is_symlink():
             return []
         try:
-            lines = self._path.read_text(encoding="utf-8", errors="replace").splitlines()
+            open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(self._path), open_flags)
+            with os.fdopen(fd, "rb") as fh:
+                try:
+                    size = os.fstat(fh.fileno()).st_size
+                    if size > MAX_LOG_BYTES:
+                        fh.seek(size - MAX_LOG_BYTES)
+                except OSError:
+                    pass
+                raw_text = fh.read(MAX_LOG_BYTES + 1).decode("utf-8", errors="replace")
+            lines = raw_text.splitlines()
             out: list[dict[str, Any]] = []
             for raw in lines[-max(1, limit) :]:
                 try:
