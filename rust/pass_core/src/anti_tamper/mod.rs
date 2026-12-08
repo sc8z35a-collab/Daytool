@@ -218,7 +218,8 @@ pub fn raw_list_dir(path: &str) -> Vec<String> {
 const HOOK_SIGNATURES: &[&str] = &[
     "frida",
     "gum-js",
-    "gadget",
+    "frida-gadget",
+    "libgadget.so",
     "xposed",
     "lsposed",
     "edxposed",
@@ -300,7 +301,27 @@ fn unescape_mountinfo(field: &str) -> String {
 
 /// Pure parser for `/proc/self/mountinfo` detecting overlayfs / tmpfs / root-module bind mounts.
 pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
-    const SYSTEM_TARGETS: &[&str] = &["/system", "/vendor", "/product", "/apex", "/odm"];
+    const SYSTEM_OVERLAY_TARGETS: &[&str] = &["/system", "/vendor", "/product", "/apex", "/odm"];
+    // Stock Android 10-16 always mounts `/apex` as `tmpfs` (apexd); only flag tmpfs masking
+    // executable/library system subtrees (classic Magisk magic-mount / module injection).
+    const SYSTEM_TMPFS_TARGETS: &[&str] = &[
+        "/system/bin",
+        "/system/xbin",
+        "/system/lib",
+        "/system/lib64",
+        "/system/framework",
+        "/system/app",
+        "/system/priv-app",
+        "/vendor/bin",
+        "/vendor/lib",
+        "/vendor/lib64",
+        "/product/bin",
+        "/product/lib",
+        "/product/lib64",
+        "/odm/bin",
+        "/odm/lib",
+        "/odm/lib64",
+    ];
     const SUSPICIOUS_TOKENS: &[&str] = &[
         "magisk",
         "/data/adb",
@@ -329,7 +350,10 @@ pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
         let mount_source = unescape_mountinfo(right_fields[1]);
         let super_opts = unescape_mountinfo(right_fields.get(2).copied().unwrap_or(""));
 
-        let is_system_target = SYSTEM_TARGETS
+        let is_system_overlay_target = SYSTEM_OVERLAY_TARGETS
+            .iter()
+            .any(|p| mount_point == *p || mount_point.starts_with(&format!("{p}/")));
+        let is_system_tmpfs_target = SYSTEM_TMPFS_TARGETS
             .iter()
             .any(|p| mount_point == *p || mount_point.starts_with(&format!("{p}/")));
 
@@ -342,7 +366,9 @@ pub fn parse_mountinfo_anomalies(text: &str) -> Vec<String> {
                 || super_opts.contains(**t)
         }) {
             marker = Some(format!("mount:{tok}@{mount_point}"));
-        } else if (fs_type == "overlay" || fs_type == "tmpfs") && is_system_target {
+        } else if (fs_type == "overlay" && is_system_overlay_target)
+            || (fs_type == "tmpfs" && is_system_tmpfs_target)
+        {
             marker = Some(format!("{fs_type}:{mount_point}"));
         }
         if let Some(m) = marker {
@@ -372,11 +398,33 @@ fn is_benign_art_jit_mapping(lower_path: &str) -> bool {
     if ALLOWED_ANON_JIT.contains(&lower_path) {
         return true;
     }
-    // Android ART can also name JIT cache mappings `/memfd:jit-cache` (caught above if memfd)
-    // or `[anon:dalvik-jit-code-cache...]` with numeric suffix; never allow file-backed or frida names.
+    if lower_path.starts_with("/dev/ashmem/dalvik-jit-code-cache") && !lower_path.contains("frida")
+    {
+        return true;
+    }
+    // Android ART can also name JIT cache mappings `[anon:dalvik-jit-code-cache...]` with
+    // numeric suffix; never allow arbitrary file-backed or frida names.
     lower_path.starts_with("[anon:dalvik-jit-code-cache")
         && lower_path.ends_with(']')
         && !lower_path.contains("frida")
+}
+
+/// Stock Android 10-16 ART dual-view JIT maps an RX-only view of `/memfd:jit-cache` or
+/// `/memfd:jit-zygote-cache` (separate from the RW view). Only exact AOSP ART JIT names
+/// without write permission are permitted; arbitrary or writable memfd executions remain flagged.
+fn is_benign_art_jit_memfd(perms: &str, lower_path: &str) -> bool {
+    if perms.contains('w') {
+        return false;
+    }
+    matches!(
+        lower_path,
+        "/memfd:jit-cache"
+            | "/memfd:jit-cache (deleted)"
+            | "/memfd:jit-zygote-cache"
+            | "/memfd:jit-zygote-cache (deleted)"
+            | "/memfd:jit-cache-mf"
+            | "/memfd:jit-cache-mf (deleted)"
+    )
 }
 
 /// Pure parser for `/proc/self/maps` detecting writable+executable (`w+x`) shellcode mappings,
@@ -394,9 +442,11 @@ pub fn parse_memory_anomalies(text: &str) -> Vec<String> {
         let lower_path = path.to_ascii_lowercase();
 
         if perms.contains('x') && lower_path.contains("memfd:") {
-            let tag = format!("exec_memfd:{perms}");
-            if !hits.iter().any(|h| h == &tag) {
-                hits.push(tag);
+            if !is_benign_art_jit_memfd(perms, &lower_path) {
+                let tag = format!("exec_memfd:{perms}");
+                if !hits.iter().any(|h| h == &tag) {
+                    hits.push(tag);
+                }
             }
             continue;
         }
@@ -1065,5 +1115,52 @@ mod tests {
         std::fs::write(&bad_sig_path, bad_sig).unwrap();
         assert!(apk_fingerprint_detailed(&bad_sig_path).is_err());
         let _ = std::fs::remove_file(&bad_sig_path);
+    }
+
+    #[test]
+    fn stock_android_apex_tmpfs_art_dual_view_jit_and_oem_gadget_do_not_false_positive() {
+        // Stock Android 10-16 apexd mounts /apex as tmpfs; must not trip root mount warning.
+        let stock_mounts = "\
+22 1 253:0 / / ro,relatime - erofs /dev/block/dm-0 ro
+31 22 0:20 / /apex rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+32 31 253:4 / /apex/com.android.art ro,nodev,noatime - ext4 /dev/block/dm-4 ro
+";
+        assert!(
+            parse_mountinfo_anomalies(stock_mounts).is_empty(),
+            "stock /apex tmpfs must not trigger root warning"
+        );
+        // Magisk tmpfs masking /system/bin must still be caught.
+        let magisk_tmpfs = "40 22 0:30 / /system/bin rw,relatime - tmpfs tmpfs rw\n";
+        assert_eq!(
+            parse_mountinfo_anomalies(magisk_tmpfs),
+            vec!["tmpfs:/system/bin".to_string()]
+        );
+
+        // Stock Android 10-16 ART dual-view JIT maps /memfd:jit-cache (deleted) as r-xp / r-xs.
+        let stock_maps = "\
+70000000-70080000 r-xp 00000000 00:01 100 /memfd:jit-cache (deleted)
+70080000-70100000 rw-p 00000000 00:01 100 /memfd:jit-cache (deleted)
+70100000-70180000 r-xs 00000000 00:01 101 /memfd:jit-zygote-cache (deleted)
+70200000-70210000 r-xp 00000000 fd:01 200 /vendor/lib64/libmiui_gadget_helper.so
+";
+        assert!(
+            parse_memory_anomalies(stock_maps).is_empty(),
+            "stock ART dual-view JIT memfd must not trigger memory anomaly"
+        );
+        let (hooks, roots) = parse_maps_hooks_and_roots(stock_maps);
+        assert!(
+            hooks.is_empty(),
+            "OEM gadget library must not trigger Frida hit: {hooks:?}"
+        );
+        assert!(roots.is_empty());
+
+        // Writable+executable /memfd:jit-cache and real Frida gadget must still be caught.
+        let hostile_maps = "\
+70000000-70010000 rwxp 00000000 00:01 100 /memfd:jit-cache (deleted)
+70020000-70030000 r-xp 00000000 fd:01 201 /data/local/tmp/libfrida-gadget.so
+";
+        assert!(parse_memory_anomalies(hostile_maps).contains(&"exec_memfd:rwxp".to_string()));
+        let (hostile_hooks, _) = parse_maps_hooks_and_roots(hostile_maps);
+        assert!(!hostile_hooks.is_empty());
     }
 }

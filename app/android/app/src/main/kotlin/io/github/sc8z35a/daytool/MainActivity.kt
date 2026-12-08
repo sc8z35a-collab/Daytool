@@ -181,6 +181,7 @@ class MainActivity : FlutterActivity() {
     private fun cleanupEngineCallbacksAndPending() {
         if (::securityEngine.isInitialized) {
             securityEngine.onCriticalDetected = null
+            securityEngine.onNonCriticalResolved = null
         }
         exportEventSink = null
         val ownedExportCb = exportEventCallback
@@ -353,6 +354,11 @@ class MainActivity : FlutterActivity() {
                 try {
                     simBenchHandler?.forceTerminateForSecurityLockdown(reason)
                 } catch (_: Throwable) {}
+            }
+        }
+        securityEngine.onNonCriticalResolved = {
+            if (!SecurityEngine.isCriticalLockdownActive()) {
+                criticalLockdownActive.set(false)
             }
         }
 
@@ -1605,6 +1611,10 @@ class MainActivity : FlutterActivity() {
         sensitiveClipboard?.release()
         sensitiveClipboard = null
         unregisterScreenCaptureDetection()
+        if (::securityEngine.isInitialized) {
+            securityEngine.onCriticalDetected = null
+            securityEngine.onNonCriticalResolved = null
+        }
         itizuHandler?.dispose()
         itizuHandler = null
         rocinTimeHandler?.dispose()

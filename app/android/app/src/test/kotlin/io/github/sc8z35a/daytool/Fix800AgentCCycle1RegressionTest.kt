@@ -145,13 +145,25 @@ class Fix800AgentCCycle1RegressionTest {
             ),
         )
         assertEquals(
-            "tier_d",
+            "tier_c",
             SecurityEngine.computePostureTrustTier(
                 installerChannel = "google_play",
                 matchesExpectedPin = true,
                 playConfigured = true,
                 hwTrusted = true,
                 overallSeverity = "warning",
+                criticalLatched = false,
+                isDebugBuild = false,
+            ),
+        )
+        assertEquals(
+            "tier_d",
+            SecurityEngine.computePostureTrustTier(
+                installerChannel = "google_play",
+                matchesExpectedPin = true,
+                playConfigured = true,
+                hwTrusted = true,
+                overallSeverity = "critical",
                 criticalLatched = false,
                 isDebugBuild = false,
             ),

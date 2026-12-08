@@ -77,6 +77,13 @@ class SecurityEngine(context: Context) {
     @Volatile
     var onCriticalDetected: ((String) -> Unit)? = null
 
+    /**
+     * L21 control-plane hook invoked when an audit resolves to `safe` or `warning`,
+     * allowing MainActivity to release any latched native lockdown FLAG_SECURE state.
+     */
+    @Volatile
+    var onNonCriticalResolved: (() -> Unit)? = null
+
     /** Bundled Google Key Attestation revocation snapshot, shared across L8 and PASS. */
     @Volatile
     private var cachedRevokedAttestationSerials: Set<String>? = null
@@ -375,7 +382,11 @@ class SecurityEngine(context: Context) {
             criticalLatched: Boolean,
             isDebugBuild: Boolean,
         ): String {
-            if (criticalLatched || overallSeverity != "safe") return "tier_d"
+            if (criticalLatched || overallSeverity == "critical") return "tier_d"
+            // Warning degrades Tier-A/Tier-B to Tier-C (restricted/offline-capable)
+            // without triggering Dart's Tier-D fail-closed critical lockdown + session wipe.
+            if (overallSeverity == "warning") return "tier_c"
+            if (overallSeverity != "safe") return "tier_d"
             if (isDebugBuild) return "tier_c"
             return when {
                 installerChannel == "google_play" && matchesExpectedPin && playConfigured && hwTrusted -> "tier_a"
@@ -643,6 +654,78 @@ class SecurityEngine(context: Context) {
             } catch (_: Throwable) {}
         }
 
+        private val apkFingerprintCacheLock = Any()
+
+        private data class CachedApkFingerprint(
+            val cacheKey: String,
+            val digestHex: String,
+            val dexFiles: Int,
+            val nativeLibs: Int,
+            val manifestSha256: String?,
+        )
+
+        @Volatile
+        private var cachedApkFingerprint: CachedApkFingerprint? = null
+
+        /**
+         * Resolves Secua Z2 Trust Tier consistently with `SecurityTrustTier` in Dart:
+         * - `critical` -> `tier_d` (active intrusion / tampering lockdown)
+         * - `warning`  -> `tier_c` (degraded / restricted mode; cloud sync blocked, local tools open)
+         * - `safe`     -> `tier_a` / `tier_b` / `tier_c` depending on distribution & attestation.
+         */
+        internal fun resolveTrustTierForSeverity(
+            distributionChannel: String,
+            signingMatchesExpectedPin: Boolean,
+            playConfigured: Boolean,
+            hwTrusted: Boolean,
+            overallSeverity: String,
+            isDebugBuild: Boolean,
+        ): String = computePostureTrustTier(
+            installerChannel = distributionChannel,
+            matchesExpectedPin = signingMatchesExpectedPin,
+            playConfigured = playConfigured,
+            hwTrusted = hwTrusted,
+            overallSeverity = overallSeverity,
+            criticalLatched = false,
+            isDebugBuild = isDebugBuild,
+        )
+
+        /**
+         * Classifies whether a native `memoryAnomalies` entry represents a confirmed hostile
+         * code injection (`critical`) versus an uncorroborated anonymous RWX / generic memfd
+         * mapping (`warning`) that can legitimately originate from OEM GPU/GMS/ART components.
+         */
+        internal fun isConfirmedHostileMemoryAnomaly(entry: String): Boolean {
+            val lower = entry.lowercase(Locale.ROOT)
+            return lower.startsWith("exec_tmp:") ||
+                HOOK_MAP_SIGNATURES.any { lower.contains(it) } ||
+                lower.contains("linjector") ||
+                lower.contains("gum-js")
+        }
+
+        /**
+         * Maps a Layer 8 attestation trust verdict to its DAYTOOL audit severity:
+         * - Active certificate replay (`!challengeMatched`) or cross-app spoofing (`!appIdMatched`)
+         *   remains `critical` (lockdown).
+         * - Offline RKP cert expiry, OEM factory keybox revocation, or OEM Keymaster X.509 quirks
+         *   degrade RootOfTrust to untrusted (`warning`) without locking out DAYTOOL; Bucket PASS
+         *   still blocks strictly via [DetailedSecuritySnapshot.attestationTrustFailed].
+         */
+        internal fun effectiveLayer8Severity(
+            verdict: TeppekiCrypto.AttestationTrustVerdict,
+            challengeMatched: Boolean,
+            appIdMatched: Boolean,
+            hasRecord: Boolean,
+            chain: TeppekiCrypto.ChainStatus?,
+        ): String {
+            if (verdict.chainTrusted) return verdict.severity
+            if (verdict.severity != "critical") return verdict.severity
+            if (hasRecord && chain != null && (!challengeMatched || !appIdMatched)) {
+                return "critical"
+            }
+            return "warning"
+        }
+
         private fun severityRank(severity: String): Int = when (severity) {
             "critical" -> 2
             "warning" -> 1
@@ -718,7 +801,10 @@ class SecurityEngine(context: Context) {
         val signingSummary = inspectSigningCertificates()
         val installerInfo = resolveInstallerChannel()
         val maps = scanProcessMaps()
-        val nativeProbe = probeNativeAntiTamper(isDebugBuild)
+        val nativeProbe = probeNativeAntiTamper(
+            isDebugBuild = isDebugBuild,
+            allowCachedApkFingerprint = stepDelayMs == 0L,
+        )
 
         var runningSeverity = "safe"
 
@@ -947,6 +1033,10 @@ class SecurityEngine(context: Context) {
             try {
                 onCriticalDetected?.invoke(criticalReason)
             } catch (_: Throwable) {}
+        } else if (!criticalLockdownLatched.get()) {
+            try {
+                onNonCriticalResolved?.invoke()
+            } catch (_: Throwable) {}
         }
 
         val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -1137,8 +1227,7 @@ class SecurityEngine(context: Context) {
         val hasCriticalSnapshot =
             (!isDebugBuild && (apk.any { it.severity == "critical" } || debuggerAttached || tracerPid > 0)) ||
                 hooks.any { it.severity == "critical" } ||
-                probe.revoked ||
-                probe.verdict.severity == "critical"
+                layer8Severity(probe) == "critical"
         if (hasCriticalSnapshot) {
             criticalLockdownLatched.set(true)
         }
@@ -1491,12 +1580,55 @@ class SecurityEngine(context: Context) {
      * `/proc/self/mountinfo`, anonymous `rwxp`/`memfd:`, instrumentation threads, APK fingerprint).
      * Returns null when `libpass_core.so` is not bundled on this ABI.
      */
-    private fun probeNativeAntiTamper(isDebugBuild: Boolean): JSONObject? {
+    private fun probeNativeAntiTamper(
+        isDebugBuild: Boolean,
+        allowCachedApkFingerprint: Boolean = false,
+    ): JSONObject? {
         if (!PassNativeBridge.isAvailable) return null
         return try {
             val apkPath = context.applicationInfo.sourceDir ?: ""
-            val raw = PassNativeBridge.nativeRunAntiTamper(apkPath, !isDebugBuild)
-            if (raw.isBlank()) null else JSONObject(raw)
+            val apkKey = if (apkPath.isNotEmpty()) {
+                val apkFile = File(apkPath)
+                if (apkFile.isFile) "$apkPath|${apkFile.length()}|${apkFile.lastModified()}" else ""
+            } else {
+                ""
+            }
+            val cached = if (allowCachedApkFingerprint && apkKey.isNotEmpty()) {
+                synchronized(apkFingerprintCacheLock) {
+                    cachedApkFingerprint?.takeIf { it.cacheKey == apkKey }
+                }
+            } else {
+                null
+            }
+            val probeApkPath = if (cached != null) "" else apkPath
+            val raw = PassNativeBridge.nativeRunAntiTamper(probeApkPath, !isDebugBuild)
+            if (raw.isBlank()) return null
+            val obj = JSONObject(raw)
+            if (cached != null) {
+                obj.put("apkFingerprint", cached.digestHex)
+                obj.put("dexFiles", cached.dexFiles)
+                obj.put("nativeLibs", cached.nativeLibs)
+                if (cached.manifestSha256 != null) {
+                    obj.put("manifestSha256", cached.manifestSha256)
+                }
+            } else if (apkKey.isNotEmpty()) {
+                val fp = obj.optString("apkFingerprint", "")
+                val dex = obj.optInt("dexFiles", 0)
+                if (fp.length == 64 && dex > 0) {
+                    val libs = obj.optInt("nativeLibs", 0)
+                    val manifest = obj.optString("manifestSha256", "").takeIf { it.isNotEmpty() }
+                    synchronized(apkFingerprintCacheLock) {
+                        cachedApkFingerprint = CachedApkFingerprint(
+                            cacheKey = apkKey,
+                            digestHex = fp,
+                            dexFiles = dex,
+                            nativeLibs = libs,
+                            manifestSha256 = manifest,
+                        )
+                    }
+                }
+            }
+            obj
         } catch (_: Throwable) {
             null
         }
@@ -1805,10 +1937,21 @@ class SecurityEngine(context: Context) {
         }
         val memAnomalies = nativeProbe?.optJSONArray("memoryAnomalies")
         if (memAnomalies != null && memAnomalies.length() > 0) {
+            val entries = List(memAnomalies.length()) { idx -> memAnomalies.optString(idx, "") }
+                .filter { it.isNotBlank() }
+            val confirmedHostile = entries.firstOrNull { isConfirmedHostileMemoryAnomaly(it) }
+            if (confirmedHostile != null) {
+                return Finding(
+                    passed = false,
+                    severity = "critical",
+                    detail = "実行可能な不正コード領域の注入を検知 ($confirmedHostile)",
+                )
+            }
+            val first = entries.firstOrNull() ?: "rwx"
             return Finding(
                 passed = false,
-                severity = "critical",
-                detail = "実行可能な匿名メモリ/memfd 注入を検知 (${memAnomalies.optString(0)})",
+                severity = "warning",
+                detail = "実行可能な匿名メモリ/memfd 領域を検出 ($first)",
             )
         }
         if (!isDebugBuild) {
@@ -2503,10 +2646,16 @@ class SecurityEngine(context: Context) {
         return if (fp.length == 64 && dex > 0) {
             Finding(passed = true, severity = "safe", detail = "Rust 直接指紋検証済 (DEX=$dex / SO=$libs)")
         } else {
+            val nativeErrors = nativeProbe?.optJSONArray("errors")
+            val errSuffix = if (nativeErrors != null && nativeErrors.length() > 0) {
+                " (${nativeErrors.optString(0)})"
+            } else {
+                ""
+            }
             Finding(
                 passed = false,
                 severity = if (isDebugBuild) "warning" else "critical",
-                detail = "ネイティブ APK バイナリ指紋の算出に失敗しました（Fail-Close）",
+                detail = "ネイティブ APK バイナリ指紋の算出に失敗しました$errSuffix（Fail-Close）",
             )
         }
     }
@@ -2818,8 +2967,12 @@ class SecurityEngine(context: Context) {
         val label = when (tier) {
             "tier_a" -> "Tier-A（Play 正規＋HW 証明＋Play Integrity 構成済）"
             "tier_b" -> "Tier-B（公式署名ピン一致＋HW 証明検証済）"
-            "tier_c" -> "Tier-C（オフライン完結／ローカル24層検証済）"
-            else -> "Tier-D（縮退／隔離モード）"
+            "tier_c" -> if (runningSeverity == "warning") {
+                "Tier-C（一部警告による制限運用・ローカル機能利用可）"
+            } else {
+                "Tier-C（オフライン完結／ローカル24層検証済）"
+            }
+            else -> "Tier-D（重大異常・保護遮断モード）"
         }
         val effectiveSeverity = when {
             tier != "tier_d" -> "safe"
@@ -2894,10 +3047,18 @@ class SecurityEngine(context: Context) {
         }
     }
 
+    private fun layer8Severity(probe: AttestationProbe): String = effectiveLayer8Severity(
+        verdict = probe.verdict,
+        challengeMatched = probe.challengeMatched,
+        appIdMatched = probe.appIdMatched,
+        hasRecord = probe.record != null,
+        chain = probe.chain,
+    )
+
     /**
-     * Full L8 attestation trust gate: broken chains, revoked serials, challenge replays,
-     * and Tag 709 application ID mismatches escalate to `critical`; non-Google roots
-     * escalate to `warning` and never populate trusted RootOfTrust state.
+     * Full L8 attestation trust gate: active challenge replays and Tag 709 application ID
+     * mismatches escalate to `critical`; offline RKP expiry, OEM revoked factory keyboxes,
+     * and non-Google roots escalate to `warning` and never populate trusted RootOfTrust state.
      */
     private fun checkAttestationChain(): Finding {
         val probe = attestationProbe
@@ -2914,7 +3075,7 @@ class SecurityEngine(context: Context) {
         }
         return Finding(
             passed = v.chainTrusted,
-            severity = if (v.chainTrusted) "safe" else v.severity,
+            severity = if (v.chainTrusted) "safe" else layer8Severity(probe),
             detail = v.detail,
         )
     }
@@ -2933,7 +3094,7 @@ class SecurityEngine(context: Context) {
             record == null -> Finding(passed = true, severity = "safe", detail = "この端末ではハードウェア証明を取得できません")
             !probe.verdict.chainTrusted -> Finding(
                 passed = false,
-                severity = probe.verdict.severity,
+                severity = layer8Severity(probe),
                 detail = "証明書チェーン検証に失敗したため証明レベルを信頼しません",
             )
             !record.isHardwareBacked -> Finding(
@@ -2953,7 +3114,7 @@ class SecurityEngine(context: Context) {
         if (probe.record != null && !probe.verdict.chainTrusted) {
             return Finding(
                 passed = false,
-                severity = probe.verdict.severity,
+                severity = layer8Severity(probe),
                 detail = "未検証の証明チェーンのためブートローダー証明を拒否しました",
             )
         }
@@ -2974,7 +3135,7 @@ class SecurityEngine(context: Context) {
         if (probe.record != null && !probe.verdict.chainTrusted) {
             return Finding(
                 passed = false,
-                severity = probe.verdict.severity,
+                severity = layer8Severity(probe),
                 detail = "未検証の証明チェーンのため起動状態証明を拒否しました",
             )
         }

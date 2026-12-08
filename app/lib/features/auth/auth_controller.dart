@@ -215,6 +215,16 @@ class AuthController extends Notifier<AuthState> {
       );
       if (!opRef.mounted || epoch != _opEpoch) return false;
 
+      // SecurityController starts fail-closed (cloudSyncBlocked=true) until the initial
+      // native silent audit finishes. Join that in-flight audit before hitting the API so
+      // signing in immediately after launch does not falsely fail with SECURITY_POLICY_BLOCKED.
+      if (opRef.read(securityControllerProvider).lastReport == null) {
+        try {
+          await opRef.read(securityControllerProvider.notifier).runSilentCheck();
+        } catch (_) {}
+        if (!opRef.mounted || epoch != _opEpoch) return false;
+      }
+
       final session = await api.exchangeGoogleIdToken(
         idToken: idToken,
         deviceId: deviceId,

@@ -336,6 +336,63 @@ void main() {
     expect(watch.elapsed, lessThan(const Duration(seconds: 8)));
     expect(channel.sessions.last.signedIn, isFalse);
   });
+
+  test('warning report with tier_c never escalates to critical lockdown', () async {
+    final parsed = SecurityAuditReport.fromMap(const {
+      'overallStatus': 'warning',
+      'trustTier': 'tier_c',
+      'isDebugBuild': false,
+      'totalChecks': 24,
+      'passedChecks': 23,
+      'steps': [
+        {
+          'index': 7,
+          'total': 24,
+          'id': 'teppeki_l7_root_os',
+          'layer': 'テッペキ L7',
+          'labelJa': 'L7 現代型 Root・OS 保護',
+          'passed': false,
+          'severity': 'warning',
+          'detail': 'root advisory',
+        },
+        {
+          'index': 24,
+          'total': 24,
+          'id': 'teppeki_l24_verification_gate',
+          'layer': 'テッペキ L24',
+          'labelJa': 'L24 信頼ティア・総合検証ゲート',
+          'passed': true,
+          'severity': 'safe',
+          'detail': '信頼ティア判定: Tier-C（一部警告による制限運用・ローカル機能利用可）',
+        },
+      ],
+    });
+    expect(parsed.isWarning, isTrue);
+    expect(parsed.isCritical, isFalse);
+
+    final store = MemorySessionStore();
+    await store.writeSession(_sampleSession);
+    final channel = _FakeSecurityChannel(
+      silentReport: parsed,
+      fullReport: parsed,
+    );
+    addTearDown(channel.dispose);
+
+    final container = ProviderContainer(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        securityChannelProvider.overrideWithValue(channel),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await container.read(securityControllerProvider.notifier).runSilentCheck();
+    final state = container.read(securityControllerProvider);
+    expect(state.level, SecurityThreatLevel.warning);
+    expect(state.lockedDown, isFalse);
+    expect(state.tokensQuarantined, isFalse);
+    expect(await store.readSession(), isNotNull);
+  });
 }
 
 class _SessionRecordingChannel extends _FakeSecurityChannel {
