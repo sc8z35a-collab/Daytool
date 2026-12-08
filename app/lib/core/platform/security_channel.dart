@@ -354,7 +354,7 @@ class SecurityAuditCancelToken {
 
 class SecurityChannel {
   const SecurityChannel({
-    this.silentAuditTimeout = const Duration(seconds: 15),
+    this.silentAuditTimeout = const Duration(seconds: 25),
     this.fullAuditTimeout,
   });
 

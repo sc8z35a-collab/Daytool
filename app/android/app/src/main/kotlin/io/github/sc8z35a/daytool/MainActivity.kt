@@ -252,6 +252,9 @@ class MainActivity : FlutterActivity() {
                 simBenchHandler?.forceTerminateForSecurityLockdown(reason)
             }
         }
+        securityEngine.onNonCriticalResolved = {
+            criticalLockdownActive.set(false)
+        }
 
         // 0b. Rocin'Time v1.0 (10-year fixed digital time capsule)
         rocinTimeHandler?.dispose()
@@ -1387,6 +1390,7 @@ class MainActivity : FlutterActivity() {
         unregisterScreenCaptureDetection()
         if (::securityEngine.isInitialized) {
             securityEngine.onCriticalDetected = null
+            securityEngine.onNonCriticalResolved = null
         }
         itizuHandler?.dispose()
         itizuHandler = null

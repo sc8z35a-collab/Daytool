@@ -105,6 +105,7 @@ Daytool/
 │   ├── assets/itizu/                # Country Itizu 愛知 120 地点カタログ + 自転車プロファイル
 │   ├── assets/radio/                # DAYTOOL Radio pack_manifest.json（SHA-256・帰属メタ）
 │   └── assets/cash_drive/           # Cash Drive 静的マニフェスト & .cdpak エントリ
+├── expert_tool/                     # 別 APK「Expert Tool」(io.github.sc8z35a.experttool)・14専門ツール内蔵・セキュリティ機能ゼロ
 ├── plugins/android-play-forge/      # プラグインの単一ソース（MIT License）
 ├── rust/daytool_crypto_common/      # PASS / Rocin'Time / SimBench 共通暗号クレート
 ├── rust/pass_core/                  # Bucket PASS 2026 + Cash Drive .cdsave コア（libpass_core.so）
@@ -224,6 +225,13 @@ python3 scripts/package_plugin.py --verify
 - **初回のみ**: `ANDROID_KEYSTORE_PASSWORD` を登録後、`generate_new_keystore = true` でワークフローを実行します。Job Summary に `SHA-1` / `SHA-256` が表示され、Artifact `daytool-release-keystore-base64`（保持期限 1 日）に `release_keystore_base64.txt` が出力されるため、その中身を `ANDROID_KEYSTORE_BASE64` へ登録してください。
 - **2 回目以降**: `generate_new_keystore = false`（デフォルト）のまま `build_format`（`apk` / `aab` / `both`）を選んで実行します。
 - **Country Itizu 愛知オフラインパック生成**: **Actions > Build Country Itizu Aichi Offline Pack (OSM + DEM + Ed25519)** を実行すると、Geofabrik 中部 OSM PBF から愛知県自転車道路グラフ＋DEM 36 方位地平線テーブルを構築し、Ed25519 署名済み ZIP Artifact を生成できます。
+
+### 5. 別 APK「Expert Tool」（`expert_tool/`）
+
+- **Application ID**: `io.github.sc8z35a.experttool`（DAYTOOL 本体と別 APK として共存可能）
+- ログイン・Secua Z2・改ざん検知・ロックダウン・`FLAG_SECURE`・クラウド同期などのセキュリティ機能を一切持たず、純粋に 14 種類の専門ツール（CIDR/サブネット、HTTP API デバッガ、DNS/TCP/NIC 診断、Hex/バイナリ解析、ハッシュ/JWT、JSON/CSV Diff、正規表現、関数電卓/統計/行列、48 kHz 信号発振器、電気回路/抵抗コード/単位変換、ライブセンサーオシロ、SoC/MediaCodec 解析、色空間/WCAG、Epoch/Cron/UUID）を提供するスタンドアロン Android アプリです。
+- ローカルビルド: `cd expert_tool && flutter pub get && flutter build apk --release`
+- GitHub Actions 配布: **Actions > Build Expert Tool Android APK**（[`.github/workflows/build_expert_tool_apk.yml`](.github/workflows/build_expert_tool_apk.yml)）から `ExpertTool-release.apk` を取得できます。詳細は [`expert_tool/README.md`](expert_tool/README.md) を参照してください。
 
 ---
 
